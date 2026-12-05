@@ -879,26 +879,25 @@ def append_ask(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, Any
     return _update_plan_record(root, task_id, _append)
 
 
-def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any]) -> Dict[str, Any]:
-    """Merge settlement facts (status, reply, error, cost, refs…) into one participant row.
-    A ``pending`` echo never re-opens a seat already settled: the custody hook settles a
-    released seat on its own thread while the dispatcher is still writing the barrier's
-    rows, so the check happens HERE, under the record's lock, never against a caller's copy."""
+def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False) -> Dict[str, Any]:
+    """Merge settlement facts (status, reply, error, cost, refs…) into one participant row, HERE under the record's lock.
+    A ``pending`` echo of the barrier never re-opens a seat the custody hook settled meanwhile, nor blanks its write-ahead
+    address; ``checkpoint`` writes that address (operation, invocation) compare-and-set, never a blind overwrite."""
     def _merge(record: Dict[str, Any]) -> Dict[str, Any]:
-        for ask in record.get("asks", []):
-            if str(ask.get("ask_id") or "") != str(ask_id):
-                continue
-            for participant in ask.get("participants") or []:
-                if str(participant.get("seat_id") or "") == str(seat_id):
-                    if facts.get("status") == "pending" and str(participant.get("status") or "pending") != "pending":
-                        return record
-                    if (participant.get("superseded_operation_ids")
-                            and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or "")):
-                        return record  # a reopened seat takes only facts that name its successor; none is not a name
-                    participant.update(copy.deepcopy(dict(facts)))
-                    _ask_panel_outcomes(ask)
-                    return record
-        raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: no participant {seat_id!r} in ask {ask_id!r}")
+        ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), {})
+        participant = next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == str(seat_id)), None)
+        if participant is None:
+            raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: no participant {seat_id!r} in ask {ask_id!r}")
+        pending, address = str(participant.get("status") or "pending") == "pending", ("operation_id", "pending_invocation_id")
+        if checkpoint and (not pending or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
+                           or any(not facts.get(k) or participant.get(k) not in (None, "", facts[k]) for k in address)):
+            raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: invocation conflicts with seat {seat_id!r} in ask {ask_id!r}")
+        if not checkpoint and ((facts.get("status") == "pending" and not pending) or (participant.get("superseded_operation_ids")
+                               and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""))):
+            return record  # a reopened seat takes only facts that name its successor; none is not a name
+        participant.update(copy.deepcopy({k: v for k, v in facts.items() if v or k not in address or facts.get("status") != "pending"}))
+        _ask_panel_outcomes(ask)
+        return record
 
     return _update_plan_record(root, task_id, _merge)
 

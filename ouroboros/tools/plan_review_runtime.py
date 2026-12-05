@@ -18,12 +18,12 @@ import json
 import logging
 import pathlib
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ouroboros.config import EFFORT_SCALE
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.llm import LLMClient
-from ouroboros.review_execution_projection import api_reply_model, review_executions_from_actor_usage
+from ouroboros.review_execution_projection import api_reply_model, plan_request_model, review_executions_from_actor_usage
 from ouroboros.review_records import reported_review_cost
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import utc_now_iso
@@ -181,6 +181,7 @@ async def run_plan_review_slots(
     retry_key: str = "",
     reconciliation_identity: Optional[dict] = None,
     release_at_dispatch: bool = False,
+    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
 ) -> list[dict]:
     """ONE ``ReviewRequest`` fanned across the named participants through the substrate.
 
@@ -234,6 +235,7 @@ async def run_plan_review_slots(
             return run_review_request(
                 request, slots=list(slots), drive_root=pathlib.Path(ctx.drive_root),
                 llm=LLMClient(), usage_ctx=ctx,
+                **({"bind_pending_invocation": bind_pending_invocation} if bind_pending_invocation is not None else {}),
             )
 
     result = await loop.run_in_executor(None, wait_context.run, run)
@@ -248,6 +250,75 @@ async def run_plan_review_slots(
                                               "operation_state": "custody_lost",
                                               "late_result_pending": True}, slot))
     return rows
+
+
+def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, operation_id: str, token: str) -> None:
+    """Address this initial seat's durable invocation before its external turn is sent."""
+    from ouroboros import plan_record
+    from ouroboros.review_operation import controller_identity
+
+    plan_record.update_participant(root, task_id, ask_id=ask_id, seat_id=seat_id, checkpoint=True, facts={
+        "operation_id": operation_id, "pending_invocation_id": token, "review_controller": controller_identity(),
+        "operation_state": "pending_dispatch", "late_result_pending": True,
+    })
+
+
+def _missing_plan_checkpoint(seat: Mapping[str, Any]) -> bool:
+    # The dispatch barrier can reserve operation_id before checkpoint_participant writes the invocation.
+    # Its error response_ref and recovery_binding are written for every released slot, so only an
+    # invocation/run/continuation identity proves that this seat actually started.
+    binding = seat.get("recovery_binding")
+    bound_invocation = binding.get("pending_invocation_id") if isinstance(binding, Mapping) else ""
+    return (seat.get("checkpoint_required") is True and seat.get("route") == "agent_session"
+            and not any((seat.get("pending_invocation_id"), seat.get("delegated_run_id"),
+                         bound_invocation, seat.get("superseded_operation_ids"))))
+
+
+def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
+                             *, usage_ctx: Any) -> Optional[Dict[str, Any]]:
+    """Project a pending seat for collection without sending, using its original dispatch facts.
+    Both paths name the seat's requested model (``plan_request_model``), never its mutable label."""
+    from types import SimpleNamespace
+
+    from ouroboros import plan_record
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_operation import collect_recorded_review_actor, controller_state
+
+    seat_id = str(participant.get("seat_id") or "")
+    if _missing_plan_checkpoint(participant):
+        controller = ask.get("dispatch_controller")
+        if controller_state(controller) != "dead":
+            return None  # reserving a seat proves neither a start nor a lost controller
+        # The old dispatcher could have checkpointed and sent between the caller's
+        # read and our proof of its death. No writer there can checkpoint after this read.
+        fresh = plan_record.load_plan_record(root, task_id)
+        participant = next((p for a, p in plan_record.pending_participants(fresh)
+                            if a.get("ask_id") == ask.get("ask_id") and a.get("dispatch_controller") == controller
+                            and p.get("seat_id") == seat_id), {})
+        if _missing_plan_checkpoint(participant):
+            return {"operation_state": "not_dispatched", "cost": 0.0, "model": plan_request_model(participant),
+                    "operation_id": str(participant.get("operation_id") or ""),
+                    "failure_code": "plan_dispatch_controller_lost_before_checkpoint",
+                    "error": "The plan dispatcher exited before binding this participant's start.",
+                    # Keep the barrier's source receipts as evidence; they are not a start.
+                    "prompt_ref": dict(participant.get("prompt_ref") or {}),
+                    "response_ref": dict(participant.get("response_ref") or {}),
+                    "recovery_binding": dict(participant.get("recovery_binding") or {})}
+
+    if not participant.get("operation_id"):
+        return None  # legacy or a changed address without a collectable operation
+
+    slot = SimpleNamespace(slot_id=seat_id, model=plan_request_model(participant),
+                           route=ReviewRouteKind(str(participant.get("route") or "api_chat")))
+    row = {**participant, "slot_id": seat_id,
+           "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
+                     if participant.get(key)}}
+    actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
+                                          retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx)
+    state = str(actor.get("operation_state") or "")
+    if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
+        return None  # still running or deferred to its controller
+    return _plan_row_from_actor(actor, slot)
 
 
 def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:

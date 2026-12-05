@@ -50,7 +50,7 @@ class _Substrate:
         self.answers = answers
         self.calls: list = []
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None):
         self.calls.append({"request": request, "slots": list(slots)})
         actors = []
         for slot in slots:

@@ -33,11 +33,12 @@ import json
 import logging
 import pathlib
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
+from functools import partial
 from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros import plan_record
 from ouroboros.plan_intention_ledger import settle_ledger_seat, write_intention_record
-from ouroboros.review_execution_projection import plan_reply_name, plan_request_model
+from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_delivery, plan_packet
 from ouroboros.tools.plan_review_runtime import (
     PLAN_REVIEW_MAX_TOKENS,
@@ -45,6 +46,8 @@ from ouroboros.tools.plan_review_runtime import (
     _governance_text,
     _plan_row_from_actor,
     _session_task_text,
+    checkpoint_participant,
+    collect_plan_participant,
     effective_plan_slots,
     plan_deadline_skip,
     plan_fanout_inputs,
@@ -575,11 +578,14 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     """Record the ask, send it, record the dispatch barrier. Returns the plan record. ``revision=None``
     is a reading of the request: the ask row and its ledger record name no revision."""
     from ouroboros import review_ledger as ledger
+    from ouroboros.review_operation import controller_identity
     from ouroboros.tools.plan_review_runtime import plan_reviewer_config_fingerprint
 
     number = (revision or {}).get("n")
     record_id = ledger.new_record_id()
-    base_facts = {str(s.slot_id): {"status": "pending"} for s in prepared.callable}
+    base_facts = {str(s.slot_id): {"status": "pending", **({"checkpoint_required": True} if slot_is_session(s) else {})}
+                  for s in prepared.callable}
+    controller = controller_identity() if any(f.get("checkpoint_required") for f in base_facts.values()) else None
     for sid, why in prepared.not_sendable.items():
         base_facts[sid] = {"status": "not_dispatched", "not_dispatched_reason": why, "operation_state": "not_dispatched"}
     delivery_refs = write_intention_record(ctx, prepared, base_facts, record_id=record_id, state_root=state_root, task_id=task_id,
@@ -605,6 +611,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         **_dialogue_carrier(prepared.manifest),
         "host_added": [p.seat_id for p in prepared.participants if p.host_added],
         "participants": participants, "record_id": record_id, "retry_key": prepared.retry_key,
+        **({"dispatch_controller": controller} if controller is not None else {}),
     })
     _reference(ctx, task_id, record, state_root)
     sent = [str(s.slot_id) for s in prepared.callable]
@@ -619,6 +626,9 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             output_contract=plan_packet.PLAN_REPLY_CONTRACT, slot_messages=prepared.delivery["slot_messages"],
             slot_session_tasks=prepared.delivery["slot_session_tasks"], request_policy=prepared.delivery["request_policy"],
             session_threads=prepared.session_threads, retry_key=prepared.retry_key, release_at_dispatch=True,
+            # only a session seat sends through a write-ahead invocation; an API seat has no address to bind
+            **({"bind_pending_invocation": partial(checkpoint_participant, state_root, task_id, prepared.ask_id)}
+               if controller is not None else {}),
             reconciliation_identity={"subject_hash": prepared.retry_key, "roster_hash": plan_reviewer_config_fingerprint(prepared.callable),
                                      "epoch": prepared.retry_key, "health_epoch": [], "plan_ask_id": prepared.ask_id,
                                      "plan_revision": number}))
@@ -944,31 +954,16 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
     review's precedent): the live join with the worker that still owns the seat, the settled
     cache, the retained producer outcome, an attach-only read of a delegated run whose worker
     is gone, and the controller check (a live controller in another process is deferred to).
-    Never a new send. An outcome still in flight or deferred stays pending; a seat whose
-    custody is lost stays pending and unresolved — never cleaned, never re-sent (03, D6)."""
-    from types import SimpleNamespace
-
-    from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.review_operation import collect_recorded_review_actor
-
+    Never a new send. Only a new session seat that could not send without its missing
+    checkpoint and whose dispatcher is proven dead can settle without an operation.
+    Other lost custody stays pending and unresolved (03, D6)."""
     current = dict(record)
     for ask, participant in list(plan_record.pending_participants(record)):
-        operation = str(participant.get("operation_id") or "")
-        if not operation:
+        row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx)
+        if row is None:
             continue
-        seat = str(participant.get("seat_id") or "")
-        slot = SimpleNamespace(slot_id=seat, model=plan_request_model(participant),
-                               route=ReviewRouteKind(str(participant.get("route") or "api_chat")))
-        row = {**participant, "slot_id": seat,
-               "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
-                         if participant.get(key)}}
-        actor = collect_recorded_review_actor(state_root, task_id=task_id, surface="plan_review", row=row,
-                                              retry_key=str(ask.get("retry_key") or ""), usage_ctx=ctx)
-        state = str(actor.get("operation_state") or "")
-        if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
-            continue  # still running, or deferred to the worker / live controller that owns it
         settled = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=str(ask.get("ask_id") or ""),
-                               seat_id=seat, row=_actor_row(actor, slot))
+                               seat_id=str(participant.get("seat_id") or ""), row=row)
         if settled is not None:
             current = settled
     return current

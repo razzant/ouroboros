@@ -88,7 +88,7 @@ def controller_identity() -> Dict[str, Any]:
 
 def controller_state(identity: Any, *, observer: dict | None = None) -> str:
     """Return proven ``local``, ``alive``, ``dead`` or ``unknown``.
-    No live pid (including zombies) proves the controller gone. Kernel births of one
+    Proven PID absence or a zombie proves the controller gone; a failed probe alone does not. Kernel births of one
     validated kind decide (``process_identity.same_birth``); without them an equal
     ``birth`` spelling proves it alive and a different one proves it gone only when both
     are one validated kind. Another zone or locale spells one live process's ``ps`` start
@@ -120,10 +120,10 @@ def controller_state(identity: Any, *, observer: dict | None = None) -> str:
         if not session or not own["session"]:
             return "unknown"
         return "local" if session == own["session"] else "dead"
-    from ouroboros.platform_layer import pid_is_alive, process_start_time
+    from ouroboros.platform_layer import pid_provably_gone, process_start_time
     from ouroboros.process_containment import pid_is_zombie
 
-    if not pid_is_alive(pid) or pid_is_zombie(pid):
+    if pid_provably_gone(pid) or pid_is_zombie(pid):
         return "dead"
     same = same_birth(process_kernel_birth(pid), kernel) if kernel else None
     if same is None and birth:
@@ -1157,6 +1157,19 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     return actor, UNAVAILABLE
 
 
+def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
+    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where
+    its work-order source request kept one, its ``strict_model`` decision; never back-filled from a live catalog."""
+    delivery: Dict[str, Any] = {}
+    if invocation.get("prompt_cache_ttl"):
+        delivery["prompt_cache_ttl"] = copy.deepcopy(invocation["prompt_cache_ttl"])
+    recorded = invocation.get("work_order_source_request")
+    strict_model = recorded.get("strict_model") if isinstance(recorded, dict) else None
+    if isinstance(strict_model, dict) and strict_model:
+        delivery["strict_model"] = copy.deepcopy(strict_model)
+    return delivery
+
+
 def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_id: str, invocation: dict,
                      usage_ctx: Any = None) -> Any:
     """Read one existing run: authenticated protocol handshake, GET run, then for a success the catalog, the
@@ -1288,8 +1301,9 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         usage["effort_resolution"] = observed["effort_resolution"]
     # Requested identity comes only from this paid invocation, never live settings
     # or the summary's request echoes. Absent final-attempt facts stay unknown.
-    if invocation.get("prompt_cache_ttl"):  # its recorded TTL intent, where a live seat's rides
-        usage["review_source_delivery"] = {"prompt_cache_ttl": copy.deepcopy(invocation["prompt_cache_ttl"])}
+    delivery = recorded_source_delivery(invocation)
+    if delivery:
+        usage["review_source_delivery"] = delivery
     usage.update(resolved_model=observed.get("model", ""), observed_attempt=observed,
                  delegated_route=observed.get("harness_id", ""), requested_route=requested_route,
                  applied_profile=observed.get("profile_id", ""))
