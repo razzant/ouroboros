@@ -19,9 +19,9 @@ Two kinds of keys live in ``entries``, because two kinds of owner-visible Englis
   and is not counted).
 * the rendered English string itself (optionally ``\\x1f<dom scope>``) — scattered
   interface chrome translated by the browser overlay (``web/modules/i18n.js``). The
-  key IS the English, so a reword is a new key and the old entry is orphaned; that is
-  the gettext trade-off; such entries are never reported stale (nothing can tell them apart
-  from a string a page has simply not rendered yet).
+  key IS the English for rendered chrome: a reword is a new key and the old entry is orphaned.
+  A composed template with a separately supplied English source can keep that English as
+  ``source`` on a generated entry, so readers can tell whether it still fits that template.
 
 Composed strings carry placeholders: ``{n}`` (a count), ``{name}`` (an opaque owner
 span), ``<1>…</1>`` (an inline formatting element the browser maps onto the element's
@@ -335,8 +335,8 @@ def _validate_entry(key: Any, raw: Any) -> Dict[str, Any]:
             if not isinstance(value, str) or len(value) > 400:
                 raise MemoryFormatError(f"entry {key!r}.{field} must be a short string")
             entry[field] = value
-    # The English a code entry translated: the browser compares it with the current English
-    # to catch a reword of a code it alone renders (no Python twin, so no source hash to check).
+    # The English a generated entry translated when the key alone does not name it.
+    # The renderer compares that source, not just the key, before using the words.
     source = raw.get("source")
     if source is not None:
         if not isinstance(source, str) or len(source) > MAX_KEY_CHARS:
@@ -496,8 +496,9 @@ def apply_generated(doc: Dict[str, Any], items: Dict[str, Dict[str, Any]], *, mo
                     attempt_id: str = "", source_hashes: Optional[Dict[str, str]] = None,
                     sources: Optional[Dict[str, str]] = None, at: Optional[str] = None) -> int:
     """Write generated translations for keys that have no owner/imported entry. Returns the count.
-    ``sources`` is the English each code key translated (kept on the entry for the browser's
-    reword check); a key written here leaves the ``refused`` ledger."""
+    ``sources`` is the English each code key translated, and a text key's when it is not the key's
+    own (a template keyed apart from its English), kept on the entry for the readers' reword check;
+    a text key's entry without one translates the key. A key written here leaves the ``refused`` ledger."""
     applied = 0
     stamp = at or utc_now_iso()
     for key, value in items.items():
@@ -505,7 +506,7 @@ def apply_generated(doc: Dict[str, Any], items: Dict[str, Dict[str, Any]], *, mo
         if current and current.get("provenance") in ("owner", "imported"):
             continue
         candidate = {**value, "provenance": "generated"}
-        if sources and is_code_key(key) and isinstance(sources.get(key), str):
+        if sources and isinstance(sources.get(key), str):
             candidate["source"] = sources[key][:MAX_KEY_CHARS]  # validated against the English it translates
         entry = _validate_entry(key, candidate)
         entry["model"] = str(model or "")[:400]
@@ -518,6 +519,33 @@ def apply_generated(doc: Dict[str, Any], items: Dict[str, Dict[str, Any]], *, mo
         doc.setdefault("refused", {}).pop(key, None)
         applied += 1
     return applied
+
+
+def translates(entry: Optional[Dict[str, Any]], english: object) -> bool:
+    """Whether a generated entry translated ``english``: by its ``source``, else by its ``source_hash`` (an entry
+    written before text keys kept their source), else it is taken to translate its key. Pins always answer."""
+    if not entry or entry.get("provenance") != "generated":
+        return True
+    if isinstance(entry.get("source"), str):
+        return key_text(entry["source"]) == key_text(english)
+    known = entry.get("source_hash")
+    return not known or known == source_hash(english) or known == source_hash(key_text(english))
+
+
+def name_source(doc: Dict[str, Any], key: str, english: str) -> bool:
+    """Give an older generated text-key entry the ``source`` its hash already proves, when that English is not the
+    key's own (a template keyed apart from it). The words stay; ``True`` when the entry changed."""
+    entry = doc["entries"].get(key)
+    if (is_code_key(key) or not entry or entry.get("provenance") != "generated" or "source" in entry
+            or entry.get("source_hash") != source_hash(english)
+            or key_text(english) == key_text(split_scope(key)[0])):
+        return False
+    try:
+        named = _validate_entry(key, {**entry, "source": english})
+    except MemoryFormatError:
+        return False
+    doc["entries"][key] = named
+    return True
 
 
 def refuse_keys(doc: Dict[str, Any], keys: Iterable[str], *, reason: str) -> int:
@@ -684,7 +712,7 @@ def entry_text(entry: Optional[Dict[str, Any]], doc: Optional[Dict[str, Any]] = 
     # ``other`` is the CLDR catch-all every language has; a memory written without it
     # (a hand-made import) falls back to ``many``, the form fractions and large counts
     # take in the Slavic languages, before the first form.
-    return forms.get(category) or forms.get("other") or forms.get("many") or next(iter(forms.values()), None)
+    return next((forms[name] for name in (category, "other", "many") if name in forms), next(iter(forms.values()), None))
 
 
 def tr(key: str, lang: Optional[str] = None, default: Optional[str] = None, *,
@@ -764,8 +792,36 @@ def looks_volatile(text: object) -> bool:
     return letters < 2
 
 
-def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str, Any]]) -> Dict[str, int]:
-    """Queue keys the renderer could not translate. Bounded; duplicates count up."""
+def _subject(key: str, row: Dict[str, Any]) -> str:
+    """The English a queued row asks for, as the generator reads it (``ui_translation._source_text``): its recorded
+    source under any key (a window's ``fmt`` keys a template apart from its English), else a text key's own text."""
+    context = row.get("context") if isinstance(row.get("context"), dict) else {}
+    source = key_text(context.get("source"))
+    return source if source or is_code_key(key) else key_text(split_scope(key)[0])
+
+
+def _composed_sentence(key: str, row: Dict[str, Any]) -> bool:
+    """A request of Telegram 1.6.2 and older: a work's whole composed sentence, its names and counts inside, queued as
+    a key of exactly this shape (its source as written, the key as ``key_text`` keeps it). Nothing reads that key now,
+    so an ordinary batch lets the row go unbought. A locally changed 1.6.2 bridge, which an update keeps until its
+    owner chooses (``skill_builtin``), still asks so: its sentences are never bought."""
+    context = row.get("context")
+    return (not is_code_key(key) and isinstance(context, dict) and set(context) == {"source", "role"}
+            and context["role"] == "telegram" and key_text(context["source"]) == key)
+
+
+def ordinary_row(key: str, row: Any) -> bool:
+    """A queued row an ordinary batch buys for any window: neither a Telegram panel's own request (it waits for that
+    panel's next press, or for anyone else's request of the same English) nor an older bridge's sentence (let go
+    unbought). What the status counts as waiting."""
+    return isinstance(row, dict) and not row.get("panel") and not _composed_sentence(key, row)
+
+
+def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str, Any]], *,
+                   panel: bool = False) -> Dict[str, int]:
+    """Queue keys the renderer could not translate. Bounded; duplicates count up and keep the first context. A row only
+    a Telegram ``panel`` asked for says so: ordinary batches leave it, until anyone else asks for it too. A panel never
+    touches someone else's request for other English under the same key; a later press asks while its words lack."""
     path = pending_path(drive_root, tag)
     accepted = dropped = 0
     refused = (cached_memory(drive_root, tag) or {}).get("refused") or {}
@@ -784,53 +840,83 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                 dropped += 1
                 continue
             existing = entries.get(key)
+            context = item.get("context") if isinstance(item, dict) else None
+            context = context if isinstance(context, dict) else {}
             if existing is None:
                 if len(entries) >= MAX_PENDING:
                     dropped += 1
                     continue
-                context = (item or {}).get("context") if isinstance(item, dict) else None
-                entries[key] = {"context": context if isinstance(context, dict) else {},
-                                "first_seen": utc_now_iso(), "count": 1}
+                entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1,
+                                **({"panel": True} if panel else {})}
             else:
+                other = _subject(key, existing) != _subject(key, {"context": context})
+                if panel and other and ordinary_row(key, existing):
+                    dropped += 1  # a window's request for its own English stays as it is, attempts and all
+                    continue
                 existing["count"] = int(existing.get("count") or 0) + 1
+                if not ordinary_row(key, existing):
+                    # Nobody else waits for this row: it is the asker's, and other English starts with no attempts.
+                    if other:
+                        existing.pop("attempts", None)
+                    existing.update(context=context, panel=panel)
             accepted += 1
-        atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
-                                 "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
+        if accepted or not panel:  # a panel names a refused word on every drawing: nothing taken, nothing written
+            atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
+                                     "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
     return {"accepted": accepted, "dropped": dropped, "pending": len(entries)}
 
 
-def pending_count(drive_root: pathlib.Path, tag: str) -> int:
+def pending_count(drive_root: pathlib.Path, tag: str, *, ordinary: bool = False) -> int:
+    """Every queued row, as the generator drains them; ``ordinary``: only those it buys for any window
+    (``ordinary_row``), the count a person is shown."""
     try:
         queue = read_json_dict(pending_path(drive_root, tag)) or {}
     except Exception:
         return 0
     items = queue.get("items")
-    return len(items) if isinstance(items, dict) else 0
+    if not isinstance(items, dict):
+        return 0
+    return sum(ordinary_row(key, row) for key, row in items.items()) if ordinary else len(items)
 
 
-def take_pending(drive_root: pathlib.Path, tag: str, limit: int) -> List[Tuple[str, Dict[str, Any]]]:
-    """Remove and return up to ``limit`` queued keys (oldest first) for one generation batch."""
+def take_pending(drive_root: pathlib.Path, tag: str, limit: int,
+                 only: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Tuple[str, Dict[str, Any]]]:
+    """Remove and return up to ``limit`` queued keys (oldest first) for one generation batch. ``only`` (key → its own
+    context) takes those keys, as they are, where the row asks for the same English; every other row stays, a request
+    for another English under the same code included."""
     path = pending_path(drive_root, tag)
     taken: List[Tuple[str, Dict[str, Any]]] = []
     with _memory_lock(path):
         queue = read_json_dict(path) or {}
         entries = queue.get("items") if isinstance(queue.get("items"), dict) else {}
-        for key in list(entries)[: max(0, int(limit))]:
+        waiting = len(entries)
+        if only is None:
+            entries = {key: row for key, row in entries.items() if not _composed_sentence(key, row)}
+        for key in [key for key, row in entries.items()
+                    if (ordinary_row(key, row) if only is None else key in only
+                        and _subject(key, row) == _subject(key, {"context": only[key]}))][: max(0, int(limit))]:
             taken.append((key, entries.pop(key)))
-        atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
-                                 "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
+        if len(entries) != waiting:
+            atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
+                                     "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
     return taken
 
 
 def requeue_pending(drive_root: pathlib.Path, tag: str, items: Iterable[Tuple[str, Dict[str, Any]]]) -> None:
-    """Put keys back after a failed batch, keeping their first-seen facts."""
+    """Put keys back after a failed batch, keeping their first-seen facts; a key asked for again meanwhile keeps the
+    attempts its English already cost, and stays an ordinary request if it was one."""
     path = pending_path(drive_root, tag)
     with _memory_lock(path):
         queue = read_json_dict(path) or {}
         entries = queue.get("items") if isinstance(queue.get("items"), dict) else {}
         for key, facts in items:
-            if key not in entries and len(entries) < MAX_PENDING:
+            again = entries.get(key)
+            if again is None and len(entries) >= MAX_PENDING:
+                continue
+            if again is None or again.get("panel") and not facts.get("panel"):
                 entries[key] = facts
+            elif facts.get("attempts") and _subject(key, again) == _subject(key, facts):
+                again["attempts"] = max(int(again.get("attempts") or 0), int(facts["attempts"]))
         atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
                                  "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
 
@@ -852,7 +938,7 @@ def list_languages(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
             "language": tag,
             "label": (doc or {}).get("profile", {}).get("label") or tag,
             "entries": len((doc or {}).get("entries") or {}),
-            "pending": pending_count(drive_root, tag),
+            "pending": pending_count(drive_root, tag, ordinary=True),
             "malformed": doc is None,
         })
     return out
@@ -862,7 +948,9 @@ __all__ = [
     "SCHEMA", "MEMORY_DIR_REL", "CODE_PREFIX", "SCOPE_SEPARATOR", "MemoryFormatError", "RevisionConflict",
     "memory_dir", "memory_path", "pending_path", "source_hash", "placeholders", "is_code_key", "split_scope",
     "new_memory", "validate_memory", "load_memory", "cached_memory", "update_memory", "inline_slots_balanced",
-    "apply_generated", "refuse_keys", "apply_import", "set_owner_entry", "remove_owner_entry", "regenerate_reset", "stats",
+    "apply_generated", "translates", "name_source", "refuse_keys", "apply_import", "set_owner_entry",
+    "remove_owner_entry", "regenerate_reset", "stats",
     "current_language", "plural_category", "entry_text", "tr", "fmt",
-    "looks_volatile", "record_missing", "pending_count", "take_pending", "requeue_pending", "list_languages",
+    "looks_volatile", "record_missing", "ordinary_row", "pending_count", "take_pending", "requeue_pending",
+    "list_languages",
 ]

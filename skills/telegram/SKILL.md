@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.2
+version: 1.6.3
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -291,7 +291,15 @@ The bridge speaks the install's interface language (Settings → Appearance → 
 one writer, and the bridge's own menu, buttons, card hints and notifications are
 English source read through the install's translation memory (a line it lacks is
 generated like a browser miss), so the bot ships no dictionary and follows any
-chosen language. A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
+chosen language. Status & Metrics and its Refresh count works by state in the window's own
+words; Tasks says each work's state and first reason. A name, a time or a count is put back here
+and never sent for translation. Until every word of a reason is translated, the whole English
+sentence shows, unless Telegram's limit cuts the line before every word still missing: then
+it says the translated start. Someone's own words about a Pause stay in the app. A panel asks the install's
+translator only for the words its sent page lacked; unbought words wait for its next press. An
+open window is not refreshed by the press itself; a later request can reuse the existing
+translation when the language, key and English agree.
+A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
 phrase and its next step, each translated before they are joined; its raw details stay behind
 Details in the web. A notice's one-line instruction (the Git command that puts kept local
 changes back after an update) comes under the line, after a blank line, as plain text; the
