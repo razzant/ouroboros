@@ -23,6 +23,9 @@ import { allowanceText, clockText, consciousnessMark, costsMove, deadlineWords, 
 import { createHeldWake, heldWakeView } from './consciousness_held_wake.js';
 import { openTask } from './task_reference.js';
 import { fmt, tr } from './i18n.js';
+import { escapeHtmlAttr as esc } from './ui_primitives.js';
+import { whenLabel } from './storage_format.js';
+import { autonomyOf } from './consciousness_autonomy.js';
 import { openPlaceSheet } from './place_sheet.js';
 import { controlIcon, doorSignNode } from './page_icons.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
@@ -59,6 +62,27 @@ export function chipView(data = {}) {
         evolving ? 'evolution campaign running' : '', mark.hue === 'owner' ? 'waits for you' : '']
         .filter(Boolean).join(' · ');
     return { word, mark, off, evolving, said, headline, snapshot };
+}
+
+/** The Activity row uses the same effective observation and switch as the chip and Shade. */
+export function activityConsciousnessHtml(data, { canTurn = false, canOpen = false, reading = false } = {}) {
+    if (!carriesFacts(data)) throw new Error('Background state unavailable');
+    const bg = normalizeConsciousness(data?.bg_consciousness_state, { enabled: data?.bg_consciousness_enabled });
+    const on = bg.enabled;
+    const position = bg.position || (on === null ? 'Consciousness state unavailable' : on ? 'enabled' : 'disabled');
+    const facts = [position, bg.detail.replace(/\.$/, ''), on && bg.level ? autonomyOf(bg.level)?.label || bg.level : '',
+        bg.lastWakeAt ? `last wake ${whenLabel(bg.lastWakeAt)}${bg.lastWakeOutcome ? ` (${bg.lastWakeOutcome})` : ''}` : '',
+        allowanceText(bg),
+        bg.maxTasks !== null ? fmt('own tasks {running}/{max}', { running: bg.tasksRunning ?? '—', max: bg.maxTasks }) : '',
+    ].filter(Boolean).map(esc).join(' · ');
+    return `<div class="ui-row activity-row">
+        <span class="ui-row-title activity-name">Consciousness</span>
+        <span class="ui-row-meta activity-sub">${facts}</span>
+        <div class="ui-row-actions activity-row-actions">
+            ${on === null ? '' : `<button type="button" class="btn btn-sm btn-default" data-act="bg-toggle" data-enabled="${on ? '1' : '0'}"${canTurn && !reading ? '' : ' disabled'}>${esc(reading ? switchReadingWords() : switchActionWords(on))}</button>`}
+            <button type="button" class="btn btn-sm btn-ghost" data-act="bg-open" aria-label="Open Dashboard › Consciousness"${canOpen ? '' : ' hidden'}>Details</button>
+        </div>
+    </div>`;
 }
 
 /** The three last wakes, newest first: time, its one short line, and its phase in the Dashboard's words; a wake in a

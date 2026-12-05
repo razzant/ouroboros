@@ -125,9 +125,12 @@ def register_catalog(prefix: str, table: CatalogTable, note: str) -> None:
 
 def _core_catalogs() -> Dict[str, Tuple[Dict[str, str], str]]:
     from ouroboros import project_dialogue as pd
+    from ouroboros.consciousness_view import SWITCH_PREVIEW_COPY
     from ouroboros.host_notice import step_catalog
 
     return {
+        "consciousness.preview": (SWITCH_PREVIEW_COPY,
+                                  "Consciousness switch consequences; names are supplied as written; n is a count"),
         "notice.step": (step_catalog(), "the next step said after a System notice: a control or a place in the interface"),
         "task.headline": ({**pd.OUTCOME_PHASE_HEADLINE, "quiet": pd.QUIET_RUN_HEADLINE},
                           "the one-word status headline of a task card (Working, Done, Failed…)"),

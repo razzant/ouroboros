@@ -69,26 +69,31 @@ def _when(iso_value: Any) -> str:
 
 def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None, *, supervisor_failed: bool = False) -> dict:
     """Project the alarm clock's snapshot into one honest status + detail line
-    for the client headline (``None``: stored control is unknown, never off — #1307).
+    for the client headline (unknown stored control does not say Off by itself — #1307).
     The appointment is the scheduled time; the next attempt is where skips and refusals moved it.
     Without a clock the server says why (``supervisor_failed``): a supervisor that failed to start
     cannot wake it until a restart; otherwise Ouroboros is still starting (or waits for a provider)."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
+    saved_on_only = requested_enabled is True and (not snapshot or snapshot.get("enabled") is False)
     outcome = str(snapshot.get("last_wake_outcome") or "")
     note = ""  # what follows from the state, said beneath it (``detail_note``); only a held own wake has one
     next_at = _when(snapshot.get("next_wake_at"))
     deadline = parse_deadline_ts(str(snapshot.get("next_wake_at") or ""))
     wake = snapshot.get("live_wake_task_id")
-    if requested_enabled is None:
+    if requested_enabled is not False and snapshot.get("stop_held_here"):
+        detail = STOPPED_HERE if requested_enabled is True else STOPPED_HERE_UNKNOWN
+        requested_enabled = False
+        status = "disabled"
+    elif requested_enabled is None:
         status, detail = "unknown", "The stored consciousness control is unknown: runtime state is unavailable or recovering."
     elif not requested_enabled:  # the places it already read (a Paused one does not hear either); unread, as Stop says
         heard = heard_sentence(snapshot.get("places_brief"))
         status, detail = "disabled", (f"Panic turned it off. {heard}" if snapshot.get("stop_source") == "panic" else heard)
-    elif not snapshot and supervisor_failed:
-        status, detail = "stopped", "Cannot wake: Ouroboros did not finish starting. Restart Ouroboros."
-    elif not snapshot:
-        status, detail = "starting", "Waits for Ouroboros to finish starting."
+    elif saved_on_only and supervisor_failed:
+        status, detail = "stopped", NOT_STARTED
+    elif saved_on_only:
+        status, detail = "starting", STARTING
     elif wake and snapshot.get("live_wake_held"):
         status, (detail, note) = "wake_paused", held_sentence(snapshot.get("live_wake_hold"))
     elif wake:
@@ -135,11 +140,14 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
     else:
         wake_at = snapshot.get("next_wake_at")
         status, detail = "sleeping", f"Sleeping until {_clock_of(wake_at)}."
-    drop = ("detail_note",) if requested_enabled is True else ("detail_note", "panic_choice_available")
+    unconfirmed_on = saved_on_only and requested_enabled is True
+    effective = None if unconfirmed_on else requested_enabled
+    drop = ("detail_note",) if effective is True else ("detail_note", "panic_choice_available")
     return {**{key: value for key, value in snapshot.items() if key not in drop},
-            "enabled": requested_enabled, "status": status, "detail": detail, **({"detail_note": note} if note else {}),
-            "position": position_words(requested_enabled, snapshot.get("places_brief")),
-            "position_short": position_words(requested_enabled, snapshot.get("places_brief"), short=True),
+            "enabled": effective, "status": status, "detail": detail, **({"detail_note": note} if note else {}),
+            **({"saved_enabled": True} if unconfirmed_on else {}),
+            "position": SAVED_ON if unconfirmed_on else position_words(effective, snapshot.get("places_brief")),
+            "position_short": SAVED_ON if unconfirmed_on else position_words(effective, snapshot.get("places_brief"), short=True),
             "gloss": SWITCH_GLOSS}
 
 
@@ -164,6 +172,16 @@ LINKED_OFF_WORDS = ("Only when you write to it or your Ouroboroses ask for work"
 UNKNOWN_OFF_WORDS = "Background wakes are off"
 UNKNOWN_ASSIGNMENTS = "Whether your Ouroboroses can start work here could not be read."
 LINKED_OFF_LINE = "Requests from your Ouroboroses still start work."  # its full line where Off is explained
+# Fixed host lines a native surface can translate by exact text. Composed details and Panic prose relay verbatim.
+STOPPED_HERE = "Stopped in this process; the saved switch still says on."
+STOPPED_HERE_UNKNOWN = "Stopped in this process; the saved switch could not be confirmed."
+NOT_STARTED = "Cannot wake: Ouroboros did not finish starting. Restart Ouroboros."
+STARTING = "Waits for Ouroboros to finish starting."
+SAVED_ON = "Saved switch: On"
+NOTHING_WAKES = "Nothing wakes it between your messages."
+PLACES_UNREAD = f"{UNKNOWN_ASSIGNMENTS} Its places are heard, not answered."
+FIXED_DETAILS = frozenset({STOPPED_HERE, STOPPED_HERE_UNKNOWN, NOT_STARTED, STARTING, NOTHING_WAKES, PLACES_UNREAD,
+                           UNKNOWN_ASSIGNMENTS, LINKED_OFF_LINE})
 
 
 def letters_start_work(places) -> bool | None:
@@ -228,29 +246,89 @@ def _ranked(places, people=None, circles=None) -> list[dict]:
     return sorted(facts, key=lambda fact: (-(fact["people"] or 0), fact["label"].lower()))
 
 
-def _named(facts: list[dict]) -> str:
-    """«A», «A and B», «A, B and C», «A, B, C and 28 more»."""
-    labels = [fact["label"] or fact["place_id"] for fact in facts]
-    if len(labels) > _NAMED:
-        return ", ".join(labels[:_NAMED]) + f" and {len(labels) - _NAMED} more"
-    return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+SWITCH_PREVIEW_COPY = {
+    "off": "Ouroboros will act only when you write to it.",
+    "off_linked": "Ouroboros will act only when you write to it or your Ouroboroses ask for work.",
+    "off_unknown_assignments": "Background wakes will stop. " + UNKNOWN_ASSIGNMENTS,
+    "off_unknown_places": "Its places will be heard, not answered; which ones could not be read.",
+    "off_places": "{n} places will be heard, not answered: {names}.",
+    "keep": "Your chats, your tasks and the schedules you asked for keep working.",
+    "zero": "Ouroboros will also act on its own, but its allowance is $0.00: it cannot wake until you raise it in Costs.",
+    "on": "Ouroboros will also wake between your messages.",
+    "advises": "Advises: in {n} places it reads and thinks; what it would say waits for you.",
+    "answer": "It may answer in {n} places: {names}.",
+    "silent": "In {n} Silent places it only reads.",
+    "on_unknown_places": "Where it may answer could not be read.",
+    "unread": ("What arrived while it was off waits; at its first wake it sees what is unread there and decides what "
+               "to read and answer."),
+    "names_join": "{prior} and {last}",
+    "names_more": "{names} and {n} more",
+    "people": "{n} people wrote there in the last {days} days.",
+    "people_capped": "At least {n} people wrote there in the last {days} days.",
+    "stop_waiting": "Its waiting wake-up is asked to stop now.",
+    "stop_running": "The wake running now is asked to stop now.",
+    "stop_waiting_tasks": "Its waiting wake-up and its {n} own tasks are asked to stop now.",
+    "stop_running_tasks": "The wake running now and its {n} own tasks are asked to stop now.",
+    "stop_tasks": "Its {n} own tasks are asked to stop now.",
+}
+# English needs one extra form per counted sentence; the translation memory owns the locale's plural rules.
+_SWITCH_PREVIEW_SINGULAR = {
+    "off_places": "{n} place will be heard, not answered: {names}.",
+    "advises": "Advises: in {n} place it reads and thinks; what it would say waits for you.",
+    "answer": "It may answer in {n} place: {names}.",
+    "silent": "In {n} Silent place it only reads.",
+    "people": "{n} person wrote there in the last {days} days.",
+    "people_capped": "At least {n} person wrote there in the last {days} days.",
+    "stop_waiting_tasks": "Its waiting wake-up and its {n} own task are asked to stop now.",
+    "stop_running_tasks": "The wake running now and its {n} own task are asked to stop now.",
+    "stop_tasks": "Its {n} own task is asked to stop now.",
+}
 
 
-def _people_line(people) -> str:
-    """«At least 284 people wrote there in the last 7 days.» from ``recent_people`` (at least: a busy place's newest rows
-    only); nothing when it was not read or is zero."""
+def _switch_template(key: str, n) -> str:
+    default = SWITCH_PREVIEW_COPY[key]
+    return _SWITCH_PREVIEW_SINGULAR.get(key, default) if n == 1 else default
+
+
+def _english_switch_word(key: str, **params) -> str:
+    return _switch_template(key, params.get("n")).format(**params)
+
+
+def _localized_switch_word(drive_root):
+    from ouroboros import i18n_memory as memory
+
+    tag = memory.current_language()
+
+    def word(key: str, **params) -> str:
+        # The translation memory sees only the registered key and fixed template; names are substitutions.
+        line = memory.fmt(f"code:consciousness.preview.{key}", params, tag,
+                          _switch_template(key, params.get("n")), drive_root=drive_root)
+        return line if line.strip() else _english_switch_word(key, **params)
+
+    return word
+
+
+def _named(facts: list[dict], word=_english_switch_word) -> str:
+    """Names are opaque substitutions, never translation keys."""
+    labels = [fact["label"] or fact["place_id"] for fact in facts[:_NAMED]]
+    if len(facts) > _NAMED:
+        return word("names_more", names=", ".join(labels), n=len(facts) - _NAMED)
+    return labels[0] if len(labels) == 1 else word("names_join", prior=", ".join(labels[:-1]), last=labels[-1])
+
+
+def _people_line(people, word=_english_switch_word) -> str:
+    """Distinct writers in the last week; omit unread or zero, name a capped result as a lower bound."""
     total = int((people or {}).get("total") or 0)
     if not total:
         return ""
-    return (("At least " if people.get("capped") else "") + _count(total, "person", "people")
-            + f" wrote there in the last {PEOPLE_DAYS} days.")
+    return word("people_capped" if people.get("capped") else "people", n=total, days=PEOPLE_DAYS)
 
 
 def heard_sentence(places) -> str:
     """What Off leaves in the places, said beside the position: ``places`` is one read of the place store (stored places
     or view rows), ``None`` when it could not be read. A Paused place does not hear either, so it is not counted."""
     if places is None:
-        return f"{UNKNOWN_ASSIGNMENTS} Its places are heard, not answered."
+        return PLACES_UNREAD
     hearing = [fact for fact in map(_place_fact, places) if fact["state"] != "paused"]
     said = f"{_count(len(hearing), 'place')} {'is' if len(hearing) == 1 else 'are'} heard, not answered." if hearing else ""
     letters = letters_start_work(places)
@@ -258,28 +336,22 @@ def heard_sentence(places) -> str:
         return f"{LINKED_OFF_LINE} {said}".strip()
     if letters is None:
         return f"{UNKNOWN_ASSIGNMENTS} {said}".strip()
-    return said or "Nothing wakes it between your messages."
+    return said or NOTHING_WAKES
 
 
-def _running_line(running) -> str:
-    """What a turn off ends at once, from the state line it reads (``describe_consciousness_state``): its own wake,
-    running now or waiting held (Off stops a held one too, ``BackgroundConsciousness.stop``), and the own tasks it
-    started; nothing when neither is there or the read failed."""
+def _running_line(running, word=_english_switch_word) -> str:
+    """Off asks to stop both running/held wakes and own tasks, without promising an instant end or saved result."""
     wake = bool((running or {}).get("live_wake_task_id"))
-    held = wake and (running or {}).get("live_wake_held")
     tasks = int((running or {}).get("tasks_running") or 0)
-    said = " and ".join(([("its waiting wake-up" if held else "the wake running now")] if wake else [])
-                        + ([f"its {_count(tasks, 'own task')}"] if tasks else []))
-    if not said:
-        return ""
-    # The stop asks (a graceful end where there is room for one), so the words promise neither an instant end nor a
-    # saved result (review r3).
-    one = (wake and not tasks) or (tasks == 1 and not wake)
-    return f"{said[0].upper()}{said[1:]} {'is' if one else 'are'} asked to stop now."
+    if wake:
+        key = "stop_waiting" if running.get("live_wake_held") else "stop_running"
+        return word(f"{key}_tasks", n=tasks) if tasks else word(key)
+    return word("stop_tasks", n=tasks) if tasks else ""
 
 
 def switch_preview(to: str, places, *, people=None, circles=None, autonomy: str = "", daily_usd=None,
-                   running=None, letters: bool | None = False, after_panic: dict | None = None) -> dict:
+                   running=None, letters: bool | None = False, after_panic: dict | None = None,
+                   word=_english_switch_word) -> dict:
     """What turning the switch ``to`` ("on" | "off") changes, said before it happens, from this install's facts:
     ``places`` (stored places or view rows; ``None`` unread), ``people`` (``recent_people``; ``None`` unread),
     ``circles`` (place id → its circle's name), ``autonomy`` and ``daily_usd`` (turning on), ``running`` (turning off:
@@ -289,19 +361,16 @@ def switch_preview(to: str, places, *, people=None, circles=None, autonomy: str 
     (turning on; ``supervisor.panic_choice.preview_start``): Panic's or an unknown stop, or Panic-stopped work my
     human's desktop confirmation may hand over. The answer then says what the turn means for that work, and carries
     ``after_panic``.
-    A fact absent says nothing."""
+    A fact absent says nothing. ``word`` renders ordinary sentences only; the Panic lines remain as written."""
     if to == "off":
         hearing = None if places is None else _ranked([p for p in places if _place_fact(p)["state"] != "paused"],
                                                       people, circles)
-        lines = ["Ouroboros will act only when you write to it or your Ouroboroses ask for work." if letters is True
-                 else ("Background wakes will stop. " + UNKNOWN_ASSIGNMENTS if letters is None
-                       else "Ouroboros will act only when you write to it.")]
+        lines = [word("off_linked" if letters is True else "off_unknown_assignments" if letters is None else "off")]
         if hearing is None:
-            lines.append("Its places will be heard, not answered; which ones could not be read.")
+            lines.append(word("off_unknown_places"))
         elif hearing:
-            lines += [f"{_count(len(hearing), 'place')} will be heard, not answered: {_named(hearing)}.",
-                      _people_line(people)]
-        lines += [_running_line(running), "Your chats, your tasks and the schedules you asked for keep working."]
+            lines += [word("off_places", n=len(hearing), names=_named(hearing, word)), _people_line(people, word)]
+        lines += [_running_line(running, word), word("keep")]
         return {"to": "off", "lines": [line for line in lines if line], "places": hearing}
     if after_panic and after_panic.get("why") == "held":
         return {"to": "on", "lines": after_panic_lines(after_panic), "places": [],
@@ -311,20 +380,19 @@ def switch_preview(to: str, places, *, people=None, circles=None, autonomy: str 
     active = [fact for fact in facts if fact["state"] == "active"]
     silent = [fact for fact in facts if fact["state"] == "silent"]
     if daily_usd == 0:
-        lines = ["Ouroboros will also act on its own, but its allowance is $0.00: it cannot wake until you raise it in Costs."]
+        lines = [word("zero")]
     else:
-        lines = ["Ouroboros will also wake between your messages."]
+        lines = [word("on")]
         if active and autonomy == "observe":
-            lines.append(f"Advises: in {_count(len(active), 'place')} it reads and thinks; what it would say waits for you.")
+            lines.append(word("advises", n=len(active)))
         elif active:
-            lines.append(f"It may answer in {_count(len(active), 'place')}: {_named(active)}.")
+            lines.append(word("answer", n=len(active), names=_named(active, word)))
     if silent and daily_usd != 0:
-        lines.append(f"In {_count(len(silent), 'Silent place')} it only reads.")
+        lines.append(word("silent", n=len(silent)))
     if places is None:
-        lines.append("Where it may answer could not be read.")
+        lines.append(word("on_unknown_places"))
     if active or silent:
-        lines.append("What arrived while it was off waits; at its first wake it sees what is unread there and decides what "
-                     "to read and answer.")
+        lines.append(word("unread"))
     preview = {"to": "on", "lines": lines, "places": None if places is None else active + silent}
     if after_panic:
         lines += after_panic_lines(after_panic)
@@ -372,11 +440,11 @@ def panic_start_sentence(shown: dict | None) -> str:
             if shown.get("choice") else f" {tasks} stopped by Panic {'stays' if held == 1 else 'stay'} stopped.")
 
 
-def read_switch_preview(drive_root, to: str, running=None) -> dict:
+def read_switch_preview(drive_root, to: str, running=None, *, localized: bool = False) -> dict:
     """``switch_preview`` from this install's stores (``GET /api/consciousness?switch=on|off``, read at the press): one
     place-store read with each place's circle and, turning off, the week's people of every hearing place; ``running``
     is the caller's state line. A read that fails says less, never a guess: no place list says «its places», no people
-    count says nothing."""
+    count says nothing. Native UI can opt into the installation's translated ordinary lines."""
     from ouroboros.place_arrivals import recent_people
     from ouroboros.place_projection import letters_can_start_work
     from ouroboros.places import place_records
@@ -404,7 +472,8 @@ def read_switch_preview(drive_root, to: str, running=None) -> dict:
         offer = preview_start(drive_root)
     return switch_preview(to, places, people=people, circles=circles, autonomy=get_consciousness_autonomy(),
                           daily_usd=get_consciousness_daily_usd(), running=running, after_panic=offer,
-                          letters=letters_can_start_work(drive_root, records=records) if places is not None else None)
+                          letters=letters_can_start_work(drive_root, records=records) if places is not None else None,
+                          word=_localized_switch_word(drive_root) if localized else _english_switch_word)
 
 
 def on_sentence(at: str, places, autonomy: str = "", daily_usd: Any = None, allowance: str = "") -> str:
@@ -571,6 +640,32 @@ def stopping_words(task_ids, *, wake: str, rows: dict, authors, places) -> str:
     if not items:
         return ""
     return "Stopping now: " + (items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}") + "."
+
+
+def detailed_consciousness_state(drive_root, snapshot: dict, requested_enabled: bool | None) -> dict:
+    """The switch's state with the detailed panel's recent wakes and their coverage."""
+    from ouroboros.store import StoreBusy
+    from ouroboros.usage_store import UsageLockUnavailable
+
+    snapshot = describe_consciousness_state(snapshot, requested_enabled)
+    # The lists' caption, a sentence of its own: what they hold, or how far a full window reaches.
+    coverage = "Wakes that reached a model call in the last 48 h"
+    try:
+        ids = wake_ids(drive_root, time.time())
+        wakes = recent_wakes(drive_root, snapshot.get("places_brief"),
+                             live_wake_task_id=snapshot.get("live_wake_task_id", ""), ids=ids)
+        if len(ids) == RECENT_WAKE_LIMIT:
+            places = sum(wake.get("cause") == "focus" for wake in wakes)
+            own = len(wakes) - places
+            coverage = (f"The latest {own} of its own wakes and {places} wakes in places "
+                        "that reached a model call in the last 48 h" if own and places
+                        else f"The latest {RECENT_WAKE_LIMIT} wakes that reached a model call in the last 48 h")
+    except UsageLockUnavailable:
+        wakes, coverage = None, "Recent wakes could not be read: usage ledger busy."
+    except StoreBusy as exc:  # the read that met it names the store (consciousness_view._reading)
+        store = getattr(exc, "store_name", "") or "data"  # unnamed stays unknown, never the task store
+        wakes, coverage = None, f"Recent wakes could not be read: {store} store busy."
+    return {**snapshot, "recent_wakes": wakes, "recent_wakes_coverage": coverage}
 
 
 def describe_consciousness(clock, *, supervisor_failed: bool = False) -> dict:

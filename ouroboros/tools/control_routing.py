@@ -470,8 +470,8 @@ _MINE_NOTE = (" Started as your own work (consciousness kind, {level} autonomy):
 # What a declaration refused by own time, the cap or the allowance may do instead (one sentence for every caller).
 MINE_WAY_FORWARD = ("Do it inside this work; if your human asked for it, it is theirs: cite their words with owner_words "
                     "(in their own turn, omitting mine is enough).")
-OWN_TIME_WAIT_NOTE = (" It is your own work and own time is off: it is kept and fires only once the consciousness switch "
-                      "is on. If your human asked for it, an update citing their words (owner_words) makes it theirs.")
+OWN_TIME_WAIT_NOTE = (" Consciousness is off; this schedule is kept and fires only once the consciousness switch is on, "
+                      "if otherwise eligible.")
 
 
 def _declare_own_start(ctx: ToolContext, evt: Dict[str, Any], metadata: Dict[str, Any]) -> None:

@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.4
+version: 1.6.5
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -82,6 +82,16 @@ their previous outcome is unknown. This assumes aligned clocks: a host ahead rej
 until Telegram reaches that second; a host behind can accept retained commands. Dates in the
 boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
 as code or include it inside an explanation to send it as a quiz answer.
+
+The native Consciousness panel opens on published Dashboard status and reads the switch
+preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
+install language; older previews and composed state details relay as written. Long place names may
+show an ellipsis. The consequences and controls fit together in one text message; if the full
+consequences still do not fit, the bot points to Dashboard › Consciousness without offering confirmation.
+If you tap before Telegram confirms which message holds the buttons, the bot asks you to tap again;
+that early tap makes no change. Read a slow preview in Dashboard › Consciousness. A fresh state read
+confirms the position or leaves it unconfirmed.
+A plain Start from Telegram does not hand over Panic-stopped tasks.
 
 A Project's mirrored messages lead with its name in italics; named work of its own
 in Main leads with that work's name. Direct replies in Main, completion and refusal notices

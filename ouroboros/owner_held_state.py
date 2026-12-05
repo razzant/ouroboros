@@ -10,12 +10,20 @@ from ouroboros.context_budget import OWNER_INPUT_STAMP_KEY
 log = logging.getLogger(__name__)
 _MAPS = ("held_owner_messages", "open_relays")
 DIRECT = "_owner_direct_delivery"  # this work's own accepted chat input; never follows the quote to another work
+REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped with carried when relaying the row
 
 
 def uncarried(row) -> dict:
     """Strip this holder's carriage fact; another work cannot inherit it as a delivery."""
     return {key: value for key, value in (row or {}).items()
             if key != DIRECT and not (key == "carried" and isinstance(value, dict))}
+
+
+def held_copy(row, root):
+    """Copy a held row by value and keep the root that supplied its physical source."""
+    from ouroboros.place_arrivals import SourceProjection
+    body = row.source_body if isinstance(row, SourceProjection) else row
+    return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
 
 
 def owner_source_row(row) -> dict:
@@ -34,7 +42,7 @@ def owner_row_identity(row) -> dict:
 
 
 def read_held_state(ctx) -> dict | None:
-    """Read only this work's canonical record, preserving absence, emptiness and read failure."""
+    """Read own maps even when the independent check for predecessor Reply receipts remains pending."""
     task_id = str(getattr(ctx, "task_id", "") or "")
     if not (task_id and getattr(ctx, "drive_root", None)):
         return {}
@@ -42,12 +50,33 @@ def read_held_state(ctx) -> dict | None:
     from ouroboros.task_store import read_document
     from ouroboros.tool_access import canonical_data_root
 
+    root = canonical_data_root(ctx)
     try:
-        record = read_document(canonical_data_root(ctx), task_id) or {}
+        record = read_document(root, task_id) or {}
     except StoreError:
         log.warning("Held owner rows: record of %s unreadable", task_id, exc_info=True)
         return None
-    return {key: record[key] for key in _MAPS if isinstance(record.get(key), dict)}
+    own = {key: record[key] for key in _MAPS if isinstance(record.get(key), dict)}
+    retry = getattr(ctx, "_held_reply_recovery", None)
+    ctx._held_reply_recovery = None  # a readable absence is settled; an unavailable predecessor is not
+    if record.get("timeout_retry_from"):
+        try:
+            inherited = _retry_reply_rows(root, task_id, record, retry or {}, read_document)
+        except StoreError:
+            ctx._held_reply_recovery = retry or {}  # empty: next read checks the record without a checkpoint
+            log.warning("Held owner rows: retry source of %s unreadable", task_id, exc_info=True)
+        else:
+            current = own.get("held_owner_messages", {})
+            if inherited:
+                # Separate the proved first recipient from ordinary row precedence, here and when joining live rows.
+                own["_retry_reply_rows"] = inherited  # read evidence only, not a persisted map
+                merged = merge_rows(inherited, current)
+                for address, proved in inherited.items():
+                    merged[address] = _keep_retry_receipt(merged[address], proved)
+                if merged != current:
+                    own["held_owner_messages"] = merged
+                    ctx._held_state_dirty = True
+    return own
 
 
 def is_addressed(fact) -> bool:
@@ -56,6 +85,83 @@ def is_addressed(fact) -> bool:
 
     return (isinstance(fact, dict) and fact.get("went_to") == "" and not passive_facts(fact)
             and not fact.get("delivery_unconfirmed") and not fact.get("enrich"))
+
+
+def _reply_receipt(fact) -> dict:
+    found = fact.get(REPLY_RECEIPT) if is_addressed(fact) and fact.get("work_reply") is True else None
+    return found if isinstance(found, dict) else {}
+
+
+def record_reply_receipt(ctx, held, row, root, source_root) -> None:
+    """Keep where this holder first included the exact Reply beside its held row, not in the source or ACK."""
+    from ouroboros.work_reply import received_place
+
+    if not (isinstance(held, dict) and owner_row_identity(held) == owner_row_identity(row)
+            and held.get("_owner_source_root") == str(source_root or "")):
+        return
+    holder = str(getattr(ctx, "task_id", "") or "")
+    previous = held.get("carried")
+    receipt = previous.get(REPLY_RECEIPT) if is_addressed(previous) else None
+    if not (isinstance(receipt, dict) and receipt.get("holder") == holder):
+        received = received_place(root, holder) if holder and root is not None and str(source_root) == str(root) else None
+        receipt = {"holder": holder, "destination": received} if received else None
+    held["carried"] = {"went_to": "", "work_reply": True,
+                       **({REPLY_RECEIPT: receipt} if receipt else {})}
+
+
+def transferred_reply_rows(rows, predecessor: str, successor: str, root) -> dict:
+    """At an already proved host succession, transfer custody, never look up or change the original recipient."""
+    from ouroboros.chat_chain import format_address
+    from ouroboros.work_reply import recorded_reply_place
+
+    transferred = {}
+    for address, row in (rows.items() if isinstance(rows, dict) else ()):
+        if not isinstance(row, dict) or row.get("_owner_source_root") != str(root):
+            continue
+        fact = row.get("carried")
+        receipt = _reply_receipt(fact)
+        destination = receipt.get("destination")
+        if (receipt.get("holder") == predecessor and isinstance(destination, list) and len(destination) == 2
+                and recorded_reply_place({"chat_id": destination[0], "project_id": destination[1]}) == destination
+                and format_address(owner_row_identity(row)) == address):
+            kept = {**receipt, "holder": successor, "first_holder": receipt.get("first_holder") or predecessor}
+            transferred[address] = {**row, "carried": {**fact, REPLY_RECEIPT: kept}}
+    return transferred
+
+
+def _reply_recovery_source(state: dict) -> dict:
+    """Keep only the frozen source's receipt-bearing rows, without trusting its recipient yet."""
+    handoff = state.get("_working_handoff") or {}
+    source = handoff.get("source_task_id")
+    if not source or source != state.get("task_id"):
+        return {}
+    rows = state.get("held_owner_messages")
+    return {"source_task_id": source, "held_owner_messages": {
+        address: copy.deepcopy(row) for address, row in (rows.items() if isinstance(rows, dict) else ())
+        if isinstance(row, dict) and _reply_receipt(row.get("carried"))}}
+
+
+def _retry_reply_rows(root, task_id, record, state, read) -> dict:
+    """Read one direct retry edge; follow older edges only for a named frozen working source."""
+    from ouroboros.delegate_shared import confirmed_retry_successor
+    from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS
+
+    source = state.get("source_task_id")
+    current, inherited, seen = task_id, {}, {task_id}
+    while (prior := record.get("timeout_retry_from")) and prior not in seen and len(seen) < WORK_CHAIN_MAX_HOPS:
+        prior_record = read(root, prior) or {}
+        if confirmed_retry_successor(prior, prior_record, lambda tid: record if tid == current else {}) != current:
+            break
+        if current == task_id:
+            inherited = transferred_reply_rows(prior_record.get("held_owner_messages"), prior, task_id, root)
+        if prior == source:
+            saved = transferred_reply_rows(state.get("held_owner_messages"), prior, task_id, root)
+            return merge_rows(saved, inherited)
+        if not source:
+            break
+        seen.add(prior)
+        current, record = prior, prior_record
+    return inherited
 
 
 def takes_source(held: dict, late) -> bool:
@@ -85,6 +191,12 @@ def merge_row(old, new):
         return new
     if standing(old) > standing(new):
         old, new = new, old
+    prior, current = old.get("carried"), new.get("carried")
+    first, latest = _reply_receipt(prior), _reply_receipt(current)
+    if (old.get("_owner_source_root") == new.get("_owner_source_root")
+            and first and is_addressed(current) and current.get("work_reply") is True
+            and (not latest or latest.get("holder") == first.get("holder"))):
+        new = {**new, "carried": {**current, REPLY_RECEIPT: first}}
     target = old.get("_owner_reply_target")
     return {**new, "_owner_reply_target": target} if takes_source(new, target) else new
 
@@ -92,6 +204,32 @@ def merge_row(old, new):
 def merge_rows(older: dict, newer: dict) -> dict:
     """Keep both sets of rows; a later context copy cannot downgrade an exact addressed source."""
     return {**older, **{key: merge_row(older.get(key), value) for key, value in newer.items()}}
+
+
+def _same_retry_source(row, proved) -> bool:
+    return (isinstance(row, dict) and row.get("_owner_source_root") == proved.get("_owner_source_root")
+            and owner_row_identity(row) == owner_row_identity(proved))
+
+
+def _keep_retry_receipt(row, proved):
+    """Only the checked retry edge may rebind this exact addressed Reply's first receipt."""
+    if not _same_retry_source(row, proved) or row.get(DIRECT) is True:
+        return row
+    fact = row.get("carried")
+    if is_addressed(fact) and fact.get("work_reply") is True:
+        return {**row, "carried": {**fact, REPLY_RECEIPT: _reply_receipt(proved["carried"])}}
+    return row
+
+
+def _join_read_rows(held: dict, own: dict, *, live_newer: bool = False) -> None:
+    durable = own["held_owner_messages"]
+    merged = merge_rows(durable, held) if live_newer else merge_rows(held, durable)
+    for address, proved in own.get("_retry_reply_rows", {}).items():
+        # Keep newer local facts for the proved row; change only its receipt, not its standing or source.
+        if not live_newer and _same_retry_source(held.get(address), proved):
+            merged[address] = merge_row(durable[address], held[address])
+        merged[address] = _keep_retry_receipt(merged[address], proved)
+    held.update(merged)
 
 
 def stamp_input(ctx, message: dict, row, *, addressed: bool) -> None:
@@ -115,8 +253,9 @@ def input_standings(messages: list) -> dict:
 
 
 def read_restored_rows(ctx) -> None:
-    """Read owed held rows from this work once (retry an unavailable read), without restoring reply addresses."""
-    if not getattr(ctx, "_restored_held_read_pending", False):
+    """Read owed held rows or reconcile a pending retry receipt, independently of open relay returns."""
+    retry_pending = getattr(ctx, "_held_reply_recovery", None) is not None
+    if not retry_pending and not getattr(ctx, "_restored_held_read_pending", False):
         return
     own = read_held_state(ctx)
     if own is None:
@@ -124,7 +263,7 @@ def read_restored_rows(ctx) -> None:
     if "held_owner_messages" in own:
         if not isinstance(held := getattr(ctx, "_held_owner_messages", None), dict):
             ctx._held_owner_messages = held = {}
-        held.update(merge_rows(held, own["held_owner_messages"]))
+        _join_read_rows(held, own)
     ctx._restored_held_read_pending = False
 
 
@@ -138,7 +277,7 @@ def settle_seed(ctx) -> bool:
         return False
     ctx._held_prebuild_read_pending = False
     if "held_owner_messages" in own and isinstance(held := getattr(ctx, "_held_owner_messages", None), dict):
-        held.update(merge_rows(copy.deepcopy(own["held_owner_messages"]), held))
+        _join_read_rows(held, copy.deepcopy(own), live_newer=True)
     if "open_relays" in own:
         mine, relays = own["open_relays"], ctx._open_relays
         keep = (mine.keys() & relays.keys()) | (mine.keys() - seed) | (relays.keys() - seed)
@@ -219,11 +358,14 @@ def keep_restored_reply_state(ctx, held: dict) -> bool:
 def capture_held_rows(ctx) -> dict:
     """An unbuilt or unreadable map is not an explicitly empty checkpoint map."""
     held = getattr(ctx, "_held_owner_messages", None)
-    return {"held_owner_messages": dict(held)} if isinstance(held, dict) else {}
+    fields = {"held_owner_messages": dict(held)} if isinstance(held, dict) else {}
+    if (retry := getattr(ctx, "_held_reply_recovery", None)) is not None:
+        fields["held_reply_recovery"] = copy.deepcopy(retry)
+    return fields
 
 
 def restore_held_rows(ctx, state: dict) -> None:
-    """Join only this same execution's prebuilt and parked owner rows, not its reply maps."""
+    """Join source facts on restore independently of the open-return and confirmed-reply state."""
     same_work = bool(ctx.task_id and str(state.get("task_id") or "") == str(ctx.task_id))
     ctx._restore_accepted_owner_mail = same_work
     parked, live = state.get("held_owner_messages"), getattr(ctx, "_held_owner_messages", None)
@@ -231,15 +373,20 @@ def restore_held_rows(ctx, state: dict) -> None:
     # A provisional prebuild can already own a dictionary. The reply seed below is unrelated to whether its read finished.
     prebuild_pending = getattr(ctx, "_held_prebuild_read_pending", False)
     ctx._held_prebuild_read_pending = False
+    reply_rows = isinstance(parked, dict) and any(
+        isinstance(row, dict) and _reply_receipt(row.get("carried")) for row in parked.values())
     ctx._restored_held_read_pending = same_work and (
-        prebuild_pending or not isinstance(live, dict) and (helper or not isinstance(parked, dict)))
-    if not same_work:  # a historical new-ID retry keeps the former behavior, not current-work authority
-        ctx._held_owner_messages = copy.deepcopy(parked or {})
+        prebuild_pending or not isinstance(live, dict) and (helper or not isinstance(parked, dict) or reply_rows))
+    if not same_work:  # confirm the retry independently; source custody is not authority to return a reply
+        ctx._held_owner_messages = merge_rows(copy.deepcopy(parked or {}), live if isinstance(live, dict) else {})
+        ctx._held_reply_recovery = _reply_recovery_source(state) if state.get("_working_handoff") else None
     elif isinstance(live, dict):
         if isinstance(parked, dict):
             live.update(merge_rows(copy.deepcopy(parked), live))
     elif isinstance(parked, dict):
         ctx._held_owner_messages = copy.deepcopy(parked)
+    if same_work and isinstance(retry := state.get("held_reply_recovery"), dict):
+        ctx._held_reply_recovery = copy.deepcopy(retry)
     read_restored_rows(ctx)
     # Return addresses keep their checkpoint rules: the reply map rides every checkpoint, also where an unbuilt held map
     # is omitted, so its saved seed replaces this start's own and the paired flush follows the maps this context holds.

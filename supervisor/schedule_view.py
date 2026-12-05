@@ -6,6 +6,9 @@ import datetime
 import re
 from typing import Any
 
+from ouroboros.schedule_contract import (CORPUS_TEXT, SHARED_SOURCE, SOURCE_RECIPIENT, assignment_destination,
+                                         assignment_history_addresses, assignment_source_in_scope,
+                                         without_schedule_facts, words_came_with_text)
 from ouroboros.utils import strip_markdown
 from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
 
@@ -25,12 +28,23 @@ def _is_consumed_once(record: dict[str, Any]) -> bool:
     return str(trigger.get("type") or "") == "once" and bool(record.get("completed_at"))
 
 
+def apply_own_time_observation(row: dict[str, Any], observation: str | None) -> None:
+    """Project a wait separately from a worker's partial observation of the saved switch."""
+    row.pop("own_time_wait", None)
+    row.pop("own_time_observation", None)
+    if observation == "saved_on":
+        row["own_time_observation"] = observation
+    elif observation in {"off", "panic", "unknown"}:
+        row["own_time_wait"] = observation
+
+
 def schedule_lifecycle_status(record: dict[str, Any]) -> str:
     """The one lifecycle word every surface says about a row.
 
     ``consumed`` is retained history, never an active schedule.
     ``delete_pending`` outranks them: a withdrawal stays visible through retention
-    and until any work that needs its row has settled.
+    and until any work that needs its row has settled. A held or unreadable gate can be a wait;
+    a worker's ``saved_on`` explains a read limit, not a hold or a dispatch guarantee.
     """
     if record.get("delete_requested_at"):
         return "delete_pending"
@@ -40,7 +54,10 @@ def schedule_lifecycle_status(record: dict[str, Any]) -> str:
         return "held"
     if record.get("followup_wait"):
         return "waiting"
-    return "active" if record.get("enabled", True) else "disabled"
+    if not record.get("enabled", True):
+        return "disabled"
+    earlier = (record.get("occurrence") or {}).get("task_id") and (record.get("hold") or {}).get("reason") == "own_time_off"
+    return "waiting" if record.get("own_time_wait") or earlier else "active"
 
 
 _WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
@@ -97,8 +114,11 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     # The first line that says something, in plain words (a name shows no markdown), and the whole of it: a surface
     # clamps it, and a slice would cut a word and repeat itself under the title.
     first_line = next((line.strip() for line in strip_markdown(objective).splitlines() if line.strip()), "")
+    from ouroboros.consciousness_authority import schedule_author
+
     out.update(display_name=name if authored_name(row) else first_line or name,
                kind="note" if note else "task", timezone=str(row.get("timezone") or ""),
+               author=schedule_author(row),
                destination={"chat_id": template.get("chat_id"), "project_id": template.get("project_id")})
     trigger = row.get("trigger") if isinstance(row.get("trigger"), dict) else {}
     out.pop("cadence", None)
@@ -133,6 +153,37 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     return out
 
 
+def schedule_display_definition(record, *, agent_audience=None):
+    """The owner's global view, or an agent's definition for its (recipient, installation) only."""
+    out = dict(record)
+    out.pop("prior_owner_corpus", None)
+    out.pop(CORPUS_TEXT, None)
+    task = out.get("task")
+    metadata = task.get("metadata") if isinstance(task, dict) else None
+    corpus = metadata.get("owner_corpus") if isinstance(metadata, dict) else None
+    if isinstance(corpus, list):
+        if not words_came_with_text(record):  # the next occurrence reads this legacy corpus as history
+            out["task"] = {**task, "metadata": {key: value for key, value in metadata.items() if key != "owner_corpus"}}
+            return out
+        note = record.get("kind") in {"note", "notify"}
+        if agent_audience is not None and (note or any(
+                isinstance(row, dict) and row.keys() & {SHARED_SOURCE, SOURCE_RECIPIENT} for row in corpus)):
+            recipient, install = agent_audience
+            destination = recipient if recipient == assignment_destination(record) else None
+            addresses = assignment_history_addresses(record, corpus, destination, install)
+            if note:
+                from ouroboros.schedule_contract import assignment_history_refs
+
+                corpus = [row for row in corpus if isinstance(row, dict)
+                          and assignment_history_refs(row, {"destination": destination}, destination, install)]
+            corpus = [row for row in corpus if not isinstance(row, dict)
+                      or assignment_source_in_scope(row, addresses, destination, install)]
+        out["task"] = {**task, "metadata": {**metadata, "owner_corpus": [
+            {key: value for key, value in without_schedule_facts(row).items() if key != "relay_source_root"}
+            if isinstance(row, dict) else row for row in corpus]}}
+    return out
+
+
 def visible_last_outcome(row):
     """An unclassified historical preview waits for its source read; state is still observed."""
     cached = dict(row.get("last_outcome") or {})
@@ -141,6 +192,37 @@ def visible_last_outcome(row):
         if "line" in cached:
             cached["line"] = ""
     return cached
+
+
+def lifecycle_receipt_row(record: dict, *, agent: bool) -> dict:
+    """Capture bounded model receipt facts under the write lock, apart from the audit projection."""
+    from supervisor.queue_schedules import _audit_row
+
+    row = _audit_row(record)
+    if not agent:
+        return row
+    note = record.get("kind") in ("note", "notify")
+    row["kind"] = "note" if note else "task"
+    raw = record.get("notification" if note else "task")
+    template = raw if isinstance(raw, dict) else {}
+    chat, project = template.get("chat_id"), template.get("project_id")
+    chat_ok = (chat is None or type(chat) is int and -(2**63) <= chat < 2**63
+               or isinstance(chat, str) and len(chat) <= 24 and re.fullmatch(r"-?[0-9]+", chat))
+    if chat_ok and (project is None or isinstance(project, str) and len(project) <= 160):
+        row["destination"] = {"chat_id": chat, "project_id": project}
+    cached = record.get("last_outcome")
+    cached = cached if isinstance(cached, dict) else {}
+    last_id, state = str(record.get("last_task_id") or ""), cached.get("state")
+    if last_id and cached.get("task_id") == last_id and isinstance(state, str) and 0 < len(state) <= 64:
+        row["last_outcome"] = {"task_id": last_id, "state": state,
+                               **{key: cached[key] for key in ("quiet", "notice") if type(cached.get(key)) is bool}}
+        if (ended := cached.get("ended_at")) is None or isinstance(ended, str) and len(ended) <= 64:
+            row["last_outcome"]["ended_at"] = ended
+    if record.get("previous_run_open") is True:
+        row["previous_run_open"] = True
+    if isinstance(record.get("occurrence"), dict):
+        row["occurrence"] = {}  # prove withdrawal still has work; do not carry the claim body
+    return row
 
 
 def _moment(value: Any, row: dict[str, Any]) -> str:
@@ -164,8 +246,14 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
         entry["outcome"] = {"state": "never_ran"}
     if isinstance(row.get("occurrence"), dict):  # admitted or claimed, not yet settled: the tool view's three facts
         entry["occurrence"] = {key: str(row["occurrence"].get(key) or "") for key in ("phase", "task_id", "due_at")}
+    entry["author"] = view["author"]
+    if row.get("requires_consciousness") is True:
+        entry["requires_consciousness"] = True
+    if row.get("own_time_observation") == "saved_on":
+        entry["own_time_observation"] = "saved_on"
     waiting = view["waiting_detail"]
-    reason = waiting["reason"] or waiting["followup_wait"] or (row.get("followup_hold") or {}).get("reason")
+    reason = (waiting["reason"] or waiting["followup_wait"] or (row.get("followup_hold") or {}).get("reason")
+              or (f"own_time_{row['own_time_wait']}" if row.get("own_time_wait") else ""))
     if reason:
         entry["waiting_reason"] = str(reason)[:160]
     if row.get("followup_hold"):

@@ -23,6 +23,7 @@ from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
 from ouroboros.chat_uploads import row_attachments, upload_specs
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
+from ouroboros.owner_held_state import held_copy as _held_copy
 from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
 from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
@@ -186,15 +187,12 @@ def origin_files(row, root) -> list:
     return files
 
 
-def _held_copy(row, root):
-    from ouroboros.place_arrivals import SourceProjection
-    body = row.source_body if isinstance(row, SourceProjection) else row
-    return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
-
-
 def held_owner_messages(ctx, *, defer_persist=False) -> dict:
     held = getattr(ctx, "_held_owner_messages", None)
-    if not isinstance(held, dict):
+    if isinstance(held, dict):
+        if getattr(ctx, "_held_reply_recovery", None) is not None:
+            owner_held_state.read_restored_rows(ctx)
+    else:
         held = {}
         ctx._held_owner_messages = held
         metadata = getattr(ctx, "task_metadata", None) or {}
@@ -684,8 +682,6 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             continue
         retain_owner_message(ctx, row, accounts=accounts, source_root=source_root)
         address = owner_row_address(row)
-        if addressed and isinstance(held := held_owner_messages(ctx).get(address), dict):
-            held["carried"] = {"went_to": "", "work_reply": True}
         # An answer replies to its card (a quiz row's own, or a late answer's snapshot), else to its chat target. A
         # rebuilt answer reads as the host reads it, its card a reference by address (``card_reference_view``).
         from ouroboros.answer_facts import card_input, carried_form_reading
@@ -719,6 +715,8 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         if source == OWNER_PRESS:
             mark_press_arrival(ctx, messages[-1])
         delivered.add(index)
+        if addressed and ctx is not None:
+            owner_held_state.record_reply_receipt(ctx, held_owner_messages(ctx).get(address), row, root, source_root)
     note = str(entry.get("text") or "")
     relay = entry["relay"]
     if addressed:

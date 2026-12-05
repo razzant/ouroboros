@@ -136,10 +136,17 @@ class Texts(Mapping[str, str]):
         return source
 
     def format(self, key: str, **params: Any) -> str:
-        """``self[key].format(**params)`` that never breaks the bridge: a translated template whose fields, as
-        ``str.format`` reads them, are not the English row's renders that row, so no value is lost. Each value is
-        put in once, as it is."""
-        template, source = self[key], self._rows[key]
+        """Render the selected plural form when ``n`` is given. A translated template whose fields,
+        as ``str.format`` reads them, differ from the English row's renders that row instead.
+        Each value is put in as it is."""
+        template, source = None, self._rows[key]
+        n = params.get("n")
+        if not english(self._tag) and n is not None:
+            code = f"{memory.CODE_PREFIX}{CATALOG_PREFIX}.{self._table}.{key}"
+            doc = memory.cached_memory(drive_root(), self._tag) or {}
+            template = memory.entry_text(doc.get("entries", {}).get(code), doc, n)
+        if not isinstance(template, str) or not template:
+            template = self[key]
         fields = _fields(template)
         if fields is not None and fields == _fields(source):
             try:
