@@ -77,14 +77,14 @@ export function paintStatusMark(node, view = {}) {
  * delay (the wave's stagger) and a mark painted later joins the wave where it is. An equal repaint makes no new
  * animation and restarts nothing; reduced motion runs none. Returns the disposer.
  */
-const WAVE = 'status-mark-bounce';
+const isWave = (name) => name === 'status-mark-bounce' || name === 'status-mark-bounce-basic';
 export function syncMarkPhases(doc = globalThis.document) {
     if (!doc?.addEventListener) return () => {};
     const align = (animation) => {
-        if (animation?.animationName === WAVE && animation.startTime !== 0) animation.startTime = 0;
+        if (isWave(animation?.animationName) && animation.startTime !== 0) animation.startTime = 0;
     };
     const onStart = (event) => {
-        if (event.animationName !== WAVE) return;
+        if (!isWave(event.animationName)) return;
         for (const dot of event.target?.parentElement?.children || []) dot.getAnimations?.().forEach(align);
     };
     doc.getAnimations?.().forEach(align);
