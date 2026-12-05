@@ -14,9 +14,9 @@ exact bytes are retained in the selecting task's canonical artifact store
 (``source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/``, named by
 content, ``inputs/selected/<sha256[:16]>/<name>``): the existing snapshot home that is no
 deliverable, outlives the task drive, and whose name the lineage walker prunes.
-A nonempty selection replaces the automatic lineage copies; a folderless start restages
-it once into its scope; a start in a repository or folder
-keeps it as scope and cwd and names the retained copies by absolute path:
+A nonempty selection replaces automatic lineage. A folderless start normally restages
+it inside scope; a remote investigation with an empty worktree stages it beside that tree.
+A start in a bound repository or folder keeps its cwd and names the retained copies by absolute path:
 the engine has no readable-root field, so reaching them is the harness's native read
 reach, not a host guarantee. A scheduled API child's first input names its copies for
 ``read_file``, its parent's store being lineage; a session child's first start verifies

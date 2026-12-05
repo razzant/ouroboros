@@ -430,7 +430,9 @@ One receipt row names each retained file, its full hash, size, source and local 
 A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.
 
-A folderless session restages and verifies the files inside its scope (`carrier: scope`).
+A folderless session normally restages and verifies the files inside its scope (`carrier: scope`).
+In the remote investigation described in §2, the empty worktree is the scope; selected files
+are staged beside it and recorded as `outside_scope_path`. The manifest records placement, not read access.
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing
