@@ -73,16 +73,39 @@ class ResponseLimit:
 def _target_or_provider(target: dict, routing: Any = None) -> Any:
     if routing is not None:
         return routing
-    if "capability_route" in target and target.get("provider_routing") is None and "OUROBOROS_OR_PROVIDER" not in os.environ:
-        return {}
-    from ouroboros.llm_routing import _resolve_or_provider
+    from ouroboros.llm_routing import _resolve_or_provider, current_work_route_options, openrouter_chat_routing
 
+    model = str((target.get("capability_route") or {}).get("model") or target.get("model")
+                or target.get("resolved_model") or "")
+    work_ctx = current_work_route_options()
+    has_work = bool(work_ctx and work_ctx[0])
+    if "capability_route" in target and target.get("provider_routing") is None and "OUROBOROS_OR_PROVIDER" not in os.environ and not has_work:
+        if not model:
+            return {}
+        from ouroboros.serving_preferences import get_serving_preference
+
+        if not get_serving_preference(model):
+            return {}
+    if target.get("provider") == "openrouter" and model:
+        composed = openrouter_chat_routing(target, [])
+        if composed:
+            return composed
     return _resolve_or_provider(target.get("provider_routing"))
 
 
 def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tuple[int, int] | None:
-    """``(min_max, max_max)`` completion tokens across strictly pinned OpenRouter endpoints, or ``None``."""
+    """``(proven_min, ceiling_max)`` completion tokens across admitted OpenRouter endpoints, or ``None``.
+
+    Grounded in Probe P-R3 (2026-12-05): OpenRouter runs ``Filter by Context Length`` BEFORE
+    ``order``/``Filter by Fallback``. When ``allow_fallbacks`` is ``False``, only endpoints in
+    the admitted pool can serve, so ``(min(limits), max(limits))`` proves what every admitted
+    endpoint guarantees. When ``allow_fallbacks`` is not ``False`` (soft ``order``, ``sort``,
+    ``preferred_*``, or ``only``/``ignore`` with fallbacks), OpenRouter skips endpoints below
+    the requested ``max_tokens`` before ranking, so ``(max(limits), max(limits))`` preserves
+    Main's full proven output allowance instead of collapsing to ``MAIN_REPLY_RESERVE_TOKENS``.
+    """
     from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.openrouter_routing import admitted_endpoints
     from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
 
     base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
@@ -91,28 +114,24 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tup
     effective = _target_or_provider(target, routing)
     if not isinstance(effective, dict):
         return None
-    cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "")}
-    only = cleaned.get("only")
-    if (set(cleaned) > {"only", "allow_fallbacks", "require_parameters"} or cleaned.get("allow_fallbacks") is not False
-            or not isinstance(only, list) or not only or not all(isinstance(s, str) and s.strip() for s in only)):
+    cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "", None)}
+    if not cleaned:
         return None
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
                 or target.get("resolved_model") or "")
     catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     if not catalog or isinstance(catalog, PartialEndpointCatalog):
         return None
-    matched = {}
-    for raw_sel in only:
-        sel = raw_sel.strip().lower()
-        hits = {tag: row for tag, row in catalog.items()
-                if tag.lower() == sel or tag.lower().startswith(sel + "/")}
-        if not hits:
-            return None
-        matched.update(hits)
+    matched = admitted_endpoints(catalog, cleaned)
+    if not matched:
+        return None
     limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
     if not limits or not all(limits):
         return None
-    return min(limits), max(limits)
+    if cleaned.get("allow_fallbacks") is False:
+        return min(limits), max(limits)
+    top = max(limits)
+    return top, top
 
 
 # These providers derive the endpoint from dispatch, not a preview's URL.

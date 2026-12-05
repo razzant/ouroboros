@@ -1177,17 +1177,27 @@ def _send_main_candidate(
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
         predicate = lambda request: candidate_predicate(request) is not False and physical_fit_predicate(request) is not False
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
     if physical_context is not None:
         from ouroboros.context_assembly_trace import bind_contribution_input
 
-        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages,
-                                                  getattr(current_model_wait(), 'tool_context', None))
+        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages, tool_ctx)
     binding = (contextlib.nullcontext() if physical_context is None and predicate is None else
                bind_physical_attempt_context(physical_context, candidate_predicate=predicate))
     if (reader := _main_schema_reader(kwargs.get("tools"), use_local=use_local)) is not None:
         kwargs = {**kwargs, "schema_reader": reader}
+    from ouroboros.llm_routing import with_work_route_options
+
+    work_opts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
+    work_route = str(getattr(tool_ctx, "active_route_options_route", "") or "") if work_opts is not None else ""
+    if work_opts is None and tool_ctx is not None:
+        sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
+        if isinstance(sub_cfg, dict) and isinstance(sub_cfg.get("route_options"), dict):
+            work_opts = sub_cfg["route_options"]
+            work_route = str(sub_cfg.get("route_options_route") or "")
+    route_scope = contextlib.nullcontext() if work_opts is None else with_work_route_options(work_opts, route=work_route)
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
-    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, main_send_scope(send_clock_policy, canonical_messages):
+    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(send_clock_policy, canonical_messages):
         return llm.chat(**kwargs)
 
 

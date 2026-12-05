@@ -840,6 +840,21 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
             ",".join(code for code, _problem in found if code))
 
 
+def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
+    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
+    route_refusal, route_reason = _route_refusal(fields, route)
+    if route_refusal:
+        return route, configured_subagent, route_refusal, route_reason
+    if "route_options" in fields:
+        from ouroboros.tools.control_route_options import attach_subagent_route_options
+
+        configured_subagent, ro_err = attach_subagent_route_options(ctx, fields, route, configured_subagent)
+        if ro_err:
+            return route, configured_subagent, ro_err, "invalid_route_options"
+    return route, configured_subagent, "", ""
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -886,8 +901,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
-    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    route_refusal, route_reason = _route_refusal(fields, route)
+    route, configured_subagent, route_refusal, route_reason = _apply_route_checks(ctx, fields, configured_subagent)
     if route_refusal:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only

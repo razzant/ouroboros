@@ -58,11 +58,35 @@ from ouroboros.config import runtime_setting
 OPENROUTER_METADATA_HEADERS = {"X-OpenRouter-Metadata": "enabled"}
 
 
-_OR_PROVIDER_PRESETS = {
-    # Same-model provider failover versus reproducible provider pinning.
-    "resilience": {"allow_fallbacks": True},
-    "repro": {"allow_fallbacks": False},
-}
+from ouroboros.openrouter_routing import OPENROUTER_PROVIDER_PRESETS as _OR_PROVIDER_PRESETS
+
+
+_WORK_ROUTE_OPTIONS: contextvars.ContextVar = contextvars.ContextVar("llm_routing_work_route_options", default=None)
+
+
+@contextlib.contextmanager
+def with_work_route_options(route_options: Optional[Mapping[str, Any]], *, route: str = ""):
+    """Bind work-local or per-child OpenRouter ``route_options`` for sends on ``route`` (empty route = any OpenRouter send)."""
+    token = _WORK_ROUTE_OPTIONS.set((str(route or "").strip(), copy.deepcopy(dict(route_options)) if route_options is not None else None))
+    try:
+        yield
+    finally:
+        _WORK_ROUTE_OPTIONS.reset(token)
+
+
+def current_work_route_options(route: str = "") -> Optional[Dict[str, Any]]:
+    """Return active work-local ``route_options`` matching ``route``, or ``None``."""
+    bound = _WORK_ROUTE_OPTIONS.get()
+    if not isinstance(bound, tuple) or len(bound) != 2:
+        return None
+    bound_route, opts = bound
+    if opts is None:
+        return None
+    if not bound_route:
+        return copy.deepcopy(opts)
+    from ouroboros.serving_preferences import canonical_route_key
+
+    return copy.deepcopy(opts) if canonical_route_key(bound_route) == canonical_route_key(route) else None
 
 
 def _or_provider_value(raw: Any) -> Dict[str, Any]:
@@ -91,8 +115,16 @@ def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
             **_or_provider_value(connection_routing)}
 
 
-def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list]) -> Dict[str, Any]:
-    """Chat provider filters, with parameter and reasoning continuity pins taking precedence.
+def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *,
+                            drive_root: Any = None) -> Dict[str, Any]:
+    """Chat provider filters composed through the single OpenRouter composer.
+
+    Authority precedence:
+    - Outside Cyber Pro: ``host protocol pins > owner Settings floor > owner_words > mind``
+      (work-local replaces standing within mind authority).
+    - Inside Cyber Pro: ``host protocol pins > owner_words > mind`` over inherited Settings defaults.
+    - Fork 2B: standing preferences in ``state/serving_preferences.json`` apply to every call
+      matching exact ``(connection, model)``.
 
     A pricing projection without a transcript (None) bounds both possible sends: a continuity
     pin can widen Flex's price pool unless this family can replay even sealed reasoning anywhere.
@@ -102,17 +134,61 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list])
     ``tests/test_model_name_invariance.py``). If stale: excess filtering narrows failover; a
     missing filter lets an endpoint drop or refuse fields.
     """
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.openrouter_routing import RouteOptionsError, compose_openrouter_routing
     from ouroboros.reasoning_artifacts import sealed_reasoning_is_portable, transcript_has_sealed_reasoning
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+    from ouroboros.serving_preferences import canonical_route_key, resolve_standing_layers
 
-    model = str(target.get("resolved_model") or "").strip().lstrip("~")
-    pins = {"require_parameters": True} if model.startswith("anthropic/") else {}
+    model = str(target.get("resolved_model") or target.get("model") or "").strip().lstrip("~")
+    route_model = str(target.get("usage_model") or (target.get("capability_route") or {}).get("model") or model)
+    pins: Dict[str, Any] = {"require_parameters": True} if model.startswith("anthropic/") else {}
     pin_fallbacks = (not sealed_reasoning_is_portable(model) if messages is None
                      else transcript_has_sealed_reasoning(messages, model))
     if pin_fallbacks:
         pins["allow_fallbacks"] = False
-    for key, value in _resolve_or_provider(target.get("provider_routing")).items():
-        pins.setdefault(key, value)
-    return pins
+
+    owner_floor = _resolve_or_provider(target.get("provider_routing"))
+    route_key = canonical_route_key(route_model)
+    owner_words_opts: Optional[Dict[str, Any]] = None
+    standing_opts: Optional[Dict[str, Any]] = None
+    if route_key:
+        try:
+            owner_words_opts, standing_opts = resolve_standing_layers(route_key, drive_root=drive_root)
+        except Exception:
+            owner_words_opts, standing_opts = None, None
+    work_opts = (
+        copy.deepcopy(target["work_route_options"])
+        if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None
+        else current_work_route_options(route_key)
+    )
+    if not owner_words_opts and not standing_opts and work_opts is None:
+        # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte.
+        for key, value in owner_floor.items():
+            pins.setdefault(key, value)
+        return pins
+    cyber_pro = mode_has_unrestricted_agency(get_runtime_mode())
+    try:
+        composed = compose_openrouter_routing(
+            model=route_model,
+            host_pins=pins,
+            owner_floor=owner_floor,
+            owner_words_options=owner_words_opts,
+            standing_options=standing_opts,
+            work_options=work_opts,
+            cyber_pro=cyber_pro,
+        )
+        if isinstance(target, dict):
+            target["_routing_provenance"] = dict(composed.provenance)
+        return composed.provider
+    except RouteOptionsError as exc:
+        logging.getLogger(__name__).warning(
+            "OpenRouter serving preference for %s did not compose cleanly (%s: %s); falling back to owner floor + host pins",
+            route_key, exc.code, exc.message,
+        )
+        for key, value in owner_floor.items():
+            pins.setdefault(key, value)
+        return pins
 
 
 def _resolver_route(model: str) -> RouteParts:
