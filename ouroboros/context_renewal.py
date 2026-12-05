@@ -581,7 +581,7 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     at least one character, the smallest of all list sets whenever any list saves one.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
-    from ouroboros.review_resident_rows import decision_list_row
+    from ouroboros.review_resident_rows import REVIEW_HISTORY_MESSAGE_KEY, _decision_ref, decision_list_row
     before = measure(messages)
     if before <= usable:
         return messages, None
@@ -592,6 +592,18 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     args = dict(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension='json')
     source = actor_source_reference(**args)
 
+    # When a list is used, every earlier-tier unit has already left. A short letter still in the request
+    # needs the findings in every decision that shares its exact answer bytes.
+    letter_sources = set()
+    if listable:
+        first_list = next((n for n, group in enumerate(groups) if group[0] in listable), len(groups))
+        before_lists = {i for group in groups[:first_list] for i in group}
+        for i, row in enumerate(messages):
+            meta = row.get(REVIEW_HISTORY_MESSAGE_KEY)
+            if (i not in before_lists and isinstance(meta, dict) and meta.get('said_once')
+                    and (ref := _decision_ref(meta.get('binding')))):
+                letter_sources.add(ref['sha256'])
+
     def readable(row):
         if readers is None or readers & {'read_file', 'query_data'}:
             return True
@@ -599,7 +611,8 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
         return all(((view['addresses'].get(entry['text']) or {}).get('read') or {}).get('tool') in readers
                    for entry in view['decision_rows'] if 'text' in entry)
     lists = {i: row for i, (_record, ended) in listable.items()
-             if (row := decision_list_row(messages[i], source=source, position=i, concluded=ended)) is not None
+             if (row := decision_list_row(messages[i], source=source, position=i, concluded=ended,
+                                          letter_sources=letter_sources)) is not None
              and len(row['content']) < len(messages[i]['content']) and readable(row)}
     groups = [group for group in groups if group[0] not in listable or group[0] in lists]
     if not groups:

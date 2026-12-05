@@ -389,7 +389,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
              and rid not in referenced]
     from ouroboros.review_doctrine import concluded_records, history_author_fields
 
-    # The work's resident reading says which code changes ended (owner 1A), for the window's emergency cut alone.
+    # The work's resident reading says which code changes ended (owner 1A): the emergency cut and the author's notes read it.
     concluded = concluded_records(drive_root, tasks, {rid: r for rid, r in records.items() if _series_class(r.get(
         "surface")) == "code"}, succeeds) if repo_root is None and previous_records is None and series_root is None else {}
 
