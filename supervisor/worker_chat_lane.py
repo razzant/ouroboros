@@ -120,29 +120,38 @@ def owner_conversation_admitted(chat_id: int, client_message_id: str = "") -> bo
     return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id))
 
 
+# The update whose readiness proof closed the window (#2988), by its process-local gate reason.
+_PROOF_HOLD = [""]
+
+
+def hold_marker_window() -> bool:
+    """Publish the proof under the worker lifecycle serializer, without reading the tx from disk.
+
+    Apply and boot rematerialization already own the Update lock and set the local writer gate before
+    proving the pool. Until it changes, the proof holds even if the durable marker cannot be read.
+    """
+    _PROOF_HOLD[0] = reason = _pool()._repo_writer_gate_reason
+    return bool(reason)
+
+
 def marker_window_closed() -> bool:
-    """The one closure that admits the conversation yet forbids a fresh carrier: a resolver-held
-    update (its conflict markers may be in the tree a spawned child would import). A physical fact
-    for the degraded executor (owner decision 2A), never a judgment about load."""
+    """A closure that forbids a fresh carrier: a resolver-held update (its conflict markers may be in
+    the tree a spawned child would import), which admits the conversation, or the readiness proof's
+    hold from just before it (``hold_marker_window``). A physical fact for the degraded executor (owner
+    decision 2A), never a judgment about load."""
+    held = _PROOF_HOLD[0]
+    if held and held == _pool()._repo_writer_gate_reason:
+        return True
     reason = _pool().repo_writer_admission_closed()
     return bool(reason) and conversation_admitted_during_update(reason)
 
 
-def preload_owner_control_path() -> list[str]:
-    """Import the server's owner-control path while the live tree is still clean.
-
-    The assisted merge is about to write conflict markers into the checkout this
-    process imports from. A module already in ``sys.modules`` keeps working; a
-    function-local import that first runs AFTER the markers land raises
-    SyntaxError on a conflicted file — the late receipt-wait import that broke
-    the update conversation (#283). Called right after the resolver readiness
-    proof and before a boot re-materialization. Best effort: a failure is logged
-    and returned, never a reason to refuse the update (it would degrade the
-    conversation, not the update). First-party packages are discovered so newly
-    added function-local imports do not escape a manually maintained list.
-    The tool catalog still loads through the chat agent's registry, preserving
-    its admission rules and module-failure diagnostics.
-    """
+def preload_first_party_code() -> list[str]:
+    """Import the first-party modules its walk discovers (``ouroboros``, ``supervisor`` and their regular
+    subpackages) from the tree this process imports from; return the names whose import failed (each logged, never
+    raised). An empty list does not prove every later import resident. Discovery keeps new function-local imports
+    from escaping a hand-kept list. The server runs it on a still-clean tree (``preload_owner_control_path``), as
+    does each child of an assisted update's own start (``worker_process._warm_own_code``, #2988)."""
     import importlib
     import pkgutil
 
@@ -161,8 +170,26 @@ def preload_owner_control_path() -> list[str]:
                     module.__path__, module.__name__ + ".",
                 ))
         except Exception:
-            log.warning("owner control path preload: %s failed", name, exc_info=True)
+            log.warning("first-party code preload: %s failed", name, exc_info=True)
             failed.append(name)
+    return failed
+
+
+def preload_owner_control_path() -> list[str]:
+    """Import the server's owner-control path while the live tree is still clean.
+
+    The assisted merge is about to write conflict markers into the checkout this
+    process imports from. A module already in ``sys.modules`` keeps working; a
+    function-local import that first runs AFTER the markers land raises
+    SyntaxError on a conflicted file — the late receipt-wait import that broke
+    the update conversation (#283). Called right after the resolver readiness
+    proof and before a boot re-materialization. Best effort: a failure is logged
+    and returned, never a reason to refuse the update (it would degrade the
+    conversation, not the update). The first-party code loads through
+    ``preload_first_party_code``; the tool catalog still loads through the chat
+    agent's registry, preserving its admission rules and module-failure diagnostics.
+    """
+    failed = preload_first_party_code()
     try:
         from ouroboros.tools.registry import ToolRegistry
 

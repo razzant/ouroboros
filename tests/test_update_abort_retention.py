@@ -78,7 +78,7 @@ def _system(tmp_path, monkeypatch):
         processes[proc.pid] = proc
         return proc
 
-    def spawn(_ctx, wid, commands, _events, _repo, root):
+    def spawn(_ctx, wid, commands, _events, _repo, root, **_told):  # an update-owned start tells its base
         proc = process(wid, commands)
         if wid != 0:  # slot 0 is the conversation lane's spare (spawn_workers): not a project launch
             launches.append(commands)
@@ -467,8 +467,8 @@ def test_the_resolver_readiness_proof_never_counts_the_conversation_lanes_spare(
     update_merge, _tx, _metadata = _assisted(system, monkeypatch)
     spawn = worker_process.spawn_worker_process
 
-    def project_child_dies(ctx, wid, commands, events, repo, root):
-        proc = spawn(ctx, wid, commands, events, repo, root)
+    def project_child_dies(ctx, wid, commands, events, repo, root, **told):
+        proc = spawn(ctx, wid, commands, events, repo, root, **told)
         if wid != 0:
             proc.terminate()
         return proc
@@ -492,6 +492,117 @@ def test_a_boot_that_resumes_an_assisted_update_starts_its_resolver_a_project_sl
     assert set(system.workers.RUNNING) == {"resolver"}
 
 
+def _telling_spawn(monkeypatch):
+    """The fixture's fake children, recording what each start told every one of them and whether the lifecycle
+    serializer held that start."""
+    from supervisor import worker_pool_lifecycle, worker_process
+
+    spawn, told = worker_process.spawn_worker_process, []
+
+    def spawn_telling(ctx, wid, commands, events, repo, root, **kw):
+        told.append((wid, kw, worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK._is_owned()))
+        return spawn(ctx, wid, commands, events, repo, root, **kw)
+
+    monkeypatch.setattr(worker_process, "spawn_worker_process", spawn_telling)
+    return told
+
+
+def _start_row(tmp_path):
+    log = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
+    [row] = [row for row in map(json.loads, log.splitlines()) if row.get("type") == "worker_spawn_start"]
+    return row
+
+
+@pytest.mark.parametrize("start", ["apply", "boot"])
+def test_the_update_owned_start_tells_both_children_its_base_inside_its_one_serialized_birth(
+        tmp_path, monkeypatch, start):
+    """#2988: the apply flow's readiness start (naming its base) and a boot that resumes a valid assisted
+    transaction (its ``pre_update_sha``) tell both their children, the lane's spare and the resolver's slot, the
+    clean base they expect, inside the one serialized start as before. The parent reads no Git for it (``_assisted``
+    answers no status): each child checks that base itself before warming (``worker_process._clean_base_refusal``).
+    ``worker_spawn_start`` records the request; each child's ``worker_ready``, what came of it."""
+    from supervisor import worker_process
+
+    system = _system(tmp_path, monkeypatch)
+    update_merge, tx, _metadata = _assisted(system, monkeypatch)
+    monkeypatch.setattr(worker_process, "_clean_base_refusal", lambda *_a: pytest.fail("the parent checked Git"))
+    told = _telling_spawn(monkeypatch)
+    if start == "apply":
+        assert update_merge.ensure_assisted_resolver_ready("test-sha", timeout_sec=5)
+    else:
+        system.workers.spawn_workers()  # the boot's start (server.py), before boot recovery
+    base = "test-sha" if start == "apply" else tx["pre_update_sha"]
+    assert told == [(0, {"preload_base": base}, True), (1, {"preload_base": base}, True)]
+    row = _start_row(tmp_path)
+    assert row["count"] == 2 and row["preload_base"] == base
+
+
+@pytest.mark.parametrize("marker, count", [("absent", 1), ("future", 2), ("corrupt", 1), ("gate_blocked", 1)])
+def test_a_start_no_valid_assisted_update_owns_tells_its_children_nothing_new(tmp_path, monkeypatch, marker, count):
+    """An ordinary start, and a boot over a marker this release cannot read as a valid assisted transaction: every
+    child starts exactly as before, told nothing, and ``worker_spawn_start`` records no request. The slot count is
+    still ``resolver_slot_owed``'s: a future assisted marker owes the resolver its slot, a corrupt one owes none."""
+    from supervisor import update_merge
+
+    system = _system(tmp_path, monkeypatch)
+    phase = update_merge.GATE_BLOCKED_PHASE if marker == "gate_blocked" else "assisted_resolution"
+    read = ({"gate_blocked": "valid"}.get(marker, marker),
+            {} if marker in ("absent", "corrupt") else {"phase": phase, "pre_update_sha": "a" * 40})
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: (read[0], dict(read[1])))
+    told = _telling_spawn(monkeypatch)
+    system.workers.spawn_workers()  # the boot's start (server.py)
+    assert told == [(wid, {}, True) for wid in range(count)]
+    row = _start_row(tmp_path)
+    assert row["count"] == count and "preload_base" not in row
+
+
+def test_a_replacement_before_readiness_keeps_its_starts_base_and_no_later_child_does(tmp_path, monkeypatch):
+    """#2988: the apply flow's own start runs while its transaction still materializes, where the marker window is
+    open and the readiness seam replaces a child that died before reporting ready (here through the crash reaper's
+    ``respawn_worker``; the watcher's timeout retry is the same call). That replacement is told the same base and
+    checks it itself. Once a child of the slot reported ready, its replacement is told nothing, as is a slot grown
+    later; in ``assisted_resolution`` the marker window refuses the replacement before any child starts."""
+    from supervisor import worker_chat_lane, worker_pool_lifecycle, worker_process
+
+    system = _system(tmp_path, monkeypatch)
+    update_merge, tx, _metadata = _assisted(system, monkeypatch)
+
+    def phase(name):
+        tx["phase"] = name
+        update_merge.write_update_tx(tx)
+        system.workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason(tx))
+
+    phase("materializing_assisted")  # the apply flow's phase while its start proves readiness
+    assert not worker_chat_lane.marker_window_closed()
+    told = _telling_spawn(monkeypatch)
+    spawn, died = worker_process.spawn_worker_process, []
+
+    def first_project_child_dies(ctx, wid, commands, events, repo, root, **kw):
+        proc = spawn(ctx, wid, commands, events, repo, root, **kw)
+        if wid == 1 and not died:
+            died.append(proc.terminate())
+        return proc
+
+    monkeypatch.setattr(worker_process, "spawn_worker_process", first_project_child_dies)
+    system.workers.ensure_worker_pool_started(2, preload_base="test-sha")  # ``ensure_assisted_resolver_ready``'s
+    never_ready = system.workers.WORKERS[1]
+    assert not never_ready.proc.is_alive() and never_ready.ready_identity is None
+    phase("assisted_resolution")
+    with pytest.raises(worker_pool_lifecycle.SpawnRefusedInMarkerWindow):
+        worker_pool_lifecycle.respawn_worker(1, expected_worker=never_ready)
+    assert len(told) == 2  # the fence comes before any child
+    phase("materializing_assisted")
+    assert worker_pool_lifecycle.respawn_worker(1, expected_worker=never_ready)
+    assert told[2:] == [(1, {"preload_base": "test-sha"}, True)]
+    replacement = system.workers.WORKERS[1]
+    assert replacement is not never_ready and replacement.ready_identity is not None  # reported ready
+    replacement.proc.terminate()
+    assert worker_pool_lifecycle.respawn_worker(1, expected_worker=replacement)
+    with worker_pool_lifecycle._WORKER_LIFECYCLE_LOCK:
+        assert worker_pool_lifecycle._spawn_worker_slot(2)  # growth
+    assert told[3:] == [(1, {}, True), (2, {}, True)]
+
+
 def _spare_still_importing(system, monkeypatch, tmp_path):
     """The start returns while the lane's spare (slot 0) still imports and its project slot is already ready: the
     spare's ``worker_ready`` row comes later (``late``), and the readiness watcher, its own thread, has not run."""
@@ -500,8 +611,8 @@ def _spare_still_importing(system, monkeypatch, tmp_path):
 
     spawn, late, watchers = worker_process.spawn_worker_process, [], []
 
-    def spawn_spare_slower(ctx, wid, commands, events, repo, root):
-        proc = spawn(ctx, wid, commands, events, repo, root if wid else tmp_path / "unreported")
+    def spawn_spare_slower(ctx, wid, commands, events, repo, root, **told):
+        proc = spawn(ctx, wid, commands, events, repo, root if wid else tmp_path / "unreported", **told)
         if not wid:
             late.append(lambda: append_jsonl(root / "logs" / "events.jsonl", {
                 "type": "worker_ready", "worker_id": 0, "pid": proc.pid,
