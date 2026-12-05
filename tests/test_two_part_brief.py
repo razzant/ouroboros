@@ -647,6 +647,101 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
         assert f"`{UI_CONTRACTS}`" in told and DIRECTORY_ROWS not in told
 
 
+def test_review_packet_delivery_is_monotone_across_window_grid(tmp_path, monkeypatch):
+    """A larger context window must never drop units (such as directory rows) delivered at a smaller one (#4800)."""
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.registry import ToolContext
+
+    files, _w, _rung, sections = HISTORY[0]
+
+    def lines(count, word):
+        return "".join(f"/* {word} line {index:05d}: " + "x" * 60 + " */\n" for index in range(count))
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    repo = tmp_path / "subject"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, value)
+    for path, (added, deleted, size) in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(lines(max(size // 80, deleted + 1), "base"), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    for path, (added, deleted, _size) in files.items():
+        body = (repo / path).read_text(encoding="utf-8").split("\n")
+        body = body[:len(body) - 1 - deleted] + [line for line in lines(added, "new").split("\n") if line] + [""]
+        (repo / path).write_text("\n".join(body), encoding="utf-8")
+    _git(repo, "add", "-A")
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "drive")
+    ctx._review_iteration_count = 0
+    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
+                                                   governance_root=str(root), layer="body"))
+    for w in (100_450, 100_500, 100_550, 100_600, 100_650):
+        monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *_a, _w=w, **_k: _w)
+        text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
+        for address in sections:
+            if address == DIRECTORY_ROWS:
+                full_doc = DIRECTORY_ROWS.split("#", 1)[0]
+                if f"## {full_doc}\n\n" in text:
+                    unit = _delivered_unit(text, full_doc)
+                    assert all(row in unit for row in _directory_rows(root, files)), f"window {w} missed rows in {full_doc}"
+                else:
+                    assert _delivered_unit(text, address), f"window {w} dropped {address}"
+            else:
+                assert _delivered_unit(text, address), f"window {w} dropped {address}"
+
+
+def test_fit_triad_prompt_compact_diff_does_not_regress_governance_at_u3_boundary(monkeypatch):
+    """Crossing the -U0 -> -U3 diff threshold must never evict governance units delivered under -U0 (#4800)."""
+    from types import SimpleNamespace
+    from ouroboros.tools import review as review_tool, review_admission
+
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    units = [("sec1", "A" * 160), ("sec2", "B" * 160)]  # 40 tokens each (4 chars/token)
+    state = {"admitted": set()}
+
+    def _gov():
+        left_out = [(name, len(txt) // 4) for name, txt in units if name not in state["admitted"]]
+
+        def resettle(decisions):
+            for k, v in decisions.items():
+                if v:
+                    state["admitted"].add(k)
+                else:
+                    state["admitted"].discard(k)
+            return _gov()
+
+        return SimpleNamespace(share_admitted=[], left_out=left_out, resettle=resettle)
+
+    def assemble(files, diff):
+        gov_txt = "".join(txt for name, txt in units if name in state["admitted"])
+        return files + diff + gov_txt, 0
+
+    def _settle(gov):
+        state["admitted"] = {n for n, _ in units} - {n for n, _ in gov.left_out}
+
+    assemble.governance = _gov
+    assemble.settle = _settle
+
+    diff_u3 = "D3" * 400   # 200 tokens
+    diff_u0 = "D0" * 50    # 25 tokens
+    seen = []
+    for limit in (210, 290, 400):
+        state["admitted"] = set()
+        monkeypatch.setattr(review_tool, "_quorum_input_token_limit", lambda *a, _l=limit, **k: _l)
+        prompt, _prefix, refused = review_admission.fit_triad_prompt(
+            ["m1"], assemble, "F" * 1600, diff_u3, [], pathlib.Path("."),
+            compact_diff=lambda: diff_u0,
+        )
+        assert not refused
+        seen.append((limit, frozenset(state["admitted"]), diff_u3 in prompt))
+    # At 210 and 290, both governance sections stay admitted (via -U0); at 400, -U3 joins without dropping either.
+    assert seen[0][1] == frozenset({"sec1", "sec2"})
+    assert seen[1][1] == frozenset({"sec1", "sec2"})
+    assert seen[2] == (400, frozenset({"sec1", "sec2"}), True)
+
+
 def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(monkeypatch):
     """The fit ladder's last step before refusing switches to the governance fallback (the selection that re-sends a
     resident opening, smaller where skipping it admitted larger sections); without one it refuses."""

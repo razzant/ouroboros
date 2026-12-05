@@ -260,24 +260,24 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                                         ctx=ctx, subject=subject, slots=slots, compact_diff=compact_diff,
                                         calibrated=input_limit, limits=slot_limits, seat_history=seat_history,
                                         votes=votes, layer=layer)
+    def _capture_compact_diff() -> str:
+        from ouroboros.tools.review_binary_context import StagedDiffUnavailable
+        from ouroboros.tools.review_subject import capture_review_diff
+        try:  # the SAME hardened capture as the primary diff, at zero context
+            return (
+                subject.render_prompt_diff(unified=0) if subject is not None
+                else compact_diff() if compact_diff is not None
+                else capture_review_diff(ctx, target_repo, unified=0)
+            )
+        except StagedDiffUnavailable:
+            return ""
+
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
         prompt, stable_prefix_len = assemble(*rung)
         if input_limit and estimate_tokens(prompt) > input_limit:
-            from ouroboros.tools.review_binary_context import StagedDiffUnavailable
-            from ouroboros.tools.review_subject import capture_review_diff
-            try:  # the SAME hardened capture as the primary diff, at zero context
-                # A managed or frozen subject re-renders ITS OWN pinned trees at
-                # -U0: the rung stays bound to the exact subject already under
-                # review instead of re-serializing a fresh candidate.
-                compact = (
-                    subject.render_prompt_diff(unified=0) if subject is not None
-                    else compact_diff() if compact_diff is not None
-                    else capture_review_diff(ctx, target_repo, unified=0)
-                )
-            except StagedDiffUnavailable:
-                compact = ""  # keep the hardened full diff; the gate below blocks if it still overflows
+            compact = _capture_compact_diff()
             if compact.strip():
                 rung = (fit_note, compact)
                 prompt, stable_prefix_len = assemble(*rung)
@@ -296,7 +296,24 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             assemble.settle(candidate)
             return estimate_tokens(assemble(*rung)[0])
 
-        assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
+        orig_gov = assemble.governance()
+        settled = settled_by_fit(orig_gov, prompt_tokens, input_limit, measure)
+        if rung[1] == diff_text and getattr(settled, "left_out", None):
+            compact = _capture_compact_diff()
+            if compact.strip():
+                prev_rung = rung
+                rung = (triad_fit_note() if rung[0] != current_files_section else rung[0], compact)
+                assemble.settle(orig_gov)
+                compact_tokens = estimate_tokens(assemble(*rung)[0])
+                if compact_tokens <= input_limit or getattr(orig_gov, "share_admitted", None):
+                    settled_compact = settled_by_fit(orig_gov, compact_tokens, input_limit, measure)
+                    if len(getattr(settled_compact, "left_out", ())) < len(settled.left_out):
+                        settled = settled_compact
+                    else:
+                        rung = prev_rung
+                else:
+                    rung = prev_rung
+        assemble.settle(settled)
         prompt, stable_prefix_len = assemble(*rung)
         prompt_tokens = estimate_tokens(prompt)
     sent = request(prompt, stable_prefix_len)  # what each seat is handed (Astra RA6D D6)

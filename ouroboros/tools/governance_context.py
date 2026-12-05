@@ -917,14 +917,13 @@ def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> An
     unit's place among them); a unit the packet cannot hold is passed over for the next. Unchanged for a context with nothing to settle (another layer, a selection the share did not bound)."""
     if getattr(governance, "resettle", None) is None:
         return governance
-    overflowed, shares = tokens > limit, {path for path, _cost in governance.share_admitted}
-    while overflowed and governance.share_admitted:  # a smaller form the share then admits in a unit's place goes too
+    while governance.share_admitted:  # rebuild from empty so inline_share never crowds out higher-priority units (#4800)
         governance = governance.resettle(dict.fromkeys(
             (path for path, _cost in (*governance.share_admitted, *governance.left_out)), False))
         tokens = measure(governance)
     tried: set = set()
     while tokens <= limit:
-        for path, _cost in sorted(governance.left_out, key=lambda unit: unit[0] not in shares):  # the share's own first
+        for path, _cost in governance.left_out:
             if path in tried:
                 continue
             tried.add(path)
