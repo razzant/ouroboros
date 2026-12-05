@@ -327,7 +327,7 @@ def collect_review_evidence(
     scoped_continuations.sort(key=lambda item: str(item.updated_ts or item.created_ts or ""), reverse=True)
     # The marker speaks only when it staled the checkout's preflight look; one no look
     # precedes is the retired advisory lane's history (owner decision: archive only).
-    marker, look_unreadable = stale_marker_status(state, drive_root_path, repo_key)
+    marker, look_unreadable = stale_marker_status(state, drive_root_path, repo_key, ledger_root=canonical_root)
 
     evidence = {
         "task_id": task_id,

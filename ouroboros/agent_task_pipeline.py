@@ -1445,7 +1445,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
 
 
 @timed_section("review_context")
-def build_review_context(env: Any) -> str:
+def build_review_context(env: Any, *, canonical_root: Any = None) -> str:
     """Build a compact review continuity section for the main reasoning context."""
     try:
         from ouroboros.context_sections import continuity_status_lines, earlier_obligation_lines
@@ -1462,22 +1462,22 @@ def build_review_context(env: Any) -> str:
         )
         from ouroboros.task_results import load_task_result
 
-        state = load_state(pathlib.Path(env.drive_root))
+        execution_root = pathlib.Path(env.drive_root)
+        ledger_root = pathlib.Path(canonical_root or getattr(env, "budget_drive_root", None) or execution_root)
+        state = load_state(ledger_root)
         retired = retire_settled_continuations_for_context(
-            env.drive_root, state, lambda tid: load_task_result(env.drive_root, tid))
-        continuations, corrupt = list_review_continuations(env.drive_root)
+            ledger_root, state, lambda tid: load_task_result(ledger_root, tid))
+        continuations, corrupt = list_review_continuations(ledger_root)
         repo_dir = pathlib.Path(env.repo_dir)
         repo_key = make_repo_key(repo_dir)
+        marker_state = state if execution_root == ledger_root else load_state(execution_root)
+        stale = stale_marker_status(marker_state, execution_root, repo_key, ledger_root=ledger_root)
         earlier = earlier_obligation_lines(state, repo_key, limit=120)
-        if not state.latest_attempt() and not continuations and not corrupt and not earlier:
+        if not (state.latest_attempt() or continuations or corrupt or earlier or stale[0]):
             return ""
-
-        # Unfinished work and the checkout's stale marker only: the retired advisory
-        # gate projected no readiness here (decision 3A), and the commit gate is
-        # the panel, tests, custody and binding, none of which this section decides.
         lines: List[str] = ["## Review Continuity", f"- repo_key={repo_key}"]
 
-        marker, look_unreadable = stale_marker_status(state, pathlib.Path(env.drive_root), repo_key)
+        marker, look_unreadable = stale
         if marker:
             lines.append(
                 f"- stale_marker={marker['ts'][:19]}: "
@@ -1511,7 +1511,7 @@ def build_review_context(env: Any) -> str:
                     f"older continuation(s) omitted (showing {_CONTINUATION_CAP} most recent)."
                 )
             for item in shown_continuations:
-                task_status = str((load_task_result(env.drive_root, item.task_id) or {}).get("status") or "missing")
+                task_status = str((load_task_result(ledger_root, item.task_id) or {}).get("status") or "missing")
                 lines.append(
                     f"- task={item.task_id} status={task_status} source={item.source} "
                     f"stage={item.stage} tool={item.tool_name or 'commit_reviewed'} "
@@ -1569,7 +1569,7 @@ def build_review_context(env: Any) -> str:
 
         from ouroboros.section_floor import HostSection
 
-        operative = '\n'.join(continuity_status_lines(state, repo_dir, (marker, look_unreadable)) + lines[continuation_start:]
+        operative = '\n'.join(continuity_status_lines(state, repo_dir, stale) + lines[continuation_start:]
                               + ['Historical review ledger: review_status().'])
         history = format_status_section(state, repo_dir=repo_dir)
         if history:

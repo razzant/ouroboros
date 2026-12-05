@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 from ouroboros.config import EFFORT_SCALE
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.llm import LLMClient
-from ouroboros.review_execution_projection import review_executions_from_actor_usage
+from ouroboros.review_execution_projection import api_reply_model, review_executions_from_actor_usage
 from ouroboros.review_records import reported_review_cost
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import utc_now_iso
@@ -332,6 +332,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "capability_delta": usage.get("capability_delta") or [],
         # The engine's own word on the model it ran, kept apart from the requested one.
         "resolved_model": str(usage.get("resolved_model") or ""),
+        "reported_model": "" if session else api_reply_model(usage),
         "review_thread_id": str(usage.get("review_thread_id") or ""),
         "review_turn_id": str(usage.get("review_turn_id") or ""),
         "review_thread_receipt": usage.get("review_thread_receipt") or {},

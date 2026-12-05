@@ -89,21 +89,29 @@ def test_refusal_is_not_reported_as_observed_execution():
 def test_api_sent_model_is_not_promoted_to_provider_observation():
     from ouroboros.llm import LLMClient
 
-    response = {"id": "response", "model": "provider-reported-model",
-        "choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0}}
-    client = object.__new__(LLMClient)
-    _, usage = client._normalize_remote_response(response,
-        {"provider": "openai", "usage_model": "openai::sent-route", "resolved_model": "sent-route"},
-        skip_cost_fetch=True)
+    def reply(**outer):
+        """One normalized reply to the same sent route; ``outer`` is its own ``model`` when it names one."""
+        response = {"id": "response", **outer,
+            "choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0, "reported_model": "usage-extension"}}
+        return object.__new__(LLMClient)._normalize_remote_response(response,
+            {"provider": "openai", "usage_model": "openai::sent-route", "resolved_model": "sent-route"},
+            skip_cost_fetch=True)[1]
+
     slot = ReviewSlot("api-slot", "requested-route")
-    actor = _actor(usage=usage)
-    message = review_actor_progress_text("plan_review", "finished", slot, actor)
-    assert message == ("Plan reviewer requested-route answered — sent as openai::sent-route; "
-                       "the provider did not report which model served it.")
-    assert "provider-reported-model" not in message and "ran as" not in message
-    usage["delivery"] = "native_tool_rounds"  # a retrieving delivery is still a sent route, not an observation
-    assert review_actor_progress_text("plan_review", "finished", slot, actor) == message
+    named, unnamed = reply(model="provider-reported-model"), reply()
+    sent = "Plan reviewer requested-route answered — sent as openai::sent-route; "
+    for usage, words in ((named, "its reply names provider-reported-model."),
+                         (unnamed, "the provider did not report which model served it.")):
+        assert review_actor_progress_text("plan_review", "finished", slot, _actor(usage=usage)) == sent + words
+        # A retrieving delivery is still a sent route beside what its answer names, never an observed run.
+        retrieved = _actor(usage={**usage, "delivery": "native_tool_rounds"})
+        assert review_actor_progress_text("plan_review", "finished", slot, retrieved) == sent + words
+    # A send without a readable answer says how it ended and no model, whatever its reply named.
+    for facts, ended in (({"parse_status": "malformed"}, "returned an unreadable verdict."),
+                         ({"status": "empty"}, "gave an empty answer."), ({"status": "error"}, "didn't answer.")):
+        assert review_actor_progress_text("plan_review", "finished", slot, _actor(usage=named, **facts)) == (
+            f"Plan reviewer requested-route {ended}")
 
 
 def test_a_dead_reviewer_row_quotes_the_reported_cause_and_never_a_code():

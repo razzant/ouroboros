@@ -12,7 +12,8 @@ import logging
 import os
 import pathlib
 import time
-from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.utils import (
     write_text_atomic,
@@ -152,11 +153,20 @@ def _validate_attempt_authority_shape(data: Dict[str, Any]) -> List[Any]:
     return raw_attempts
 
 
-def _earlier_stale_markers_from(raw: Any) -> Dict[str, Dict[str, str]]:
-    """Displaced stale markers as saved, read as leniently as the newest one; a row without a time is none."""
+def _earlier_stale_markers_from(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """Displaced stale markers as saved, read as leniently as the newest one; a row without a time is none.
+    A checkout's second held marker rides as ``then``, with the newest time dropped after it
+    (``dropped_through``); an earlier body reads the first row alone, as it held it."""
+    def row_of(saved: Any) -> Dict[str, Any]:
+        if not isinstance(saved, dict) or not saved.get("ts"):
+            return {}
+        then = row_of(saved.get("then"))
+        return {**{name: str(saved.get(name) or "") for name in ("ts", "reason", "task_id")},
+                **({"dropped_through": str(saved["dropped_through"])} if saved.get("dropped_through") else {}),
+                **({"then": then} if then else {})}
+
     rows = raw if isinstance(raw, dict) else {}
-    return {str(key): {name: str(row.get(name) or "") for name in ("ts", "reason", "task_id")}
-            for key, row in rows.items() if isinstance(row, dict) and row.get("ts")}
+    return {str(key): held for key, row in rows.items() if (held := row_of(row))}
 
 
 def _load_state_unlocked(
@@ -390,6 +400,11 @@ def make_repo_key(repo_dir: pathlib.Path) -> str:
     return str(discover_repo_root(repo_dir))
 
 
+def preflight_head_keys(root: str) -> tuple:
+    """The checkout heads a preflight look of ``root`` holds: any checkout's, and its own while it is on disk."""
+    return ("", make_repo_key(pathlib.Path(root))) if pathlib.Path(root).exists() else ("",)
+
+
 def compute_snapshot_hash(
     repo_dir: pathlib.Path,
     commit_message: str = "",
@@ -443,14 +458,22 @@ def invalidate_advisory_after_mutation(
     changed_paths: Optional[List[str]] = None,
     source_tool: str = "",
     mutating_task_id: str = "",
+    ledger_root: Any = None,
 ) -> None:
     """Mark the checkout's newest preflight look stale after a mutation (CHECKLISTS
     "Finish all edits first", D5-002); an ambiguous repo scope marks every checkout.
 
     ``mutating_task_id`` attributes the marker to the task whose tool call
     mutated the checkout; a caller without task identity records none (unknown).
-    A look that cannot be read is unknown, not absent: the mutation is marked anyway
-    (naming this editor), and readers measure it against the look once it reads.
+    The marker goes to the state on ``drive_root``; the look is read from
+    ``ledger_root`` (the canonical root that holds the ledger) when given, else from
+    ``drive_root``, as ``stale_marker_status`` reads it. A look that cannot be read is
+    unknown, not absent: the mutation is marked anyway (naming this editor) beside
+    the checkout's earlier markers, and readers measure them against the look once it
+    reads, so neither an edit that look already read returns nor this one is lost.
+    A look that kept no input time is held the same way against its record's last write
+    (``ts``, the latest its input can have been read): a marker at or after that already
+    covers it, so only the first such edit is written.
     The retired advisory lane's archived rows are never touched.
     """
     try:
@@ -458,22 +481,23 @@ def invalidate_advisory_after_mutation(
         resolved_repo_keys = _resolve_mutation_repo_keys(mutation_root, changed_paths)
         # Exactly one resolved checkout scopes the marker; none or several leave it unscoped.
         repo_key = resolved_repo_keys[0] if len(resolved_repo_keys) == 1 else ""
-        from ouroboros.review_ledger import latest_preflight_record
-
-        reason_ts = _utc_now()
+        reason_ts, unread = _utc_now(), False
         try:
-            look_ts = str((latest_preflight_record(drive_root, repo_key=repo_key) or {}).get("ts") or "")
+            look = current_look(ledger_root or drive_root, repo_key)
+            if look is None:
+                return
+            look_ts = look_time(look)
+            if not look_ts:
+                look_ts, unread = str(look.get("ts") or "") or reason_ts, True
         except (OSError, ValueError) as exc:
             log.warning("preflight look unreadable; mutation marked stale anyway: %s", exc)
-            look_ts = reason_ts
-        if not look_ts:
-            return
+            look_ts, unread = reason_ts, True
         reason = _build_invalidation_reason(source_tool, mutation_root, changed_paths, resolved_repo_keys)
 
         def _invalidate_look(state: AdvisoryReviewState) -> ReviewStateMutation:
             changed = state.mark_look_stale(
                 look_ts, reason_ts=reason_ts, reason=reason,
-                stale_repo_key=repo_key, stale_task_id=mutating_task_id,
+                stale_repo_key=repo_key, stale_task_id=mutating_task_id, unread_look=unread,
             )
             return ReviewStateMutation(changed, changed=changed)
 
@@ -483,26 +507,256 @@ def invalidate_advisory_after_mutation(
 
 
 def stale_marker_status(state: AdvisoryReviewState, drive_root: pathlib.Path,
-                        repo_key: str = "") -> tuple[Dict[str, str], str]:
+                        repo_key: str = "", *, ledger_root: Any = None) -> tuple[Dict[str, str], str]:
     """The stale marker that staled the checkout's newest preflight look (D5-002; ``{}``
     when none did, so its truth is whether one did), and why that look could not be read
-    ("" when it could).
+    ("" when it could). The look is read from ``ledger_root`` (the canonical root that
+    holds the ledger) when given, else from ``drive_root``, whose state holds the markers.
 
     A marker no look precedes was written by the retired advisory lane: history kept in
     the file (owner decision: archive only), never current freshness. An unreadable look
     is a gap, not an absence: the checkout's marker stays shown and the gap is named.
+    A readable look is measured by ``look_marker``.
     An empty ``repo_key`` reads the newest marker's own checkout."""
     key = repo_key or state.last_stale_repo_key
     if not state.stale_marker(key):
         return {}, ""
-    from ouroboros.review_ledger import latest_preflight_record
-
     try:
-        look = latest_preflight_record(drive_root, repo_key=key)
+        look = current_look(ledger_root or drive_root, key)
     except Exception as exc:  # each caller's own fallback would drop its whole view
         return state.stale_marker(key), f"{type(exc).__name__}: {exc}"
-    look_ts = str((look or {}).get("ts") or "")
-    return (state.stale_marker(key, look_ts) if look_ts else {}), ""
+    return look_marker(state, key, look) if look else ({}, "")
+
+
+_UNDATED_LOOK_REASON = ("This preflight look kept no input time, only when its record was last written; an edit "
+                        "recorded before then may have been the first after its input, so no editor is named.")
+
+
+def look_marker(state: AdvisoryReviewState, repo_key: str, look: Dict[str, Any]) -> tuple[Dict[str, str], str]:
+    """The marker that staled the readable ``look`` (``{}`` when none did) and why its freshness is unknown (""
+    when known). A look that kept no input time is bounded by its record's last write ``ts``, never dated by it: a
+    marker at or after that stales it, naming the editor only when no held marker precedes it; without one its
+    freshness is unknown and an earlier marker shows unnamed."""
+    if at := look_time(look):
+        return state.stale_marker(repo_key, at), ""
+    bound = str(look.get("ts") or "")
+    after, first = (state.stale_marker(repo_key, bound) if bound else {}), state.stale_marker(repo_key)
+    if after and after == first:
+        return after, ""
+    held = after or first
+    return ({**held, "reason": _UNDATED_LOOK_REASON, "task_id": ""} if held else {}), (
+        "" if after else "preflight input time not recorded")
+
+
+def review_participation(record: Dict[str, Any]) -> str:
+    """Strongest evidence that any seat received the input, also readable from a portable merge receipt. The verdict
+    reduces the counted seats alone (``reduce_verdict``), so a counted seat refused before launch leaves it
+    NOT_DISPATCHED beside an adviser that answered: seats and answer counts speak first, a refusal only where none
+    shows a send, and a receipt's saved word (written by the rule of its day) never outranks an answer count."""
+    from ouroboros.review_execution_projection import ledger_seat_for_read
+    from ouroboros.review_ledger import ANSWERED_STATUSES, VERDICT_NOT_DISPATCHED, row_verdict
+
+    aggregate = (record.get("verdict") or {}).get("aggregate") or record.get("aggregate")
+    refused = bool(record.get("dispatch_refusal")) or aggregate == VERDICT_NOT_DISPATCHED
+    rows = record.get("rows") or []
+    unsent = 0
+    sent = paused = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        op, status = row.get("operation_state"), row.get("status")
+        if op == "pending_dispatch" and row.get("owner_pause_preparing"):
+            paused = True
+            unsent += 1
+        elif status == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED:
+            unsent += 1
+        elif op == "pending_dispatch":
+            continue
+        elif status in ANSWERED_STATUSES:
+            return "answered"
+        elif ledger_seat_for_read(row).get("physical_dispatch_observed") is True or status == "parse_failure":
+            sent = True
+    if rows:
+        if sent:
+            return "sent"
+        if refused:
+            return "refused"
+        if unsent == len(rows):
+            return "paused" if paused else "prepared"
+        return "unknown"
+    panel = record.get("panel") or {}
+    counts = [panel.get(k) for k in ("counted_answers", "adviser_answers")]
+    if any(type(n) is int and n > 0 for n in counts):
+        return "answered"
+    saved = record.get("participation")
+    if saved in ("answered", "sent", "paused", "prepared", "refused", "unknown"):
+        return saved
+    if refused:
+        return "refused"
+    # Before seats or answer counts were retained, a settled verdict was the evidence of a look.
+    if not all(type(n) is int for n in counts) and record.get("state") == "settled" and aggregate in {"PASS", "FAIL"}:
+        return "answered"
+    return "unknown"
+
+
+def completed_preflight_look(record: Dict[str, Any]) -> bool:
+    """Only a settled, answered wave advances the checkout's look."""
+    return record.get("state") == "settled" and review_participation(record) == "answered"
+
+
+def current_look(ledger_root: Any, repo_key: str = "") -> Optional[Dict[str, Any]]:
+    """The checkout's current preflight look, ``None`` when it never had one. ValueError (unknown, never
+    absence) when the ledger cannot say, or when its head is a record an earlier writer kept although it
+    answered nothing: the look before it is not established."""
+    from ouroboros.review_ledger import latest_preflight_record
+
+    look = latest_preflight_record(ledger_root, repo_key=repo_key)
+    if look is not None and not completed_preflight_look(look):
+        raise ValueError(f"preflight head {look.get('record_id')} answered nothing; the earlier look is not established")
+    return look
+
+
+def replay_look_head(ledger_root: Any, record: Dict[str, Any]) -> None:
+    """A free replay of an answered preflight look (its reference collected again, a same-subject reuse) writes no
+    record, so it places the look's checkout head as the look's next write would (``review_ledger._places_head``): a
+    head write a stop cut off after the record recovers. Only the addressed record and the heads are read under the
+    ledger lock (an undated look's segment listing and hot index only where no look of its checkout is known) and
+    nothing is written while the head stands; a failure never withholds the answer."""
+    from ouroboros.review_ledger import RecordUnchanged, revise_record
+
+    def as_is(_current: Dict[str, Any]) -> None:
+        raise RecordUnchanged()
+
+    if record.get("surface") == "preflight":
+        try:
+            revise_record(ledger_root, str(record.get("record_id") or ""), as_is)
+        except Exception:
+            log.warning("preflight head not placed on replay of %s", record.get("record_id"), exc_info=True)
+
+
+def unindexed_answer(ledger_root: Any, look: Dict[str, Any]) -> Optional[bool]:
+    """Whether this answered look can recover a head write cut off before its index row.
+    A settled hot row proves prior indexing (``False``). Without one, a gap, a full bounded read or a rotation
+    may hide that row (``None``). Only the immediately preceding pending revision (no row for a first revision)
+    in a complete hot read with no rotation since this write proves the cut (``True``). This proves nothing about
+    the absence or order of other looks."""
+    from ouroboros.review_ledger import INDEX_MAX_BYTES, STATE_PENDING, STATE_SETTLED, newest_rotation_ts, recent_records
+
+    gaps: set[str] = set()
+    rows = recent_records(ledger_root, limit=INDEX_MAX_BYTES, hot_only=True, surface="preflight", gap_reasons=gaps)
+    newest = next((row for row in rows if row.get("record_id") == look.get("record_id")), None)
+    if (newest or {}).get("state") == STATE_SETTLED:
+        return False
+    if gaps or len(rows) >= INDEX_MAX_BYTES:
+        return None
+    written, rotated = _capture_time(look.get("ts")), _capture_time(newest_rotation_ts(ledger_root, gaps))
+    if gaps or written is None or (rotated is not None and rotated + 1 > written):  # a segment's name keeps whole seconds
+        return None
+    newest = newest or {"revision": 0, "state": STATE_PENDING}  # none in the whole hot index: before a first revision
+    if newest.get("state") == STATE_PENDING and newest.get("revision") == int(look.get("revision") or 1) - 1:
+        return True
+    return None
+
+
+def look_time(look: Optional[Dict[str, Any]]) -> str:
+    """When capture of this input began. Older answer and revision timestamps cannot date its contents."""
+    return str(((look or {}).get("subject") or {}).get("capture_started_at") or "")
+
+
+def preflight_input_time(look: Optional[Dict[str, Any]]) -> Optional[float]:
+    return _capture_time(look_time(look))
+
+
+def _capture_time(value: Any) -> Optional[float]:
+    raw = str(value or "")
+    try:
+        stamp = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return None
+    return stamp.timestamp() if stamp.tzinfo is not None else None
+
+
+def select_preflight_heads(rows: Optional[List[Dict[str, Any]]], load: Callable[[str], Optional[Dict[str, Any]]],
+                           saved: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Recover input order from a whole bounded index (newest row first; ``None``: not whole); keep only heads that
+    can outrank any unplaced look.
+
+    ``saved`` is an earlier heads file, which followed every write of a look: each look it knew began before the file
+    was last ``written``. Where input order is not recoverable its pointer stays, ``unordered`` up to that time. A
+    checkout a complete ``saved`` never named still has no look."""
+    data: Dict[str, Any] = {"heads": {}, "unordered": {}}
+    gaps: List[Optional[float]] = []
+    for row in reversed(rows or ()):
+        try:
+            record = load(row["record_id"])
+        except (OSError, ValueError):
+            record = None
+        if record is not None and not completed_preflight_look(record):
+            continue
+        if root := ((record or {}).get("subject") or {}).get("root"):
+            place_preflight_look(data, preflight_head_keys(str(root)), record or {}, load)
+        else:
+            gaps.append(_capture_time(row.get("capture_started_at")))
+    if rows is not None and not gaps:
+        return {**data, "complete": True}
+
+    def outranks_gaps(record_id: str) -> bool:
+        at = preflight_input_time(load(record_id))
+        return all(at is not None and gap is not None and at > gap for gap in gaps)
+
+    heads = {key: rid for key, rid in data["heads"].items() if key not in data["unordered"] and outranks_gaps(rid)}
+    last_written = {key: rid for key, rid in ((saved or {}).get("heads") or {}).items() if key not in heads}
+    return {"heads": {**last_written, **heads}, "unordered": dict.fromkeys(last_written, (saved or {}).get("written")),
+            "complete": bool((saved or {}).get("complete"))}
+
+
+def place_preflight_look(data: Dict[str, Any], keys: Iterable[str], look: Dict[str, Any],
+                         load: Callable[[str], Optional[Dict[str, Any]]],
+                         recovered: Optional[Callable[[], Optional[bool]]] = None) -> bool:
+    """Make a newly answered ``look`` the head of ``keys`` where its input is provably the newest.
+
+    A record's own time only bounds when its undated input began, and the record written last need not carry the
+    latest one, so ``unordered`` keeps, per checkout, the latest time any of its looks can have begun. An input
+    captured after that is the newest; until then no order is guessed and that checkout alone is unknown.
+
+    A ``recovered`` look, whose head write a stop cut off (``review_ledger._places_head``), only takes a checkout (or
+    the any-checkout head) that holds no look on complete history, once ``recovered()``, asked only then, proves that
+    cut; ``False`` when it takes none. If proof is incomplete (``None``), those keys turn unknown up to the look's
+    own time, with no pointer: a later captured input settles them as usual. Every existing, newer or
+    unknown head stays exactly, and none on incomplete history stays unknown."""
+
+    def began_by(record: Dict[str, Any]) -> float:
+        at = preflight_input_time(record)
+        at = _capture_time(record.get("ts")) if at is None else at
+        return time.time() if at is None else at  # nothing recorded: no later than this reading
+
+    heads, unordered = data["heads"], data.setdefault("unordered", {})
+    if recovered is not None:  # what no pointer names on incomplete history may be newer elsewhere
+        keys = [key for key in keys if data.get("complete") and key not in heads and key not in unordered]
+        proven = recovered() if keys else False
+        if proven is None:  # the answer stands while its head write stays unprovable: unknown, never no look
+            unordered.update(dict.fromkeys(keys, began_by(look)))
+            return True
+        if not proven:
+            return False
+    at, latest_start = preflight_input_time(look), began_by(look)
+    for key in keys:
+        previous = heads.get(key)
+        if previous != look["record_id"] and (previous or key in unordered):
+            try:
+                held = (load(previous) if previous else None) or {}
+            except (OSError, ValueError):
+                held = {}
+            placed = key not in unordered and preflight_input_time(held) is not None
+            bound = unordered[key] if key in unordered else began_by(held)
+            if placed and latest_start <= bound:
+                continue  # an older first settlement cannot replace the newest captured input
+            if at is not None and at > bound:
+                unordered.pop(key, None)
+            else:
+                unordered[key] = max(bound, latest_start)
+        heads[key] = look["record_id"]
+    return True
 
 
 def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib.Path] = None) -> str:

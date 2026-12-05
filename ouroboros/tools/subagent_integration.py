@@ -1346,8 +1346,10 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                 f"Details: {stderr[:600]}\n{next_step}{_format_patch_exclusions(manifest, file_rows, file_outcome)}")
 
     try:
+        from ouroboros.review_ledger import ledger_root
         invalidate_advisory_after_mutation(
             pathlib.Path(getattr(ctx, "drive_root", ".")),
+            ledger_root=ledger_root(ctx),
             mutation_root=target,
             changed_paths=touched,
             source_tool="integrate_subagent_patch",

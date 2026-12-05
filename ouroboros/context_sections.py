@@ -939,6 +939,17 @@ def earlier_obligation_lines(state: Any, repo_key: str, limit: Optional[int] = N
     return lines
 
 
+def _continuity_marker_lines(state: Any, stale_status: tuple[dict, str]) -> List[str]:
+    lines = []
+    marker, look_unreadable = stale_status
+    if marker:
+        lines += [f"- stale_marker={marker['ts']}: {marker['reason']}",
+                  f"  invalidated_by={state.stale_marker_attribution_note(marker=marker)}"]
+        if look_unreadable:
+            lines.append(f"  preflight_unreadable={look_unreadable} (marker unverified)")
+    return lines
+
+
 def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
                             stale_status: tuple[dict, str] = ({}, "")) -> List[str]:
     """Current facts and uncertainty once, whole; historical executions have a reader.
@@ -947,12 +958,7 @@ def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
 
     repo_key = make_repo_key(repo_dir)
     lines = ["## Review Continuity", f"- repo_key={repo_key}"]
-    marker, look_unreadable = stale_status
-    if marker:
-        lines += [f"- stale_marker={marker['ts']}: {marker['reason']}",
-                  f"  invalidated_by={state.stale_marker_attribution_note(marker=marker)}"]
-        if look_unreadable:
-            lines.append(f"  preflight_unreadable={look_unreadable} (marker unverified)")
+    lines += _continuity_marker_lines(state, stale_status)
     latest = state.latest_attempt_for(repo_key=repo_key)
     warnings = [str(w) for w in (getattr(latest, "readiness_warnings", None) or []) if str(w).strip()
                 and getattr(latest, "status", "") != "succeeded"]  # a landed attempt owes none
@@ -962,11 +968,18 @@ def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
     return lines + earlier_obligation_lines(state, repo_key)
 
 
-def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: pathlib.Path) -> str:
-    from ouroboros.review_state import format_status_section, make_repo_key, stale_marker_status
+def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: pathlib.Path, *,
+                               execution_root: Optional[pathlib.Path] = None) -> str:
+    from ouroboros.review_state import format_status_section, load_state, make_repo_key, stale_marker_status
 
+    execution_root = execution_root or drive_root
+    marker_state = state if execution_root == drive_root else load_state(execution_root)
     repo_key = make_repo_key(repo_dir)
-    return HostSection('review_continuity',
-                       '\n'.join([format_status_section(state, repo_dir), *earlier_obligation_lines(state, repo_key, 120)]),
-                       '\n'.join(continuity_status_lines(state, repo_dir, stale_marker_status(state, drive_root, repo_key))
-                                 + ['Historical review ledger: review_status().']))
+    stale = stale_marker_status(marker_state, execution_root, repo_key, ledger_root=drive_root)
+    if not (state.latest_attempt() or state.earlier_open_obligations(repo_key) or stale[0]):
+        return ""
+    operative = continuity_status_lines(state, repo_dir, stale)
+    full = [format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
+            *earlier_obligation_lines(state, repo_key, 120)]
+    return HostSection('review_continuity', '\n'.join(full),
+                       '\n'.join([*operative, 'Historical review ledger: review_status().']))

@@ -711,11 +711,12 @@ def test_a_matching_review_record_covers_the_head_and_names_its_source(world, mo
     assert review["record"]["subject"] == {"root_kind": "active_workspace", "root": PRIVATE_ROOT,
                                            "kind": "base..head", "base": BASE, "head": HEAD, "tree_sha": TREE}
     assert review["record"]["verdict"] == {"aggregate": "PASS", "per_question": {"change": "PASS", "coupling": "PASS"}}
-    assert review["record"]["panel"] == {"seats": 3, "distinct_models": 2}
+    assert review["record"]["panel"] == {"seats": 3, "distinct_models": "unknown"}
     assert out.startswith("✅ PR #7 merge: merged") and "review source: record, verdict PASS" in out
     body = world.gh.pr["body"]
     assert "- Review record (host review ledger): `base..head` subject" in body
-    assert "verdict **PASS** (change PASS, coupling PASS); panel 3 seats, 2 distinct models" in body
+    # This record kept no adviser count, so its seats are a total, never "counted" ones.
+    assert "verdict **PASS** (change PASS, coupling PASS); panel: 3 seats planned; model diversity not established; answer count not established" in body
     assert "- Host-observed review tasks: 1 completed of 1 named" in body
     assert "Declared review" not in body and "No review was declared" not in body
     assert RECORD_ID not in body and PRIVATE_ROOT not in body and "active_workspace" not in body
@@ -732,7 +733,7 @@ def test_a_record_written_by_the_review_ledger_covers_the_head_through_the_real_
     out = record_merge(world, review_record_id=RECORD_ID)
     (receipt,) = _receipts(world)
     assert receipt["coverage"]["status"] == "covers_head" and receipt["coverage"]["gaps"] == []
-    assert receipt["review"]["record"]["panel"] == {"seats": 3, "distinct_models": 2}
+    assert receipt["review"]["record"]["panel"] == {"seats": 3, "distinct_models": "unknown"}
     assert receipt["review"]["record"]["subject"]["kind"] == "base..head" and receipt["review"]["declared_only"] is False
     assert out.startswith("✅ PR #7 merge: merged") and "review source: record, verdict PASS" in out
     # The card says it in words; the codes stay in the agent's result above. A review that passed exactly what
@@ -778,7 +779,10 @@ def gap_only_in_detail(receipt, *codes):
 
 @pytest.mark.parametrize(("facts", "status", "gaps", "earlier"), [
     ({"base": "e" * 40}, "unknown", ["reviewed_base_differs"], False),
-    ({"head": "e" * 40}, "changes_after_review", [], True),
+    ({"base": "e" * 40, "head": "e" * 40}, "unknown", ["reviewed_head_differs", "reviewed_base_differs"], False),
+    ({"head": "e" * 40}, "unknown", ["reviewed_head_differs"], False),
+    ({"head": "e" * 40, "tree": "f" * 40}, "changes_after_review",
+     ["reviewed_head_differs", "merged_tree_differs_from_reviewed_head"], True),
     ({"head": ""}, "unknown", ["reviewed_head_not_recorded"], False),
 ])
 def test_covers_head_needs_the_record_head_base_and_tree(world, monkeypatch, facts, status, gaps, earlier):
@@ -789,9 +793,223 @@ def test_covers_head_needs_the_record_head_base_and_tree(world, monkeypatch, fac
     assert (receipt["coverage"]["status"], receipt["coverage"]["gaps"]) == (status, gaps)
     assert out.startswith("⚠️ PR #7 merge: merged") and f"review coverage {status}" in out
     # The owner's card heads with a short label and no code, its sentence is the row's second line; the receipt, the
-    # body and the result keep the codes. Other code than what merged reads as an earlier version, never as unknown.
+    # body and the result keep the codes. Only a tree other than what merged reads as an earlier version; another
+    # commit id with the same tree stays unknown.
     label = gap_only_in_detail(receipt, *[code for code in (status, *gaps) if "_" in code])
     assert label == (merge_receipts._EARLIER if earlier else merge_receipts._UNKNOWN)
+    if "head" in facts and not earlier:
+        assert "same tree" in card_lines(receipt)[1].lower()
+        assert "Merged tree matches the reviewed tree" in world.gh.pr["body"]
+        legacy = {**receipt, "coverage": {"status": "changes_after_review", "gaps": ["reviewed_base_differs"]}}
+        assert merge_receipts.coverage_reading(legacy) == (
+            merge_receipts._UNKNOWN, "The same tree merged. The review read it against a different base.")
+        assert legacy["coverage"]["status"] == "changes_after_review"
+
+
+@pytest.mark.parametrize(("models", "expected"), [
+    (["unknown", "unknown"], "models not observed for the 2 answers"),
+    (["known-model", "unknown"], "1 known distinct model among answers; model not observed for 1 answer"),
+])
+def test_merge_receipt_keeps_answer_count_apart_from_observed_models(world, monkeypatch, models, expected):
+    record = ledger_record()
+    record["rows"] = [
+        {"status": "responded", "observed_model": model, "reported_model": model,
+         "requested": {"model": "requested-only"}, "additional": i == 1}
+        for i, model in enumerate(models)
+    ] + [{"status": "not_dispatched", "observed_model": "never-sent"}]
+    record["panel"] = review_ledger.panel_facts(record["rows"])
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    record_merge(world, review_record_id=RECORD_ID)
+    body = world.gh.pr["body"]
+    assert "2 counted seats planned, 1 adviser planned; 1 counted answer, 1 adviser answer" in body
+    assert expected in body
+    assert "requested-only" not in body and "never-sent" not in body
+    assert "0 completed of 0 named" not in body
+
+
+def test_equal_tree_does_not_upgrade_delta_review(world, monkeypatch):
+    record = ledger_record()
+    record["subject"]["diff_sha"] = "9" * 64
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    record_merge(world, review_record_id=RECORD_ID, review_scope="delta",
+                 reviewed_head_sha=HEAD, reviewed_base_sha=BASE)
+    receipt, = _receipts(world)
+    assert receipt["coverage"]["status"] == "delta_only"
+    assert "Merged tree matches the reviewed tree" in world.gh.pr["body"]
+    assert "Reviewed diff digest: `" + "9" * 64 in world.gh.pr["body"]
+    assert not card_lines(receipt)[0].startswith("✅")
+
+
+@pytest.mark.parametrize(("stated", "status"), [({"review_scope": "delta"}, "delta_only"),
+                                                ({"reviewed_base_sha": BASE}, "covers_head")])
+def test_a_stated_scope_or_base_beside_a_record_id_alone_is_kept(world, monkeypatch, stated, status):
+    """The record supplies the reviewed subject, never the scope the merging agent states: an explicit delta with
+    no repeated hashes stays delta_only on the receipt, the card, the PR text and the request's own trailer."""
+    install_ledger(monkeypatch, {RECORD_ID: ledger_record()})
+    out = record_merge(world, review_record_id=RECORD_ID, **stated)
+    (receipt,) = _receipts(world)
+    declared = receipt["review"]["declared"]
+    assert declared["scope"] == stated.get("review_scope", "full")
+    assert declared["reviewed_base_sha"] == stated.get("reviewed_base_sha", "")
+    assert receipt["coverage"]["status"] == status and f"review coverage {status}" in out
+    assert _trailer(world)["review"]["relation"] == status and _trailer(world)["review"]["declared"] == "unknown"
+    assert f"- Coverage: **{status}**" in world.gh.pr["body"]
+    assert out.startswith("⚠️" if status == "delta_only" else "✅")
+    if status == "delta_only":
+        assert receipt["coverage"]["record_relation"] == "covers_head"
+        assert "scope declared delta; record subject covers_head" in out
+        label, detail = merge_receipts.coverage_reading(receipt)
+        assert label == merge_receipts._LATEST_ONLY
+        assert "base..head review (PASS)" in detail and "passed exactly what merged" in detail
+
+
+@pytest.mark.parametrize("scope", ["full", "delta"])
+@pytest.mark.parametrize("declared_head", ["", "e" * 40, HEAD])
+def test_legacy_tree_comparison_requires_the_declared_head(world, declared_head, scope):
+    record_merge(world, review_scope=scope, reviewed_base_sha=BASE, reviewed_head_sha=declared_head)
+    receipt, = _receipts(world)
+    read = ["api", f"repos/octo/demo/commits/{HEAD}"]
+    assert sum(call[:2] == read for call in world.gh.calls) == int(declared_head == HEAD)
+    merge_receipts._recompute_coverage(dict(receipt), lambda *a, **kw: pytest.fail("redundant commit read"))
+    legacy = {**receipt, "coverage": {**receipt["coverage"], "reviewed_head_tree": "f" * 40,
+                                      "gaps": ["merged_tree_differs_from_reviewed_head"]}}
+    before = json.dumps(legacy)
+    card = merge_receipts.card_row_text(legacy)
+    codes = merge_receipts.coverage_codes(legacy)
+    body = merge_receipts.public_block(legacy)
+    assert "declared" in card and "earlier version reviewed" not in card
+    assert ("differs from the declared head's tree" in card) == (declared_head == HEAD)
+    for text in (codes, body):
+        assert ("merged_tree_differs_from_reviewed_head" in text) == (declared_head == HEAD)
+        assert ("tree_comparison_unavailable" in text) == (declared_head != HEAD)
+    assert json.dumps(legacy) == before
+
+
+def test_different_landing_cannot_compare_an_unread_merge_tree(world, monkeypatch):
+    record = ledger_record("index", landings=[landed("different", tree="9" * 40)])
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    record_merge(world, review_record_id=RECORD_ID)
+    receipt, = _receipts(world)
+    old = {**receipt, "outcome": {**receipt["outcome"], "merge_tree": ""},
+           "coverage": {"status": "changes_after_review", "landing": "different",
+                        "gaps": ["tree_comparison_unavailable"]}}
+    for coverage in (merge_receipts._read_coverage(old), merge_receipts._coverage(old, "")):
+        assert (coverage["landing"], coverage["status"]) == ("different", "unknown")
+        assert "reviewed_landing_differs" in coverage["gaps"]
+    assert merge_receipts.coverage_reading(old)[0] == merge_receipts._UNKNOWN
+    assert "review coverage unknown" in merge_receipts.coverage_codes(old)
+    assert _trailer(world)["review"]["relation"] == "changes_after_review"
+
+
+def test_a_delta_that_ended_at_earlier_code_keeps_its_scope_and_says_so(world, monkeypatch):
+    install_ledger(monkeypatch, {RECORD_ID: ledger_record(head="e" * 40, tree="f" * 40)})
+    record_merge(world, review_record_id=RECORD_ID, review_scope="delta")
+    (receipt,) = _receipts(world)
+    assert receipt["coverage"]["status"] == "delta_only"
+    assert receipt["coverage"]["gaps"] == ["reviewed_head_differs", "merged_tree_differs_from_reviewed_head"]
+    label, detail = merge_receipts.coverage_reading(receipt)
+    assert label == f"{merge_receipts._LATEST_ONLY} · {merge_receipts._EARLIER}"
+    assert "Recorded base..head review (PASS)" in detail
+    assert "gaps: reviewed_head_differs, merged_tree_differs_from_reviewed_head" in world.gh.pr["body"]
+
+
+@pytest.mark.parametrize(("merged_tree", "relation"), [
+    ("9" * 40, "changes_after_review"), ("", "unknown"), ("f" * 40, "unknown"),
+], ids=["another-tree", "unread-tree", "same-tree"])
+def test_a_stored_delta_reads_one_relation_on_the_card_the_pr_and_the_codes(world, monkeypatch, merged_tree, relation):
+    """An earlier delta receipt kept the tree difference without the head's: the record's own head supplies it."""
+    install_ledger(monkeypatch, {RECORD_ID: ledger_record(head="e" * 40, tree="f" * 40)})
+    record_merge(world, review_record_id=RECORD_ID, review_scope="delta")
+    (receipt,) = _receipts(world)
+    old = {**receipt, "outcome": {**receipt["outcome"], "merge_tree": merged_tree},
+           "coverage": {"status": "delta_only", "gaps": ["merged_tree_differs_from_reviewed_head"]}}
+    assert merge_receipts._read_coverage(old)["record_relation"] == relation
+    assert f"record subject {relation}" in merge_receipts.coverage_codes(old)
+    assert f"record subject: {relation}" in merge_receipts.public_block(old)
+    for text in (merge_receipts.coverage_codes(old), merge_receipts.public_block(old)):
+        assert "reviewed_head_differs" in text
+    assert (merge_receipts._EARLIER in merge_receipts.coverage_reading(old)[0]) == (relation == "changes_after_review")
+
+
+def test_another_commit_id_without_a_tree_to_compare_stays_unknown(world, monkeypatch):
+    """#4168: a rebased head whose tree was not read is the observed head difference, never earlier code."""
+    install_ledger(monkeypatch, {RECORD_ID: ledger_record(head="e" * 40, tree="")})
+    out = record_merge(world, review_record_id=RECORD_ID)
+    (receipt,) = _receipts(world)
+    assert receipt["coverage"]["status"] == "unknown"
+    assert receipt["coverage"]["gaps"] == ["reviewed_head_differs", "tree_comparison_unavailable"]
+    assert gap_only_in_detail(receipt, "reviewed_head_differs") == merge_receipts._UNKNOWN
+    assert card_lines(receipt)[1] == "The reviewed head is another commit." and "earlier" not in out.lower()
+    assert _trailer(world)["review"]["relation"] == "unknown", "the request saw no tree either"
+
+
+def test_a_record_refused_before_sending_names_prepared_input_never_a_review(world, monkeypatch):
+    record = ledger_record(aggregate="NOT_DISPATCHED")
+    record["subject"]["diff_sha"] = "9" * 64
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    out = record_merge(world, review_record_id=RECORD_ID)
+    (receipt,) = _receipts(world)
+    body = world.gh.pr["body"]
+    assert "`base..head` subject prepared" in body and merge_receipts._REFUSED in body
+    assert "- Prepared diff digest: `" + "9" * 64 + "` (review input" in body
+    assert "Merged tree matches the prepared tree." in body
+    assert "Reviewed diff digest" not in body and "matches the reviewed tree" not in body
+    assert "merged tree matches prepared tree" in out
+    assert merge_receipts.coverage_reading(receipt) == (merge_receipts._REFUSED, "")
+
+
+def test_an_adviser_answer_beside_a_counted_seat_refused_before_launch_is_reviewed_without_a_verdict(world, monkeypatch):
+    """The verdict reduces the counted seats alone: one refused before launch leaves it NOT_DISPATCHED while an
+    adviser answered. The input was reviewed and has no review verdict; nothing says it was refused before sending,
+    on the card, the PR or the agent's codes, nor when the receipt is read back without its rows."""
+    record = ledger_record(aggregate="NOT_DISPATCHED")
+    record["subject"]["diff_sha"] = "9" * 64
+    record["rows"] = [{"seat_id": "counted", "status": "not_dispatched", "operation_state": "not_dispatched"},
+                      {"seat_id": "adviser", "status": "responded", "operation_state": "settled", "additional": True,
+                       "observed_model": "adviser-model", "reported_model": "adviser-model"}]
+    record["panel"] = review_ledger.panel_facts(record["rows"])
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    out = record_merge(world, review_record_id=RECORD_ID)
+    (receipt,) = _receipts(world)
+    body = world.gh.pr["body"]
+    assert receipt["review"]["record"]["participation"] == "answered"
+    assert merge_receipts._REFUSED not in body + out and " subject prepared" not in body
+    assert "verdict **NOT_DISPATCHED**" in body
+    assert "1 counted seat planned, 1 adviser planned; 0 counted answers, 1 adviser answer" in body
+    assert "- Reviewed diff digest: `" + "9" * 64 + "`" in body and "Prepared diff digest" not in body
+    assert merge_receipts.coverage_reading(receipt)[0] == merge_receipts._NO_VERDICT
+    saved = {**receipt["review"]["record"], "participation": "refused"}  # as the rule before this one wrote it
+    stale_word = {**receipt, "review": {**receipt["review"], "record": saved}}
+    assert merge_receipts.coverage_reading(stale_word)[0] == merge_receipts._NO_VERDICT, "an answer count outranks it"
+
+
+def test_stored_receipts_are_read_by_todays_rules_and_never_rewritten(world, monkeypatch):
+    """An earlier writer let a bound record outrank a declared delta and read another commit id as earlier code;
+    the card, the PR block, the agent's codes and a late review's notice read those rows by today's rules."""
+    install_ledger(monkeypatch, {RECORD_ID: ledger_record(head="e" * 40, base="e" * 40)})
+    record_merge(world, review_record_id=RECORD_ID, review_scope="delta")
+    (receipt,) = _receipts(world)
+    delta = {**receipt, "coverage": {"status": "covers_head", "gaps": []}}
+    assert merge_receipts._read_coverage(delta)["status"] == "delta_only" and delta["coverage"]["status"] == "covers_head"
+    old = {**receipt, "review": {**receipt["review"], "declared": None},
+           "coverage": {"status": "changes_after_review", "gaps": ["reviewed_base_differs"]}}
+    for words in (merge_receipts.coverage_codes(old), merge_receipts.public_block(old),
+                  *merge_receipts.review_settlement_words([old], "7", 2)):
+        assert "changes_after_review" not in words, words
+    (notice,) = merge_receipts.review_settlement_words([old], "7", 2)
+    assert "The same tree merged. The review read it against a different base." in notice
+    assert notice.endswith("Coverage: unknown.") and old["coverage"]["status"] == "changes_after_review"
+
+
+def test_a_panel_from_before_counted_seats_reads_its_rosters_or_an_unqualified_total(world, monkeypatch):
+    """Before 8 Oct a record's ``seats`` held its whole roster, advisers included: its id lists recover both counts,
+    and a receipt that kept only that total names it without calling it counted."""
+    record = ledger_record()
+    record["panel"] = {"seats": 4, "distinct_models": 2, "assigned": ["a", "b", "c"], "additional": ["d"]}
+    install_ledger(monkeypatch, {RECORD_ID: record})
+    record_merge(world, review_record_id=RECORD_ID)
+    assert "panel: 3 counted seats planned, 1 adviser planned;" in world.gh.pr["body"]
+    assert merge_receipts.merge_panel_words({"seats": 4, "distinct_models": 2}).startswith("panel: 4 seats planned;")
 
 
 @pytest.mark.parametrize("absent", [{}, {"error": KeyError(RECORD_ID)}, {"error": FileNotFoundError(RECORD_ID)}])
@@ -847,7 +1065,7 @@ def test_a_record_reads_green_only_when_settled_with_pass(world, monkeypatch, st
     assert out.startswith("⚠️ PR #7 merge: merged") and f"review source: record, verdict {aggregate}" in out
     # A rejection reads apart from a missing verdict, both as the head's label; neither is the verdict's token.
     label = gap_only_in_detail(receipt, aggregate, state)
-    assert label == (merge_receipts._REJECTED if rejected else merge_receipts._NO_VERDICT)
+    assert label == (merge_receipts._REJECTED if rejected else "review dispatch unconfirmed")
     assert "\n" not in merge_receipts.card_row_text(receipt)  # the label says it all: no second line repeats it
     assert (f"({state})" in out) is (state != "settled")
     assert f"verdict **{aggregate}**" in world.gh.pr["body"]
@@ -859,7 +1077,7 @@ def test_a_record_reads_green_only_when_settled_with_pass(world, monkeypatch, st
 @pytest.mark.parametrize("kind", ["index", "worktree"])
 @pytest.mark.parametrize(("row", "status", "gaps"), [
     (landed("same"), "covers_head", []),
-    (landed("different", tree="9" * 40), "changes_after_review", []),
+    (landed("different", tree="9" * 40), "unknown", ["reviewed_landing_differs"]),
     (landed("unknown", tree=""), "unknown", ["subject_kind_not_committed", "landing_relation_unknown"]),
     (landed("same", sha="e" * 40), "unknown", ["subject_kind_not_committed"]),
     (landed("same", parent="e" * 40), "unknown", ["subject_kind_not_committed", "landing_parent_not_reviewed_base"]),
@@ -872,12 +1090,14 @@ def test_an_uncommitted_record_links_to_the_merged_head_only_through_its_exact_l
     (receipt,) = _receipts(world)
     assert receipt["outcome"]["status"] == "merged"  # loud, never a lock
     assert (receipt["coverage"]["status"], receipt["coverage"]["gaps"]) == (status, gaps)
-    assert receipt["coverage"].get("landing") == {"covers_head": "same", "changes_after_review": "different"}.get(status)
+    assert receipt["coverage"].get("landing") == (
+        "different" if "reviewed_landing_differs" in gaps else "same" if status == "covers_head" else None)
     assert out.startswith("✅ PR #7 merge: merged" if status == "covers_head" else "⚠️ PR #7 merge: merged")
     assert [set(r) for r in receipt["review"]["record"]["commit_landings"]] == [
         {"commit_sha", "tree_sha", "parent_sha", "reviewed_subject"}]
     assert _trailer(world) == receipt["qualification"]
-    assert receipt["qualification"]["review"] == {"observed": "PASS", "state": "settled", "relation": status,
+    assert receipt["qualification"]["review"] == {"observed": "PASS", "state": "settled",
+                                                  "relation": "changes_after_review" if "reviewed_landing_differs" in gaps else status,
                                                   "declared": "unknown"}
     for text in (json.dumps(_receipts(world)), world.gh.pr["body"], world.gh.merge_inputs[0]):
         assert PRIVATE_REASON not in text and "s" * 64 not in text
@@ -995,13 +1215,26 @@ def test_history_reprojects_a_stored_declaration_only_receipt_without_green(worl
     for event in world.ctx.pending_events:
         delivery._handle_send_message(event, ctx)
     (stored,) = _receipts(world)
-    legacy = merge_receipts.write_receipt(world.root, "merge-task", {
-        **stored, "coverage": {**stored["coverage"], "status": "covers_head", "gaps": []}})
+    submitted = stored["qualification"]
+    legacy = {**stored, "revision": stored["revision"] + 1,
+              "coverage": {**stored["coverage"], "status": "covers_head", "gaps": []},
+              "qualification": {**submitted, "review": {**submitted["review"], "relation": "covers_head"}}}
+    seed_result(world.root, "merge-task", {**read_result(world.root, "merge-task"), "merge_receipts": [legacy]})
+    saved = json.dumps(_receipts(world)[0])
+    original_submission = tuple(world.gh.merge_inputs)
     response = asyncio.run(make_chat_history_endpoint(world.root)(SimpleNamespace(query_params={"chat_id": "7"})))
     (row,) = [r for r in json.loads(response.body)["messages"] if r.get("card_row_id")]
     assert row["card_row_revision"] == legacy["revision"]
     assert row["text"] == merge_receipts.card_row_text(legacy)
     assert row["text"].startswith("⚠️ PR #7 merge: merged") and gap_only_in_detail(legacy) == merge_receipts._UNKNOWN
+
+    assert "review coverage unknown" in merge_receipts.coverage_codes(legacy)
+    assert "- Coverage: **unknown**" in merge_receipts.public_block(legacy)
+    surfaces = [row["text"], merge_receipts.coverage_codes(legacy), merge_receipts.public_block(legacy),
+                *merge_receipts.review_settlement_words([legacy], "7", 2)]
+    assert all("covers_head" not in text and "✅" not in text for text in surfaces)
+    assert _receipts(world)[0] == legacy and json.dumps(_receipts(world)[0]) == saved
+    assert tuple(world.gh.merge_inputs) == original_submission
 
 
 @pytest.mark.parametrize("verdict", ["PASS after the panel's requested fixes were applied", "PASS.", "1 PASS"])

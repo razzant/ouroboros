@@ -12,6 +12,19 @@ from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 _UNREAD_PAYLOAD = object()
+_RESPONSE_METADATA_LABEL_MAX_CHARS = 160
+
+
+def _bounded_response_metadata_label(value: Any) -> Optional[str]:
+    """Return a small printable response label for usage, or omit an unsafe/unknown value."""
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    if not label or len(label) > _RESPONSE_METADATA_LABEL_MAX_CHARS or not label.isprintable():
+        return None
+    return label if sanitize_tool_result_for_log(label) == label else None
 
 
 def _first_chat_choice(body: dict) -> dict:
@@ -737,8 +750,6 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     if provider != "anthropic":
         normalized.pop("service_tier", None)
     if isinstance(payload, dict):
-        from ouroboros.llm_openai_compatible import _bounded_response_metadata_label
-
         upstream = _bounded_response_metadata_label(payload.get("provider"))
         if upstream is not None:  # the upstream that served the call; the accounting provider stays the route's
             normalized["response_provider"] = upstream

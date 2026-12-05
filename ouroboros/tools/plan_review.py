@@ -40,6 +40,7 @@ from ouroboros.config import (
     get_task_abs_ceiling_sec,
 )
 from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_ask, plan_packet
 from ouroboros.tools.plan_review_runtime import REVIEWER_EFFORT_SCHEMA as _REVIEWER_EFFORT_SCHEMA
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -379,10 +380,11 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any]) -> str:
     ask = next((a for a in record.get("asks") or [] if a.get("ask_id") == prepared.ask_id), {})
     rows = ask.get("participants") or []
     sent = [p for p in rows if p.get("dispatched")]
-    lines = [f"Ask {prepared.ask_id} on {plan_record.ask_subject(ask.get('revision'))}: sent to "
-             + ", ".join(f"{p['seat_id']} ({p.get('model') or '?'}{'' if p.get('owner_marked') else ', added by you — its objections never hold'}"
-                         f"{', continued' if p.get('continued') else ''})" for p in sent)
-             + ("; not sent: " + "; ".join(f"{p['seat_id']} — {p.get('not_dispatched_reason') or p.get('error') or 'not sendable'}"
+    heading = "sent to " if sent and all(p.get("status") in {"answered", "unparseable"} for p in sent) else "participants: "
+    lines = [f"Ask {prepared.ask_id} on {plan_record.ask_subject(ask.get('revision'))}: {heading}"
+             + (", ".join(plan_reply_name(p) + (" [added by you — its objections never hold]" if not p.get("owner_marked") else "")
+                          + (" [continued]" if p.get("continued") else "") for p in sent) or "no callable participant")
+             + ("; not sent: " + "; ".join(f"{plan_reply_name(p)} — {p.get('not_dispatched_reason') or p.get('error') or 'not sendable'}"
                                              for p in rows if not p.get("dispatched")) if any(not p.get("dispatched") for p in rows) else "")
              + "."]
     evidence = plan_record.ask_evidence(ask)
@@ -508,7 +510,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                 tag = ("pending — outcome unknown" + (f" ({p['error']})" if p.get("error") else "")
                        + "; a reply may still arrive, and a new ask to it may pay twice")
             tag += p.get("earlier_report_hint") or ""
-            parts.append(f"{p['seat_id']} ({p.get('model') or '?'}{'' if p.get('owner_marked') else ', added'}): {tag}{_room_facts(p)}")
+            parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
                      + (f" — «{ask['message']}»" if ask.get("message") else "") + ": " + "; ".join(parts))
         lines.extend(_evidence_lines(stored))
@@ -520,11 +522,11 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
     for attempt in view.get("attempts") or []:  # asks no route could take: nobody was called, nothing holds
         lines.append(f"- attempt at {attempt.get('ts')} on {plan_record.ask_subject(attempt.get('revision'))}: no route — "
                      + "; ".join(f"{sid}: {why}" for sid, why in (attempt.get("not_sendable") or {}).items()) + " (nobody was called)")
-    seen = [f"{sid}: saw {plan_record.ask_subject(v['last_seen_revision'])}"
+    seen = [f"{sid}: {'saw' if v['last_seen_ask'] == v['last_answered_ask'] else 'was offered'} {plan_record.ask_subject(v['last_seen_revision'])}"
             + (f", last answered in ask {v['last_answered_ask']}" if v["last_answered_ask"] else ", never answered")
             for sid, v in view["participants"].items() if v.get("last_seen_ask")]
     if seen:
-        lines.append("who saw what: " + "; ".join(seen))
+        lines.append("participant history: " + "; ".join(seen))
     lines.append("")
     lines.append("## Open objections")
     open_rows = decision.get("open_objections") or []

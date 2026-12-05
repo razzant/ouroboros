@@ -91,7 +91,7 @@ def test_a_bare_api_row_runs_the_native_inspection_episode(repo, drive, monkeypa
     assert any("native_tool_rounds" in line for line in progress)
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
     assert last["surface"] == "deep_self_review" and last["status"] == "responded"
-    assert last["effective"]["model"] == "openai/fake-deep"
+    assert last["effective"]["model"] == "", "the scripted replies name no model; the row's label is no observation"
 
 
 @pytest.mark.parametrize("pin", ["personal", ""])
@@ -146,7 +146,7 @@ def test_a_stored_openrouter_spelling_runs_on_the_direct_openai_route(repo, driv
     assert "model=openai::gpt-5.5" in text.split("\n")[0]
     assert any("openai::gpt-5.5" in line for line in progress)
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
-    assert last["effective"]["model"] == "openai::gpt-5.5"
+    assert last["effective"]["model"] == "", "the route is sent (above); which model answered, the reply never named"
     assert last["requested"]["profile_id"] == "account-a"
 
 

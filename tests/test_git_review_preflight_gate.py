@@ -941,7 +941,7 @@ def test_the_last_wave_of_the_allowance_goes_to_the_panel_and_the_look_is_said_n
     assert bought["status"] == "performed" and len(look.calls) == 2 and paid() == 4
     run(goal="a third intent")
     assert len(look.calls) == 2 and len(panel) == 3 and paid() == 5
-    assert candidate._commit_preflight == bought
+    assert candidate._commit_preflight == {**bought, "reused": True}, "the same record, and nothing was sent"
     # A panel whose completed round this call only collects buys nothing, so the named look takes the last wave.
     monkeypatch.setattr(commit_gate, "review_max_cycles", lambda: 7)
     run(preflight_reviewer="", goal="a fourth intent")
