@@ -591,7 +591,9 @@ def test_held_owner_row_carries_the_captured_source_without_rewriting_its_addres
     assert "text" not in quote["reply_to"] and "attachments" not in quote["reply_to"], "a client reads the preview alone"
     assert quote["owner_row"]["reply_to"] == reference, "the accepted row is not rewritten with projection fields"
     assert owner_source_row(quote["owner_row"]) == owner and owner_row_address(quote["owner_row"]) == address
-    monkeypatch.setattr("ouroboros.chat_chain.resolve_row", lambda *_: pytest.fail("the captured source needs no history read"))
+    # A receiver may look the source up again (``owner_relay.with_reply_source`` reads a reference that carries no
+    # ``source_available`` fact); with the history unreadable, only the carried capture can give it the words and files.
+    monkeypatch.setattr("ouroboros.chat_chain.resolve_row", unavailable)
     receiver = context(tmp_path)
     receiver.task_id = "receiver"
     frames = []
