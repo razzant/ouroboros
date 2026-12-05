@@ -176,7 +176,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     missing filter lets an endpoint drop or refuse fields.
     """
     from ouroboros.config import get_runtime_mode
-    from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch, merge_owner_words_layers
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import canonical_route_key, resolve_standing_layers
 
@@ -205,10 +206,20 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
             pins.setdefault(key, value)
         return pins
 
-    # Work-scoped verified owner_words supersede standing owner_words for this work (Fork 1A).
-    eff_owner_words = (work_opts if work_opts else owner_words_opts) if (work_by == "owner_words" and work_opts is not None) else owner_words_opts
-    eff_work_mind = None if (work_by == "owner_words" and work_opts is not None) else work_opts
+    # Work-scoped verified owner_words merge with non-conflicting standing owner_words (Fork 1A/2B)
+    # and suppress mind standing ({} != None) so mind preferences cannot veto owner_words.
+    if work_by == "owner_words" and work_opts is not None:
+        eff_owner_words = merge_owner_words_layers(owner_words_opts, work_opts)
+        eff_work_mind: Optional[Dict[str, Any]] = {}
+    else:
+        eff_owner_words = owner_words_opts
+        eff_work_mind = work_opts
     effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
+    proc_mode = (
+        str(target["processing_preference"] or "").strip()
+        if isinstance(target, Mapping) and "processing_preference" in target
+        else str(resolve_processing_preference() or "").strip()
+    )
     composed = compose_openrouter_routing_for_dispatch(
         route_model=route_model,
         route_key=route_key,
@@ -218,7 +229,7 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         standing_options=standing_opts,
         work_options=eff_work_mind,
         cyber_pro=mode_has_unrestricted_agency(effective_mode),
-        processing_mode=str(target.get("processing_preference") or "").strip(),
+        processing_mode=proc_mode,
     )
     if isinstance(target, dict):
         target["_routing_provenance"] = dict(composed.provenance)

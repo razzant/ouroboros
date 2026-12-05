@@ -221,7 +221,7 @@ def save_serving_preference(
         if isinstance(owner_words_basis, Mapping):
             basis_meta = {
                 k: owner_words_basis[k]
-                for k in ("source", "message_id", "row_address", "chat_id", "ts", "quoted")
+                for k in ("source", "msg_id", "message_id", "row_address", "chat_id", "ts", "cited", "quoted")
                 if k in owner_words_basis and owner_words_basis[k] not in (None, "")
             } or None
         record: Dict[str, Any] = {

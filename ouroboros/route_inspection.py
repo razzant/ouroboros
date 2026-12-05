@@ -100,7 +100,6 @@ def _empirical_route_stats(
         truncated = True
         rows = rows[:_MAX_EMPIRICAL_ROWS]
 
-    _TERMINAL_ERROR_STATES = frozenset({"failed", "unresolved", "abandoned"})
     total_calls = 0
     settled_calls = 0
     priced_calls = 0
@@ -123,12 +122,14 @@ def _empirical_route_stats(
 
     for row in rows:
         state = str(row.get("state") or "")
+        settle_reason = str(row.get("settle_reason") or "").strip().lower()
         if state == "released":
             continue  # pre-dispatch release: never reached an upstream
         if state in ("reserved", "dispatched"):
             open_calls += 1
             continue  # still in flight: neither settled nor errored
-        if state != "settled" and state not in _TERMINAL_ERROR_STATES:
+        is_abandoned_settled = state == "settled" and settle_reason == "abandoned"
+        if state not in ("settled", "unresolved"):
             continue
         total_calls += 1
         upstream = str(row.get("response_provider") or "").strip() or "(unlabelled)"
@@ -139,7 +140,7 @@ def _empirical_route_stats(
             "_durations": [], "_ttfts": [],
         })
         up["calls"] += 1
-        if state != "settled":
+        if state != "settled" or is_abandoned_settled:
             errored_calls += 1
             up["errored_calls"] += 1
             continue
@@ -285,6 +286,7 @@ def _openrouter_catalog_view(
     sample_prompt_tokens: int,
     sample_output_tokens: int,
     sample_cache_hit_rate: float,
+    processing_mode: str = "",
 ) -> Dict[str, Any]:
     """Advertised OpenRouter endpoint facts + conditional cold/warm cost arithmetic (never a host rank)."""
     from ouroboros.openrouter_routing import admitted_endpoints, catalog_quantization_summary
@@ -296,7 +298,7 @@ def _openrouter_catalog_view(
     partial = isinstance(catalog, PartialEndpointCatalog)
     rows = catalog.rows if partial else (catalog if isinstance(catalog, Mapping) else {})
     duplicates = list(catalog.duplicates) if partial else []
-    admitted = admitted_endpoints(catalog, effective_routing) if not partial and rows else None
+    admitted = admitted_endpoints(catalog, effective_routing, processing_mode=processing_mode, model=route_model) if not partial and rows else None
     admitted_tags = set(admitted.keys()) if isinstance(admitted, Mapping) else None
 
     endpoints_out: List[Dict[str, Any]] = []
@@ -460,7 +462,7 @@ def inspect_route(
     if resolved_route.lower().startswith("local::"):
         target_use_local = True
         resolved_route = resolved_route.split("::", 1)[1].strip() or resolved_route
-    elif resolved_route.endswith(" (local)"):
+    elif resolved_route.endswith(" (local)") and "::" not in resolved_route:
         target_use_local = True
         resolved_route = resolved_route.removesuffix(" (local)").strip()
 
@@ -513,6 +515,9 @@ def inspect_route(
 
     catalog_view: Dict[str, Any]
     if is_public_or:
+        from ouroboros.model_slots import resolve_processing_preference
+
+        proc_mode = str(resolve_processing_preference(str(role or "").strip().lower()) or "").strip()
         catalog_view = _openrouter_catalog_view(
             resolved_route,
             effective_routing,
@@ -520,6 +525,7 @@ def inspect_route(
             sample_prompt_tokens=sample_prompt_tokens,
             sample_output_tokens=sample_output_tokens,
             sample_cache_hit_rate=sample_cache_hit_rate,
+            processing_mode=proc_mode,
         )
     else:
         # Zero OpenRouter network requests on direct API, Claudexor, or local routes — even if refresh_catalog=True.

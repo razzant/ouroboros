@@ -5,8 +5,9 @@
   visibility into active serving controls, OpenRouter endpoint claims, empirical usage
   ledger stats, and conditional cold/warm counterfactuals.
 - ``DELETE /api/route-preferences``: authenticated recovery control that clears Ouroboros's
-  saved standing preference for one route (``?route=...``) or all routes (omitted/empty),
-  without altering owner ``Settings``.
+  saved standing preference for one route (``?route=<exact>`` or JSON ``{"route": "..."}``)
+  or all routes (``?route=*`` or JSON ``{"route": "*"}``), returning 400 on a missing or
+  malformed selector without altering owner ``Settings``.
 """
 
 from __future__ import annotations

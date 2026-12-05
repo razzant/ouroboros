@@ -56,6 +56,7 @@ _MAX_PRICE_KEYS = frozenset({"prompt", "completion", "image", "request"})
 _PERCENTILE_KEYS = frozenset({"p50", "p75", "p90", "p99"})
 _DATA_COLLECTION_VALUES = frozenset({"allow", "deny"})
 _RANKING_KEYS = frozenset({"order", "sort", "preferred_min_throughput", "preferred_max_latency"})
+_POOL_AXIS_KEYS = frozenset({"only", "ignore", "order", "quantizations"})
 _SET_LIST_KEYS = frozenset({"only", "ignore", "quantizations"})
 _PROVEN_FILTER_KEYS = frozenset({
     "only",
@@ -344,14 +345,50 @@ def _endpoint_matches_any(selectors: Sequence[str], tag: str, source: Mapping[st
     return any(selector_matches_endpoint(sel, tag, pname) for sel in selectors)
 
 
-def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "") -> Dict[str, Any]:
+def merge_owner_words_layers(
+    standing_owner_words: Optional[Mapping[str, Any]],
+    work_owner_words: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Compose standing and work-scoped verified ``owner_words`` layers on one route.
+
+    Preserves non-conflicting standing owner restrictions (e.g. a new standing ``only`` reaches
+    a running task with work ``preferred_max_latency``), unions ``ignore``, and lets explicit
+    work-scoped owner overrides win on same-key or ranking-axis conflicts.
+    """
+    if not work_owner_words:
+        return copy.deepcopy(dict(standing_owner_words)) if standing_owner_words else None
+    if not standing_owner_words:
+        return copy.deepcopy(dict(work_owner_words))
+    merged = copy.deepcopy(dict(standing_owner_words))
+    work_copy = copy.deepcopy(dict(work_owner_words))
+    # If work sets 'order', drop conflicting standing sort/preferred_* (and vice versa).
+    if "order" in work_copy:
+        for rk in ("sort", "preferred_min_throughput", "preferred_max_latency"):
+            merged.pop(rk, None)
+    elif any(k in work_copy for k in ("sort", "preferred_min_throughput", "preferred_max_latency")):
+        merged.pop("order", None)
+    for k, v in work_copy.items():
+        if k == "ignore" and isinstance(merged.get("ignore"), list) and isinstance(v, list):
+            seen: Dict[str, str] = {}
+            for item in [*merged["ignore"], *v]:
+                if isinstance(item, str) and item.strip():
+                    seen.setdefault(item.strip().lower(), item.strip())
+            merged["ignore"] = [seen[key] for key in sorted(seen)]
+        else:
+            merged[k] = v
+    return canonicalize_provider_routing(merged)
+
+
+def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "", *, model: str = "") -> Dict[str, Any]:
     """Model OpenRouter funnel Step 1 (Tier Endpoint Rows, Probe P-R3 2026-12-05).
 
     When an explicit ``processing_mode`` is supplied, keep only endpoints eligible in
-    ``pricing.processing_pool(..., pinned=False)``. When no explicit tier is opted in
-    (ordinary/default request), drop opt-in tier rows (``economy``/flex, ``fast``/priority,
-    ``ultrafast``) while keeping ``standard`` and unlabelled (``None``) rows.
+    ``pricing.processing_pool(..., pinned=False)``. Models carrying ``:floor`` or ``:nitro``
+    suffixes lawfully admit tier endpoints (``llm_pricing.py``). Otherwise (ordinary default
+    request), drop opt-in tier rows (``economy``/flex, ``fast``/priority, ``ultrafast``)
+    while keeping ``standard`` and unlabelled (``None``) rows.
     """
+    from ouroboros.llm_pricing import openrouter_pool_sort
     from ouroboros.pricing import _POOL_MODES, processing_pool
 
     pm = str(processing_mode or "").strip().lower()
@@ -359,13 +396,21 @@ def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "") 
     if mode:
         eligible = {id(r) for r in processing_pool(rows, mode, pinned=False)}
         return {tag: row for tag, row in rows.items() if id(row) in eligible}
+    if model and openrouter_pool_sort(model):
+        return dict(rows)
     return {
         tag: row for tag, row in rows.items()
         if (getattr(row, "source", {}) or {}).get("processing") in (None, "", "standard")
     }
 
 
-def admitted_endpoints(catalog: Any, routing: Any, *, processing_mode: str = "") -> Optional[Dict[str, Any]]:
+def admitted_endpoints(
+    catalog: Any,
+    routing: Any,
+    *,
+    processing_mode: str = "",
+    model: str = "",
+) -> Optional[Dict[str, Any]]:
     """Return the subset of a COMPLETE catalog admitted by ``routing``, or ``None`` if catalog is incomplete/unknown.
 
     Single-owner endpoint filter shared by output-limit proof (``response_limits``),
@@ -375,7 +420,7 @@ def admitted_endpoints(catalog: Any, routing: Any, *, processing_mode: str = "")
 
     if not catalog or isinstance(catalog, PartialEndpointCatalog) or not isinstance(catalog, Mapping):
         return None
-    base_rows = _filter_by_processing_mode(dict(catalog), processing_mode=processing_mode)
+    base_rows = _filter_by_processing_mode(dict(catalog), processing_mode=processing_mode, model=model)
     if not routing:
         return base_rows
     if not isinstance(routing, Mapping):
@@ -641,6 +686,16 @@ def compose_openrouter_routing(
             base[k] = v
             provenance[k] = src_label
 
+    def _pop_conflicting_cyber_pro_defaults(layer: Mapping[str, Any]) -> None:
+        """In Cyber Pro, drop Settings defaults on the axes this layer overrides (ranking / pool / exact key)
+        while preserving unrelated privacy/price defaults (data_collection, zdr, max_price)."""
+        touches_rank = any(rk in layer for rk in _RANKING_KEYS)
+        touches_pool = any(pk in layer for pk in _POOL_AXIS_KEYS)
+        for k in [k for k, src in provenance.items() if src == "owner_settings_default"]:
+            if k in layer or (touches_rank and k in _RANKING_KEYS) or (touches_pool and k in _POOL_AXIS_KEYS):
+                base.pop(k, None)
+                provenance.pop(k, None)
+
     if owner_words_options:
         validated_owner = validate_openrouter_route_options(owner_words_options)
         if pool_sort and not cyber_pro and any(k in validated_owner for k in ("order", "sort")):
@@ -651,10 +706,7 @@ def compose_openrouter_routing(
                 f"'ignore'/'only' remain allowed).",
             )
         if cyber_pro:
-            # In Cyber Pro, Settings defaults never veto explicit owner_words.
-            for k in [k for k, src in provenance.items() if src == "owner_settings_default"]:
-                base.pop(k, None)
-                provenance.pop(k, None)
+            _pop_conflicting_cyber_pro_defaults(validated_owner)
         _apply_lower_layer(
             base, provenance, validated_owner,
             layer_name="owner_words",
@@ -682,11 +734,7 @@ def compose_openrouter_routing(
                 f"or present inspect_route facts to ask your human to remove ':{pool_sort}').",
             )
         if cyber_pro:
-            # In Cyber Pro, Settings defaults never act as an internal veto against mind choices,
-            # while active owner_words stay binding.
-            for k in [k for k, src in provenance.items() if src == "owner_settings_default"]:
-                base.pop(k, None)
-                provenance.pop(k, None)
+            _pop_conflicting_cyber_pro_defaults(validated_mind)
         _apply_lower_layer(
             base, provenance, validated_mind,
             layer_name=mind_layer_name,
@@ -715,11 +763,11 @@ def compose_openrouter_routing(
                 "Composed 'only' and 'ignore' rules leave zero eligible endpoints.",
             )
 
-    admitted = admitted_endpoints(catalog, base, processing_mode=processing_mode) if catalog else None
+    admitted = admitted_endpoints(catalog, base, processing_mode=processing_mode, model=model) if catalog else None
     if admitted is not None and not admitted and base:
         # Distinguish tier-floor exclusion (K8a) from an unconditionally empty provider pool.
         if processing_mode and not cyber_pro and mind_raw:
-            tier_agnostic = admitted_endpoints(catalog, base, processing_mode="")
+            tier_agnostic = admitted_endpoints(catalog, base, processing_mode="", model=model)
             if tier_agnostic:
                 raise RouteOptionsError(
                     "processing_tier_floor_holds",

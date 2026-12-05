@@ -572,7 +572,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         try {
             const resp = await apiFetch('/api/cost-breakdown', { signal: read.signal });
             const d = await resp.json();
-            if (read.current() && Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences);
+            if (read.current()) {
+                if (Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences);
+                else if (d && typeof d === 'object' && d.accounting?.error_code === 'ledger_unavailable') renderRoutePreferences([]);
+            }
             const presentation = costDashboardPresentation(d);
             if (!resp.ok || presentation.state !== 'available') throw new Error('accounting unavailable');
             if (!read.current()) return;  // a later read or the page's leaving owns the card
@@ -763,7 +766,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     });
     const offPrefsChanged = ws?.on?.('ui_preferences_changed', (msg) => {
         if (!Array.isArray(msg?.keys) || msg.keys.includes('route_preferences')) {
-            if (pageDrawn() && !reads.has('totals')) loadCosts();
+            if (pageDrawn()) loadCosts();
         }
     });
     listen('ouro:language-changed', () => { paintGaps(); roomsCard.repaint(); });

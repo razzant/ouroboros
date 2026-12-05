@@ -215,7 +215,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         const visible = showAllModels || lastModels.length <= MODEL_PAGE_CAP ? lastModels : lastModels.slice(0, MODEL_PAGE_CAP);
         const hiddenCount = lastModels.length - visible.length;
         const toggleBtn = lastModels.length > MODEL_PAGE_CAP
-            ? `<button type="button" class="ui-btn ui-btn-ghost costs-period-more" data-cost-period-more="1">${showAllModels ? 'Show fewer' : `Show all (${number(hiddenCount)} more)`}</button>`
+            ? `<button type="button" class="btn btn-ghost btn-sm ui-list-more costs-period-more" data-cost-period-more="1">${showAllModels ? 'Show fewer' : `Show all (${number(hiddenCount)} more)`}</button>`
             : '';
         modelsEl.innerHTML = visible.map((model) => modelHtml(model, openUpstreams)).join('') + toggleBtn;
     };

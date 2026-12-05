@@ -131,8 +131,14 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
     catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     if not catalog or isinstance(catalog, PartialEndpointCatalog):
         return None
-    proc_mode = str(target.get("processing_preference") or "").strip()
-    matched = admitted_endpoints(catalog, cleaned, processing_mode=proc_mode)
+    from ouroboros.model_slots import resolve_processing_preference
+
+    proc_mode = (
+        str(target["processing_preference"] or "").strip()
+        if "processing_preference" in target
+        else str(resolve_processing_preference() or "").strip()
+    )
+    matched = admitted_endpoints(catalog, cleaned, processing_mode=proc_mode, model=model)
     if not matched:
         return None
     limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]

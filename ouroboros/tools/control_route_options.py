@@ -27,6 +27,7 @@ from ouroboros.openrouter_routing import (
     admitted_endpoints,
     catalog_quantization_summary,
     compose_openrouter_routing,
+    merge_owner_words_layers,
     validate_openrouter_route_options,
 )
 from ouroboros.provider_models import parse_model_route
@@ -67,7 +68,7 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
 
 
 def _active_processing_mode(ctx: Any, target: Mapping[str, Any]) -> str:
-    """Resolve active processing tier (e.g. 'economy'/'fast'/'standard') when set on target or context."""
+    """Resolve active processing tier from target, task metadata, or owner Settings (OUROBOROS_PROCESSING_PREFERENCE)."""
     raw = str(target.get("processing_preference") or "").strip()
     if raw:
         return raw
@@ -77,7 +78,13 @@ def _active_processing_mode(ctx: Any, target: Mapping[str, Any]) -> str:
             val = str(meta.get(key) or "").strip()
             if val:
                 return val
-    return ""
+    try:
+        from ouroboros.model_slots import acting_model_role, resolve_processing_preference
+
+        role = acting_model_role(ctx) or (str(meta.get("model_role") or "") if isinstance(meta, Mapping) else "")
+        return str(resolve_processing_preference(role) or "").strip()
+    except Exception:
+        return ""
 
 
 def _notify_route_preferences_changed(ctx: Any) -> None:
@@ -305,18 +312,24 @@ def apply_switch_model_route_options(
             catalog=catalog or None,
             processing_mode=proc_mode,
         )
-        proposed_owner_words = (validated if (verified_owner and not clearing) else existing_owner_words)
         if verified_owner and clearing and scope_norm == "standing":
             proposed_owner_words = None
+        elif verified_owner and not clearing and scope_norm == "work":
+            proposed_owner_words = merge_owner_words_layers(existing_owner_words, validated)
+        elif verified_owner and not clearing:
+            proposed_owner_words = validated
+        else:
+            proposed_owner_words = existing_owner_words
         proposed_standing = (
             (None if (clearing or verified_owner) else validated)
             if scope_norm == "standing"
             else existing_standing
         )
+        # Work-scoped verified owner_words pass {} (not None) to suppress mind standing so mind cannot veto owner_words.
         proposed_work = (
             None
-            if scope_norm == "standing" or (verified_owner and not clearing)
-            else ({} if clearing else validated)
+            if scope_norm == "standing"
+            else ({} if (clearing or verified_owner) else validated)
         )
         proposed = compose_openrouter_routing(
             model=effective_route,
@@ -377,7 +390,7 @@ def apply_switch_model_route_options(
         setattr(ctx, "active_route_options_route", canonical)
         setattr(ctx, "active_route_options_by", "owner_words" if (verified_owner and not clearing) else "mind")
 
-    admitted = admitted_endpoints(catalog, proposed.provider, processing_mode=proc_mode) if catalog else None
+    admitted = admitted_endpoints(catalog, proposed.provider, processing_mode=proc_mode, model=effective_route) if catalog else None
     quant_summary = catalog_quantization_summary(catalog, admitted) if catalog else {"catalog_complete": False}
 
     receipt: Dict[str, Any] = {
@@ -521,7 +534,7 @@ def validate_subagent_route_options(
         )
     except RouteOptionsError as exc:
         return None, "", {}, f"⚠️ {exc.code}: {exc.message}"
-    admitted = admitted_endpoints(catalog, composed.provider, processing_mode=proc_mode) if catalog else None
+    admitted = admitted_endpoints(catalog, composed.provider, processing_mode=proc_mode, model=target_id) if catalog else None
     quant_summary = catalog_quantization_summary(catalog, admitted) if catalog else {"catalog_complete": False}
     return validated, canonical, quant_summary, ""
 

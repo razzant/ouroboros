@@ -322,8 +322,6 @@ class _RecoveryLadderMixin:
                 return None  # do not widen an exact incumbent 'only' outside its authorized pool
             only_for_reask = narrowed
         else:
-            if not providers:
-                return None  # no named respondent in receipt: never re-ask an arbitrary router-picked upstream
             only_for_reask = providers
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
@@ -787,11 +785,22 @@ class _RecoveryLadderMixin:
 
             async def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = await create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = await consume_stream_async(response, expected_choices=candidate.get("n", 1),
-                                                              responses=responses_route(target), opencode_go=request.opencode_go)
+                                                              responses=responses_route(target), opencode_go=request.opencode_go,
+                                                              started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     refusal = processing_refusal(target, candidate, error)
                     if refusal is error:

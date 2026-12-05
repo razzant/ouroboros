@@ -697,14 +697,16 @@ def test_r1_review_regressions_host_pins_degradation_limits_and_timing(tmp_path,
     )
     assert r3_drop is not None and "would_lower_reply_ceiling" in r3_drop
 
-    # 8. Bug #1 empty-provider receipt returns None; Bug #2 concurrent standing edit preserves attempt's pool.
+    # 8. Bug #1 unnamed receipt keeps base re-ask contract (allow_fallbacks=False, no only);
+    # Bug #2 concurrent standing edit preserves attempt's authorized pool.
     dummy = LLMClient()
     empty_receipt_err = SimpleNamespace(
         status_code=402,
         openrouter_metadata={"attempts": [{"status": 400}]},
         stream_incomplete=False,
     )
-    assert dummy._router_reask_kwargs(target, {"extra_body": {"provider": {}}}, failure=empty_receipt_err) is None
+    reask = dummy._router_reask_kwargs(target, {"extra_body": {"provider": {"require_parameters": True}}}, failure=empty_receipt_err)
+    assert reask is not None and reask["extra_body"]["provider"] == {"require_parameters": True, "allow_fallbacks": False}
 
     save_serving_preference("openrouter::z-ai/glm-5.3", {"only": ["baidu/fp8"]}, by="mind", drive_root=tmp_path)
     rerouted = dummy._reroute_same_model_kwargs(
@@ -843,3 +845,90 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     assert err2 == "" and rcpt2 is not None
     assert sub_ctx.active_route_options == {}
     assert sub_ctx.active_route_options_route == "openrouter::z-ai/glm-5.3"
+
+
+def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(tmp_path, monkeypatch):
+    from ouroboros.llm_routing import openrouter_chat_routing, with_work_route_options
+    from ouroboros.tools.control_route_options import apply_switch_model_route_options
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    monkeypatch.setattr("ouroboros.config.get_runtime_mode", lambda: "pro")
+
+    target = {
+        "provider": "openrouter",
+        "resolved_model": "z-ai/glm-5.3",
+        "usage_model": "z-ai/glm-5.3",
+        "base_url": "https://openrouter.ai/api/v1",
+        "supports_openrouter_extensions": True,
+    }
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda m, **kw: dict(target))
+
+    # 1. Neon P1-1: verified work owner_words must NOT be refused by mind's own standing preference.
+    save_serving_preference("openrouter::z-ai/glm-5.3", {"order": ["baidu/fp8"]}, by="mind", drive_root=tmp_path)
+    ctx = SimpleNamespace(
+        drive_root=tmp_path, task_id="root1", task_metadata={"type": "user"},
+        active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
+        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+    )
+    monkeypatch.setattr("ouroboros.owner_words.cited_owner_basis", lambda *a, **kw: ({"source": "live_call", "msg_id": "call-7", "cited": "use wafer first"}, ""))
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (_sample_catalog(), "2026-12-05"))
+    rcpt, err = apply_switch_model_route_options(
+        ctx, route_options={"order": ["wafer/us"]}, route_scope="work", owner_words="use wafer first",
+    )
+    assert err == "" and rcpt is not None and rcpt["effective_routing"]["order"] == ["wafer/us"]
+    t1 = dict(target)
+    with with_work_route_options({"order": ["wafer/us"]}, route="openrouter::z-ai/glm-5.3", by="owner_words"):
+        dispatched = openrouter_chat_routing(t1, [], drive_root=tmp_path)
+    assert dispatched["order"] == ["wafer/us"]
+    assert "_dropped_layer" not in t1.get("_routing_provenance", {})
+
+    # 2. Astra N1 + B2: standing owner_words only=['wafer/us'] merges with running work owner_words preferred_max_latency;
+    # owner_words_basis preserves real verifier keys (msg_id, cited).
+    saved = save_serving_preference(
+        "openrouter::z-ai/glm-5.3", {"only": ["wafer/us"]}, by="owner_words",
+        owner_words="only wafer", owner_words_basis={"source": "live_call", "msg_id": "call-7", "cited": "only wafer"},
+        drive_root=tmp_path,
+    )
+    assert saved["owner_words_basis"]["msg_id"] == "call-7" and saved["owner_words_basis"]["cited"] == "only wafer"
+    t2 = dict(target)
+    with with_work_route_options({"preferred_max_latency": 2}, route="openrouter::z-ai/glm-5.3", by="owner_words"):
+        merged_ow = openrouter_chat_routing(t2, [], drive_root=tmp_path)
+    assert merged_ow["only"] == ["wafer/us"] and merged_ow["preferred_max_latency"] == 2
+
+    # 3. Astra N2: :nitro + Priority endpoint and :floor + Flex endpoint are admitted cleanly.
+    tier_cat = {
+        "std/fp8": PricingSchedule((0.5, 0.05, None, 1.5), source={"endpoint_tag": "std/fp8", "provider_name": "Std", "processing": "standard", "max_completion_tokens": 131_072}),
+        "prio/fp8": PricingSchedule((0.9, 0.1, None, 2.5), source={"endpoint_tag": "prio/fp8", "provider_name": "Prio", "processing": "fast", "service_tier": "priority", "max_completion_tokens": 131_072}),
+        "flex/fp4": PricingSchedule((0.2, 0.02, None, 0.6), source={"endpoint_tag": "flex/fp4", "provider_name": "FlexP", "processing": "economy", "service_tier": "flex", "max_completion_tokens": 65_536}),
+    }
+    nitro = compose_openrouter_routing(model="openrouter::z-ai/glm-5.3:nitro", work_options={"only": ["prio/fp8"]}, catalog=tier_cat)
+    assert nitro.provider["only"] == ["prio/fp8"]
+    floor = compose_openrouter_routing(model="openrouter::z-ai/glm-5.3:floor", work_options={"only": ["flex/fp4"]}, catalog=tier_cat)
+    assert floor.provider["only"] == ["flex/fp4"]
+
+    # 4. Neon P1-2: Settings OUROBOROS_PROCESSING_PREFERENCE="economy" (Flex) enforces K8a & admits Flex endpoints.
+    monkeypatch.setattr("ouroboros.model_slots.resolve_processing_preference", lambda *a, **kw: "economy")
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (tier_cat, "2026-12-05"))
+    clear_serving_preference("openrouter::z-ai/glm-5.3", drive_root=tmp_path)
+    ctx_flex = SimpleNamespace(
+        drive_root=tmp_path, task_id="root1", task_metadata={"type": "user"},
+        active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
+        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+    )
+    _r_bad, err_k8a = apply_switch_model_route_options(ctx_flex, route_options={"only": ["std/fp8"]}, route_scope="work")
+    assert "processing_tier_floor_holds" in err_k8a
+    rcpt_flex, err_flex = apply_switch_model_route_options(ctx_flex, route_options={"only": ["flex/fp4"]}, route_scope="work")
+    assert err_flex == "" and rcpt_flex is not None and rcpt_flex["effective_routing"]["only"] == ["flex/fp4"]
+
+    # 5. Opus R2-1: Cyber Pro mind speed choice preserves unrelated owner privacy defaults (data_collection, zdr).
+    cp_priv = compose_openrouter_routing(
+        model="openrouter::z-ai/glm-5.3",
+        owner_floor={"data_collection": "deny", "zdr": True, "order": ["baidu/fp8"]},
+        standing_options={"sort": "throughput"},
+        cyber_pro=True,
+    )
+    assert cp_priv.provider["sort"] == "throughput"
+    assert "order" not in cp_priv.provider
+    assert cp_priv.provider["data_collection"] == "deny" and cp_priv.provider["zdr"] is True
