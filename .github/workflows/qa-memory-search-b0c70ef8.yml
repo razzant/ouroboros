@@ -1,0 +1,267 @@
+# QA only: one Ubuntu run of the reviewed G33 memory/search product bytes.
+# Branch qa/memory-search-b0c70ef8 only (no PR, never merged). The QA commit adds
+# exactly this file and is a direct child of the product commit. Two sequential
+# stages on ONE prepared environment: the reviewed selector set, then the existing
+# size_ratchet lane over the three modules that carry that marker.
+name: QA memory search b0c70ef8
+
+on:
+  push:
+    branches:
+      - qa/memory-search-b0c70ef8
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  QA_BRANCH: qa/memory-search-b0c70ef8
+  PRODUCT_COMMIT: "b45b8699a389739c98aab71a7b73b94eca305ce5"
+  PRODUCT_TREE: "b0c70ef8565c649d019cb3d500668a5b24fa5d59"
+  BASE_COMMIT: "79adffc308b2880d3d5e1ee1b19a13c804fdbf55"
+  QA_WORKFLOW: ".github/workflows/qa-memory-search-b0c70ef8.yml"
+
+jobs:
+  check:
+    name: G33 memory and search on the reviewed tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the run to the reviewed bytes
+        timeout-minutes: 5
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          case "$PRODUCT_COMMIT" in *__*) die "PRODUCT_COMMIT is not substituted";; esac
+          [ "$GITHUB_REF" = "refs/heads/$QA_BRANCH" ] || die "not $QA_BRANCH: $GITHUB_REF"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || die "the checkout is not the pushed commit"
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || die "shallow clone: no history"
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || die "the QA commit must have exactly one parent"
+          [ "$(git rev-parse HEAD~1)" = "$PRODUCT_COMMIT" ] || die "parent is $(git rev-parse HEAD~1), not the product commit"
+          [ -z "$(git status --porcelain --untracked-files=all)" ] || die "the checkout is not clean"
+          [ "$(git rev-parse 'HEAD~1^{tree}')" = "$PRODUCT_TREE" ] || die "wrong product tree"
+          [ "$(git diff --name-status --no-renames HEAD~1 HEAD)" = "$(printf 'A\t%s' "$QA_WORKFLOW")" ] \
+            || die "the QA delta is not exactly this workflow"
+          [ "$(git rev-parse "$PRODUCT_COMMIT^1")" = "$BASE_COMMIT" ] || die "unexpected product parent"
+          git checkout --detach "$PRODUCT_COMMIT"
+          [ "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE" ] || die "the product tree moved"
+          echo "QA commit      $GITHUB_SHA"
+          echo "product commit $PRODUCT_COMMIT  tree $PRODUCT_TREE"
+          echo "base commit    $BASE_COMMIT"
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: false
+
+      - name: Locked environment on the shipped interpreter
+        id: ready
+        timeout-minutes: 15
+        run: |
+          echo "runner image: ${ImageOS:-?} ${ImageVersion:-?}"
+          PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          uv sync --locked --extra browser --group dev --no-install-project --python "$RUNNER_TEMP/shipped-python/bin/python3"
+          .venv/bin/python -c "import sqlite3, sys; print(f'interpreter {sys.executable}: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}')"
+
+      - name: Focused cases on the product bytes
+        id: focused
+        timeout-minutes: 30
+        run: |
+          nodes=(
+            tests/test_chronicle_tools.py::test_a_tool_meeting_another_importer_waits_and_reads_the_imported_memory_with_its_epoch
+            tests/test_chronicle_tools.py::test_an_install_without_any_lineage_row_attributes_old_outgoing_rows_by_task_results_only
+            tests/test_chronicle_tools.py::test_every_read_mode_stays_within_the_limit_names_its_continuation_and_writes_nothing
+            tests/test_chronicle_tools.py::test_registry_root_writes_to_the_canonical_data_root_and_reads_back
+            tests/test_chronicle_tools.py::test_rows_read_attributes_each_row_by_its_source_fields_as_text
+            tests/test_dialogue_provenance.py::test_memory_and_evidence_keep_a_relays_quoted_owner_words_and_what_a_reply_answers
+            tests/test_dialogue_provenance.py::test_one_row_grammar_serves_memory_read_and_the_view_and_only_indents_later_lines
+            tests/test_memory_room_liveness.py::test_a_later_delivery_of_the_same_words_is_one_line_naming_the_earlier_copy
+            tests/test_memory_room_liveness.py::test_my_accounts_arrival_considers_nothing_and_my_delivery_there_does
+            tests/test_memory_view_room.py::test_lane_one_is_people_and_my_words_verbatim_and_nothing_else_is_signed_ouroboros
+            tests/test_memory_view_room.py::test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i_spoke_its_words_whole
+            tests/test_memory_view_room.py::test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_project
+            tests/test_room_provenance_delta.py::test_project_room_and_explicit_history_keep_the_row_author_and_its_body
+            tests/test_wake_words_whole.py::test_people_words_reach_the_wake_whole_with_author_and_address
+            tests/test_model_send_seal_batch.py::test_large_seal_batch_reads_retained_history_once
+            tests/test_domain_manifest.py
+            tests/test_domain_report.py
+            tests/test_architecture_facts.py
+            tests/test_generated_inventories.py
+            tests/test_docs_sync.py
+            tests/test_context_attention_mind.py::test_size_facts_name_the_change_disputes_parts_and_split_its_decisions_from_their_typed_meta
+            tests/test_review_decision_notes.py::test_the_inspector_counts_decisions_by_the_producer_role_not_by_the_author_note
+            tests/test_context_view_tool.py::test_big_review_menu_is_bounded_and_every_entry_stays_addressable
+            tests/test_context_view_tool.py::test_large_review_menu_selects_a_middle_decision_from_the_delivered_rows
+            tests/test_gateway_recall.py::test_main_words_name_pending_appearances_only_when_a_written_chat_can_collide
+            tests/test_gateway_recall.py::test_project_words_keep_proven_hits_during_appearance_derivation
+            tests/test_gateway_recall.py::test_project_words_keep_proven_hits_with_an_unreadable_reply_target
+            tests/test_gateway_recall.py::test_scoped_words_refuse_a_cursor_after_binding_an_existing_task
+            tests/test_gateway_recall.py::test_scoped_postings_match_full_pages_and_read_fewer_bodies
+            tests/test_gateway_recall.py::test_scoped_recall_can_page_when_only_other_room_labels_are_incomplete
+            tests/test_chat_history_words.py::test_words_pages_keep_their_snapshot_and_refuse_a_shifted_page
+            tests/test_memory_view_room.py::test_one_head_and_short_reactions_through_capture_render_and_memory_read
+            tests/test_call_open_ingress.py::test_memory_capture_keeps_call_open_provenance_and_exact_address
+            tests/test_task_room_rule.py::test_an_unavailable_ancestor_read_is_never_memoized
+            tests/test_task_room_rule.py::test_an_absent_id_is_read_once_per_resolver
+            tests/test_task_room_rule.py::test_a_healthy_warm_frame_still_opens_no_store
+            tests/test_context_source_view.py::test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fold
+            tests/test_context_view_tool.py::test_inspect_origin_totals_name_review_decisions_assignment_and_schemas
+            tests/test_context_view_tool.py::test_inspect_later_pages_read_the_pinned_capture_not_the_histories
+            tests/test_context_view_tool.py::test_origin_totals_count_each_system_row_once_whatever_its_blocks
+            tests/test_context_view_tool.py::test_page_two_of_a_new_observation_builds_no_menu_and_counts_no_totals
+            tests/test_context_view_tool.py::test_origin_totals_basis_names_raw_estimate_or_measured_density
+            tests/test_context_view_tool.py::test_inspect_origin_totals_without_review_data_or_task
+            tests/test_gateway_recall.py::test_unscoped_recall_keeps_known_hits_but_cannot_page_a_partial_room_selection
+            tests/test_gateway_recall.py::test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check
+            tests/test_gateway_recall.py::test_scoped_words_distinguish_readable_matches_and_an_unknown_absence
+            tests/test_memory_view_room.py::test_untasked_host_notice_has_one_time_and_keeps_its_exact_row_address
+            tests/test_chat_history_words.py::test_showing_distinguishes_whole_source_failure_from_an_empty_map
+            tests/test_chat_history_words.py::test_showing_keeps_independent_room_proofs_when_one_lineage_is_unavailable
+            tests/test_context_attention_mind.py::test_facts_largest_components_include_core_and_schemas
+            tests/test_context_budget_ssot.py::test_reclaim_request_and_receipt_are_exact_frozen_records
+            tests/test_context_renewal.py::test_the_size_terminal_names_the_kinds_and_the_largest_unit_once
+            tests/test_context_review_block.py::test_both_context_paths_carry_the_block
+            tests/test_context_source_view.py::test_the_bodies_rung_reads_a_shown_unit_by_its_source_never_its_sidecar
+            tests/test_context_view_tool.py::test_inspect_system_origins_follow_build_not_room_text
+            tests/test_context_view_tool.py::test_legacy_keep_choice_survives_a_resealed_prefix
+            tests/test_context_view_tool.py::test_origin_totals_keep_the_attempt_api_surface_after_plan_change
+            tests/test_gateway_recall.py::test_a_row_reopens_whole_through_the_reader_its_search_line_printed
+            tests/test_gateway_recall.py::test_an_imported_falsy_stamp_reopens_from_its_printed_address
+            tests/test_gateway_recall.py::test_legacy_numeric_binding_places_its_verified_opening_but_not_unproved_task_speech
+            tests/test_gateway_recall.py::test_main_project_started_hit_survives_unreadable_reservations
+            tests/test_gateway_recall.py::test_scoped_main_word_search_keeps_independently_placed_rows
+            tests/test_live_context_exposure.py::test_restored_live_delivery_keeps_the_rows_exposed_after_connection_open
+            tests/test_llm_ollama_wire.py::test_stream_preserves_two_calls_and_keeps_thinking_out_of_content
+            tests/test_memory_page_coverage.py::test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project
+            tests/test_memory_page_coverage.py::test_task_read_uses_the_rooms_joint_opening_probes_for_an_archived_stamp
+            tests/test_memory_view_room.py::test_standalone_host_notices_keep_their_own_route_in_a_place_room
+            tests/test_project_bindings_reads.py::test_strict_binding_keeps_the_registry_address_for_a_valid_held_address
+            tests/test_project_bindings_reads.py::test_strict_binding_validates_the_held_address_before_using_the_reservation
+            tests/test_review_decision_notes.py::test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reason
+            tests/test_review_decision_notes.py::test_review_menu_reader_must_cover_the_json_after_argument_binding
+            tests/test_review_decision_notes.py::test_structured_critic_answer_shrinks_known_mirrors_but_keeps_typed_ids
+            tests/test_review_decision_notes.py::test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_the_actual_view
+            tests/test_review_local_accounts.py::test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
+            tests/test_room_provenance_delta.py::test_actual_main_context_names_every_room_by_its_registry_label
+            tests/test_wake_words_whole.py::test_wake_reuses_a_reply_parent_without_shortening_a_separate_reaction_fact
+            tests/test_working_checkpoint.py::test_verified_new_id_restores_the_predecessors_legacy_context_exposure
+            tests/test_persistence_inventory.py::test_actor_source_kinds_have_their_own_retention_row_or_known_debt
+            tests/test_persistence_inventory.py::test_scan_is_populated_and_pinned
+            tests/test_context_assembly_trace.py::test_assembled_sources_survive_split_and_unverified_placement_is_named
+            tests/test_context_assembly_trace.py::test_a_cold_restore_keeping_low_sends_the_witness_of_its_low_view
+            tests/test_memory_view_layout.py::test_b_is_byte_identical_for_main_another_room_and_a_wake
+            tests/test_wake_observation_fit.py::test_the_projected_wake_is_what_is_measured_priced_sealed_and_sent
+            tests/test_chat_history_words.py::test_learning_the_rooms_of_hits_never_reads_a_room
+            tests/test_room_provenance_delta.py::test_presence_rows_of_one_room_share_one_label_from_transport_facts
+            tests/test_consciousness_wake.py::test_wake_removes_only_the_ordered_red_ids_and_keeps_other_machine_facts
+            tests/test_native_review_context_facts.py::test_native_discloses_unsupported_options_and_applies_the_valid_note
+            tests/test_transport_legacy_resume.py::test_worker_loss_redials_only_a_positively_released_claim
+            tests/test_compact_context_schema.py::test_schema_cost_and_all_typed_bindings
+            tests/test_plan_task_tool.py::test_plan_can_open_a_saved_earlier_report_without_accepting_it
+            tests/test_tool_output_source_retention.py::test_a_presence_that_grants_the_exact_reader_is_offered_the_unchanged_call
+            tests/test_memory_page_coverage.py::test_a_projects_other_openings_are_not_read_for_a_period_or_a_pages_end
+            tests/test_memory_page_coverage.py::test_a_period_reads_past_the_first_batch_of_candidates
+            tests/test_history_read_paths.py::test_unfiltered_pages_are_the_whole_reads_pages
+            tests/test_history_read_paths.py::test_a_dated_read_decodes_only_the_rows_its_stamps_can_keep
+            tests/test_living_cards_api.py::test_an_untouched_form_submission_is_data_not_the_owners_words
+            tests/test_memory_view_room.py::test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and_honest_reading
+            tests/test_compatible_cache_hints.py::test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and_never_notes_omission
+            tests/test_llm_ollama_wire.py::test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispatch
+            tests/test_context_physical_exposure.py
+            tests/test_openai_responses.py
+            tests/test_context_retry_facts.py::test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged
+            tests/test_loop_compaction.py::test_each_pass_earns_one_retry_and_the_second_pass_runs_only_after_a_refused_retry
+            tests/test_stop_projection_and_context_recovery.py::test_estimate_delta_logging_and_dominant_host_section_disclosure
+            tests/test_stop_projection_and_context_recovery.py::test_runtime_context_refresh_heals_bloated_resume_and_preserves_clean_prefix
+            tests/test_memory_view_room.py::test_a_page_seals_rows_only_in_its_room_and_a_row_in_two_rooms_stays_open_in_the_other
+            tests/test_memory_view_room.py::test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_and_the_floors_summed_line
+            tests/test_memory_view_room.py::test_this_room_has_its_head_retold_records_origin_words_and_notes
+            tests/test_memory_view_room.py::test_main_room_page_shows_the_room_less_retellings_whole_to_a_nanny_and_the_story_to_everyone_else
+            tests/test_memory_production_shape.py::test_a_part_is_dated_and_ordered_by_its_rooms_own_rows_not_by_its_block
+            tests/test_memory_production_shape.py::test_the_standing_facts_count_the_helpers_parts_and_my_folded_page_and_show_the_gap_a_task_page_leaves
+            tests/test_continuation_tools.py::test_intact_parent_checkpoint_recovers_selected_names_only_from_current_registry
+            tests/test_continuation_tools.py::test_roomier_cold_route_restores_only_permitted_ceiling_omissions
+            tests/test_context_view_facts.py::test_window_observation_keeps_an_explicit_zone_but_never_invents_one
+            'tests/test_local_tool_parsing.py::test_the_built_in_lane_reads_llama_cpps_gemma4_vectors_strictly[test-chat.cpp:3135]'
+            tests/test_local_tool_parsing.py::test_after_a_tool_response_a_reply_is_read_from_where_its_prompt_left_the_model
+            tests/test_tool_residency_policy.py::test_outer_door_admission_and_forbidden_inner_targets
+            tests/test_tool_residency_policy.py::test_pre_pacing_and_all_post_hoc_transcript_readers_unwrap_call_tool
+            tests/test_context_view_tool.py::test_a_later_inspect_page_names_the_checkpoint_its_units_restore_from
+            tests/test_memory_waiting.py::test_unavailable_project_census_keeps_readable_memory_and_other_waiting_facts
+            tests/test_memory_waiting.py::test_a_saved_open_projects_fact_of_an_older_view_is_not_read
+            tests/test_helper_start_view.py::test_a_child_widened_to_other_conversations_is_told_only_an_unread_project_registry
+            tests/test_native_route_compaction.py
+            tests/test_dialogue_provenance.py::test_memory_header_keeps_falsy_recorded_times_outside_the_unchanged_address
+            tests/test_gateway_recall.py::test_main_stamp_still_uses_readable_bindings_when_reservations_fail
+            tests/test_owner_model_custody.py::test_cold_retarget_uses_shared_reasoning_handover
+            tests/test_llm_provider_golden.py::test_no_send_path_carries_a_host_only_field
+            tests/test_send_clock.py::test_a_transcript_adopts_only_its_own_answered_omission
+            tests/test_loop_compaction_policy.py::test_a_saved_count_only_request_is_dropped_and_disclosed_without_a_materializer
+            tests/test_context_attention_mind.py::test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once
+            tests/test_context_attention_mind.py::test_memory_step_passes_the_actual_window_and_current_transcript
+            tests/test_local_tool_parsing.py::test_a_qwen_call_goes_back_with_its_parameters_and_the_next_prompt_continues_the_last
+            tests/test_local_tool_parsing.py::test_a_number_and_its_string_stay_two_requests_on_that_template
+            tests/test_live_context_exposure.py::test_tool_boundary_joins_exposure_without_blocking_the_media_loop
+            tests/test_live_context_exposure.py::test_fresh_connection_marks_only_fitted_pixels_seen
+            tests/test_model_send_seal.py::test_ordinary_call_seals_the_send_copy_and_reconstructs_clean
+            tests/test_model_send_seal.py::test_provider_native_custody_exclusion_is_disclosed_per_item
+            tests/test_anthropic_native_custody.py
+            tests/test_gigachat_conversion.py
+            tests/test_reasoning_binding.py
+            tests/test_context_view_tool.py::test_origin_totals_conserve_one_request_with_small_rows_and_system_blocks
+            tests/test_context_view_tool.py::test_origin_totals_take_schemas_from_winning_whole_shape
+            tests/test_child_handoff_exposure.py::test_finish_reuses_only_the_whole_child_result_the_model_was_shown
+            tests/test_child_handoff_exposure.py::test_merged_child_reminder_needs_the_same_answered_request
+            tests/test_context_economy_window.py::test_a_running_nano_rescue_prices_and_publishes_one_permitted_schema_set
+            tests/test_context_local_density.py::test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restored_one_not_at_all
+            tests/test_context_local_density.py::test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_send
+            tests/test_context_refused_density.py::test_the_round_measurement_counts_at_the_refusal_density_only_while_set
+            tests/test_external_work_order_owner_words.py::test_a_readers_own_rendering_facts_never_reach_another_tasks_frozen_order
+            tests/test_llm_local_role_order.py::test_a_strict_template_takes_two_turns_on_every_local_lane_after_one_refusal
+            tests/test_owner_reply_views.py::test_a_first_request_without_each_views_proof_or_its_whole_order_prints_the_words_in_full
+            tests/test_prefix_attempt_fact.py::test_the_changed_system_block_is_named_by_its_position
+            tests/test_prefix_attempt_fact.py::test_a_list_recorded_by_an_earlier_body_is_read_in_its_own_encoding
+            tests/test_start_lease.py::test_a_kept_start_speaks_for_the_capture_it_was_drawn_from
+            tests/test_start_lease.py::test_a_reordered_list_keeps_the_start_only_where_its_sender_sorts_it
+            tests/test_context_physical_cut.py::test_a_concluded_reviews_decisions_show_as_their_list_before_the_owners_words_leave
+            tests/test_context_physical_cut.py::test_a_list_is_offered_only_where_this_actor_can_read_its_words_again
+            tests/test_context_physical_cut.py::test_the_text_refusal_never_publishes_a_result_without_its_native_call
+            tests/test_context_attention_mind.py::test_size_facts_count_a_cuts_decision_list_as_review_decisions_and_say_how_many_records_it_lists
+          )
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py \
+            --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/focused" --timeout 1500 -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts="" -p no:xdist -vv -rA --color=no --timeout=300 \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/focused" "${nodes[@]}"
+
+      - name: Size lane on the product bytes
+        id: size
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_COMMIT }}
+        run: |
+          size_nodes=(
+            tests/test_smoke.py
+            tests/test_repo_health_smoke.py
+            tests/test_reference_book_budgets.py
+          )
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py \
+            --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/size" --timeout 1200 -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts="" -p no:xdist -vv -rA --color=no --timeout=300 \
+            -m size_ratchet "${size_nodes[@]}" \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+
+      - name: Publish safe test evidence
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.github/actions/test-evidence
+        with:
+          name: g33-memory-search
+          passes: focused=${{ steps.focused.outcome }} size=${{ steps.size.outcome }}
