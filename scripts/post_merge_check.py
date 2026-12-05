@@ -515,8 +515,8 @@ def command_base(args, environ=os.environ) -> int:
         print("::error::An initial base must be a full first-parent ancestor of the official branch dispatch.")
         return 1
     github = GitHub(environ.get("GITHUB_REPOSITORY", ""), environ.get("GH_TOKEN", ""))
-    # Unfiltered workflow history includes dispatches and avoids GitHub's 1,000 filtered-run limit.
-    runs = listed_runs(actions_pages(github.get, POST_MERGE_RUNS, "workflow_runs"))
+    # Unfiltered history keeps dispatches, avoids GitHub's 1,000 filtered-run limit; passes over runs pushed meanwhile.
+    runs = listed_runs(actions_pages(github.get, POST_MERGE_RUNS, "workflow_runs", newer_runs_at_head=True))
     replay, own = {}, int(environ.get("GITHUB_RUN_ID") or 0)  # this check's own run is no history to it
     base, why, continuous = choose_base(runs, before, head, get=github.get, initial=initial, replay=replay, own=own,
                                        handoff=lambda *args: github.handoff_json(*args))

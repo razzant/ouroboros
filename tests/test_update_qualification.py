@@ -245,6 +245,77 @@ def test_coverage_requires_reading_through_the_range(ending, monkeypatch):
     assert pages == (list(range(1, 11)) if ending == "budget" else [1, 2])
 
 
+def _pages(listings, key="workflow_runs"):
+    """A `get` answering page n of a listing from ``listings[n - 1]``: (total_count, rows)."""
+    def get(path):
+        total, rows = listings[int(parse_qs(urlparse(path).query)["page"][0]) - 1]
+        return {"total_count": total, key: rows}
+    return get
+
+
+def _history(newest, oldest):
+    """Runs of one workflow, newest first: ids and run numbers fall together, each a whole row a reader may judge."""
+    return [{"id": 1000 + n, "run_number": n, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+             "head_sha": f"{n:040x}"} for n in range(newest, oldest - 1, -1)]
+
+
+def test_a_run_created_while_the_history_is_read_moves_the_listing_and_keeps_it_whole():
+    """#4863: on a busy branch a merge creates a run during the minutes a long history takes to read. GitHub lists
+    newest first, so the new run moves every older row one place down and the next page opens with the row that closed
+    the previous one. A reader of the history behind itself keeps the listing whole for the runs it had at its first
+    page: nothing is read twice, none is skipped, the new run is not read. A reader that asked for no such allowance
+    still finds the listing not whole."""
+    old = _history(250, 101)  # 150 runs
+    new = [*_history(251, 251), *old]  # one run created after the first page was read
+    listings = [(150, old[:100]), (151, new[100:200])]
+    read = list(qualification.actions_pages(_pages(listings), "runs", "workflow_runs", newer_runs_at_head=True))
+    assert [left for _, left in read] == [50, 0]
+    assert [row["id"] for rows, _ in read for row in rows] == [row["id"] for row in old]
+    strict = qualification.actions_pages(_pages(listings), "runs", "workflow_runs")
+    assert next(strict)[1] == 50 and next(strict)[1] is None
+
+
+@pytest.mark.parametrize("second", ["shrank", "repeat elsewhere", "grew without a repeat", "an older row repeats",
+                                    "the repeat changed", "the repeat changed its type", "numbers do not fall",
+                                    "a whole page of new runs", "a jobs listing"])
+def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_page(second):
+    """Only an exact repeat of the rows that closed the previous page, consecutive run numbers across every row kept
+    and a page that brings an unread row let a growing run history stay whole. Anything else, a new attempt of the
+    boundary run or a gap where a run of the same second moved past the reader included, leaves it not whole, and the
+    page is given whole so a reader keeps what it shows (reviews R54, R58)."""
+    old, key = _history(250, 101), "workflow_runs"
+    later = {**old[99], "run_attempt": 2, "status": "queued", "conclusion": None}
+    swapped = [old[99], *old[100:149], {**old[149], "run_number": 999}]
+    page2 = {"shrank": (149, old[101:150]),
+             "repeat elsewhere": (150, [*old[100:149], old[3]]),
+             "grew without a repeat": (151, [*_history(999, 999), *old[100:150]]),
+             "an older row repeats": (151, [old[3], *old[100:150]]),
+             "the repeat changed": (151, [later, *old[100:150]]),
+             "the repeat changed its type": (151, [{**old[99], "run_attempt": True}, *old[100:150]]),
+             "numbers do not fall": (151, swapped),
+             "a whole page of new runs": (250, old[:100]),
+             "a jobs listing": (151, old[99:150])}[second]
+    if second == "a jobs listing":
+        key = "jobs"
+    pages = qualification.actions_pages(_pages([(150, old[:100]), page2], key), "runs", key, newer_runs_at_head=True)
+    assert next(pages)[1] == 50
+    assert next(pages) == (page2[1], None)
+    with pytest.raises(ValueError, match=f"incomplete {key} listing"):
+        next(pages)
+
+
+def test_a_run_that_moved_past_the_reader_leaves_the_history_not_whole():
+    """Two runs created in one second may swap places between two reads, so one of them moves to a page the reader
+    may never fetch (its chooser stops at the first qualified run). With a new run at the head, the next full page then
+    skips a run number: that gap leaves the history not whole (review R58)."""
+    old = _history(250, 1)
+    page2 = [old[99], *old[100:198], old[199]]  # run 52 moved past the reader to the next page
+    pages = qualification.actions_pages(_pages([(250, old[:100]), (251, page2)]), "runs", "workflow_runs",
+                                        newer_runs_at_head=True)
+    assert next(pages)[1] == 150
+    assert next(pages) == (page2, None)
+
+
 def test_refresh_preserves_proven_absence_until_a_direct_run_is_observed(monkeypatch):
     newest, earlier, oldest, base = (x * 40 for x in "dcba")
     commits = [{"sha": sha, "subject": sha} for sha in (newest, earlier, oldest)]
