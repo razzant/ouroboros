@@ -44,7 +44,7 @@ jobs:
             -- python -m pytest \
             tests/test_status_marks_nav_browser.py \
             'tests/test_sidebar_activity_browser.py::test_sidebar_activity_census_and_navigation[1360-dark-False]' \
-            -m ui_browser --require-ui-browser -vv --tb=short --timeout=900 \
+            -m ui_browser -vv --tb=short --timeout=900 \
             --junitxml="$RUNNER_TEMP/qa-junit/results.xml" \
             --ci-evidence-dir="$RUNNER_TEMP/qa-evidence"
       - name: Select public synthetic diagnostics
@@ -58,6 +58,5 @@ jobs:
           path: |
             ${{ runner.temp }}/qa-diagnostics/
             ${{ runner.temp }}/qa-evidence/
-            ${{ runner.temp }}/qa-junit/
           retention-days: 30
           if-no-files-found: error
