@@ -158,15 +158,15 @@ def test_cyber_start_names_the_minds_choice_without_overruling_a_room_owner(conf
     route_choice.bind_task_route(ctx, ctx.task_metadata, presence=False)
     assert ctx.task_model_override == "vendor/fast-one" and lead_fact.primary_basis(ctx) == "mind"
     owned = {"id": "room", "model_choice": {"kind": "model", "model": "owner/choice", "use_local": False}}
-    # A model the room only copied from the Main chat at its registration is not their choice for that room.
-    monkeypatch.setattr(control_models, "read_room", lambda *a: {**owned, "model_choice_copied": True})
+    # A model the room only started with is not their choice for that room.
+    monkeypatch.setattr(control_models, "read_room", lambda *a, **k: {**owned, "model_choice_copied": True})
     events.clear()
     control_routing._start_task(ctx, "Write", title="Report", model="vendor/fast-two")
     assert events[0]["metadata"]["lead"] == {"source": "mind", "model": "vendor/fast-two", "use_local": False}
     events.clear()
     control_routing._start_task(ctx, "Write", title="Report", model="owner/choice")
     assert events[0]["metadata"]["lead"] == {"source": "room", "model": "owner/choice", "use_local": False, "copied": True}
-    monkeypatch.setattr(control_models, "read_room", lambda *a: owned)
+    monkeypatch.setattr(control_models, "read_room", lambda *a, **k: owned)
     events.clear()
     text = control_routing._start_task(ctx, "Write", title="Report", model="vendor/fast-two")
     assert not events and "choice for this room binds" in text
@@ -199,12 +199,224 @@ def test_cyber_start_in_main_never_overrules_the_model_my_human_saved_for_the_ma
     assert events[0]["metadata"]["lead"] == {"source": "mind", "model": "vendor/fast-two", "use_local": False}
     events.clear()
 
-    def gone(*_args):
+    def gone(*_args, **_kwargs):
         raise ValueError("Project 'gone' is unavailable")
 
     monkeypatch.setattr(control_models, "read_room", gone)
     text = control_routing._start_task(ctx, "Write", title="Report", model="vendor/fast-two")
     assert not events and "unavailable" in text
+
+
+FAST_ONE = {"kind": "model", "model": "vendor/fast-one", "use_local": False}
+
+
+def _lead(cited: bool, **more) -> dict:
+    basis = {"source": "owner_words", "cited": "use the other one"} if cited else {"source": "mind"}
+    return {**basis, "model": FAST_ONE["model"], "use_local": False, **more}
+
+
+@pytest.fixture
+def room_start(configured_model_start, tmp_path, monkeypatch):
+    """A start in Cyber Pro over a real registry: ``start(cited, **arguments)`` answers its one event and reply."""
+    from ouroboros import config
+    from ouroboros.tools.control_routing import _start_task
+
+    ctx, events = configured_model_start
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+
+    def start(cited, *, model="vendor/fast-one", **arguments):
+        events.clear()
+        text = _start_task(ctx, "Write", title="Report", model=model, owner_words="use the other one" if cited else "",
+                           **arguments)
+        return (events[0] if events else None), text
+
+    return ctx, start
+
+
+@pytest.mark.parametrize("scope", [None, "", "work", "new_room"])
+@pytest.mark.parametrize("cited", [True, False], ids=["cited", "mind"])
+@pytest.mark.parametrize("named,event_room", [
+    ({"project_name": "Orchard Plans"}, "orchard-plans"), ({"project_id": "orchard"}, "orchard"), ({"source": "folder"}, "")])
+def test_a_start_names_its_model_for_the_room_it_will_register(room_start, named, event_room, cited, scope):
+    """A room no Project holds yet is the start's destination, whichever argument names it: nothing there binds and the
+    work keeps its own basis. The room begins on the same model, and it is my human's choice there only where the start
+    says the words it cites are about the new room; ``work`` gives the room nothing, and an empty scope is none. Nothing
+    is registered before the supervisor admits the start."""
+    ctx, start = room_start
+    if "source" in named:
+        named = {"source": str(ctx.drive_root / "orchard-notes")}
+    event, text = start(cited, **({} if scope is None else {"model_scope": scope}), **named)
+    chosen = cited and scope == "new_room"
+    first = {"model_choice": FAST_ONE, **({} if chosen else {"model_choice_copied": True})}
+    assert event["metadata"] == {"lead": _lead(cited), **({} if scope == "work" else {"room_choice": first})}
+    assert event["project_id"] == event_room and event.get("model_scope") == (scope or None)
+    assert ("keeps this model as your human's choice" in text) is chosen
+    assert ("which your human has not chosen there" in text) is (scope != "work" and not chosen)
+    assert ("Only this work takes this model" in text) is (scope == "work")
+    assert not (ctx.drive_root / "state/projects.json").exists()
+
+
+@pytest.mark.parametrize("held", ["follows", "started with", "chosen"])
+@pytest.mark.parametrize("where", ["inherited", "named", "its source's", "source in the inherited room"])
+def test_a_start_into_a_room_that_exists_gives_the_room_no_model(room_start, held, where):
+    """Its own start, retry or source never rewrites a room, whatever the words it cites are said to be about: the
+    caller's own room is the destination before a source names any, and what is chosen there still binds an uncited
+    start. The answer says which tool changes the room."""
+    from ouroboros.composer_cognition import update_project_model_choice
+    from ouroboros.projects_registry import create_project
+
+    ctx, start = room_start
+    own = {"kind": "model", "model": "owner/choice", "use_local": False}
+    create_project(ctx.drive_root, "orchard", initial_choice={"model_choice": own, "model_choice_copied": True})
+    if held != "started with":
+        update_project_model_choice(ctx.drive_root, "orchard", own if held == "chosen" else {"kind": "main"})
+    before = (ctx.drive_root / "state/projects.json").read_bytes()
+    arguments = {"named": {"project_id": "orchard"}, "its source's": {"source": str(ctx.drive_root / "orchard")},
+                 "source in the inherited room": {"source": str(ctx.drive_root / "other-notes")}}.get(where, {})
+    if "inherited" in where:
+        ctx.project_id = "orchard"
+    event, text = start(True, model_scope="new_room", **arguments)
+    assert event["project_id"] == ("" if where == "its source's" else "orchard")  # the source half names that room
+    assert event["metadata"] == {"lead": _lead(True)}
+    assert "its own choice stays" in text and "switch_model(scope='room', project_id='orchard')" in text
+    event, text = start(False, **arguments)
+    if held == "chosen":
+        assert event is None and "choice for this room binds" in text
+        assert start(False, model="owner/choice", model_as_typed=True, **arguments)[0]["metadata"]["lead"] == {
+            "source": "room", "model": "owner/choice", "use_local": False}
+    else:
+        assert event["metadata"] == {"lead": _lead(False)}
+    assert (ctx.drive_root / "state/projects.json").read_bytes() == before
+
+
+def test_a_private_start_meets_the_choice_of_the_room_its_source_names(room_start, monkeypatch):
+    """My human's private start carries no room of its own (its event names none), so the one its source names is the
+    destination: their choice there refuses another uncited model, and nothing is sent."""
+    from ouroboros import presence_owner_contact
+    from ouroboros.composer_cognition import update_project_model_choice
+    from ouroboros.projects_registry import create_project
+
+    ctx, start = room_start
+    create_project(ctx.drive_root, "orchard")
+    update_project_model_choice(ctx.drive_root, "orchard", {"kind": "model", "model": "owner/choice", "use_local": False})
+    ctx.task_metadata, ctx.project_id = {"presence": {"binding_id": "place-1"}}, "the-places-own-room"
+    monkeypatch.setattr(presence_owner_contact, "private_start_source",
+                        lambda _ctx, handle: ({"chat_id": 1, "work_kind": "owner", "owner_quote": handle}, {}))
+    private = {"destination": "owner", "owner_quote": "held", "source": str(ctx.drive_root / "orchard")}
+    event, text = start(False, **private)
+    assert event is None and "choice for this room binds" in text
+    event, _text = start(False, model="owner/choice", model_as_typed=True, **private)
+    assert event["project_id"] == "" and event["metadata"]["lead"] == {
+        "source": "room", "model": "owner/choice", "use_local": False}
+
+
+@pytest.mark.parametrize("arguments,said", [
+    ({"model_scope": "room"}, "must be 'work', 'new_room' or empty"), ({"model_scope": "new_room", "model": ""}, "name model too")],
+    ids=["unknown", "without a model"])
+def test_a_model_scope_that_names_nothing_is_a_typed_argument_error_before_any_effect(room_start, arguments, said):
+    from ouroboros.tools.tool_result import _published_tool_result
+
+    ctx, start = room_start
+    event, text = start(True, project_name="Orchard Plans", **arguments)
+    assert event is None and said in text and "Nothing was scheduled" in text
+    result = _published_tool_result(ctx, None)
+    assert result.status == "error" and result.code == "TOOL_ARG_ERROR"
+
+
+def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_prose():
+    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, field descriptions included
+    when both fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this work from a
+    choice for the room it creates; an explicit empty scope is a call like the one that leaves it out."""
+    import inspect
+    import re
+
+    from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom
+    from ouroboros.request_wire_custom_validation import _schema_validation_error
+    from ouroboros.tools.control import get_tools
+
+    [tool] = [entry for entry in get_tools() if entry.name == "start_task"]
+    offered = tool.schema["parameters"]["properties"]
+    assert set(offered) == set(inspect.signature(tool.handler).parameters) - {"ctx"}
+    catalog = project_function_tools_to_openai_custom([{"type": "function", "function": tool.schema}])
+    wire = catalog.wire_tools()[0]["custom"]["description"]
+    lead = wire.partition("\n")[0]
+    assert offered["model"]["description"] not in lead and offered["model_scope"]["description"] not in lead
+    clauses = re.split(r"[.;] ", lead)
+    for mode, meaning in (("model_scope omitted or ''", "begins on it too, but not as your human's choice, even when you cite them"),
+                          ("'work'", "to this work"), ("'new_room'", "about that room, which keeps it as their choice"),
+                          ("existing room", "keeps its own: switch_model(scope='room')")):
+        assert any(mode in clause and meaning in clause for clause in clauses), mode
+    for scope in ({}, {"model_scope": ""}, {"model_scope": "work"}, {"model_scope": "new_room"}):
+        call = {"objective": "Do it", "title": "It", "model": "vendor/fast-one", **scope}
+        assert _schema_validation_error(catalog.schema_binding("start_task").schema(), call, "start_task") == ("", "")
+
+
+def test_a_start_in_the_main_chat_says_no_room_takes_the_model(room_start):
+    _ctx, start = room_start
+    event, text = start(True, model_scope="new_room")
+    assert event["metadata"] == {"lead": _lead(True)} and "creates no room" in text
+
+
+@pytest.mark.parametrize("state", ["closing", "unreadable"])
+def test_a_room_that_is_closing_or_unknown_is_no_new_room(room_start, monkeypatch, state):
+    from ouroboros import projects_registry
+
+    ctx, start = room_start
+    projects_registry.create_project(ctx.drive_root, "orchard")
+    if state == "closing":
+        projects_registry.begin_project_deletion(ctx.drive_root, "orchard")
+    else:
+        monkeypatch.setattr(projects_registry, "get_reserved_project",
+                            lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable registry")))
+    event, text = start(True, project_id="orchard")
+    assert event is None and ("unavailable" if state == "closing" else "is unknown. Nothing was scheduled") in text
+
+
+@pytest.mark.parametrize("scope", ["", "new_room"])
+@pytest.mark.parametrize("actor,allowed", [("root", True), ("full", True), ("act", False), ("child", False)])
+def test_only_a_caller_that_may_set_a_rooms_model_gives_one_to_a_new_room(room_start, actor, allowed, scope):
+    """The same bound as ``switch_model(scope="room")``: without it the cited model is this work's alone."""
+    ctx, start = room_start
+    if actor == "child":
+        ctx.task_metadata = {"delegation_role": "subagent", "parent_task_id": "parent"}
+    elif actor != "root":
+        ctx.task_metadata = {"initiator": "consciousness", "consciousness_autonomy": actor}
+    event, text = start(True, project_name="Orchard Plans", model_scope=scope)
+    assert event["metadata"]["lead"] == _lead(True)
+    assert ("room_choice" in event["metadata"]) is allowed
+    assert ("you may not set a room's model here" in text) is not allowed
+
+
+def test_an_explicit_retry_of_a_start_that_never_began_names_the_same_model_on_words_checked_again(
+        room_start, configured_model_start):
+    from ouroboros.promotion_intent import (
+        prepare_promotion_intent,
+        promotion_intent_notice,
+        reconcile_promotion_intents,
+    )
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_routing import _start_task
+
+    ctx, start = room_start
+    _ctx, events = configured_model_start
+    first, _text = start(True, model="vendor/unlisted", model_as_typed=True, model_scope="new_room",
+                         project_name="Orchard Plans", review_answer=True)
+    prepare_promotion_intent(ctx.drive_root, first)
+    reconcile_promotion_intents(ctx.drive_root, protected=set())
+    notice = promotion_intent_notice(first["task_id"], load_task_result(ctx.drive_root, first["task_id"], strict=True))
+    arguments = json.loads(notice.partition("start_task(")[2].partition("). Nothing restarts")[0])
+    assert {key: arguments.get(key) for key in (
+        "model", "model_scope", "model_as_typed", "owner_words", "project_name", "review_answer")} == {
+        "model": "vendor/unlisted", "model_scope": "new_room", "model_as_typed": True, "owner_words": "use the other one",
+        "project_name": "Orchard Plans", "review_answer": True}
+    _start_task(ctx, **arguments)
+    again = events[-1]
+    assert again["metadata"] == first["metadata"] and again["task_id"] != first["task_id"] and again["review_answer"] is True
+    events.clear()
+    ctx._owner_directives = []  # the work that retries holds no such words: the saved ones are not evidence of them
+    _start_task(ctx, **arguments)
+    assert not events
 
 
 @pytest.fixture(params=["start_task", "switch_model"])
@@ -395,8 +607,9 @@ def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(confi
 
 
 def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_mains_role(model_start, tmp_path, monkeypatch):
-    """``scope="new"`` is the capsule's own writer: the model new work starts on in Main, which a new room copies.
-    Asked to return the system model, it clears that choice, so Main's own binding (pin, window, tier) answers again."""
+    """``scope="new"`` is the capsule's own writer: the model new work starts on in Main, and a new room with it.
+    Asked to return the system model, it clears that choice, so Main's own binding (pin, window, tier) answers again
+    in Main; a room made then starts on Main's model, never on that binding."""
     from ouroboros import config
     from ouroboros.composer_cognition import main_chat_choice, new_room_choice
     from ouroboros.tools.control_models import cited_switch
@@ -426,7 +639,8 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     text = cited_switch(ctx, model="main", owner_words="Please use the other one", scope="new", project_id="")
     assert json.loads(text.splitlines()[0])["model_choice"] == {"kind": "main"}
     assert saved()["OUROBOROS_MAIN_CHAT_MODEL"] == "" and {key: saved()[key] for key in role} == role
-    assert new_room_choice() == {}
+    assert new_room_choice() == {"model_choice": {"kind": "model", "model": "vendor/system", "use_local": False},
+                                 "model_choice_copied": True}
 
 
 @pytest.mark.parametrize("connection,route", [
@@ -493,6 +707,22 @@ def test_configured_subagents_and_review_rows_suggest_only_model_routes(local_mo
     else:
         assert target not in text and "not verified" in text
         assert events[0]["metadata"]["lead"]["model"] == "kimi"
+
+
+@pytest.mark.parametrize("typed,local", [("openai::b-model", False), ("openai::b-model (local)", True)],
+                         ids=["bare", "labelled"])
+def test_a_local_label_only_the_catalog_keeps_never_makes_the_bare_id_local(local_model_choices, typed, local):
+    """Main and Light keep another id and the configured local model is another artifact; only a catalog row keeps this
+    id with its local label, as the factory and legacy rows write a role's Local box. That label is the row's lane: the
+    bare id stays the route it names, and the caller's own label chooses the lane."""
+    choose, events, settings, _catalog, _reads, _ctx = local_model_choices
+    settings.update({"LOCAL_MODEL_FILENAME": "qwen3-8b-q4_k_m.gguf", "OUROBOROS_SUBAGENTS": json.dumps({
+        "enabled": True, "items": [{"subagent_id": "chosen", "recommended_use": "A configured helper.",
+                                    "route": {"kind": "api_model", "target_id": "openai::b-model (local)"}}]})})
+    text = choose(typed)
+    assert "configured subagent row" in text, text
+    lead = events[-1]["metadata"]["lead"]
+    assert (lead["model"], lead["use_local"]) == ("openai::b-model", local)
 
 
 def test_exact_catalogue_id_passes_with_its_date_and_configured_duplicate_wins(local_model_choices):

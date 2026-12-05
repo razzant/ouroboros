@@ -382,7 +382,9 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
 
 
 def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None) -> tuple[dict, dict]:
-    """Save the model new work in the Main chat starts on, which a new room copies; Main's reference follows Main.
+    """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
+    it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
+    follows Main.
     The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin)

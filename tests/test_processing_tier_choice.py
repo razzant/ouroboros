@@ -50,6 +50,7 @@ OWNER = {
     GLOBAL: "economy",
 }
 CHOSEN = {"kind": "model", "model": ASTRA, "use_local": False}
+FIRST_LEAD = {"source": "room", "model": SOL, "use_local": False, "copied": True}  # a room made while Main is SOL
 ROOM_ECONOMY = {"source": "room", "tier": "economy"}
 DEFAULT = {"source": "default"}
 CHAT_PROCESSING, CHAT_MODEL = "/api/owner/chat-processing", "/api/owner/chat-model"
@@ -645,7 +646,7 @@ def test_a_new_room_never_copies_the_main_chats_ultrafast(room):
     root, client = room
     assert _chat_ultrafast(client).status_code == 200
     made = projects.create_project(root, "after-ultrafast", origin="owner_ui")
-    assert "processing_choice" not in made and "model_choice" not in made
+    assert "processing_choice" not in made and made["model_choice"] == {"kind": "model", "model": SOL, "use_local": False}
     assert client.post(CHAT_PROCESSING, json={"processing": "fast", **MAIN_CHAT}).status_code == 200
     assert projects.create_project(root, "after-fast", origin="owner_ui")["processing_choice"] == "fast"
 
@@ -1403,8 +1404,8 @@ def test_admission_stamps_the_rooms_tier_once_and_the_decided_default_otherwise(
     roomed, plain, main = {"id": "roomed", "project_id": "alpha"}, {"id": "plain", "project_id": "beta"}, {"id": "main"}
     for task in (roomed, plain, main):
         route_choice.capture_lead(task, root)
-    assert roomed["metadata"] == {"lead": {"source": "main"}, "processing": ROOM_ECONOMY}
-    assert plain["metadata"] == {"lead": {"source": "main"}, "processing": DEFAULT}
+    assert roomed["metadata"] == {"lead": FIRST_LEAD, "processing": ROOM_ECONOMY}
+    assert plain["metadata"] == {"lead": FIRST_LEAD, "processing": DEFAULT}
     assert main["metadata"] == {"lead": {"source": "main"}, "processing": DEFAULT}
     # Main's own tier is Main's role option, never a carrier: Main's work keeps the decided Default and pays it.
     assert _main_tier(client, "fast").status_code == 200
@@ -1459,7 +1460,7 @@ def test_a_root_that_already_carries_a_tier_is_never_restamped(room, carrier):
     route_choice.capture_lead(task, root)
     route_choice.capture_lead(task, root, admitted=True, project=projects.get_project(root, "alpha"))
     assert task["metadata"]["processing"] == carrier
-    assert task["metadata"]["lead"] == {"source": "main"}, "the lead is still stamped on its own"
+    assert task["metadata"]["lead"] == FIRST_LEAD, "the lead is still stamped on its own"
 
 
 @pytest.mark.parametrize("extra,stamp", [
@@ -1588,7 +1589,7 @@ def test_a_conversation_turn_takes_its_rooms_tier_and_its_row_learns_it_by_frame
     # chat has its own choice to drift to), so a step rebuilt from the row never reads either as new.
     assert [frame for frame in frames if "processing" in (frame.get("facts") or {})] == [{
         "type": "direct_turn_bound", "task_id": turn["id"], "task_attempt": 1,
-        "facts": {"lead": {"source": "main"}, "processing": expected}}]
+        "facts": {"lead": FIRST_LEAD if project_id else {"source": "main"}, "processing": expected}}]
 
 
 @pytest.mark.parametrize("project_id", ["alpha", ""])

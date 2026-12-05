@@ -14,8 +14,9 @@ What is proved end to end (owner 10.11.2026: a room's model stays with its room;
 before it starts; the recent models are the server's; owner 26.11.2026: the Main chat's capsule saves the Main
 chat's own model and never writes Main the role):
 
-- a pick in a Project room's capsule is saved for that room, the next Send reaches the provider on that model, the
-  running card says whose model it is, and a reload keeps the room's choice;
+- a room starts with Main's model as its own; its sheet's first row makes it follow Main, and a pick in its capsule is
+  saved for that room: the next Send reaches the provider on it, the running card says whose model it is, and a reload
+  keeps the room's choice;
 - the Main chat's capsule saves that chat's own model without a question, Main the role stays as it was, and the
   next work in Main runs on the pick while a room that follows Main still runs on Main's;
 - a queued work is moved from its card before it starts (``at_start``) and then runs on the model it was given;
@@ -56,6 +57,7 @@ from tests._model_choice_browser import (
     _preferences,
     _row,
     _send,
+    _sheet_follow,
     _sheet_pick,
     _state,
     _work_of,
@@ -96,15 +98,25 @@ def test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider(d
             assert _state(page)["main_route"] == {"model": MAIN, "use_local": False}
             assert _preferences(page)["model_recents"] == [], "no model was chosen yet"
 
-            # --- 1. A Project room: its capsule follows Main until it chooses; a pick is saved for the room at once.
+            # --- 1. A Project room: its capsule holds the model it started with. One room is set to follow Main by the
+            #        first row of its sheet; a pick in the other is saved for that room at once.
             alpha = _post(page, "/api/projects", {"name": "Wire alpha"})["project"]
             beta = _post(page, "/api/projects", {"name": "Wire beta"})["project"]
+            follower = f"#{_open_project(page, beta)}-model-mode"
+            _sheet_follow(page, follower)
+            page.wait_for_function("(sel) => document.querySelector(sel).dataset.own === 'false'", arg=follower, timeout=20_000)
+            page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
+            closed = page.evaluate(_CAPSULE, follower)
+            assert (closed["name"], closed["value"]) == ("Main", "mock-main"), closed
+            assert writes == [("owner/chat-model", {"kind": "main", "project_id": beta["id"]})], writes
             prefix = _open_project(page, alpha)
             capsule = f"#{prefix}-model-mode"
             closed = page.evaluate(_CAPSULE, capsule)
-            assert (closed["name"], closed["value"], closed["own"]) == ("Main", "mock-main", "false"), closed
+            assert (closed["value"], closed["own"]) == ("mock-main", "true") and closed["name"] != "Main", closed
             _sheet_pick(page, capsule, PICKED)
-            page.wait_for_function("(sel) => document.querySelector(sel).dataset.own === 'true'", arg=capsule, timeout=20_000)
+            # The room had its own model before the pick too: what changes is the model its capsule names.
+            page.wait_for_function("(sel) => document.querySelector(sel + ' .chat-capsule-value')?.textContent === 'mock-picked'",
+                                   arg=capsule, timeout=20_000)
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)  # a room's pick closes it
             picked = page.evaluate(_CAPSULE, capsule)
             assert picked["value"] == "mock-picked" and picked["name"] != "Main", picked

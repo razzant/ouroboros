@@ -394,14 +394,14 @@ def test_a_pin_reaches_every_window_survives_a_reload_and_chooses_nothing(direct
             _shot(two, evidence, f"pins-second-window-{engine}")
             assert one.query_selector(".ui-popup.model-sheet") and two.query_selector(".ui-popup.model-sheet"), "a Pin leaves both sheets open"
 
-            # A Pin chooses nothing: no model write, the room still follows Main, no recent model, both capsules as they were.
+            # A Pin chooses nothing: no model write, the room keeps its model, no recent model, both capsules as they were.
             assert not _sent(writes["one"], "owner/chat-model") and not _sent(writes["two"], "owner/chat-model"), writes
-            assert next(p for p in _state(one)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "main"}
+            assert next(p for p in _state(one)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "model", **_route(MAIN)}
             prefs = _preferences(one)
             assert prefs["model_pins"] == [other] and prefs["model_recents"] == [], prefs
             for page in (one, two):
                 capsule_now = page.evaluate(_CAPSULE, capsule)
-                assert (capsule_now["name"], capsule_now["value"], capsule_now["own"]) == ("Main", "mock-main", "false"), capsule_now
+                assert (capsule_now["value"], capsule_now["own"]) == ("mock-main", "true") and capsule_now["name"] != "Main", capsule_now
 
             # A reload keeps it, and the Main chat lists it too: a pin is the owner's, for every room.
             one.reload(wait_until="domcontentloaded")
@@ -452,7 +452,7 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             _legacy_catalog(page)
             _load(page, server["url"])
 
-            # --- (e) The Main chat: its sheet is a room's (no row follows Main; a pick is tests/test_new_work_browser.py's);
+            # --- (e) The Main chat: its sheet is a room's without Main's row (a pick is tests/test_new_work_browser.py's);
             #         its tier is its own, posts at once with no dialog, and never writes Main the role's.
             _open_sheet(page, MAIN_CAPSULE)
             sheet = page.evaluate(_SHEET)
@@ -626,16 +626,16 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
             assert page.evaluate(_CAPSULE, capsule)["focused"], "Escape closes and gives the focus back to the capsule"
 
-            # Opened again: the pinned model stands first; Enter on its Pin takes it back.
+            # Opened again: the pinned model stands first under Main's row; Enter on its Pin takes it back.
             page.keyboard.press("Enter")
             page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=20_000)
             assert page.evaluate(_SHEET)["focus"] == "field"
-            assert walk_to(0)["row"] == f"route|{route}", "the pinned model is the first row"
+            assert walk_to(1)["row"] == f"route|{route}", "the pinned model is the first row under Main's, which has no Pin"
             with page.expect_response(_pin_write) as reply:
                 page.keyboard.press("Enter")
             assert json.loads(reply.value.request.post_data) == {"model_pins": {"unpin": [_route(route)]}}
             page.wait_for_function(f"() => ({_PINNED})().length === 0", timeout=10_000)
-            assert next(p for p in _state(page)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "main"}
+            assert next(p for p in _state(page)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "model", **_route(MAIN)}
 
             # The strip's ends: past Fast (the last tier offered here) the arrows and End stay on Fast, which keeps the
             # strip's one tab stop; Home goes to Flex.
@@ -763,6 +763,7 @@ def test_unavailable_inherited_ultrafast_can_be_left_by_keyboard(direct_server_w
         writes = _record(page)
         _load(page, server["url"])
         room = _post(page, "/api/projects", {"name": "Fixture · inherited Ultra"})["project"]
+        _post(page, "/api/owner/chat-model", {"kind": "main", "project_id": room["id"]})  # only following it takes Main's tier
         prefix = _open_project(page, room)
         _open_sheet(page, f"#{prefix}-model-mode")
         ultra = page.locator(_SEG.format("ultrafast"))

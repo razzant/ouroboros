@@ -328,6 +328,12 @@ def _sheet_pick(page, capsule: str, route: str, *, finger: bool = False) -> None
     (page.tap if finger else page.click)(f"{_row(route)} .chat-model-cell")
 
 
+def _sheet_follow(page, capsule: str, *, finger: bool = False) -> None:
+    """A room's one way to follow Main: a press on Main's row, the first of its sheet."""
+    _open_sheet(page, capsule, finger=finger)
+    (page.tap if finger else page.click)('.ui-popup.model-sheet .chat-model-row[data-row="main"] .chat-model-cell')
+
+
 def _send(page, prefix: str, marker: str, *, finger: bool = False) -> None:
     page.fill(f"#{prefix}-input", marker)
     (page.tap if finger else page.click)(f"#{prefix}-send")

@@ -13,6 +13,7 @@ RESERVED_TEMPLATE_FIELDS = frozenset({
     "lead",  # the room's primary is captured by the host when the occurrence is admitted
     "processing",  # and so is its processing tier, beside it
     "started_recipient",  # host-stamped start confirmation for a remote recipient
+    "room_choice",  # the model one start was allowed to name for the room it registers
     "work_kind", "owner_ingress", "schedule_writer_kind", "wake_cause", "focus", "consciousness_cause", "origin_wake_task_id",
     "focus_transport",
     "workspace_root", "workspace_mode", "memory_mode", "drive_root",

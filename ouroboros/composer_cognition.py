@@ -9,10 +9,11 @@ Actor lifetimes and room resolution belong to the task-settings owner.
 
 The model new work starts on is each room's own. A Project keeps it on its registry row (``model_choice``;
 absent, the room follows the configured Main), the Main chat in two settings of its own (``MAIN_CHAT_MODEL_KEY``,
-``MAIN_CHAT_PROCESSING_KEY``) that no role reads. A new Project copies the Main chat's model and tier once
-(``new_room_choice``). A copied model is the room's from then on and is marked ``model_choice_copied`` until its
-owner chooses there: a copy is not their choice for that room. While the Main chat follows Main the copy
-follows too, so nothing turns Main's own binding (its account, window and tier) into a carried route unasked.
+``MAIN_CHAT_PROCESSING_KEY``) that no role reads. A new Project starts with a concrete model of its own
+(``new_room_choice``): the one its start was allowed to name for it, else the one new work in the Main chat would
+run on at that moment, and the Main chat's tier. It is the room's from then on, on Auto and its route's own window;
+Main's binding (its account, window and tier) is never carried. ``model_choice_copied`` marks a model its owner did
+not choose for that room, until they choose there; following Main is a choice they make too.
 Admission and the work's lead belong to ``route_choice``. The processing tier (``processing_choice``) is an
 independent axis beside the model; absent, work keeps the default resolution (Main's tier for work that follows
 Main, the default tier for a model of the room's own).
@@ -45,10 +46,9 @@ from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, effo
 COGNITION_KEYS = ("OUROBOROS_CONTEXT_MODE", *EFFORT_RANGE_KEYS, "OUROBOROS_SUBAGENTS_MODE")
 # The Main chat's own model (a route label, blank: follows Main) and tier (blank: Default) for new work there.
 MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
-# A room follows Main (the default and reset) or chooses one route; a reference is never a pin.
+# A room follows Main (its owner's choice, and a row without one) or has one route; a reference is never a pin.
 MAIN_REFERENCE = {"kind": "main"}
 MODEL_CHOICE_KINDS = ("main", "model")
-_MAX_ROUTE_CHARS = 400
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -56,8 +56,9 @@ def normalize_model_choice(raw: Any) -> dict:
     """The canonical room choice; ``ValueError`` names what is wrong. Empty is Main's reference.
 
     A route is checked against the one route grammar only: the catalog suggests, it never admits, so an
-    unknown or unlisted model stays the owner's choice. Locality is its own field (a `` (local)`` label
-    becomes it); a subscription route is never local."""
+    unknown or unlisted model stays the owner's choice, and a route Settings holds for Main, however long,
+    is the same route in a room that begins on it and in the leads it gives. Locality is its own field (a
+    `` (local)`` label becomes it); a subscription route is never local."""
     if raw is None or raw == "":
         return dict(MAIN_REFERENCE)
     if isinstance(raw, str):
@@ -75,8 +76,8 @@ def normalize_model_choice(raw: Any) -> dict:
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
     model, use_local = raw.get("model"), raw.get("use_local", False)
-    if not isinstance(model, str) or not model.strip() or len(model) > _MAX_ROUTE_CHARS or _CONTROL.search(model):
-        raise ValueError(f"A chosen model is a route of at most {_MAX_ROUTE_CHARS} printable characters")
+    if not isinstance(model, str) or not model.strip() or _CONTROL.search(model):
+        raise ValueError("A chosen model is a route of printable characters")
     if not isinstance(use_local, bool):
         raise ValueError("use_local must be true or false")
     parts = parse_model_route(model)
@@ -128,8 +129,7 @@ def main_chat_saved(settings: Mapping[str, Any]) -> tuple[dict, str, str]:
     """The Main chat's settings as saved: its model choice, its tier's word and the consent word an Ultrafast was
     saved with (``""`` for any other tier). Whether that Ultrafast is in force is ``main_chat_choice``'s answer."""
     route = str(settings.get(MAIN_CHAT_MODEL_KEY) or "").strip()
-    # The stored local label is the choice's locality (``main_chat_route_setting``): read as such before the grammar's
-    # length rule, so a local model whose name fills that rule reads back as it was saved.
+    # The stored local label is the choice's locality (``main_chat_route_setting``), never part of the model's name.
     local = route.endswith(" (local)")
     choice = (_tolerant_choice({"kind": "model", "model": route.removesuffix(" (local)"), "use_local": local},
                                "the Main chat") if route else dict(MAIN_REFERENCE))
@@ -186,18 +186,38 @@ def main_chat_route_setting(choice: Mapping[str, Any]) -> str:
     return local_lane_label(choice["model"], choice["use_local"]) if choice.get("kind") == "model" else ""
 
 
-def new_room_choice(settings: Mapping[str, Any] | None = None) -> dict:
-    """The row fields a new Project copies from the Main chat, once: its model (marked a copy) and its tier.
-    A Main chat that follows Main adds none, so the new room follows Main as it always did. Ultrafast is never
-    copied: it was confirmed for the Main chat's route, and a room's own tier names none."""
-    saved = main_chat_choice(settings)
-    choice, tier = saved["model_choice"], saved["processing_choice"]
-    return {**({"model_choice": choice, "model_choice_copied": True} if choice["kind"] == "model" else {}),
-            **({"processing_choice": tier} if tier and tier != "ultrafast" else {})}
+def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping[str, Any] | None = None) -> dict:
+    """The row fields a new Project starts with, once, from one settings read: a concrete model and the Main chat's
+    tier. The model is ``assigned``, what its start was allowed to name for the room (``control_models.start_choice``),
+    else what new work in the Main chat would run on: its own choice, or Main's route where it follows Main (the
+    resolver every route consumer shares, never a momentary fallback), marked as not chosen for this room. A Main
+    whose route names no model choice leaves the room following it. Ultrafast is never copied: it was confirmed for
+    the Main chat's route, and a room's own tier names none; nor is any consent to a server engine."""
+    if settings is None:
+        from ouroboros import config
+
+        settings = config.load_settings()
+    choice, tier, _consent = main_chat_saved(settings)
+    given = assigned if isinstance(assigned, Mapping) else {}
+    named, copied = _tolerant_choice(given.get("model_choice"), "a new room's start"), True
+    if named["kind"] == "model":
+        choice, copied = named, given.get("model_choice_copied") is True
+    elif choice["kind"] != "model":
+        from ouroboros.gateway.models import _local_model_entry
+        from ouroboros.gateway.owner_effort import _effective_main_route
+
+        main = _effective_main_route(dict(settings))
+        # The local lane runs the one configured model whatever id Main's route keeps (a subscription's too, with its
+        # Local box): the room takes that model, named as the catalog's Local row names it.
+        local = _local_model_entry(dict(settings)) if main["use_local"] else None
+        choice = _tolerant_choice({"kind": "model", "model": local["id"] if local else main["model"],
+                                   "use_local": main["use_local"]}, "Main")
+    model = {"model_choice": choice, **({"model_choice_copied": True} if copied else {})} if choice["kind"] == "model" else {}
+    return {**model, **({"processing_choice": tier} if tier and tier != "ultrafast" else {})}
 
 
 def model_choice_binds(project: Mapping[str, Any] | None) -> bool:
-    """Whether the room's model is its owner's choice for that room: a copy made at registration is not."""
+    """Whether the room's model is its owner's choice for that room: one it only started with is not."""
     return (project is not None and project_model_choice(project)["kind"] == "model"
             and project.get("model_choice_copied") is not True)
 
@@ -211,8 +231,9 @@ def model_choice_token(project_id: str, choice: Mapping[str, Any]) -> str:
 
 def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str, Any] | None = None) -> dict:
     """The model and tier new work starts on in the named Project, or in the Main chat, as saved now, with the
-    model's token. ``ValueError`` when the Project is unavailable. ``project``: its strict registry row where the
-    caller's own read already holds it, so the registry is not read a second time; it meets the same rule."""
+    model's token; ``model_choice_copied`` beside a room's model its owner did not choose there. ``ValueError`` when the
+    Project is unavailable. ``project``: its strict registry row where the caller's own read already holds it, so the
+    registry is not read a second time; it meets the same rule."""
     if project is None:
         project = read_room(drive_root, project_id)
     else:
@@ -220,18 +241,25 @@ def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str,
 
         if project.get("id") != project_id or project.get("lifecycle") != PROJECT_ACTIVE:
             raise ValueError(f"Project {project_id!r} is unavailable")
-    saved = (main_chat_choice() if project is None else
-             {"model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project)})
+    if project is None:
+        saved = main_chat_choice()
+    else:
+        saved = {"model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project)}
+        if saved["model_choice"]["kind"] == "model" and not model_choice_binds(project):
+            saved["model_choice_copied"] = True
     return {**saved, "choice_token": model_choice_token(project_id, saved["model_choice"])}
 
 
-def read_room(drive_root: Any, project_id: str = "") -> Mapping[str, Any] | None:
-    """The active Project's strict registry row, or None for work without a room (Main)."""
+def read_room(drive_root: Any, project_id: str = "", *, unregistered: bool = False) -> Mapping[str, Any] | None:
+    """The active Project's strict registry row, or None for work without a room (Main). ``unregistered``: an id no
+    Project holds answers ``{}``, the room a start would register; one held by a closing or gone Project never does."""
     if not project_id:
         return None
     from ouroboros import projects_registry as registry
 
     project = registry.get_reserved_project(drive_root, project_id, strict=True)
+    if project is None and unregistered:
+        return {}
     if project is None or project.get("lifecycle") != registry.PROJECT_ACTIVE:
         raise ValueError(f"Project {project_id!r} is unavailable")
     return project

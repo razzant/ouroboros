@@ -810,3 +810,27 @@ def test_promote_with_a_source_keeps_the_display_name_the_model_gave(tmp_path, m
     _, _, err3, pid3, created3 = resolve_promote_source(
         ctx, str(longer), "long-title", project_name="x" * (PROJECT_NAME_MAX + 1))
     assert err3 == "" and created3 is True and get_project(data, pid3)["name"] == "long-title"
+
+
+def test_a_sourced_rooms_first_model_is_set_where_its_row_is_registered(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import ouroboros.config as config
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.promotion_source import resolve_promote_source
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    ctx = SimpleNamespace(repo_dir=str(tmp_path / "repo"))
+    folder = tmp_path / "orchard-notes"
+    folder.mkdir()
+    chosen, other = ({"model_choice": {"kind": "model", "model": model, "use_local": False}} for model in ("vendor/one", "vendor/two"))
+    _, _, err, pid, created = resolve_promote_source(ctx, str(folder), "", initial_choice=chosen)
+    assert (err, pid, created) == ("", "orchard-notes", True)
+    row = get_project(data, pid)
+    assert row["model_choice"] == chosen["model_choice"] and "model_choice_copied" not in row
+    # Neither the worker-side create that follows nor the same source again gives the row another model.
+    assert create_project(data, pid, initial_choice=other)["created"] is False
+    assert resolve_promote_source(ctx, str(folder), "", initial_choice=other)[2:] == ("", pid, False)
+    assert get_project(data, pid)["model_choice"] == chosen["model_choice"]

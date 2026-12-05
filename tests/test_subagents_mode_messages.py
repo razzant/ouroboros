@@ -32,8 +32,8 @@ def test_acceptance_label_survives_room_switch_and_duplicate_echo(monkeypatch, p
     save_owner(values)
     settings_reader = config.load_settings
     if availability == "unsaved":
-        # Isolate the undecided loader result from this install's factory proposals.
-        monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+        # Isolate the undecided loader result from this install's factory proposals (a new room reads it strictly).
+        monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))
     assert subagents_availability(config.load_settings()) == availability
     room = projects.create_project(config.DATA_DIR, "alpha") if project else {"chat_id": 1, "id": ""}
     bridge, echoes = _web_bridge(config.DATA_DIR, monkeypatch)

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import types
 
+import pytest
 
 
 def _tool_ctx(tmp_path, metadata=None, **kwargs):
@@ -92,9 +93,16 @@ def test_a_resumed_turn_keeps_its_confirmed_reply_works_only_for_the_same_task(t
 # --- (d) an admitted promote names where the task actually landed -------------
 
 
-def test_an_unconfirmed_promote_names_what_was_requested_as_a_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arguments,asked", [
+    ({"project_name": "Dinosaurs"}, "new project 'Dinosaurs'"), ({"source": "orchard-notes"}, "project 'orchard-notes'"),
+    ({"source": "orchard-notes", "destination": "owner", "owner_quote": "held"}, "project 'orchard-notes'"),
+    ({}, "the main chat")], ids=["name", "source", "private source", "nothing"])
+def test_an_unconfirmed_promote_names_what_was_requested_as_a_request(tmp_path, monkeypatch, arguments, asked):
     """No receipt means no known destination, so the sentence says what was ASKED
-    for and that the outcome is unknown — never a room the task may not be in."""
+    for and that the outcome is unknown — never a room the task may not be in. A source names
+    its room when nothing else does, also for my human's private start, which inherits none.
+    The start is sent once: an unknown outcome is read, never repeated."""
+    from ouroboros import presence_owner_contact
     from ouroboros.tools import control_events
     from ouroboros.tools.control import _start_task
 
@@ -102,15 +110,17 @@ def test_an_unconfirmed_promote_names_what_was_requested_as_a_request(tmp_path, 
         control_events, "_wait_for_promotion_admission",
         lambda *_a, **_k: {"status": "unconfirmed", "reason": "confirmation_timeout"},
     )
+    monkeypatch.setattr(presence_owner_contact, "private_start_source",
+                        lambda _ctx, handle: ({"chat_id": 1, "work_kind": "owner", "owner_quote": handle}, {}))
+    if "source" in arguments:
+        arguments = {**arguments, "source": str(tmp_path / arguments["source"])}
+    ctx = _tool_ctx(tmp_path, {"presence": {"binding_id": "place-1"}} if "destination" in arguments else None)
 
-    out = _start_task(
-        _tool_ctx(tmp_path), "Audit the issue", title="Issue audit", project_name="Dinosaurs",
-
-    )
+    out = _start_task(ctx, "Audit the issue", title="Issue audit", **arguments)
 
     assert out.startswith("Not confirmed yet:")
-    assert "admission to new project 'Dinosaurs'" in out
-    assert "is pending" in out
+    assert f"admission to {asked} is pending" in out
+    assert [event["type"] for event in ctx.pending_events] == ["promote_chat_to_task"]
 
 
 # --- (e) a relayed owner steer refused by a pending cancel: receipt, no bubble ---

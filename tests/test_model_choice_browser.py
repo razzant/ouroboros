@@ -11,12 +11,15 @@ nothing is wider than the screen.
 
 ``test_model_choice_on_the_real_server``: nothing of the server is answered. The loopback provider lists its models,
 holds marked calls and refuses one model, so the page shows what the server itself publishes: a room following Main
-and with its own model, the Main chat's open sheet and its field in use, a
+and one with its own model, the Main chat's open sheet and its field in use, a
 running card, a queued card, the card's sheet, a work on a fallback in amber with its three exits, and the arrow of a
 follower after Main the role changed (through Settings' writer: no capsule writes Main). Each state is read from the page and pictured at the four widths in both themes for the owner
 (``OUROBOROS_UI_EVIDENCE_DIR``). The circle editor and the place sheet's Model field close the set; a place needs a
 connector the smoke server does not have, so the places list is answered by the test there, as in
 ``test_circle_model_browser``.
+
+A room's own Model sheet at that walk's narrow widths, the room's transcript 282 and 581 px wide, in both themes:
+``test_a_rooms_sheet_at_the_narrow_widths_on_its_own_model_and_following_main``.
 """
 from __future__ import annotations
 
@@ -52,6 +55,7 @@ from tests._model_choice_browser import (
 from tests.test_circle_model_browser import _catalog as _places_catalog
 from tests.test_circle_model_browser import _circle, _place
 from tests.test_effort_range_browser import _launch
+from tests.test_new_work_browser import _LEAD, ROOM_LEAD
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 -- fixture
 
 pytestmark = [pytest.mark.ui_browser]
@@ -438,19 +442,27 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             logs = _post(desk, "/api/projects", {"name": "Logs"})["project"]
             capsule = f"#pchat-{alpha['id']}-model-mode"
 
-            # --- 01: a room follows Main until it chooses.
-            in_room(alpha, "01", "capsule-follows-main")
-            _open_project(desk, alpha)
-            follows = desk.evaluate(_CAPSULE, capsule)
+            for room in (site, logs):  # these two follow Main (the press on its row: tests/test_chat_model_wire_browser.py)
+                _post(desk, "/api/owner/chat-model", {"kind": "main", "project_id": room["id"]})
+
+            # --- 01: a room that follows Main.
+            follows_main = "() => document.querySelector('#pchat-%s-model-mode').dataset.own === 'false'" % site["id"]
+            in_room(site, "01", "capsule-follows-main", lambda page: page.wait_for_function(follows_main, timeout=20_000))
+            _open_project(desk, site)
+            follows = desk.evaluate(_CAPSULE, f"#pchat-{site['id']}-model-mode")
             assert (follows["name"], follows["value"], follows["own"]) == ("Main", "mock-main", "false"), follows
             _close_project(desk)
 
-            # --- The room chooses its own model. 02: its closed capsule. 03: the Main chat's open sheet. 04: its field
-            #     in use.
+            # --- A room on the model it started with chooses another. 02: its closed capsule. 03: the Main chat's open
+            #     sheet. 04: its field in use.
             _open_project(desk, alpha)
+            first = desk.evaluate(_CAPSULE, capsule)
+            assert (first["value"], first["own"]) == ("mock-main", "true") and first["name"] != "Main", first
             open_sheet(desk, capsule)
             desk.click(f"{_row(PICKED)} .chat-model-cell")
-            desk.wait_for_function("(sel) => document.querySelector(sel).dataset.own === 'true'", arg=capsule, timeout=20_000)
+            # The room had its own model before the pick too: what changes is the model its capsule names.
+            desk.wait_for_function("(sel) => document.querySelector(sel + ' .chat-capsule-value')?.textContent === 'mock-picked'",
+                                   arg=capsule, timeout=20_000)
             desk.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)  # a room's pick closes it
             own = desk.evaluate(_CAPSULE, capsule)
             assert own["value"] == "mock-picked" and own["name"] != "Main", own
@@ -695,5 +707,108 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             except Exception:  # noqa: BLE001 - diagnostics only: a page may be gone
                 pass
             phone_browser.close()
+            browser.close()
+    assert not problems, problems
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 3. A room's own Model sheet at the walk's two narrow widths, the room's transcript 282 and 581 px wide
+# ---------------------------------------------------------------------------------------------------------------------
+
+NARROW = (282, 581)
+
+
+def _real_server(server: dict, monkeypatch) -> None:
+    """The walk's real server again on Main mock-main, its models served by the loopback provider."""
+    server["stop_server"]()
+    settings_path = server["data_dir"] / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light", OUROBOROS_TASK_REVIEW_MODE="off",
+                    OUROBOROS_SAFETY_MODE="off", OUROBOROS_MAX_WORKERS=2, OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    provider = Provider(models=("mock-main", "mock-light", "mock-other"))
+    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: provider.post(handler))
+    monkeypatch.setattr(fixtures_mock_llm._Handler, "do_GET", lambda handler: provider.get(handler), raising=False)
+    server["start_server"]()
+
+
+def _narrow_picture(page, shots: pathlib.Path, name: str, problems: list) -> None:
+    """The open sheet in both themes, with what the walk's ``picture`` asks of every frame."""
+    _quiet(page)
+    page.wait_for_timeout(350)  # a transient hover hint has left before the frame
+    for theme in ("dark", "light"):
+        _theme(page, theme)
+        page.screenshot(path=str(shots / f"{name}-{theme}.png"), animations="disabled")
+        if page.evaluate(_WIDE) > 0:
+            problems.append((name, theme, "something is wider than the screen", page.evaluate(_WIDE)))
+        if page.evaluate(_FACTS_OVER):
+            problems.append((name, theme, "a route's facts overflow its row", page.evaluate(_FACTS_OVER)))
+        for fact in page.evaluate(_FACT_LINES):
+            lines = fact["lines"]
+            if lines and (len(lines) > 1 or lines[0]["top"] >= fact["nameBottom"] - 0.5) and not (
+                    lines[0]["top"] >= fact["nameBottom"] - 0.5 and abs(lines[0]["left"] - fact["nameLeft"]) <= 0.5
+                    and all(abs(line["left"] - lines[0]["left"]) <= 0.5 for line in lines[1:])):
+                problems.append((name, theme, "wrapped facts start under the model's name", fact))
+    _theme(page, "dark")
+
+
+def _chosen(said: dict) -> list:
+    return [row["row"] for group in said["groups"] for row in group["rows"] if row["selected"]]
+
+
+def test_a_rooms_sheet_at_the_narrow_widths_on_its_own_model_and_following_main(direct_server_with_data, monkeypatch, tmp_path):  # noqa: F811
+    """A room's Model sheet in both themes: one room on the model it started with, one that follows Main. Both open
+    with Main's row first, saying where Main's model is set, then the room's one line and the room's model first among
+    the recent ones. The chosen row is the room's model in the first room and Main's row in the second, never
+    mock-main's own row there (model_list.js `here`). The walk above pictures these rooms' closed capsules and the
+    Main chat's sheet at these widths; test_new_work_browser pictures a room's sheet at 1512 and 390 px."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _real_server(server, monkeypatch)
+    shots = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
+    shots.mkdir(parents=True, exist_ok=True)
+    seen: dict = {}
+    problems: list = []  # what a picture shows wrong, asserted after the walk
+
+    with sync_playwright() as pw:
+        browser, desk = _launch(pw, "chromium", viewport=WIDE)
+        try:
+            desk.goto(server["url"], wait_until="domcontentloaded", timeout=30_000)
+            _capsule_ready(desk, "#chat-model-mode")
+            own = _post(desk, "/api/projects", {"name": "Research"})["project"]
+            site = _post(desk, "/api/projects", {"name": "Site"})["project"]
+            _post(desk, "/api/owner/chat-model", {"kind": "main", "project_id": site["id"]})
+            rooms = {row["id"]: row["model_choice"] for row in _state(desk)["projects"]}
+            assert rooms == {own["id"]: {"kind": "model", "model": MAIN, "use_local": False}, site["id"]: {"kind": "main"}}, rooms
+            for room, follows in ((own, False), (site, True)):
+                capsule = f"#pchat-{room['id']}-model-mode"
+                for width in NARROW:
+                    _fit_room(desk, room, width)
+                    desk.wait_for_function("([sel, own]) => document.querySelector(sel)?.dataset.own === own",
+                                           arg=[capsule, str(not follows).lower()], timeout=20_000)
+                    _open_sheet(desk, capsule)
+                    desk.wait_for_timeout(500)  # the sheet's own entrance
+                    name = f"slice-room-{'follows-main' if follows else 'own-model'}-{width}"
+                    said = desk.evaluate(_SHEET)
+                    seen[name] = {**said, "lead": desk.evaluate(_LEAD)}
+                    main_row, recent = said["groups"][0]["rows"][0], said["groups"][1]
+                    assert (main_row["row"], main_row["id"], main_row["facts"], main_row["selected"], main_row["pinned"]) == \
+                        ("main", "Main", "Follows Settings › Models · mock-main", follows, None), said
+                    assert desk.evaluate(_LEAD) == ROOM_LEAD and said["inside"], seen[name]
+                    assert recent["heading"] == "Recent" and (recent["rows"][0]["id"], recent["rows"][0]["selected"]) == \
+                        ("mock-main", not follows), said
+                    assert _chosen(said) == (["main"] if follows else [f"route|{MAIN}"]), ("one chosen row", said)
+                    _narrow_picture(desk, shots, name, problems)
+                    _close_sheet(desk)
+                    _close_project(desk)
+        finally:
+            seen["problems"] = problems
+            (shots / "slice-room-seen.json").write_text(json.dumps(seen, indent=2, default=str), encoding="utf-8")
+            try:
+                desk.screenshot(path=str(shots / "slice-room-last.png"))
+            except Exception:  # noqa: BLE001 - diagnostics only: the page may be gone
+                pass
             browser.close()
     assert not problems, problems

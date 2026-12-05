@@ -1,18 +1,19 @@
 /**
  * The Model capsule (docs/DESIGN.md "Composer owner controls"): the first capsule of the composer's row, before
  * Subagents, Context and Effort, and one of their family closed. It holds the model the next work in its room starts
- * on and keeps it until its owner changes it; the Main chat's own is also what a new room copies. Until a room
- * chooses it follows Main and says so: the name word is `Main`, the value Main's model. Closed, the capsule shows the
- * room's model and its non-Standard tier, never the model of a running work. No pick here writes Main the role.
+ * on and keeps it until its owner changes it; the Main chat's is also what a new room starts with. While it follows
+ * Main it says so: the name word is `Main`, the value Main's model. Closed, the capsule shows the room's model and its
+ * non-Standard tier, never the model of a running work. No pick here writes Main the role.
  *
  * A press opens the Model sheet (model_sheet.js; never hover): search, the pinned and recent models, all sources, and
  * at its foot the room's processing tier. The sheet lists only the sources that can lead a work, one row per
  * (source, model) (chat_model_routes.js); the catalog suggests and never admits, so any id can still be typed. A row
- * is always that route: the one current now changes nothing, and none follows Main again. A pick saves at once
- * through `POST /api/owner/chat-model`, its tier through `POST /api/owner/chat-processing`; Send waits for both. The
- * strip offers what the scope's own route says where it is bound (processing_choice.js): what follows Main runs on
- * Main's account, its pin or Auto, which the settings say (until they do nothing of an account is confirmed: an
- * unread pin is never read as Auto); a room's own model on Auto across its source's accounts.
+ * is always that route, and the choice current now changes nothing. A room's sheet starts with Main's row, the one way
+ * to follow Main, so the model a following room runs on, pressed, becomes its own; the Main chat's sheet has no such
+ * row. A pick saves at once through `POST /api/owner/chat-model`, its tier through `POST /api/owner/chat-processing`;
+ * Send waits for both. The strip offers what the scope's own route says where it is bound (processing_choice.js): what
+ * follows Main runs on Main's account, its pin or Auto, which the settings say (until they do nothing of an account is
+ * confirmed: an unread pin is never read as Auto); a room's own model on Auto across its source's accounts.
  *
  * A pick that leaves the room on another model than it was arms this window: its next message is sent as new work on
  * that model (`newWork`), whatever work already runs here. The frame names only the saved choice's token; the host
@@ -113,17 +114,35 @@ export function createModelControl({
     // `baseline` what the room had before. Null: an ordinary message. `flight` is that record once a message went
     // out naming it (`id`), kept until the host says how it took the message; `freed` when the owner gave the
     // message's unconfirmed copy up first. A pick made while it waits is another choice with its own record.
-    let armed = null, flight = null;
+    // `picked`: the record this window's last saved pick made, armed or not. A pick that armed nothing (it ran the same
+    // model) is still the room's choice when a message sent before it lands: that message's record never comes back over it.
+    // `unanswered`: the pick saving now, by what it read the room as standing on (`baseline`): a message that lands
+    // before its answer corrects that too, so either order of the two arms the same (`land`).
+    let armed = null, flight = null, picked = null, unanswered = null;
     let sheet = null, markKey = null, nameWords = null;
     let detailAsked = null;  // the routed value whose own endpoints the open sheet asked for
 
     const follows = () => state.choice.kind === 'main';
-    const shown = () => (follows() ? state.main : normalizeRoute(state.choice));
+    // The model a saved choice means now: following Main is Main's model, wherever Main went.
+    const routeOf = (choice) => (choice.kind === 'main' ? state.main : normalizeRoute(choice));
+    const shown = () => routeOf(state.choice);
+    // Whether new work starts on one model by either choice. A room's pin of the model it follows, or its return to
+    // follow it, moves no model; the Main chat's sheet has no such move. Every local route is the one local lane, which
+    // runs the configured model whatever id the route keeps (`llm_local`; a trailing ` (local)` is that lane, as
+    // parse_model_route reads it): Main's route may keep another spelling, or a subscription's id, than a room's own.
+    const lane = (route) => (route?.use_local || route?.model.endsWith(' (local)') ? { model: '', use_local: true } : route);
+    // The row for the model new work here runs on now. Following Main on the local lane it is the configured local
+    // model by the catalog's id, as a new room's registration names it (`new_room_choice`), never Main's spelling of
+    // the lane: a subscription's id with its Local box is a pair no choice or Pin can save. Null until the catalog lists
+    // that model. A room's press on it pins it; the Main chat's is no move at all (`pick`).
+    const pickable = (route) => (follows() && lane(route)?.use_local
+        ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
+    const sameModel = (one, other) => sameChoice(one, other) || (!isMain && sameRoute(lane(routeOf(one)), lane(routeOf(other))));
     const tiers = () => store.tiers?.() || null;
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
     // The tier a pick would run on here, for the catalog's price beside it (a catalog price is Standard's). The row
-    // current now changes nothing when pressed, so it keeps the tier the room's work runs on: Main's while it follows.
+    // current now changes nothing when pressed, so it keeps the tier work here runs on: Main's where that follows.
     const tierOf = (route, { main = false, current = false } = {}) => (current ? resolved()
         : state.tier || resolvedTier({ follows: main, tiers: tiers() }));
     const describe = (route) => (route ? describeRoute(store.index(), route, { tier: resolved() }) : null);
@@ -152,16 +171,20 @@ export function createModelControl({
     // The message in flight landed: `spent` (new work started on its choice), `waits` (the host gave it to a work, or
     // its owner gave its copy up: the choice waits for a message again) or `void` (refused: the choice is not the
     // room's any more). A pick made meanwhile is its own choice, never this message's: it only learns what the room
-    // stood on before it, which was read as this message's choice while it flew.
+    // stood on before it, which was read as this message's model while it flew (its choice, or a pick of the same model
+    // that moved nothing), the pick still saving too.
     function land(how) {
         const { token, choice, baseline } = flight;
         const read = flight.freed ? baseline : choice, stands = how === 'spent' ? choice : baseline;
         if (how === 'waits') flight = { ...flight, freed: true };  // a copy given up may still prove taken
         else flight = null;
-        if (!armed) return void (how === 'waits' && arm({ token, choice, baseline }));
-        if (how === 'void' && armed.token === token) return void arm(null);
-        if (!sameChoice(armed.baseline, read) || sameChoice(read, stands)) return;
-        arm(sameChoice(armed.choice, stands) ? null : { ...armed, baseline: stands });
+        const learns = (record) => sameModel(record.baseline, read);
+        if (unanswered && learns(unanswered)) unanswered.baseline = stands;
+        const record = armed || (picked && picked.token !== token && sameChoice(state.choice, picked.choice) ? picked : null);
+        if (!record) return void (how === 'waits' && arm({ token, choice, baseline }));
+        if (how === 'void' && record.token === token) return void arm(null);
+        if (!learns(record) || sameChoice(read, stands)) return;
+        arm(sameModel(record.choice, stands) ? null : { ...record, baseline: stands });
     }
 
     function render() {
@@ -213,15 +236,24 @@ export function createModelControl({
     }
 
     /* --- the sheet's words: what a pick leaves behind, what the tier strip applies to --- */
-    // Said above the rows while the room still follows Main, before any pick. It names where that model is set
-    // (Settings › Models: "Main" alone reads as the Main chat's own capsule) and Main's pinned account, then what a
-    // pick does: new tasks take it as every room's own model runs (Auto across its source's accounts, the model's own
-    // window, never Main's binding), and running ones keep theirs.
-    function followNote() {
+    // Said above the rows a pick is made from: new tasks take it as every room's own model runs (Auto across its
+    // source's accounts, the model's own window, never Main's binding), and running ones keep theirs. A room's sheet
+    // always says it, under Main's row: of the model it started with too, which takes no account or window of Main's.
+    // The Main chat's says it while it follows Main, after where that model is set (Settings › Models: "Main" alone
+    // reads as the Main chat's own capsule) and on which pinned account.
+    function leadNote() {
+        if (!isMain) return tr('model.note.room_route', 'A room’s own model runs new tasks on Auto across its source’s accounts and with its own context window, which can be smaller than Main’s; running tasks keep theirs.');
         if (!follows() || !state.main) return '';
-        const pin = accountOf(state.main);
         const picks = tr('model.note.own_route', 'New tasks here take the model you pick, on Auto across its source’s accounts and with its own context window; running tasks keep theirs.');
+        const pin = accountOf(state.main);
         return `${pin ? fmt('This model is set in Settings › Models, on its pinned account {account}.', { account: pin }) : tr('model.note.follows', 'This model is set in Settings › Models.')} ${picks}`;
+    }
+    // Main's row in a room's sheet: where its model is set, and the pinned account work that follows it runs on.
+    function mainFacts() {
+        const { short: model } = describe(state.main);
+        const account = store.mainAccount?.(state.main);
+        return account ? fmt('Follows Settings › Models · {model} · account {account}', { model, account })
+            : fmt('Follows Settings › Models · {model}', { model });
     }
     function scopeWords() {
         const tier = resolved();
@@ -235,6 +267,8 @@ export function createModelControl({
             : state.withheld ? tr('processing.scope.chat_ultrafast_withheld', 'The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.')
             : state.tier === 'ultrafast' && profiled() ? tr('processing.scope.chat_ultrafast_profile', 'for new work here, on its own calls to this model and profile from the first one; no new room copies it, running work keeps its own')
             : state.tier === 'ultrafast' ? tr('processing.scope.chat_ultrafast', 'for new work here, on calls to this model through the confirmed destination; no new room copies it, running work keeps its own')
+            // A new room copies the Main chat's own tier, never one it inherits (`new_room_choice`).
+            : !state.tier ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
                 : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
         return `${state_} · ${scope}`;
     }
@@ -293,9 +327,12 @@ export function createModelControl({
     /* --- saving: a pick posts at once and answers for itself --- */
     function saveChoice(choice) {
         if (state.saving || state.destroyed) return state.saving;
-        // What the room had before this window's picks; once another window moved its model, or a message went out
-        // on the pick (the room is read as standing on it until the host says otherwise), what it has now.
-        const baseline = armed && sameChoice(state.choice, armed.choice) ? armed.baseline : { ...state.choice };
+        // The room's saved choice now, which every window shares: a pin of the model the room followed is that model
+        // since, wherever Main went. A pick still waiting for its message keeps what the room had before it, until
+        // another window moves the model or a message goes out on it (the room is read as standing on it until the host
+        // says otherwise).
+        const pending = { baseline: armed && sameChoice(state.choice, armed.choice) ? armed.baseline : { ...state.choice } };
+        unanswered = pending;  // a message landing before the answer corrects it (`land`)
         el.dataset.disabled = 'true';
         state.saving = (async () => {
             try {
@@ -311,8 +348,9 @@ export function createModelControl({
                 state.choice = normalizeChoice(saved);
                 state.lastOk = true;
                 // Back on the model it was, the room is as it was: the next message is an ordinary one again.
-                const token = String(reply.choice_token || '');
-                arm(token && !sameChoice(state.choice, baseline) ? { token, choice: state.choice, baseline } : null);
+                const token = String(reply.choice_token || ''), { baseline } = pending;
+                picked = token ? { token, choice: state.choice, baseline } : null;
+                arm(token && !sameModel(state.choice, baseline) ? { token, choice: state.choice, baseline } : null);
             } catch (error) {
                 if (state.destroyed) return false;
                 state.lastOk = false;
@@ -320,6 +358,7 @@ export function createModelControl({
                 else showToast(error?.message || 'Could not change the model.', 'error');
             } finally {
                 state.saving = null;
+                if (unanswered === pending) unanswered = null;
                 if (!state.destroyed) {
                     el.dataset.disabled = 'false';
                     render();
@@ -331,16 +370,19 @@ export function createModelControl({
         })();
         return state.saving;
     }
-    /** One pick from the sheet. A row is always that route, Main's model now included; the row current now changes
-     *  nothing, so the room keeps what it has (a room that follows Main keeps following it). Its own model on a server
-     *  engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's own
-     *  answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
+    /** One pick from the sheet: a route, or null in a room (Main's row: follow Main). A row is always that route, Main's
+     *  model now included, so pressed in a room that follows Main it becomes the room's own; the choice current now
+     *  changes nothing (the Main chat, whose sheet has no row to follow Main, keeps following it). Its own model on a
+     *  server engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's
+     *  own answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
     function pick(route) {
-        if (state.saving || state.destroyed || !normalizeRoute(route)) return undefined;
-        const again = sameRoute(route, shown());
-        if ((again && !ownRemote()) || serverOlder()) return undefined;
-        if (!again) haptic('tick');  // another model, chosen by a press (haptics.js)
-        return saveChoice({ kind: 'model', model: route.model, use_local: route.use_local });
+        const own = normalizeRoute(route);
+        if (state.saving || state.destroyed || (!own && (isMain || route !== null))) return undefined;
+        const choice = own ? { kind: 'model', ...own } : { ...MAIN_CHOICE };
+        const again = isMain ? sameRoute(own, pickable(shown())) : sameChoice(choice, state.choice);
+        if ((again && !(own && ownRemote())) || serverOlder()) return undefined;
+        if (!again) haptic('tick');  // another choice, made by a press (haptics.js)
+        return saveChoice(choice);
     }
     /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
     function chooseTier(tier) {
@@ -401,14 +443,18 @@ export function createModelControl({
             anchor: row, label: isMain ? 'Model for new work here and in new rooms' : 'Model for new work here', doc, place, head: serverNote,
             stack: isStack, coarse: isCoarse, returnFocus: head,
             list: {
-                store, main: () => state.main, current: shown, mainRow: false, tierOf, lead: followNote,
+                store, main: () => state.main, current: () => pickable(shown()), tierOf, lead: leadNote,
+                // Main's row stands in a room's sheet alone; there the model Main runs on is no row current now.
+                mainRow: isMain ? false : 'follow', follows: () => !isMain && follows(), mainFacts,
                 // The room's model now, then the owner's recent ones: the row it stands on is always in view.
-                recents: () => [shown(), ...store.recents()].filter(Boolean),
+                recents: () => [pickable(shown()), ...store.recents()].filter(Boolean),
                 onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
                 onPin: setPinned,
                 onSettings: () => { closeSheet(); openSettings(); },
             },
-            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => (follows() ? shown() : null) },
+            // Main's pin decides what a route that follows Main runs on, and a room's Main row says its account
+            // even while the room has its own model: that sheet asks for it whatever the room's choice.
+            tier: { onChoose: chooseTier, view: tierView, mainRoute: () => (!isMain ? state.main : follows() ? shown() : null) },
             onClose: () => {
                 sheet = null;
                 head.setAttribute('aria-expanded', 'false');
@@ -446,8 +492,8 @@ export function createModelControl({
         el,
         capsule: control,
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
-         *  server engines (`computers`). A save in flight answers for itself; a body without a field keeps what was
-         *  last read. */
+         *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a
+         *  field keeps what was last read. */
         syncState(data) {
             if (state.destroyed || !data) return;
             if (data.computers !== undefined) state.computers = computersOf(data);
@@ -457,9 +503,11 @@ export function createModelControl({
                 state.keepsChat = Boolean(data.main_chat);
                 if (!state.keepsChat && armed) armed = null;  // an older server takes no new task: Send says so again
             }
+            // Main moves on its own: a save in flight answers for this room's choice alone, and its answer is judged
+            // against Main as it is by then (`saveChoice`), so Main's route is read whatever is saving.
+            const main = normalizeRoute(data.main_route);
+            if (main) state.main = main;
             if (!state.saving) {
-                const main = normalizeRoute(data.main_route);
-                if (main) state.main = main;
                 const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
                 if (room) state.choice = normalizeChoice(room.model_choice);
                 if (room && !state.tierSaving) {
@@ -478,7 +526,7 @@ export function createModelControl({
             await state.tierSaving;
             return model ? model : true;
         },
-        /** The capsule's one save path: a route. */
+        /** The capsule's one save path: a route, or null in a room (follow Main). */
         pick,
         chooseTier,
         /** What this window's next message is sent as (composer.js). */
@@ -486,7 +534,7 @@ export function createModelControl({
             /** Null for an ordinary message; else the saved choice's `token` the frame names, the `model` in the
              *  owner's word and `changed`: the room's model is no longer the one picked here (another window's
              *  pick), so nothing may be sent on it. */
-            armed: () => (armed ? { token: armed.token, model: describe(normalizeRoute(armed.choice))?.short || '',
+            armed: () => (armed ? { token: armed.token, model: describe(routeOf(armed.choice))?.short || '',
                 changed: !sameChoice(state.choice, armed.choice) } : null),
             /** The message `id` went out naming the choice `token`: no later message names it too, until the host
              *  says how it took that one. A pick made since (while the message's files were uploading) is another
@@ -513,7 +561,7 @@ export function createModelControl({
              *  message had not been taken; a later word that it was still settles it. */
             released(id) { if (flight?.id === String(id || '') && !flight.freed) land('waits'); },
             /** The pick made here no longer stands (said to the owner): the next message is an ordinary one. */
-            drop() { if (armed) arm(null); },
+            drop() { picked = null; if (armed) arm(null); },
         },
         open: openSheet,
         destroy() {
