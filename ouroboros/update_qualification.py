@@ -95,28 +95,61 @@ def _get_json(url: str):
         return json.load(response)
 
 
-def actions_pages(get, path: str, key: str):
-    """GitHub's named array inside a paginated Actions response. Stop fetching when the reader stops."""
-    seen, first_total, ids = 0, None, set()
+def actions_pages(get, path: str, key: str, *, newer_runs_at_head: bool = False):
+    """GitHub's named array inside a paginated Actions response, newest first. Stop fetching when the reader stops.
+
+    Strict by default: a listing whose total or rows change while it is read is not whole. A caller that reads a
+    workflow's run history for runs older than itself (`newer_runs_at_head`) may let runs created meanwhile at the head
+    pass (#4863: on a busy branch a merge lands during the minutes a long history takes to read). Each such run moves
+    every older row one place down, so the next page opens with exactly the rows that closed the previous one; those
+    rows, identical field for field, are left out and the listing stays whole for the rows it had at its first page.
+    It stays whole only while run ids are distinct, run numbers fall one by one across every row it keeps (a gap, a
+    deleted run included, leaves it not whole) and each page brings an unread row. A repeat that differs in any field
+    (a new attempt, a changed status), a total that shrank or any other change leaves it not whole, and that page is
+    yielded whole, so a reader keeps what it shows."""
+    seen_ids, seen_count, first_total, previous_total, previous_raw = set(), 0, None, None, []
+    last_number, shifted_before, ids_valid, ordered = None, False, True, True
     for page in count(1):
         data = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-        rows, total = data[key], data["total_count"]
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows) or type(total) is not int:
+        raw, total = data[key], data["total_count"]
+        if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw) or type(total) is not int:
             raise ValueError(f"invalid {key} page")
-        seen += len(rows)
         if first_total is None:
-            first_total = total
-        left = total - seen
+            first_total = previous_total = total
+        growth = total - previous_total
+        shifted = (newer_runs_at_head and key == "workflow_runs" and 0 < growth <= min(len(raw), len(previous_raw))
+                   and _same_rows(raw[:growth], previous_raw[-growth:]))
+        rows = raw[growth:] if shifted else raw
+        raw_ids = [row.get("id") for row in raw]
+        ids_valid = ids_valid and all(type(i) is int and i > 0 for i in raw_ids) and len(set(raw_ids)) == len(raw_ids)
+        numbers = [row.get("run_number") for row in rows]
+        chain = ([last_number] if last_number is not None else []) + numbers
+        # Consecutive, not only falling: two runs of one creation second may swap across a page boundary, and a gap
+        # is the only sign that a row moved past the reader (review R58). A deleted run leaves one too: not whole.
+        ordered = ordered and all(type(n) is int and n > 0 for n in numbers) and all(
+            a == b + 1 for a, b in zip(chain, chain[1:]))
+        shifted_before = shifted_before or shifted
         page_ids = [row["id"] for row in rows if type(row.get("id")) is int]
-        unique = not ids.intersection(page_ids) and len(set(page_ids)) == len(page_ids)
-        ids.update(page_ids)
-        exact = unique and total == first_total and left >= 0 and len(rows) <= 100 and (not left or len(rows) == 100)
-        # Positive rows from an incomplete listing survive. Only an exhaustive page can prove absence.
-        yield rows, left if exact else None
+        left = first_total - seen_count - len(rows)
+        exact = (not seen_ids.intersection(page_ids) and len(set(page_ids)) == len(page_ids)
+                 and (growth == 0 or shifted) and (not shifted_before or (ids_valid and ordered))
+                 and left >= 0 and len(raw) <= 100 and (not left or (len(raw) == 100 and rows)))
         if not exact:
+            # Positive rows from an incomplete listing survive. Only an exhaustive page can prove absence.
+            yield raw, None
             raise ValueError(f"incomplete {key} listing")
+        kept, last_number = len(rows), rows[-1].get("run_number") if rows else last_number  # before a reader holds them
+        previous_total, previous_raw = total, list(raw)
+        yield rows, left
         if not left:
             return
+        seen_ids.update(page_ids)
+        seen_count += kept
+
+
+def _same_rows(these, those) -> bool:
+    """Rows equal field for field and type for type (JSON's true is not its 1)."""
+    return [json.dumps(row, sort_keys=True) for row in these] == [json.dumps(row, sort_keys=True) for row in those]
 
 
 def range_candidate(run: dict, *, include_interrupted=False) -> bool:
