@@ -108,7 +108,7 @@ from ouroboros.delegate_registration_policy import confirm_registration, minted_
 from ouroboros.delegate_start_claims import PENDING_START_RETRY as _RETRY_HINT, claim_refusal_fields, use_delegate_computer
 from ouroboros.delegate_workspace_hold import start_workspace
 from ouroboros.delegate_documents import NO_DOCUMENTS, attach_selected_documents, attachment_parameters
-from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, replayed_lineage, start_inputs
+from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, remote_input_snapshot, replayed_lineage, start_inputs
 from ouroboros.helper_receipt import build as build_receipt, render as render_receipt, start_facts
 from ouroboros.delegate_shared import (  # noqa: F401
     _emit,
@@ -531,11 +531,10 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")))
             if refusal:
                 return refusal
-            readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
+            readonly_root, root = inputs.scope_root, inputs.scope_root or root
             preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
-                target_root = record_auth["target_root"]
-                authority_source = record_auth["source"]
+                target_root, authority_source = record_auth["target_root"], record_auth["source"]
                 if workspace == "in_place":
                     snapshot, snap_error, resource_ref, run_binding = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
@@ -543,6 +542,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 elif authority_source == "skill_payload":
                     snapshot, snap_error = _provision_payload_snapshot(
                         ctx, drive, record_auth, invocation_id)
+                elif prepared := remote_input_snapshot(ctx, drive, gateway, authority, inputs,
+                                                       invocation_id, directory_strategy, scope_paths):
+                    snapshot, snap_error, inputs = prepared
                 elif not (checkout := snapshot_checkout(ctx, target_root, preparation)):
                     try:
                         authority, directory_options, resource_ref = prepare_directory_execution(
@@ -570,16 +572,14 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if snapshot is not None:
                 binding_fingerprint = execution_binding_fingerprint(execution_root or root, target_root)
                 run_binding = execution_binding_text(execution_root or root, target_root, binding_fingerprint,
-                                                     evidence_root="" if authority_source == "skill_payload" else None, granted_scratch=service.scratch)
+                    evidence_root="" if authority_source == "skill_payload" else None, granted_scratch=service.scratch,
+                    standalone_investigation=bool(authority.investigation and getattr(snapshot, "standalone", False)), remote=bool(getattr(gateway, "stages_workspace", False)))
             elif directory_options and directory_options.get("isolation") == "envelope":
                 binding_fingerprint = execution_binding_fingerprint("", target_root, "directory_copy")
                 run_binding = directory_copy_binding_instruction(target_root, binding_fingerprint, investigation=authority.investigation)
-            instructions += run_binding  # and the same text in a continuation's prompt, which a resumed session reads (#2513)
+            instructions += inputs.instruction + run_binding  # also restated in continued prompts by their owners
             continuation = with_run_binding(continuation, authority, run_binding, execution_root or scope_root, inputs.selection_note, named_notes=_named_notes[0])
             sticky = authority.mode == "plan" or bool(continuation.custody.get("thread_id"))
-            # The one workspace fact its preparation, claim, retry and readers share: the body's execution folder, else
-            # the recorded execution root, else its thread's folder: a continued thread's own record, a new plan's
-            # in-place scope root (body, access and route unchanged).
             thread_folder = ((continuation.folder or "") if continuation.custody.get("thread_id") else scope_root) if sticky else ""
             used_workspace = start_workspace({"execution": {"workspaceRoot": execution_root}},
                                              root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else "",
@@ -595,12 +595,12 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if authority.access == "full":
                 gateway.ensure_full_access(scope_root)
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
-            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0])
+            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0], remote=bool(getattr(gateway, "stages_workspace", False)))
             held = getattr(ctx, "_session_held_heads", None)
             request_body = _start_request(ctx, route, authority, scope_root, continuation.prompt if continuation.facts else text,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))
-            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
+            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot, service=service)}, actor, gateway, route)
             if sticky:  # typed checks under the project lock, released before the thread creation below
                 confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id,
                                                       "registration_workspace": used_workspace}, registration_resolution)
@@ -695,7 +695,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                             engine_version=str(getattr(gateway, "engine_version", "") or ""),
                             snapshot_facts=_snapshot_facts(snapshot), documents=documents.facts, input_files=inputs.selected,
                             effort_fact=({} if recovering else actor.get("effort_fact")), receipt=start_facts(request_body, _start_lineage(request_body, invocation_id, authority, inputs, recovering), named),
-                            held=adopted, keyed=not getattr(gateway, "stages_workspace", False))
+                            held=adopted, keyed=not getattr(gateway, "stages_workspace", False),
+                            linked_copy=snapshot is not None and not getattr(snapshot, "standalone", False))
 
 
 def _start_lineage(request: Any, invocation_id: str, authority: "DelegatedRunShape", inputs: Any, recovering: bool) -> Any:
@@ -711,7 +712,7 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
                      baseline_sha: str, engine_version: str = "", resource_ref=None, processing=None,
                      prompt_cache_ttl=None, continuation=None, max_seconds: int = 0, max_seconds_basis: str = "",
                      snapshot_facts=None, effort_fact=None, plan=None, documents=None, input_files=None,
-                     receipt=None, held=None, keyed=True) -> ToolResult:
+                     receipt=None, held=None, keyed=True, linked_copy=False) -> ToolResult:
     """The one author of delegate_start's started result (note + payload).
 
     An undurable custody row is the loudest fact and goes first: a nanny that walks away from an uncustodied MUTATING
@@ -729,9 +730,8 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
         " (scoped HOME selects native state and credentials, not filesystem confinement)"
         if authority.isolation == "live" else ""), None)]
     if snapshot_id and authority.investigation:  # nothing from its copy can land: no write root, this fact instead
-        facts["access"].append(("investigation", "evidence-only investigation in a private copy (execution_root) of "
-                                "authority_target_root: its captured changes are kept as evidence and never applied "
-                                "(integrate_delegated_patch refuses), and the host's instructions forbid commits", False))
+        location = "private copy (execution_root) of authority_target_root" if linked_copy else "private worktree (execution_root)"
+        facts["access"].append(("investigation", f"evidence-only investigation in a {location}: its captured changes are kept as evidence and never applied; the host forbids commits", False))
     elif snapshot_id and access != "readonly":  # a plan turn keeps its snapshot for its continuation, writes nothing
         facts["write_root"] = ("private snapshot (execution_root) of authority_target_root: only a diff captured at "
                                "terminal can land there, through integrate_delegated_patch, and the host's instructions "

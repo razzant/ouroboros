@@ -14,9 +14,9 @@ exact bytes are retained in the selecting task's canonical artifact store
 (``source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/``, named by
 content, ``inputs/selected/<sha256[:16]>/<name>``): the existing snapshot home that is no
 deliverable, outlives the task drive, and whose name the lineage walker prunes.
-A nonempty selection replaces the automatic lineage copies; a folderless start restages
-it once into its scope; a start in a repository or folder
-keeps it as scope and cwd and names the retained copies by absolute path:
+A nonempty selection replaces automatic lineage. A folderless start normally restages
+it inside scope; a remote investigation with an empty worktree stages it beside that tree.
+A start in a bound repository or folder keeps its cwd and names the retained copies by absolute path:
 the engine has no readable-root field, so reaching them is the harness's native read
 reach, not a host guarantee. A scheduled API child's first input names its copies for
 ``read_file``, its parent's store being lineage; a session child's first start verifies
@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import stat
+import subprocess
 import tempfile
 from contextlib import ExitStack
 from dataclasses import replace
@@ -67,6 +68,8 @@ class ReadonlyInputs(NamedTuple):
     sources: tuple = ()   # every host path the instructions name for these inputs (``session_host_sources``)
     lineage: Optional[tuple] = None  # (count, bytes) of the automatic lineage copies this start made, else None
 
+    selection_suffix: str = ""  # schedule-time override, independent of physical placement
+
     @property
     def custody(self) -> Dict[str, Any]:
         """The durable source map on the start's START_REQUESTED row."""
@@ -75,6 +78,42 @@ class ReadonlyInputs(NamedTuple):
 
 
 NO_INPUTS = ReadonlyInputs("", "", None, "")
+
+
+def remote_input_snapshot(ctx, drive, gateway, authority, inputs, invocation_id, strategy, scope_paths):
+    """Provision a Git landing area only for this new, host-prepared folderless investigation."""
+    from ouroboros.delegate_shared import _fail
+    from ouroboros.subagent_worktrees import provision_input_snapshot
+    from ouroboros.tool_access import folderless_scratch_dir
+    from ouroboros.tools.delegate_integration import _record_baseline_manifest
+
+    ref = getattr(gateway, "engine_ref", None) or {}
+    if (not inputs.scope_root or authority.mode != "agent" or not authority.investigation
+            or not getattr(gateway, "stages_workspace", False) or ref.get("workspace")
+            or strategy is not None or scope_paths):
+        return None
+    prepared = pathlib.Path(inputs.scope_root)
+    scratch = folderless_scratch_dir(ctx, create=False)
+    if scratch is None or prepared.resolve() != scratch.resolve() / CONTAINER / invocation_id:
+        return None  # not the input owner's local folder for this invocation
+    try:
+        task_id = str(ctx.task_id or "")
+        snapshot = provision_input_snapshot(prepared=prepared, task_id=task_id, snapshot_id=invocation_id)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return None, _fail("delegate_start", "execution_snapshot_failed", str(exc),
+                           definitely_unrun=True, workspace_unprepared=True), inputs
+    _record_baseline_manifest(drive, task_id, invocation_id, snapshot)
+    note = (f"The staged input directory is separate from your empty private worktree: "
+            f"consult {prepared / 'inputs.json'} using the remote path map below. "
+            "Manifest 'local' paths are relative to that directory, not to the worktree. "
+            "The manifest describes staged copies, not an additional filesystem-read boundary.\n")
+    selected = inputs.selected
+    if selected:
+        selected = [{**row, "carrier": "outside_scope_path"} for row in selected]
+        note += _selection_note(prepared / "inputs.json", selected, inside_scope=False,
+                                where="in the separate staged input directory mapped by HOST PATH MAP below")
+    note += inputs.selection_suffix
+    return snapshot, None, inputs._replace(selected=selected, instruction="\n" + note, selection_note=note)
 
 
 def input_files_parameter(scope: str) -> Dict[str, Any]:
@@ -572,7 +611,8 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
         if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
                     + ("Use the selected copies above." if entries else "The effective explicit selection is empty ([])."))
-            inputs = inputs._replace(instruction=inputs.instruction + note, selection_note=inputs.selection_note + note)
+            inputs = inputs._replace(instruction=inputs.instruction + note, selection_note=inputs.selection_note + note,
+                                     selection_suffix=note)
     except InputSelectionError as exc:
         return refuse(exc.code, exc.detail, input_files=exc.results)
     except (OSError, ValueError) as exc:  # a working folder it could not make is named apart (``_folder_step``)
@@ -743,12 +783,12 @@ def _selection_rows(rows: List[Dict[str, Any]], scope: Optional[pathlib.Path] = 
 
 
 def _selection_note(manifest: Any, receipt: List[Dict[str, Any]], *, inside_scope: bool,
-                    scope: Optional[pathlib.Path] = None) -> str:
-    where = ("inside this run's folder" if inside_scope else
+                    scope: Optional[pathlib.Path] = None, where: Optional[str] = None) -> str:
+    location = where or ("inside this run's folder" if inside_scope else
              "outside this run's folder, which this selection does not change; the host prepared them but cannot "
              "confirm this harness may read outside its folder; report an unreadable copy rather than guess its contents")
     return (f"SELECTED INPUT FILES: this start uses the following copies; the host retained their exact bytes before this "
-            f"run started, {where}. Manifest: {manifest}. Preparation is not a read: open the copies "
+            f"run started, {location}. Manifest: {manifest}. Preparation is not a read: open the copies "
             f"you need.\n{_selection_rows(receipt, scope)}\n")
 
 
@@ -801,7 +841,6 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     compression in the clone."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
-    from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.record_compression import in_scope
     from ouroboros.tool_access import (
         active_tool_profile,
@@ -810,13 +849,11 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
         decide_tool_access,
         lineage_read_roots,
     )
-    from ouroboros.tools.core_file_tools import _runtime_data_read_check
 
     reader = receiving_reader(ctx)
     manifest, data = [], canonical_data_root(ctx)
     preserve_compression = compression_supported()
     mode = stat.S_IMODE(root.stat().st_mode) & 0o666  # ROOT is this start's new folder: what a new file gets here
-    runtime_check = _runtime_data_read_check(reader)
     for label in ("task_drive", "artifact_store"):
         if not decide_tool_access(profile=active_tool_profile(reader), root=label, operation="read").allow:
             continue
@@ -831,9 +868,9 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 if source.is_symlink():
                     continue
                 binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source))
-                if runtime_check(binding.target_path):
-                    continue
-                if block_reason_for_path(reader, binding.target_path, "read_bytes", binding):
+                try:
+                    admit_selected_source(reader, binding)
+                except PermissionError:
                     continue
                 local = pathlib.Path("inputs") / label / str(index) / relative
                 clone = (not preserve_compression or not in_scope(data, binding.target_path)

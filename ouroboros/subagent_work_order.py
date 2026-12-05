@@ -1210,7 +1210,7 @@ def session_memory_references(ctx: Any, named: str = "") -> str:
 
 def session_host_references(ctx: Any, *, target_root: str, source_root: str,
                             private_copy: bool = False, payload_skill: str = "", service: Any = None,
-                            start_owner_rows: dict | None = None, named_notes: str = "") -> str:
+                            start_owner_rows: dict | None = None, named_notes: str = "", remote: bool = False) -> str:
     """Host references pinned in a session's start request, computed once at first start.
 
     Own-body DESIGN (bible whole, the rest by headings) and BIBLE path, the owner's standing rules for every session
@@ -1248,12 +1248,12 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
         root, body = _own_body_source(ctx, target_root, source_root)  # the copy's repository root
         root = root if body else git_ancestor(start) or start
         return text + session_environment_facts(root, data_root=canonical_data_root(ctx), body=body, write_root=start,
-                                                **({"service": service} if service is not None else {})) + tail
+                                                **({"service": service} if service is not None else {}), remote=remote) + tail
     return text + tail
 
 
 def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str,
-                         payload_skill: str = "", snapshot: Any = None) -> dict:
+                         payload_skill: str = "", snapshot: Any = None, service: Any = None) -> dict:
     """For an engine that cannot read this computer (``gateway.stages_workspace``; ``{}`` for any other, so a local
     start's request stays as it was), the typed manifest of host files a start's text names for its work, beside
     that text: host-only (``remote_workspace`` sends each, and every engine POST drops the key):
@@ -1283,6 +1283,10 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
     rows += [{"path": p, "kind": "reference", "type": typ, **({"root": base} if base else {})}
              for p, typ, base in dict.fromkeys(references) if Path(p).exists()]
     out = {"_host_inputs": rows} if rows else {}
+    scratch = str(getattr(service, "scratch", "") or "")
+    roots = set(getattr(service, "roots", ()) or ())
+    if scratch and scratch not in roots and not str((getattr(gateway, "engine_ref", None) or {}).get("workspace") or ""):
+        out["_host_scratch"] = scratch
     # The private checkout may be wider than the investigation's selected starting folder. Keep that difference
     # in the producer's own names; only the selected part is an input to the remote run.
     if snapshot is not None and getattr(snapshot, "snapshot_id", ""):

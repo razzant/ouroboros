@@ -153,9 +153,13 @@ it is saved. The Git copy shares the source repository's refs, stash, hooks and
 configuration (the former independent clone failed on shallow and partial
 sources). A Git-subdirectory starting folder copies the enclosing worktree and
 starts in the matching folder;
-a folderless Project's engine copy (a second, engine-made one) is made from this invocation's staged
-inputs (`delegate_readonly_inputs`, `resource_ref.source_root`), never from the
-live scratch. Folderless readonly and investigation starts stage every permitted lineage file unless a nonempty
+a folderless Project's investigation starts from this invocation's staged inputs, never from the
+live scratch. A local engine copies that prepared directory. For a remote engine without a declared
+workspace, a fresh investigation with default directory options gets an empty standalone Git copy
+for evidence and receives the prepared input directory beside it, not as Git history or configuration.
+The result is evidence, never an apply candidate;
+ordinary non-Git directory copies are still unsupported remotely. Folderless readonly and investigation
+starts stage every permitted lineage file unless a nonempty
 `input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
 (`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
 taken at one instant, else a bounded stream. An uncompressed record in `record_compression.in_scope` where compression is supported,
@@ -426,7 +430,9 @@ One receipt row names each retained file, its full hash, size, source and local 
 A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.
 
-A folderless session restages and verifies the files inside its scope (`carrier: scope`).
+A folderless session normally restages and verifies the files inside its scope (`carrier: scope`).
+In the remote investigation described in §2, the empty worktree is the scope; selected files
+are staged beside it and recorded as `outside_scope_path`. The manifest records placement, not read access.
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing
