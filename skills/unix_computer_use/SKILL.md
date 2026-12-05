@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.3
+version: 0.9.4
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -325,8 +325,8 @@ Acting in a named application (`app=`):
   front (macOS 14+ may refuse activation from a background process) is a
   refusal that names who is in front; a front that could not be read after
   the switch is the refusal `front_unread`.
-  A refusal sends nothing and carries no effect mark (a switch it observed
-  first keeps its own, `activation_done`). An empty `app` (what a voice model
+  A refusal sends nothing and carries no effect mark (a confirmed switch
+  before it keeps its own, `activation_done`). An empty `app` (what a voice model
   sends for an unused optional field) means "untargeted": the input goes to
   whatever is in front, as before.
 - A `key` sequence (`'down down return'`) validates every step before input or
@@ -337,7 +337,7 @@ Acting in a named application (`app=`):
   title-named target, a window of the class that was not listed with a
   class-named target, such as a dialog a step opened) the remaining steps are
   not sent (`target_lost`,
-  `steps_done` says how many ran); a switch that ran before a step that could
+  `steps_done` says how many ran); a confirmed switch before a step that could
   not be sent keeps its mark (`activation_done`). Without `app=` every step
   goes to whatever is in front at that moment, and the receipt names each
   step's recipient when they differ (`steps_delivered_to`, `"unknown"` for a
@@ -389,8 +389,8 @@ Coordinate contract:
   an X11/Wayland desktop and an OSWorld guest, which have no screen space left
   of or above their origin, refuse them before any call, also when a stored
   transform maps a point there: a screenshot of another display or backend,
-  so take a screenshot of this desktop first). Missing exact display bounds
-  yield a capture-only result, not a guessed Finder-union mapping. SSH Mac
+  so take a screenshot of this desktop first). Missing or non-positive display
+  bounds yield a capture-only result, not a guessed Finder-union mapping. SSH Mac
   capture and mapping use the same primary display; unavailable geometry also
   means capture-only. Raw coordinates require independently verified native points.
 
@@ -415,11 +415,16 @@ Input receipts (the same contract on every backend):
   `delivered_to` (another window where the backend knows windows, else another
   application) or when `delivered_to` is unknown; an observation, not proof
   that the input caused a change), `target` (with `app=`: what was requested
-  and resolved, `verified` in front before dispatch, `activated` when the front
-  was read as another place before and as the target afterwards,
+  and resolved, `verified` in front before dispatch, `activated`,
   `already_front`, `method`, `waited_ms` (on a remote: the host's round trip
-  for the switch); `activated` is `null` when the previous front could not be
-  read), `helper_stderr` when the input helper printed anything, and one
+  for the switch); `activated` is `null` for an unconfirmed switch: the target
+  came forward but the front before was unread, the front after the switch
+  could not be read (on a remote, after a switch command that did not fail), or
+  on a local Mac the activation helper gave no answer or its System Events
+  request was refused, failed or unanswered, even with the target now in front;
+  otherwise it is `true` when another place was read in front before and the
+  target afterwards, and `false` when the target was already in front or was not
+  read in front after the switch), `helper_stderr` when the input helper printed anything, and one
   `note` saying what this tool observed and did not observe (a dispatched input:
   no UI change; a withheld one: "not sent"; a lost remote answer: unknown).
 - An input whose helper did not report success (non-zero exit, timeout) is
@@ -457,9 +462,10 @@ Input receipts (the same contract on every backend):
   (input, display and window screenshots, the window session, `ax_tree` and
   `element_act` without Accessibility alike),
   `refusal`: `{"capability_unavailable": true, "permission": "post_events" |
-  "accessibility" | "screen_recording", "repair": "owner", "where": "System
-  Settings > Privacy & Security > …"}` (`reason` stays the string code). Nothing
-  asks the system to show a grant prompt. A successful answer names the
+  "accessibility" | "screen_recording" | "automation_system_events",
+  "repair": "owner", "where": "System Settings > Privacy & Security > …"}`
+  (`reason` stays the string code). Local `capabilities` preflights do not probe Automation or request consent.
+  A successful answer names the
   permission the call proved it holds, `permissions_available`: `post_events`
   for input the program reports it posted (its count, or the chord program's
   key line; an exit 0 without either proves nothing), local or on the SSH Mac,
@@ -483,15 +489,16 @@ Input receipts (the same contract on every backend):
   one that stopped part-way (its own deadline, a failed post) keeps the mark
   with the counts of what went out. The receipt's `cmd` shows the operations as
   readable JSON, the text as typed.
-- A switch that happened before a failed or dropped input keeps the mark
-  (`activation_done`): the front changed, which is an observed effect.
+- A confirmed switch (`activated: true`) before a failed or dropped input keeps
+  the mark (`activation_done`): the front changed, which is an observed effect.
+  An unconfirmed switch (`activated: null`) carries no mark.
 - An input of several steps that fails after earlier steps succeeded returns
   `ok: false` with `steps_done` and keeps the mark. A failed or timed-out first
   step, a refusal, reads, `wait` and `remote_exec` carry no input mark (a
   switch or clipboard write that completed before keeps its own). A helper the
   OS could not start (`helper_not_launched`) never ran: `dispatched: false`. `activate_app`
-  carries the mark only when the front actually changed to the target; already
-  in front is `activated: false` without a mark.
+  carries the mark only for a confirmed switch (`activated: true`); a target
+  already in front (`false`) or an unconfirmed switch (`null`) has none.
 
 Observation without images (`ax_tree`, `window_list`):
 
@@ -553,8 +560,21 @@ Backend matrix (honest limitations):
   `AXFrontmost`, then `NSRunningApplication`, then System Events, accepting
   each only after a fresh read shows the target in front within `wait_ms` (a
   request the OS accepts and ignores, or completes slower than that, falls
-  through to the next); the System Events step can raise a one-time
-  Automation consent prompt. Pointer, wheel, keys and text are CoreGraphics
+  through to the next). If targeted activation needs System Events, macOS may
+  show its Automation dialog. The script waits up to 5 s for a reply; its native
+  helper has a separate overall timeout. A timeout does not prove that macOS
+  refused or that no dialog appeared. A refusal (`-1743`), failure or unread reply
+  withholds the input even if the target is now in front. `activated: null` leaves
+  the switch unconfirmed. Let the owner finish any pending dialog and re-observe
+  before acting again. There is no automatic retry. If the installed app lacks
+  the Automation declaration, only a new signed app build can add it; an
+  ordinary core Update cannot. Declaring Automation does not grant consent. A
+  successful `activate_app` or targeted input (including a key sequence) reports
+  `automation_system_events` only if this call's System Events script succeeded
+  and the target was verified in front. An already-front target or a different
+  activation method does not establish the grant. Without positive display
+  bounds the image is capture-only; Screen Recording evidence remains separate.
+  Pointer, wheel, keys and text are CoreGraphics
   events posted by the skill's own JavaScript for Automation program
   (`input_events.js` through `osascript -l JavaScript`, built by `mac_input.py`),
   under the grant to post input events (Accessibility; no Automation grant);
@@ -704,7 +724,11 @@ Backend matrix (honest limitations):
   is no longer in front. `app=` is resolved from the Mac's `lsappinfo list`
   (name, bundle id, `pid:<n>`; nothing is launched) and activated by pid
   through System Events (only the integer pid enters the remote command, never
-  the name), verified by polling `lsappinfo front` up to `wait_ms`; an input
+  the name), verified by polling `lsappinfo front` up to `wait_ms`. Over SSH,
+  once the target is read in front after the switch, `activated` follows the
+  front read before it whatever the System Events reply was, and the local rule
+  that a refused, failed or unread reply withholds input even with the target in
+  front does not apply. An input
   the selected input helper cannot express is refused before any switch; a transport failure
   after a switch still reports the switch; an ssh call that ended without the
   wrapper's completion marker (a refused connection, a channel broken after

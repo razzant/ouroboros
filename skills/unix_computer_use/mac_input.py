@@ -46,7 +46,7 @@ SYSTEM_KEYS = {"volume-up": 0, "volume-down": 1, "brightness-up": 2, "brightness
 # The one place the refusal's field names live (a later contract may rename them).
 _REFUSAL_FIELD = "refusal"
 _GRANT_PANES = {"accessibility": "Accessibility", "post_events": "Accessibility",
-                "screen_recording": "Screen & System Audio Recording"}
+                "screen_recording": "Screen & System Audio Recording", "automation_system_events": "Automation"}
 # The reasons the native helpers already give a missing grant (macos_native, macos_capture, macos_stream).
 _GRANT_REASONS = {"accessibility_untrusted": "accessibility", "screen_recording_denied": "screen_recording"}
 
@@ -123,11 +123,13 @@ def fit_shell(command: str, timeout: int) -> tuple[str, int]:
 
 
 def permission_refusal(grant: str) -> dict[str, Any]:
-    """The one structured field of a refusal for a missing macOS grant, in the shape the host's other capabilities
-    use: the capability is unavailable, which permission it lacks, that only the owner can repair it and where
-    (System Settings; nothing here asks the system to prompt). ``reason`` beside it stays the string code."""
-    return {_REFUSAL_FIELD: {"capability_unavailable": True, "permission": grant, "repair": "owner",
-                             "where": f"System Settings > Privacy & Security > {_GRANT_PANES[grant]}"}}
+    """Report who can repair a refusal and where. Building this receipt does not prompt. The host keeps at most 200
+    characters of ``where``."""
+    where = f"System Settings > Privacy & Security > {_GRANT_PANES[grant]}"
+    if grant == "automation_system_events":  # the declaration belongs to the signed app, not to the core
+        where += ("; if this app lacks the Automation declaration, only a new signed app build can add it; "
+                  "an ordinary core Update cannot.")
+    return {_REFUSAL_FIELD: {"capability_unavailable": True, "permission": grant, "repair": "owner", "where": where}}
 
 
 def proved(payload: dict[str, Any], permission: str) -> dict[str, Any]:

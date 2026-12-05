@@ -276,6 +276,18 @@ class PlaceMixin:
         if reason == "ambiguous":
             names = ", ".join(f"{c.get('app')} pid:{c.get('pid')}" for c in (res.get("candidates") or [])[:6])
             return f"{app!r} matches several applications ({names}); name one, e.g. pid:<n>; nothing was sent"
+        local_apple_event = res.get("method") == "system_events" and not res.get("backend")
+        if reason == "activation_outcome_unknown" or (local_apple_event and reason in {
+            "automation_denied", "automation_outcome_unknown", "automation_failed", "front_unread",
+            "not_frontmost_after_activate",
+        }):
+            detail = res.get("error") or f"System Events was asked to switch apps but the target was not verified{where}"
+            notice = f"{app!r}: {detail}; subsequent targeted input was not sent."
+            if reason == "not_frontmost_after_activate":
+                return notice + " Ask the owner to select the requested window manually."
+            if reason in ("activation_outcome_unknown", "automation_outcome_unknown"):
+                return notice + " If a macOS dialog is pending, let the owner resolve it and re-observe before any new action."
+            return notice
         if reason == "not_frontmost_after_activate":
             return (f"{app!r} did not come to the front{where}; nothing was sent. The OS can refuse activation "
                     "from a background process: ask the owner to click it, or use the app's own commands (run_command)")
@@ -321,8 +333,12 @@ class PlaceMixin:
                     refusal[key] = res[key]
             if res.get("front") is not None:
                 refusal["front"] = res["front"]
+            if res.get("reason") == "automation_denied":
+                refusal.update(permission_refusal("automation_system_events"))
             return refusal, ctx
         ctx["delivered_to"] = res.get("front")
+        if "automation_system_events" in (res.get("permissions_available") or []):
+            ctx["automation_system_events"] = True
         return None, ctx
 
     def _begin(self, app: str, wait_ms: int = 2000, *, raise_policy: str = "allow",
@@ -366,6 +382,8 @@ class PlaceMixin:
                 return stopped, {}
             else:
                 res = self._native("activate", app, int(wait_ms), timeout=max(12, 3 * int(wait_ms) // 1000 + 10))
+                if res.get("no_answer") is True:
+                    res["reason"] = "activation_outcome_unknown"
         elif plat == "linux" and self._session() != "wayland":
             if raise_policy == "never":
                 rows, err = self._x11_windows()
@@ -558,6 +576,8 @@ class PlaceMixin:
             payload["note"] = ((" and ".join(effects) + " ran; the input after it: " + dropped_text) if effects
                                else dropped_text + "; this tool observed no UI change")
             return payload
+        if ctx.get("automation_system_events"):
+            proved(payload, "automation_system_events")
         if payload.get("observed_effect"):
             payload["note"] = ((f"dispatched while {where} was in front" if where else "dispatched; who was in front is unknown")
                                + "; this tool observed no UI change: verify with ax_tree, a screenshot or the app's own commands")
@@ -574,6 +594,8 @@ class PlaceMixin:
             return self._json_text(refusal)
         target = ctx["target"]
         payload: dict[str, Any] = {"ok": True, "target": target, "front": ctx.get("delivered_to"), "activated": target.get("activated")}
+        if ctx.get("automation_system_events"):
+            proved(payload, "automation_system_events")
         if ctx.get("front_before") is not None:
             payload["front_before"] = ctx["front_before"]
         if target.get("activated") is True:

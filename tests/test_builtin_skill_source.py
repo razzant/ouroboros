@@ -474,7 +474,9 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      ('live_conversation', '0ac78bdd823e8fe0b8addf2aa136db259fe9a49b', '0.1.50'),
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
-     ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2')])
+     ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2'),
+     # The complete 0.9.3 payload for the keyboard and capture fix (#4035).
+     ('unix_computer_use', 'f94115d0f240fcdca6f945b645dbcfc7a1ac4d38', '0.9.3')])
 @pytest.mark.parametrize("edited", [False, True])
 def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(env, monkeypatch, name, previous_release,
                                                                                previous_version, edited):
@@ -521,7 +523,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
         version = {'live_conversation': '0.1.53', 'grok_realtime': '0.1.21', 'gemini_live': '0.1.27', 'openai_realtime': '0.1.17',
-                   'unix_computer_use': '0.9.3'}.get(name, '0.1.1')
+                   'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash

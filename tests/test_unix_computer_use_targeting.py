@@ -9,12 +9,13 @@ quiet (one input, the mark, the place). The same receipt contract is pinned on e
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
 import pytest
 
-from tests._unix_computer_use import (API, CHORD_POSTED, EVENTS_POSTED, KEYNOTE, RETURN, RIGHT, SAFARI, app_dict, inputs, is_input, key,
+from tests._unix_computer_use import (API, CHORD_POSTED, EVENTS_POSTED, KEYNOTE, RETURN, RIGHT, SAFARI, app_dict, helper_op, inputs, is_input, key,
                                       load_plugin, mac, receipt)
 
 
@@ -38,7 +39,8 @@ def test_a_target_that_did_not_come_forward_sends_nothing(tmp_path, monkeypatch)
     module, api, state = mac(tmp_path, monkeypatch)
     out = receipt(api.tools["key"](keys="right", app="Stuck"))
     assert out["ok"] is False and "observed_effect" not in out, out
-    assert out["reason"] == "not_frontmost_after_activate" and "Safari" in out["error"] and "nothing was sent" in out["error"]
+    assert out["reason"] == "not_frontmost_after_activate" and "Safari" in out["error"] and "input was not sent" in out["error"]
+    assert "Ask the owner to select the requested window manually" in out["error"]
     assert out["target"]["verified"] is False and inputs(state) == [], "the guard fires: no input at all"
 
 
@@ -353,6 +355,8 @@ def test_capabilities_report_real_grants_and_targeting(tmp_path, monkeypatch):
     caps = receipt(api.tools["capabilities"]())
     assert caps["permission_state_verified"] is True
     assert caps["permissions"] == {"accessibility": "trusted", "screen_recording": "granted", "post_events": "granted", "listen_events": "denied"}
+    assert ["perms"] in state["helper"] and "permissions_available" not in caps
+    assert not any(argv[0].rsplit("/", 1)[-1] == "osascript" for argv in state["calls"])
     assert caps["frontmost"]["app"] == "Safari" and caps["targeting"]["app"] == "supported"
     helper_calls = [argv for argv in state["calls"] if any(p.endswith("macos_native.py") for p in argv)]
     assert helper_calls
@@ -433,17 +437,20 @@ def test_a_display_capture_without_the_screen_recording_grant_is_refused_and_one
         return answer
     module, api, state = mac(tmp_path, monkeypatch, helper=helper("denied"))
     out = receipt(api.tools["screenshot"](job_id="denied"))
+    assert not any(argv[0].rsplit("/", 1)[-1] == "osascript" for argv in state["calls"])
     assert out["ok"] is False and out["reason"] == "permission_denied" and out["note"] == "nothing was captured", out
     assert out["refusal"] == {"capability_unavailable": True, "permission": "screen_recording", "repair": "owner",
                               "where": "System Settings > Privacy & Security > Screen & System Audio Recording"}
     assert not any(argv[0] == "screencapture" for argv in state["calls"]) and "auto_attach_image" not in out
     module, api, state = mac(tmp_path, monkeypatch, helper=helper("granted"))
     taken = receipt(api.tools["screenshot"](job_id="granted"))
+    assert not any(argv[0].rsplit("/", 1)[-1] == "osascript" for argv in state["calls"])
     assert taken["ok"] is True and "refusal" not in taken and any(argv[0] == "screencapture" for argv in state["calls"])
     assert taken["permissions_available"] == ["screen_recording"] and "permissions_available" not in out
     # An unread preflight still captures (a wrong refusal would cost a working screenshot) but proves nothing.
     module, api, state = mac(tmp_path, monkeypatch, helper=helper("unknown"))
     unproved = receipt(api.tools["screenshot"](job_id="unknown"))
+    assert not any(argv[0].rsplit("/", 1)[-1] == "osascript" for argv in state["calls"])
     assert unproved["ok"] is True and "permissions_available" not in unproved, unproved
     assert unproved["screen_recording"] == "unknown" and "wallpaper" in unproved["note"], unproved
     assert unproved["display"]["selected_by"] == "default" and unproved["mapped_input_available"] is True
@@ -974,15 +981,237 @@ def test_native_activation_rules_without_a_desktop(monkeypatch):
 
     monkeypatch.setattr(native, "op_resolve", lambda q: {"ok": True, "candidates": [app_dict(KEYNOTE)]})
     monkeypatch.setattr(native, "_AX", lambda: None)
-    reads = iter([None, app_dict(KEYNOTE)])
-    monkeypatch.setattr(native, "front_app", lambda: next(reads, None))
-    monkeypatch.setattr(native, "_activate_pid", lambda ax, pid, wait_ms: ("ax_frontmost", app_dict(KEYNOTE), 40))
-    out = native.op_activate("Keynote", 500)
-    assert out["ok"] is True and out["activated"] is None and out["verified"] is True, "unknown before: a verified front, not a claimed switch"
+    monkeypatch.setattr(native, "front_app", lambda: app_dict(KEYNOTE))
+    monkeypatch.setattr(native, "_activation_requests",
+                        lambda ax, pid: pytest.fail("already in front: no Apple Event is requested"))
+    settled = native.op_activate("Keynote", 500)
+    assert settled["ok"] is True and settled["activated"] is False and settled["already_front"] is True
+    assert "permissions_available" not in settled, "an already-front target proves no Automation grant"
+    # A verified switch from a known or an unread front: only a System Events script that ran names the grant.
+    for method in ("ax_frontmost", "system_events"):
+        for first in (app_dict(SAFARI), None):
+            reads = iter([first, app_dict(KEYNOTE)])
+            monkeypatch.setattr(native, "front_app", lambda: next(reads, None))
+            monkeypatch.setattr(native, "_activation_requests", lambda ax, pid: iter([(method, {})]))
+            monkeypatch.setattr(native, "_wait_front", lambda pid, wait_ms: (native.front_app(), 40))
+            out = native.op_activate("Keynote", 500)
+            assert out["ok"] is True and out["verified"] is True and out["method"] == method
+            assert out["activated"] is (True if first else None), "a confirmed switch needs another front read before it"
+            if method == "system_events":
+                assert out["permissions_available"] == ["automation_system_events"]
+            else:
+                assert "permissions_available" not in out, "a verified AX switch proves no Automation grant"
     monkeypatch.setattr(native, "front_app", lambda: app_dict(SAFARI))
-    monkeypatch.setattr(native, "_activate_pid", lambda ax, pid, wait_ms: ("system_events", None, 2000))
+    monkeypatch.setattr(native, "_activation_requests", lambda ax, pid: iter([("system_events", {})]))
+    monkeypatch.setattr(native, "_wait_front", lambda pid, wait_ms: (None, 2000))
     unread = native.op_activate("Keynote", 500)
     assert unread["ok"] is False and unread["reason"] == "front_unread" and unread["activated"] is None
+    assert "permissions_available" not in unread
+
+
+@pytest.mark.parametrize("status, stderr, after, ok, reason, polled", [
+    (1, "Faux erreur localisée. (-1743)\n", SAFARI, False, "automation_denied", False),
+    (1, "Faux erreur localisée. (-1743)\n", None, False, "automation_denied", False),
+    (1, "Faux erreur localisée. (-1743)\n", KEYNOTE, False, "automation_denied", False),  # a sudden PID match is not consent
+    ("timeout", "osascript never answered\n", KEYNOTE, False, "automation_outcome_unknown", False),
+    (-15, "osascript: terminated by signal\n", KEYNOTE, False, "automation_outcome_unknown", False),
+    (0, "unrelated output (-1743)\n", KEYNOTE, True, None, True),   # exit 0 is not a refusal
+    (0, "", SAFARI, False, "not_frontmost_after_activate", True),    # accepted, but the target did not come forward
+    (1, "error: -1743 is not the status (-600)\n", SAFARI, False, "automation_failed", False),
+])
+def test_system_events_activation_distinguishes_automation_denial(monkeypatch, status, stderr, after, ok, reason, polled):
+    """Only an exit naming -1743 is a refused Automation consent — in any wording, but never a
+    translated phrase; a timeout, a signal, another failure or an unread answer stays unknown or
+    failed, never a grant, and even a suddenly matching front does not turn the refusal into one."""
+    from types import ModuleType, SimpleNamespace
+
+    from skills.unix_computer_use import macos_native as native
+
+    appkit = ModuleType("AppKit")
+    appkit.NSApplicationActivateIgnoringOtherApps = 0
+    appkit.NSRunningApplication = SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: None)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setattr(native, "op_resolve", lambda q: {"ok": True, "candidates": [app_dict(KEYNOTE)]})
+    monkeypatch.setattr(native, "_AX", lambda: SimpleNamespace(AXIsProcessTrusted=lambda: False))
+    reads = iter([app_dict(SAFARI), app_dict(after) if after else None])
+    monkeypatch.setattr(native, "front_app", lambda: next(reads))
+    scripts, waits = [], []
+
+    def wait_front(pid, wait_ms):
+        waits.append((pid, wait_ms))
+        return native.front_app(), 2
+
+    def run(cmd, *a, **k):
+        scripts.append([str(part) for part in cmd])
+        if status == "timeout":
+            raise subprocess.TimeoutExpired(cmd, k.get("timeout", 5))
+        return subprocess.CompletedProcess(cmd, status, "", stderr)
+
+    monkeypatch.setattr(native, "_wait_front", wait_front)
+    monkeypatch.setattr(native.subprocess, "run", run)
+    out = native.op_activate("Keynote", 500)
+    assert len(scripts) == 1 and scripts[0][:2] == ["/usr/bin/osascript", "-e"]
+    assert 'tell application "System Events"' in scripts[0][2]
+    assert out["ok"] is ok and out.get("reason") == reason
+    assert out["front"] == (app_dict(after) if after else None)
+    assert bool(waits) is polled, "a refused, failed or unread event is not polled for a front"
+    if reason == "automation_denied":
+        assert "-1743" in out["error"] and "System Events" in out["error"] and out["activated"] is None
+    elif reason in ("automation_outcome_unknown", "automation_failed"):
+        assert out["activated"] is None and "permissions_available" not in out
+    assert out.get("permissions_available") == (["automation_system_events"] if ok and out["verified"] else None)
+
+
+def _automation_refusal_holds(refusal: dict) -> None:
+    """The Automation refusal by its facts, whatever its punctuation: the known grant id, the owner's repair in the
+    Automation pane, and the limit of a core Update (a new signed app build adds the declaration), within the host's
+    200 characters of ``where``."""
+    assert refusal['capability_unavailable'] is True and refusal['permission'] == 'automation_system_events'
+    assert refusal['repair'] == 'owner' and len(refusal['where']) <= 200
+    words = ' '.join(re.findall(r'[a-z]+', refusal['where'].lower()))
+    assert words.startswith('system settings privacy security automation')
+    assert 'signed app build' in words and 'core update cannot' in words
+
+
+@pytest.mark.parametrize(('case', 'reason'), [
+    ('denied', 'automation_denied'),
+    ('failed', 'automation_failed'),
+    ('unconfirmed', 'automation_outcome_unknown'),
+    ('lost-json', 'activation_outcome_unknown'),
+    ('allowed', None),
+])
+def test_local_automation_receipts_keep_refusal_and_never_dispatch_input(tmp_path, monkeypatch, case, reason):
+    target = app_dict(KEYNOTE)
+
+    def helper(args, state):
+        assert args[:2] == ['activate', 'Keynote']
+        state['front'] = KEYNOTE  # Same PID can be seen even when the request failed or the reply was lost.
+        result = {'ok': False, 'target': target, 'front': target, 'front_before': app_dict(SAFARI),
+                  'verified': True, 'method': 'system_events', 'activated': None}
+        if case in ('allowed', 'lost-json'):
+            return {**result, 'ok': True, 'activated': True,
+                    'permissions_available': ['automation_system_events']}
+        detail = {
+            'denied': 'macOS refused Automation of System Events (-1743)',
+            'failed': 'System Events Apple Event: execution error (-600)',
+            'unconfirmed': 'System Events Apple Event: TimeoutExpired',
+        }[case]
+        return {**result, 'reason': reason, 'error': detail}
+
+    module, api, state = mac(tmp_path, monkeypatch, helper=helper)
+    fake_run = module.subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        proc = fake_run(cmd, *args, **kwargs)
+        if case == 'lost-json' and any(str(part).endswith('macos_native.py') for part in cmd):
+            assert helper_op(cmd)[0] == 'activate'
+            return subprocess.CompletedProcess(proc.args, 1, proc.stdout[:6], '')
+        return proc
+
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    activate = receipt(api.tools['activate_app'](app='Keynote'))
+    key_out = receipt(api.tools['key'](keys='right' if case == 'allowed' else 'a right', app='Keynote'))
+    typed = receipt(api.tools['type_text'](text='draft', via='type', app='Keynote'))  # direct Unicode events
+    pasted = receipt(api.tools['type_text'](text='draft', via='paste', app='Keynote'))
+    reports = (activate, key_out, typed, pasted)
+    if case == 'allowed':
+        state['front'] = SAFARI
+        sequence = receipt(api.tools['key'](keys='a right', app='Keynote'))
+        reports += (sequence,)
+    if case == 'denied':
+        reports += (receipt(api.tools['scroll'](direction='down', app='Keynote')),)
+    assert [args[:2] for args in state['helper']] == [['activate', 'Keynote']] * len(reports)
+    if case == 'allowed':
+        assert activate['ok'] is True and activate['permissions_available'] == ['automation_system_events']
+        for out in (key_out, typed, pasted, sequence):
+            assert out['ok'] is True and out['delivered_to'] == target
+            assert out['permissions_available'] == ['automation_system_events', 'post_events']
+        assert sequence['sequence'] == ['a', 'right'] and sequence['steps'] == 2
+        assert state['resolved'] == [{'op': 'resolve', 'chars': ['a'], 'command_chars': []}]
+        assert inputs(state) == [[RIGHT], [{'op': 'type', 'text': 'draft', 'interval_ms': 0}], [key(char='a')], [RIGHT]]
+        assert pasted['clipboard_replaced'] is True and state['clipboard'] == 'draft' and len(state['chords']) == 1
+        return
+
+    assert inputs(state) == [] and state['resolved'] == [] and state['chords'] == []
+    assert state['clipboard'] is None and not any(argv[0] == 'pbcopy' for argv in state['calls'])
+    for out in reports:
+        assert out['ok'] is False and out['reason'] == reason and 'input was not sent' in out['error']
+        assert 'select the requested window manually' not in out['error']
+        assert not {'observed_effect', 'delivered_to', 'permissions_available'}.intersection(out)
+        assert out['target']['activated'] is None
+        if case == 'lost-json':
+            assert 'native helper gave no answer' in out['error'] and out['target']['verified'] is False
+        else:
+            assert out['front'] == target and out['target']['verified'] is True
+        if case == 'denied':
+            assert out['refusal'] == module.mac_input.permission_refusal('automation_system_events')['refusal']
+            _automation_refusal_holds(out['refusal'])
+        else:
+            assert 'refusal' not in out
+
+
+def test_proved_automation_recovery_reaches_extension_health_without_inference(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import extension_health
+    from ouroboros.tools.extension_dispatch import _extension_completion, _with_extension_report
+
+    skill = 'unix_computer_use'
+    ctx = SimpleNamespace(drive_root=tmp_path, task_metadata={})
+    extension_health.record_extension_health(tmp_path, skill, status=extension_health.LIVE)
+    allowed = False
+    target = app_dict(KEYNOTE)
+
+    def helper(args, state):
+        if args == ['displays']:
+            return {'ok': True, 'displays': [], 'screen_recording': 'denied'}
+        assert args[:2] == ['activate', 'Keynote']
+        before = app_dict(state['front'])
+        base = {'target': target, 'front_before': before}
+        if state['front'] == KEYNOTE:
+            return {**base, 'ok': True, 'front': before, 'already_front': True, 'activated': False, 'verified': True}
+        if not allowed:
+            return {**base, 'ok': False, 'front': before, 'method': 'system_events', 'activated': None,
+                    'verified': False, 'reason': 'automation_denied', 'error': 'macOS refused Automation (-1743)'}
+        state['front'] = KEYNOTE
+        return {**base, 'ok': True, 'front': target, 'method': 'system_events', 'activated': True,
+                'verified': True, 'permissions_available': ['automation_system_events']}
+
+    module, api, state = mac(tmp_path, monkeypatch, helper=helper, chord=(0, '', 'Accessibility not enabled'))
+    produced = module.mac_input.permission_refusal('automation_system_events')['refusal']
+    _automation_refusal_holds(produced)
+
+    def report(text):
+        return _with_extension_report(ctx, {'skill': skill}, _extension_completion(text, ''))
+
+    def open_refusals():
+        return extension_health.open_permission_refusals(extension_health.read_extension_health(tmp_path, skill))
+
+    assert report(api.tools['screenshot']()).meta['extension_reason']['permission'] == 'screen_recording'
+    denied = report(api.tools['key'](keys='right', app='Keynote'))
+    assert denied.meta['extension_reason'] == {'code': 'automation_denied', **produced} and not inputs(state)
+    held = open_refusals()
+    assert set(held) == {'automation_system_events', 'screen_recording'}
+    fact = held['automation_system_events']
+    assert {name: fact[name] for name in ('code', 'repair', 'where')} == {
+        'code': 'automation_denied', 'repair': produced['repair'], 'where': produced['where']}, "the host keeps the hint whole"
+
+    state['front'] = KEYNOTE  # a separate call sees an already-front app; no System Events observation
+    ordinary = report(api.tools['key'](keys='right', app='Keynote'))
+    assert receipt(ordinary.text)['target']['already_front'] is True
+    assert ordinary.meta['extension_permissions_available'] == ['post_events'] and open_refusals() == held
+
+    allowed = True
+    state['front'] = SAFARI
+    failed = report(api.tools['type_text'](text='draft', via='paste', app='Keynote'))
+    assert failed.meta['extension_reason']['permission'] == 'post_events'
+    assert 'permissions_available' not in receipt(failed.text)
+    assert open_refusals()['automation_system_events'] == held['automation_system_events']
+
+    state['front'] = SAFARI
+    restored = report(api.tools['key'](keys='right', app='Keynote'))
+    assert restored.meta['extension_permissions_available'] == ['automation_system_events', 'post_events']
+    assert open_refusals() == {'screen_recording': held['screen_recording']}
 
 
 @pytest.mark.parametrize("spent", [0, 15])
