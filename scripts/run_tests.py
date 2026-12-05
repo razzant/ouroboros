@@ -455,7 +455,7 @@ def _selected(args, evidence) -> int:
 
 
 def _defer_full(selection, fell_back=None):
-    """A full escalation this leg cannot finish (Windows runs full in eight landed shards).
+    """A full escalation this leg leaves to the landed matrix, which runs full on Windows in eight shards.
 
     The leg still runs the contract floor, the Node lane, the author's extra tests and what the changes that did
     not escalate select by themselves (changed test modules, direct importers, widening), and says what it left
