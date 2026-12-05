@@ -1,11 +1,13 @@
 """Tests for prompt cache layout and determinism."""
 
+import dataclasses
 import pathlib
 import tempfile
 
 import pytest
 
-from tests._work_life import CX, MARKED_LOOKBACK, OPUS, OPUS_NAMED, WHOLE_REQUESTS, Life, Place, breaches, run_life
+from tests._work_life import (CX, MARKED_LOOKBACK, OPUS, OPUS_NAMED, REPLY_ALLOWANCE, WHOLE_REQUESTS, Life, Place, breaches,
+                              run_life)
 from tests.test_llm_claudexor import setup as gateway_fixture
 from tests.test_model_wait import live_wait as wait_fixture
 from tests.test_subscription_main_wait import main_call as main_fixture
@@ -560,7 +562,9 @@ def test_wait_clamps_bound_the_requested_window_independent_of_cache():
 # leaves one eighth of the stated window free under the line its requests go out at (the place measures it within
 # half an eighth, the host sizes by its own estimate), while a restore of a view its window held takes nothing on
 # the guess that the work will reach its wall, an account rotation of one string keeps its start and a return finds
-# its start held;
+# its start held. In the tight numberless life, the transport retry and the first smaller send preserve the Map as
+# actually sent, full unleaded memory, already readable short forms and room addresses, and the latest whole read
+# (#4321); the next ordinary narrowing still owes the same numeric room.
 # P3, nothing is refused before sending while the input leaves 8,192 of the stated window (nano's own reserve), unless
 # the product recorded a refusal of the total kind for the route; a part the mind read comes back whole while the
 # request with it whole would still go out, and a view under way is kept by that same line (a work inside the reply
@@ -613,7 +617,7 @@ WORK_LIVES = {
     # so ordinary growth in the production schema envelope does not turn its arrival into a different scenario.
     "a_total_refused_as_a_size_with_no_number": (
         Life(places=(Place("opus", OPUS, density=1.4, marked=True, kind="total_as_a_size"), _A), primary="opus",
-             fallbacks=("a",), reads=(_WIDE, 59_000) + (_WIDE,) * 3),
+             fallbacks=("a",), reads=(_WIDE, 62_000, 110_000, 130_000, _WIDE)),
         r"first_request@opus( append@opus)*( (system_changed|history_rewritten)@opus( append@opus)*)+", {}, 2),
     # The same server, and a part far denser than the host counts: the first pass's smaller request is refused in the
     # same words. It is still that total's refusal, so the next pass runs and the work stays on its model.
@@ -641,7 +645,8 @@ WORK_LIVES = {
                  _ON_A + r" entered_model@opus( append@opus)+ returned_to_model@a( append@a)*",
                  {"entered_model": CX, "returned_to_model": OPUS}, 0),
     # The account that takes over admits less than the request holds: the view narrows, to the room line.
-    "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=200_000)), fallbacks=("b",),
+    # Calibrated for the standing 46-tool schema envelope (~28.5k tokens lighter than full catalog).
+    "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=165_000)), fallbacks=("b",),
                            reads=(8_000,) * 4, acts=((2, ("lost",)),)),
                       r"first_request@a system_changed@b( append@b)*", {}, 0),
     "a_full_queue_with_a_fallback": (Life(places=(_OP, _A), primary="opus", fallbacks=("a",), reads=(8_000,) * 3,
@@ -683,7 +688,8 @@ WORK_LIVES = {
         _ON_A + r" history_rewritten@a( append@a)*", {"history_rewritten": "compaction"}, 0),
     "a_200k_window_with_a_small_memory": (Life(places=(_a(window=200_000),), reads=(30_000,) * 4, memory=0.25),
                                           _ON_A + _WALLS + "?", {}, 0),
-    "a_second_work_on_the_same_key": (Life(places=(_OP,), primary="opus", reads=(8_000,), second=True),
+    "a_second_work_on_the_same_key": (Life(places=(Place("opus", OPUS, window=240_000, density=1.4, marked=True),),
+                                           primary="opus", reads=(8_000,), second=True),
                                       r"first_request@opus( append@opus)+", {}, 0),
 }
 
@@ -691,6 +697,78 @@ WORK_LIVES = {
 # A life whose name is a path: the provider's refusal is met on the primary and every answer stays there, so a tip to
 # the fallback fails here by name, not only through the sequence pattern.
 _NAMED_PATHS = {"a_total_refused_as_a_size_with_no_number": "opus"}
+
+
+def _chaptered_map(repo):
+    """Give only the protected retry life a real Map whose parts can omit the chapter's opening."""
+    chapter = repo / "docs/architecture/01-retry.md"
+    chapter.parent.mkdir()
+    opening = "The first retry keeps the work and its known sources in view. "
+    chapter.write_text("# Request recovery\n\n" + opening * 10 + "\n", encoding="utf-8")
+    (repo / "docs/ARCHITECTURE.md").write_text(
+        "# Architecture\n\nThis book maps the running work.\n\n## Chapters\n\n"
+        "- [Request recovery](architecture/01-retry.md)\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("send", (2, 3), ids=("transport", "first-smaller"))
+def test_numberless_retry_oracle_preserves_visible_short_records(send):
+    from tests._work_life import _check_numberless_memory, _numberless_wire
+
+    note = "note note-here-0 by root on 2026-09-02: Where this room stands.; memory_read(node_id='note-here-0')"
+    part = "- Main; 2026-08-09 00:00 → 2026-08-09 10:00; part; memory_read(node_id='page-000')"
+    opening = part + " (record opening, no lead)\n  Page 0. The floor walk prices each form."
+    sources = ({"note-here-0": "Where this room stands.", "page-000": "Page 0. The floor walk prices each form."}, {}, set())
+
+    def wire(text):
+        return _numberless_wire([("system", {"text": f"## Body map\n\n{text}"})], (("full", "## Body map"),), sources, ())
+
+    for visible, changed in (
+        (note, "1 notes not yet sealed; ids: note-here-0 (memory_read(node_id=…))"),
+        (part, part.replace("page-000", "page-999")),
+        (opening, opening.replace("prices each form", "uses the shortest form")),
+    ):
+        before, after = wire(visible), wire(changed)
+        assert before["whole"] == after["whole"] == set()
+        _check_numberless_memory(before, wire(visible), send)
+        with pytest.raises(AssertionError, match="lost readable memory"):
+            _check_numberless_memory(before, after, send)
+
+
+@pytest.mark.parametrize("send", (2, 3), ids=("transport", "first-smaller"))
+def test_numberless_retry_oracle_protects_only_already_visible_room_readers(send):
+    from tests._work_life import _check_numberless_memory, _numberless_wire
+
+    reader = "memory_read(room_id='2000', rows=true)"
+    whole = f"### Project room 2000\nopen in that room; {reader}"
+    short = ("- Project room 2000; last activity 2026-08-30 05:00; "
+             f"1 room where a person or I spoke, 0 other; 0 tasks; {reader}")
+    count = "228 conversations by count: 228 rooms; 684 rows."
+
+    def wire(text):
+        return _numberless_wire([("system", {"text": f"## Body map\n\n## Other conversations\n\n{text}"})],
+                                (("full", "## Body map"),), ({}, {}, {"2000"}), ())
+
+    _check_numberless_memory(wire(whole), wire(short), send)
+    _check_numberless_memory(wire(count), wire(count), send)
+    with pytest.raises(AssertionError, match="lost other-room readers.*2000"):
+        _check_numberless_memory(wire(short), wire(count), send)
+
+
+def test_numberless_retry_oracle_requires_the_same_complete_map():
+    from tests._work_life import _check_numberless_memory, _numberless_wire
+
+    full = "## Body map\n\nChapter and opening"
+    parts = "## Body map (parts and addresses)\n\nChapter\n\nReader of its full text"
+    def wire(text):
+        return _numberless_wire([("system", {"text": text})], (("full", full), ("parts", parts)), ({}, {}, set()), ())
+
+    baseline = wire(parts)
+    _check_numberless_memory(baseline, baseline, 1)
+    for changed in (full, parts[:-1], "", parts + "\n" + full):
+        with pytest.raises(AssertionError, match="changed or lost Body Map"):
+            _check_numberless_memory(baseline, wire(changed), 2)
+    with pytest.raises(AssertionError, match="first refusal"):
+        _check_numberless_memory(wire(""), wire(""), 1)
 
 
 class LifeBreach(AssertionError):
@@ -719,9 +797,11 @@ def test_a_works_life_writes_its_start_only_at_its_entries(name, main_call, monk
     """The life table: each work's start is written at its entries and nowhere else, with the room its route gives;
     the clauses and their mechanisms are listed above the table; a breach names every clause it broke."""
     life, sequence, details, refusals = WORK_LIVES[name]
-    record = run_life(life, main_call, monkeypatch, tmp_path)
+    record = run_life(life, main_call, monkeypatch, tmp_path,
+                      chaptered_map=_chaptered_map if name in _NAMED_PATHS else None)
     found = breaches(record, {place.name: place for place in life.places}, sequence=sequence, details=details,
-                     refusals=refusals, queued=bool(life.queue), mode=life.mode if life.keeps_mode else "")
+                     refusals=refusals, queued=bool(life.queue), mode=life.mode if life.keeps_mode else "",
+                     protected_numberless=_NAMED_PATHS.get(name, ""))
     excused = WORK_LIFE_GAPS.get(name, ("", ""))[0]
     if excused and record["text"] and found and all(line.startswith(excused) for line in found):
         raise LifeBreach(f"{name}:\n" + "\n".join(found))
@@ -732,10 +812,10 @@ def test_a_works_life_writes_its_start_only_at_its_entries(name, main_call, monk
         assert [(entry["round"], entry["place"]) for entry in refused] == [(4, primary), (4, primary)], (name, refused)
         assert sum(row.get("kind") == "total" for row in record["windows"]) == 1
         assert {entry["place"] for entry in log if entry["kind"] == "answered"} == {primary}, (name, log)
-    if life.second:  # both stories narrowed, each its own way: the tool array, A' and B's head are what they share
+    if life.second:  # both stories narrowed, each its own way: the tool array, A', B's head and C's opening are shared
         second = record["second"]
         assert all(second["narrowed"]), f"{name}: the row needs two narrowed stories, got {second['narrowed']}"
-        assert second["common"] == 3, (f"{name}: the second work read {second['read']} of {second['tokens']} tokens "
+        assert second["common"] == 4, (f"{name}: the second work read {second['read']} of {second['tokens']} tokens "
                                        f"({second['common']} of {second['elements']} elements) from the first work's start")
 
 
@@ -766,3 +846,68 @@ def test_consecutive_full_folds_and_a_restore_read_what_their_cache_rule_holds(r
                   and k in before["marks"] and restore["digests"][:k + 1] == before["digests"][:k + 1]), default=0)
     assert restore["read"] == (restore["start_tokens"] if rule == WHOLE_REQUESTS else stable) > 0, (restore, stable)
     assert all(entry["clock"] for entry in [*after, restore])  # the clock row production sends is counted
+
+
+_PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAIBAQAY3Y2wAAAAAElFTkSuQmCC"
+
+
+@pytest.mark.parametrize("change", [None, "another_account", "a_caption_at_last", "an_hour_now"])
+def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call, monkeypatch, tmp_path):
+    """A round whose raised reply no longer fits beside its input is refused with the total's number and sent again at
+    the reply reserve: the same view, with no room for another round. It keeps the shared start's marks, whose entries
+    other works read, and marks neither its rows nor the end of its system part: an hour's entry would be written for
+    one request, and reading the one its route's last request wrote would need proof of the account, the bytes after
+    the wire's own retries and the tier it was written under (reviews r3, r4) — a key changed since, an image whose
+    caption succeeds only now, five minutes then and an hour now."""
+    from ouroboros import context_measurement, llm_helper_window
+    from ouroboros.llm import LLMClient
+
+    raised = []  # the reply a route whose maximum is proven may ask past the reserve (#4392)
+    monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
+                        property(lambda _fit: raised[-1] if raised else 0))
+    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof: asked)
+    if change == "a_caption_at_last":
+        monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", "google/gemini-3.5-flash")
+
+        def caption(*_args, **_kwargs):
+            if not raised:
+                raise RuntimeError("the caption's provider is busy")
+            return "a grey pixel", {"cost": 0.0}
+        monkeypatch.setattr(LLMClient, "vision_query", caption)
+
+    def tighten(world):  # inside the third answered request: the next one is refused
+        raised.append(150_000)
+        places = world.provider.places
+        places["opus"] = dataclasses.replace(places["opus"], bound=world.provider.log[-1]["tokens"] + REPLY_ALLOWANCE + 8_000)
+        if change == "another_account":
+            monkeypatch.setenv("OPENROUTER_API_KEY", "another-test-key")
+        if change == "an_hour_now":
+            monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "1h")
+
+    if change == "an_hour_now":
+        monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "5m")
+    image = (("image_base64", _PIXEL), ("image_mime", "image/png")) if change == "a_caption_at_last" else ()
+    record = run_life(Life(places=(Place("opus", OPUS, window=600_000, density=1.4, marked=True, kind="total"),),
+                           primary="opus", reads=(4_000,) * 4, during=((3, tighten),), task=image),
+                      main_call, monkeypatch, tmp_path)
+    paid, refused, retry = record["log"][2:5]
+    assert [entry["kind"] for entry in (paid, refused, retry)] == ["answered", "refused", "answered"], record["log"]
+    start = paid["start_elements"]  # what the answered request before it marked: one row and the end of its system part
+    assert len([mark for mark in paid["marks"] if mark >= start]) == 1 and start - 1 in paid["marks"]
+    assert [mark for mark in retry["marks"] if mark >= start - 1] == [] and [mark for mark in retry["marks"] if mark < start - 1]
+
+
+def test_a_refused_retrys_room_is_what_its_endpoint_just_said_not_only_its_routes_window(main_call, monkeypatch, tmp_path):
+    """One endpoint of a route refuses an input smaller than one the route took before, so the route's window stands; yet
+    what serves this round takes no more than it said (review r3). A retry sized to that limit has no room for another
+    round there and buys no entry for its transcript: the next request is refused again and rewrites it."""
+    def narrow(world):  # inside the fourth answered request, whose own input is above the limit the next one names
+        world.provider.places["opus"] = dataclasses.replace(world.provider.places["opus"], bound=250_000)
+
+    record = run_life(Life(places=(Place("opus", OPUS, window=400_000, density=1.4, marked=True),), primary="opus",
+                           reads=(60_000,) * 4 + (100_000,), during=((4, narrow),)), main_call, monkeypatch, tmp_path)
+    taken, refused, retry, later = record["log"][3:7]
+    assert [entry["kind"] for entry in (taken, refused, retry, later)] == ["answered", "refused", "answered", "refused"]
+    assert taken["tokens"] > 250_000 > retry["tokens"]
+    assert not [mark for mark in retry["marks"] if mark >= retry["start_elements"] - 1], retry["marks"]

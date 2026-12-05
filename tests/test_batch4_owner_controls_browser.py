@@ -121,8 +121,9 @@ class _ScriptedModel:
             return self.calls.count((marker, True))
 
     def marker(self, payload):
-        text = "\n".join(_user_text(m) for m in payload.get("messages") or []
-                         if isinstance(m, dict) and m.get("role") == "user")
+        from tests.system_e2e.harness import turn_texts
+
+        text = "\n".join(turn_texts(payload))  # the host context notice lists the other roots: never a root's own words
         if "[CONTINUE]" in text:
             return "SUCCESSOR"
         return next((name for name in ("ALPHA", "BRAVO", "CHARLIE", "DELTA") if f"{name}-7Q" in text), "OTHER")

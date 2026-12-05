@@ -124,9 +124,14 @@ def call_tools(state_dir):
             raise ValueError("set_call_languages takes a languages list")
         languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
         if languages == host.state.get("languages", ()):
+            held = tuple(host.state.get("recognition", ()))
+            if host.state.get("recognition_instead") == (languages, held):  # recognition holds its engine's answer
+                return languages_result(languages, held)  # to this very list (#4446), not the list itself
             return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged")
         # The list is the call's from now on: any later connection carries it. The serving one takes it in place
         # when its engine can (#4426); otherwise a renewal at the next quiet moment applies it, as before.
+        # A fallback answered the previous selection, not a new request for the same tags later.
+        host.state.pop("recognition_instead", None)
         host.state["languages"] = languages
         take = host.state.get("take_languages")
         taken = await take(languages) if take is not None else None
@@ -134,7 +139,10 @@ def call_tools(state_dir):
             host.state["refit_after_answer"] = True
         else:  # held in place, or left to the engine's next fresh connection: no renewal for this list
             host.state.pop("refit_after_answer", None)
-            if taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
+            if taken == () and len(languages) == 1:
+                # One language its engine did not take leaves recognition detecting each utterance (#4446).
+                hold_instead(host.state, languages, ())
+            elif taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
                 host.state["recognition"] = languages
         return languages_result(languages, taken)
 
@@ -144,20 +152,39 @@ def call_tools(state_dir):
         CallTool("set_call_languages", "Record the languages speech recognition should expect in calls with these people, the most "
                  "spoken first, as BCP-47 tags such as ru-RU or en-US; an empty list lets recognition guess "
                  "each utterance again. Judge them from the correspondence and your memory, and add a language "
-                 "you hear someone use. Recognition takes the list at once where the engine can; otherwise from "
-                 "its next fresh connection, which some engines open for it at the next pause and others only "
-                 "when they reconnect for another reason; the result says which. Later calls start with it. It "
-                 "never decides the language you answer in.",
+                 "you hear someone use. The list is saved and later calls start with it. Recognition takes it at "
+                 "once where the engine can; otherwise from its next fresh connection, which some engines open for "
+                 "it at the next pause and others only when they reconnect for another reason. An engine that takes "
+                 "one language at a time, or does not take a code, may detect each utterance instead. The result "
+                 "says what recognition holds now or when it takes the list, and names detection only once the "
+                 "engine has confirmed it. It never decides the language you answer in.",
                  {"type": "object", "properties": {"languages": {"type": "array", "items": {"type": "string"}}},
                   "required": ["languages"], "additionalProperties": False}, set_languages),
         attend_tool(),
     )
 
 
+def hold_instead(state, languages, held):
+    """Recognition holds ``held`` instead of the recorded ``languages`` its engine did not take (#4446). The call
+    records that answer beside the unchanged list (``recognition_instead``): a fresh connection of this engine would be
+    answered the same, so the list waits for none, and later calls still start with it."""
+    state["recognition"] = tuple(held)
+    state["recognition_instead"] = (tuple(languages), tuple(held))
+
+
+def languages_waiting(state):
+    """Whether a fresh connection would carry a recorded list the serving recognition does not hold: one recorded since
+    it opened or last took a list in place. A list its engine already answered with what recognition holds now waits
+    for nothing (``hold_instead``)."""
+    held, recorded = tuple(state.get("recognition", ())), tuple(state.get("languages", ()))
+    return held != recorded and state.get("recognition_instead") != (recorded, held)
+
+
 def languages_result(languages, taken):
     """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
-    now, () for detection; None when nothing was applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the
-    engine's name. An echo proves the engine accepted a setting, so the words say "accepted"."""
+    now, () for detection, which for one recorded language means the engine did not take it; None when nothing was
+    applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the engine's name. An echo proves the engine
+    accepted a setting, so the words say "accepted"."""
     listed = ", ".join(languages) or "no languages"
     if taken == "unchanged":
         return f"Recorded: unchanged ({listed}); later calls start with it."
@@ -173,6 +200,9 @@ def languages_result(languages, taken):
     if taken:
         return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
                 "start with it.")
+    if len(languages) == 1:
+        return (f"Recorded: {listed}. The engine did not take {listed} for speech recognition, so it now detects the "
+                "language of each utterance itself; later calls start with the list.")
     if languages:
         return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
                 "detects the language of each utterance itself; later calls start with the list.")

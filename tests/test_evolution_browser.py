@@ -257,6 +257,173 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
     assert not any(path == "/api/command" for path, _body in subscription_ui["posts"])
 
 
+# The campaign's three verbs and the story's status line as laid out: each verb's box, the width its own words ask
+# (their run, its inline padding and border) and whether they are cut, the gap between the verbs, the card's inner
+# width, the tab body's width, and the status line's parts (the separators' own display kept).
+_NARROW_FACTS = """() => {
+    const card = document.querySelector('.evo-campaign'), s = getComputedStyle(card);
+    const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height}; };
+    const own = (n) => { const words = document.createRange(), t = getComputedStyle(n); words.selectNodeContents(n);
+        return words.getBoundingClientRect().width + parseFloat(t.paddingLeft) + parseFloat(t.paddingRight)
+            + parseFloat(t.borderLeftWidth) + parseFloat(t.borderRightWidth); };
+    const verbs = Object.fromEntries(['evo-start', 'evo-stop', 'evo-review'].map((id) => {
+        const n = document.getElementById(id);
+        return [id, {...box(n), own: own(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
+    const status = [...document.querySelector('.evo-story-status').children].map((n) => ({
+        cls: n.className, text: n.textContent.trim(), shown: getComputedStyle(n).display !== 'none', ...box(n)}));
+    const mark = document.querySelector('.evo-story-status .evo-progress > .status-mark');
+    return {verbs, status, mark: mark && box(mark), coarse: matchMedia('(pointer: coarse)').matches, body: box(document.getElementById('page-evolution')).w,
+        gap: parseFloat(getComputedStyle(document.querySelector('.evo-campaign-actions')).columnGap),
+        available: card.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight), left: box(card).x + parseFloat(s.paddingLeft)};
+}"""
+# The sidebar width the owner keeps (his /api/ui/preferences, the stand's snapshot of 26.11.2026): beside it and the
+# Dashboard's section list, his 1230×838 window at 100 % leaves the tab body 524 px, a 1180×820 tablet 474 px.
+OWNER_SIDEBAR = 426
+
+
+@pytest.mark.parametrize("touch", [False, True])
+def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(subscription_ui, touch):
+    """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Pause and Run
+    review… share the next, half each, so none stands alone; Pause keeps its place while it has nothing to pause. The
+    check under the history starts its own line in every state (checking, saved, failed) and no dot ends the line
+    before it, while a failure keeps the dot before Try again. Under a finger a verb keeps the touch minimum and grows
+    with a long translation instead of cutting it. A wider body, as the owner's docked desk pane or a tablet's in
+    landscape, keeps the verbs at their own widths on one row, Run review… wrapping to the next only where a wider
+    font leaves the three no room (Linux's fonts at 1180×820), and the check beside the count; the rows follow the
+    body, not the window, so a narrower column in the same window stacks them. Between the two, where the verbs keep
+    one row but the line under the history may not fit, no dot is left at the end of the count's line either."""
+    page = subscription_ui["new_page"](has_touch=touch)
+    try:
+        ui = {**subscription_ui, "page": page}
+        answers = {"now": history(refresh="running")}
+        checking = "() => document.querySelector('.evo-story-status').textContent.includes('Checking for new versions')"
+        page.route("**/api/ui/preferences", lambda route: route.fulfill(json={"sidebar_width": OWNER_SIDEBAR})
+                   if route.request.method == "GET" else route.fallback())
+
+        def verbs_in_a_row(facts):  # the wide row on any font: the narrow grid puts Start alone across its row
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            assert abs(start["y"] - pause["y"]) <= 0.5, ("Pause on Start's row", facts)
+            assert abs(start["w"] - start["own"]) <= 1, ("Start at its own width, not across the row", facts)
+            # All three keep that row wherever their own widths and the two gaps fit the card's inner width (read in
+            # whole pixels); a wider font wraps Run review… to the next row, as the wrapping row always has.
+            if start["own"] + pause["own"] + review["own"] + 2 * facts["gap"] <= facts["available"] - 1:
+                assert abs(pause["y"] - review["y"]) <= 0.5, ("all three on one row where they fit", facts)
+
+        def one_row(facts):
+            verbs_in_a_row(facts)
+            count, dot, check = facts["status"][:3]
+            assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", facts)
+
+        def no_dot_ends_the_count(facts, width):  # the check beside the count's dot, or on its own line without it
+            count, dot, check = facts["status"][:3]
+            below = check["y"] >= count["b"] - 0.5
+            assert dot["shown"] != below, ("no dot ends the count's line", width, facts)
+            if not below and check["h"] > count["h"] + 0.5 and facts["mark"]:  # its words wrap beside the count
+                mark = facts["mark"]
+                assert abs(mark["y"] + mark["h"] / 2 - (count["y"] + count["h"] / 2)) <= 1, ("the mark on the first line", width, facts)
+
+        def rows(facts):  # the outer edges against the card's row, whatever the gap between the halves
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            left, right = facts["left"], facts["left"] + facts["available"]
+            assert abs(start["x"] - left) <= 1 and abs(start["r"] - right) <= 1, ("Start's own row", facts)
+            assert pause["y"] >= start["b"] and abs(pause["y"] - review["y"]) <= 0.5, ("Pause and Run review share the next row", facts)
+            assert abs(pause["w"] - review["w"]) <= 1, ("half each", facts)
+            assert abs(pause["x"] - left) <= 1 and abs(review["r"] - right) <= 1, ("the two halves span the row", facts)
+            return start, pause, review
+
+        def own_line(facts, words):
+            count, dot, check = facts["status"][:3]
+            assert "versions since" in count["text"] and dot["text"] == "·" and words in check["text"], facts
+            assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("the check starts its own line, no dot ends one", words, facts)
+
+        def shown(words):  # the history read again, as the tab does when it is shown, until its line says these words
+            page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
+            page.wait_for_function("(words) => document.querySelector('.evo-story-status').textContent.includes(words)", arg=words)
+            return page.evaluate(_NARROW_FACTS)
+
+        open_evolution(ui, lambda: answers["now"], width=390, height=844)
+        page.wait_for_function(checking)
+        english = page.evaluate(_NARROW_FACTS)
+        assert english["coarse"] == touch, english
+        rows(english)
+        assert page.locator("#evo-stop").is_disabled(), "Pause keeps its place while there is nothing to pause"
+        setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
+        # Wider: a tablet's docked pane in landscape, and the owner's beside the sidebar he keeps.
+        for (width, height), body in [((1180, 820), 474), ((1230, 838), 524)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            wide = page.evaluate(_NARROW_FACTS)
+            assert abs(wide["body"] - body) <= 2, ("the docked tab body", width, wide["body"])
+            one_row(wide)
+            setup_browser.capture(page, f"evolution-wide-{width}-{'touch' if touch else 'mouse'}")
+        # Between the phone's stack and the tablet's row (a 1162×820 window on the owner's stand: a 456 px body) the
+        # verbs keep one row while the line under the history may not fit: at every such width its dot never ends the
+        # count's line, and the line never runs past its card.
+        between = []
+        for width in range(1150, 1180, 2):
+            page.set_viewport_size({"width": width, "height": 820})
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            facts = page.evaluate(_NARROW_FACTS)
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            if abs(start["y"] - pause["y"]) > 0.5:
+                assert not between, ("the verbs stack again above a width that kept them in one row", width, facts)
+                continue
+            between.append(width)
+            verbs_in_a_row(facts)
+            no_dot_ends_the_count(facts, width)
+            assert page.locator(".evo-story-status").evaluate("e => e.scrollWidth <= e.clientWidth + 1"), ("inside", width)
+        assert between, "the verbs keep one row before the tablet's width"
+        page.set_viewport_size({"width": between[0], "height": 820})
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        setup_browser.capture(page, f"evolution-between-{between[0]}-{'touch' if touch else 'mouse'}")
+        # The same window, the column narrowed and widened again (the panel's limit): the rows follow the column.
+        for limit in (390, None):
+            page.locator("#page-evolution").evaluate("(node, limit) => node.style.maxWidth = limit ? limit + 'px' : ''", limit)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            column = page.evaluate(_NARROW_FACTS)
+            if limit:
+                rows(column)
+                own_line(column, "Checking")
+            else:
+                one_row(column)
+        page.set_viewport_size({"width": 390, "height": 844})
+        # A long translation: the same rows, and the verb grows instead of cutting its words.
+        page.route("**/api/ui/i18n", lambda route: route.fulfill(json={"language": "de", "english": False,
+                   "revision": 1, "entries": {"Run review…": {"text": "Eine unabhängige Überprüfung der Arbeit starten…"}}}))
+        subscription_ui["errors"].watch(page)  # the test reloads this page
+        page.reload()
+        page.locator('[data-dashboard-tab="evolution"]').click()
+        page.wait_for_function("() => document.querySelector('#evo-review').textContent.includes('Überprüfung')")
+        page.wait_for_function(checking)
+        narrow = page.evaluate(_NARROW_FACTS)
+        start, pause, review = rows(narrow)
+        assert not any(verb["cut"] for verb in narrow["verbs"].values()), ("a long translation grows, never cut", narrow)
+        if touch:
+            assert min(verb["h"] for verb in narrow["verbs"].values()) >= 44 - 0.5, ("the touch minimum", narrow)
+        assert review["h"] > 44 + 0.5, ("the translated verb wraps to a third line and its row grows with it", narrow)
+        own_line(narrow, "Checking")
+        assert overflow(page) == {"page": 0, "panel": 0}
+        # The objective is a one-line field, and so is the model list's search inside its composite capsule (the field
+        # both of its homes build): a cut example or value ends in an ellipsis; a multiline field wraps instead.
+        fields = page.evaluate("""async () => { const { modelSearchField } = await import('/static/modules/model_list.js');
+            const input = document.querySelector('#setting-OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE');
+            const search = modelSearchField(document, 'evo-probe-grid');
+            const area = Object.assign(document.createElement('textarea'), { className: 'ui-control' });
+            document.body.append(search.label, area);
+            const out = [input.tagName, ...[input, search.input, area].map((n) => getComputedStyle(n).textOverflow)];
+            search.label.remove(); area.remove(); return out; }""")
+        assert fields == ["INPUT", "ellipsis", "ellipsis", "clip"], fields
+        # Saved, then failed: the check keeps its own line; a failure keeps the dot that parts it from Try again.
+        answers["now"] = history(refresh="idle")
+        own_line(shown("Saved"), "Saved")
+        answers["now"] = history(refresh="failed", error="RuntimeError: git cat-file failed (rc=128)")
+        failed = shown("Try again")
+        own_line(failed, "Couldn’t check for new versions")
+        assert [part["shown"] for part in failed["status"] if part["text"] == "·"] == [False, True], failed
+    finally:
+        page.close()
+
+
 def test_history_states_never_hold_the_campaign_or_drop_a_saved_copy(subscription_ui):
     answers = {"now": history(refresh="running", versions=False)}
     asked = []

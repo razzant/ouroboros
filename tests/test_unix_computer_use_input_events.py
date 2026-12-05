@@ -16,18 +16,26 @@ from pathlib import Path
 import pytest
 
 from skills.unix_computer_use import mac_input
+from tests._unix_computer_use import is_input, mac, receipt
 from tests.group_run import run_in_group
 
 PROGRAM = Path(__file__).resolve().parents[1] / "skills" / "unix_computer_use" / "input_events.js"
 INERT = Path(__file__).resolve().parent / "fixtures" / "input_events_inert.cjs"
 TAG = 0x4F55524F
 SHIFT, COMMAND = 0x20000, 0x100000
+# ABC's Command plane gives the letters too (a held cmd+a looks its key up there, as the chord program reads it).
 ABC = {"id": "com.apple.keylayout.ABC", "planes": {0: {0: "a", 4: "h", 34: "i", 49: " ", 1: "s"}, 2: {0: "A", 4: "H"},
-                                                  8: {0: "å", 1: "ß"}, 10: {0: "Å"}, 1: {5: "g", 9: "v"}}}
+                                                  8: {0: "å", 1: "ß"}, 10: {0: "Å"}, 1: {0: "a", 5: "g", 9: "v"}}}
 # US International: the apostrophe key is dead (it starts a composition), so it never stands for "'".
 US_INTL = {"id": "com.apple.keylayout.USInternational-PC", "planes": {0: {39: "'", 0: "a"}, 2: {39: '"'}}, "dead": {0: [39], 2: [39]}}
 NUMERIC_PAD, SECONDARY_FN, CTRL, OPTION = 0x200000, 0x800000, 0x40000, 0x80000
 RUSSIAN = {"id": "com.apple.keylayout.Russian", "planes": {0: {4: "р", 34: "ш"}, 2: {4: "Р"}}}
+# Dvorak - QWERTY ⌘: the typing plane is Dvorak, the Command plane QWERTY, so the key that gives "+" under Command is
+# 24 with Shift, not the 30 the layout types it with; the keypad plus under Command (69) loses to that ordinary
+# Command+Shift key, the chord program's own rule for the tap route.
+DVORAK_CMD = {"id": "com.apple.keylayout.Dvorak-QWERTY-Cmd",
+              "planes": {0: {24: "]", 30: "="}, 2: {24: "}", 30: "+"}, 1: {24: "=", 30: "]", 69: "+"},
+                         3: {24: "+", 30: "}", 69: "+"}}}
 
 
 def runs(*scenarios: dict) -> list[dict]:
@@ -136,6 +144,96 @@ def test_a_key_keeps_its_class_flags_and_never_a_held_modifier():
         assert [r["flags"] for r in key] == [CTRL | bits] * 2, run["posted"]
         assert all(not r["flags"] & OPTION for r in run["posted"]), "the held Option never rides along"
     assert [r["flags"] for r in arrow["posted"] if r["key"] == 59] == [CTRL, 0], "the modifier itself carries no class bit"
+
+
+def test_typing_and_literal_chords_prefer_the_main_keyboard_to_the_keypad(tmp_path, monkeypatch):
+    layout = {"id": ABC["id"], "planes": {0: {19: "2", 20: "3", 21: "4", 67: "*", 69: "+"},
+                                           2: {28: "*", 24: "+"}}}
+    _, api, state = mac(tmp_path, monkeypatch)
+    calls = (
+        ("type_text", {"text": "2*3+4"}),
+        ("key", {"keys": "ctrl++"}),
+        ("hold_key", {"keys": "+", "duration_ms": 100}),
+        ("key", {"keys": "num-plus"}),
+        ("key", {"keys": "num-multiply"}),
+    )
+    for tool, args in calls:
+        assert receipt(api.tools[tool](**args))["ok"] is True
+    refused = receipt(api.tools["key"](keys="down cmd+++", app="Keynote"))
+    assert (refused["reason"], refused["steps_done"], refused["dispatched"]) == ("invalid_key_sequence", 0, False)
+    assert state["helper"] == [] and state["chords"] == []
+    typed, chord, held, keypad_plus, keypad_star = runs(*(
+        {"spec": json.loads(argv[-1]), "layout": layout} for argv in state["calls"] if is_input(argv)
+    ))
+    for run in (typed, chord, held, keypad_plus, keypad_star):
+        clean(run)
+    assert [(r["unicode"], r["key"], r["flags"]) for r in typed["posted"] if r["down"]] == [
+        ("2", 19, 0), ("*", 28, SHIFT), ("3", 20, 0), ("+", 24, SHIFT), ("4", 21, 0)]
+    assert [(r["key"], r["down"], r["flags"]) for r in chord["posted"]] == [
+        (59, True, CTRL), (56, True, CTRL | SHIFT), (24, True, CTRL | SHIFT), (24, False, CTRL | SHIFT),
+        (56, False, CTRL), (59, False, 0)]
+    assert [(r["key"], r["down"], r["flags"]) for r in held["posted"]] == [
+        (56, True, SHIFT), (24, True, SHIFT), (24, False, SHIFT), (56, False, 0)]
+    assert 0.1 in held["delays"]
+    for run, code in ((keypad_plus, 69), (keypad_star, 67)):
+        assert [(r["key"], r["down"], r["flags"]) for r in run["posted"]] == [
+            (code, True, NUMERIC_PAD), (code, False, NUMERIC_PAD)]
+
+
+def test_a_held_command_character_holds_the_key_the_chord_program_finds_under_command(tmp_path, monkeypatch):
+    """Dvorak - QWERTY ⌘: the layout types "+" with Shift+30, whose Command chord the menu reads as "}"; the registered
+    hold_key("cmd++") must hold Command+Shift+24 — the key the tap route's chord program finds for the same character —
+    for its duration and then release it, never Shift+30. The keypad plus under Command is passed over for that ordinary
+    Command+Shift key, and the count of what went out stays the program's own."""
+    _, api, state = mac(tmp_path, monkeypatch)
+    assert receipt(api.tools["hold_key"](keys="cmd++", duration_ms=400))["ok"] is True
+    (call,) = [argv for argv in state["calls"] if is_input(argv)]
+    assert json.loads(call[-1])["ops"] == [{"op": "hold", "mods": ["cmd"], "char": "+", "ms": 400}], "the tool's own spec"
+    remote = mac_input.argv(json.loads(call[-1])["ops"], remote=True)  # the SSH Mac's command recorded, never run
+    assert remote[3:5] == ["-e", PROGRAM.read_text(encoding="utf-8")] and json.loads(remote[-1])["ops"][0]["char"] == "+"
+    held, = runs({"spec": json.loads(call[-1]), "layout": DVORAK_CMD})
+    clean(held)
+    assert [(r["key"], r["down"], r["flags"]) for r in held["posted"]] == [
+        (55, True, COMMAND), (56, True, COMMAND | SHIFT), (24, True, COMMAND | SHIFT),
+        (24, False, COMMAND | SHIFT), (56, False, COMMAND), (55, False, 0)]
+    assert 0.4 in held["delays"] and held["held"] == [], "the duration is held and nothing stays down"
+    assert json.loads(held["returned"]) == {"posted": len(held["posted"])}, "the count of what went out is unchanged"
+
+
+def test_a_held_command_character_the_command_plane_lacks_is_refused_in_the_words_of_that_search(tmp_path, monkeypatch):
+    """A Cyrillic layout gives no "п" under Command (SKILL.md: cmd+g, while its own letters are refused, never typed):
+    the held route looks in the Command plane, says so and posts nothing; the receipt repeats that search instead of
+    claiming the typing plane's "alone or with Shift"."""
+    line = ("Unable to get key code for п (no key of com.apple.keylayout.Russian gives п under Command or Command+Shift); "
+            "nothing was sent")
+    layout = {"id": RUSSIAN["id"], "planes": {0: {5: "п"}, 1: {5: "g"}, 3: {5: "G"}}}
+    refused, = runs({"spec": spec({"op": "hold", "mods": ["cmd"], "char": "п", "ms": 400}), "layout": layout})
+    assert refused["posted"] == [] and "CGEventPost" not in refused["calls"] and refused["returned"] == ""
+    assert refused["log"] == [line], "the words the receipt composer reads"
+    _, api, state = mac(tmp_path, monkeypatch, events=(0, "", line + "\n"))
+    out = receipt(api.tools["hold_key"](keys="cmd+п", duration_ms=400))
+    assert (out["ok"], out["reason"], out["dispatched"], out["untyped"]) == (False, "untypable_characters", False, ["п"]), out
+    assert "under Command" in out["error"] and "alone or with Shift" not in out["error"], out
+
+
+def test_command_and_typing_classify_the_same_virtual_key_codes_as_keypad():
+    # Load the input program's tables in Node; the sole top-level bridge call is an inert import. No run() or OS events.
+    probe = ("const source = require('node:fs').readFileSync(process.argv[1], 'utf8');"
+             "const codes = require('node:vm').runInNewContext(source + '\\nArray.from({length:128}, (_, i) => i).filter(isKeypad)',"
+             " {ObjC:{import(){}}}); console.log(JSON.stringify(codes));")
+    done = run_in_group([shutil.which("node"), "-e", probe, str(PROGRAM)], timeout=15)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == sorted(mac_input.KEYPAD_CODES)
+
+
+def test_a_higher_main_key_code_wins_within_a_plane_but_a_keypad_only_character_still_works():
+    # A custom layout can put a printable key above a keypad code in the same plane.
+    layout = {"id": "custom", "planes": {0: {69: "+", 75: "/", 94: "+", 95: ","}, 2: {43: ","}}}
+    typed, = runs({"spec": spec({"op": "type", "text": "+/,"}), "layout": layout})
+    clean(typed)
+    assert [(r["unicode"], r["key"], r["flags"]) for r in typed["posted"] if r["down"]] == [
+        ("+", 94, 0), ("/", 75, NUMERIC_PAD), (",", 43, SHIFT)]
+    assert json.loads(typed["returned"])["override_only"] == 0
 
 
 def test_a_modifier_alone_is_pressed_as_a_modifier():

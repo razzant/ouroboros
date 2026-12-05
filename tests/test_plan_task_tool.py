@@ -428,7 +428,7 @@ def test_ask_council_sends_each_participant_its_own_delivery_and_settles_replies
     assert "s1 / o1" in text and "owner-marked reviewer" in text and "HELD" not in text
     assert "Open objections are disclosed in your final answer; nothing holds it" in text
     assert any("ask a1 on revision 1 — sending to 3 participants" in line for line in harness.progress)
-    assert any("m/a answered — 1 objection" in line for line in harness.progress)
+    assert "📐 Plan: s1 (model not reported; requested m/a) answered — 1 objection." in harness.progress
     # The ask's exact texts and costs live in ONE intention ledger record.
     from ouroboros.review_ledger import load_record
 
@@ -504,7 +504,7 @@ def test_later_ask_continues_each_participant_with_delta_cross_talk_and_own_obje
     assert "Low bar." in transcript[2]["content"]
     user = _user_text(transcript[-1]["content"])
     assert "Changes since revision 1" in user and "done_when reworded: c1" in user and "a 5-slide story" in user
-    assert "### Ask a1" in user and "s2 (m/b) answered:" in user and "Peer says fine." in user  # cross-talk since its last answer
+    assert "### Ask a1" in user and "s2 (model not reported; requested m/b) answered:" in user and "Peer says fine." in user  # cross-talk since its last answer
     assert "## YOUR OPEN OBJECTIONS" in user and "- o1 (raised in ask a1 about revision 1): the bar is low" in user
     assert "I raised the bar; is o1 answered?" in user
     assert plan_record.open_objections(_record(harness)) == [] and result.meta["plan_open_objections"] == 0
@@ -632,7 +632,11 @@ def test_a_structurally_dead_seat_is_not_dispatched_and_unknown_health_dispatche
     for sid, code in (("s2", "subscription_window_exhausted"), ("s3", "credential_pool_exhausted")):
         assert rows[sid]["dispatched"] is False and rows[sid]["status"] == "not_dispatched"
         assert f"health_skip[{code}]" in rows[sid]["not_dispatched_reason"]
-    assert "not sent: s2 — health_skip[subscription_window_exhausted]" in text and "plan_holding" not in result.meta
+    assert "not sent: s2 (requested m/b) — health_skip[subscription_window_exhausted]" in text
+    assert "plan_holding" not in result.meta
+    pending_view = plan_record.read_view(_record(harness))["asks"][0]["participants"]
+    assert pending_view[1]["request_model"] == "m/b" and not pending_view[1]["reported_model"]
+    assert not pending_view[1]["executions"]
 
     monkeypatch.setattr(runtime, "plan_panel_health_snapshot", lambda slots: None)
     sub = harness.install({})

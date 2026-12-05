@@ -471,31 +471,27 @@ async def _compile_status_text(api, lang: str = "en") -> str:
         )
     except (TypeError, ValueError):
         total_budget = None
-    branch = str(runtime_state.get("branch") or "unavailable")
+    t = _LOCALIZED_TEXTS[lang]
+    branch = str(runtime_state.get("branch") or t["unavailable"])
     bg_value = runtime_state.get("bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if isinstance(bg_value, bool) else None
 
-    t = _LOCALIZED_TEXTS[lang]
+    bg_status_key = "unavailable" if bg_enabled is None else "bg_active_label" if bg_enabled else "bg_sleeping_label"
 
-    bg_status_raw = "unavailable"
-    if bg_enabled is not None:
-        bg_status_raw = t["bg_active_label"] if bg_enabled else t["bg_sleeping_label"]
-
-    spent_spec = "unavailable" if spent_usd is None else f"{spent_usd:.4f}"
-    unbounded = t["budget_unbounded"]
+    spent_spec = t["unavailable"] if spent_usd is None else f"{spent_usd:.4f}"
     total_spec = (
-        "unavailable" if total_budget is None
-        else unbounded if total_budget <= 0
+        t["unavailable"] if total_budget is None
+        else t["budget_unbounded"] if total_budget <= 0
         else f"{total_budget:.2f}"
     )
     rem_spec = (
-        "unavailable" if spent_usd is None or total_budget is None
-        else unbounded if total_budget <= 0
+        t["unavailable"] if spent_usd is None or total_budget is None
+        else t["budget_unbounded"] if total_budget <= 0
         else f"{max(0.0, total_budget - spent_usd):.4f}"
     )
 
     status_str = t.format("metrics_budget_status", spent_usd=spent_spec, total_budget=total_spec, rem=rem_spec,
-                          branch=branch, bg_status=bg_status_raw)
+                          branch=branch, bg_status=t[bg_status_key])
     status_str += "\n" + await asyncio.to_thread(_collect_health, api, lang, runtime_state)
     return status_str
 
@@ -539,11 +535,17 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
     return None
 
 
-async def _edit_panel(api, client, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]]) -> None:
-    if await client.edit_message_text_with_inline_keyboard(chat_id, message_id, text, keyboard):
+async def _edit_panel(api, client, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]],
+                      **mode) -> None:
+    if await client.edit_message_text_with_inline_keyboard(chat_id, message_id, text, keyboard, **mode):
         return
     api.log("warning", "Telegram panel edit failed; sending a fresh panel.")
-    await client.send_message_with_inline_keyboard(chat_id, text, keyboard)
+    await client.send_message_with_inline_keyboard(chat_id, text, keyboard, **mode)
+
+
+async def _edit_status_panel(api, client, chat_id: int, message_id: int, command_mode: str, lang: str) -> None:
+    header, keyboard = _build_menu_status(command_mode, lang, await _compile_status_text(api, lang))
+    await _edit_panel(api, client, chat_id, message_id, header, keyboard)
 
 
 async def _validate_bot(api, client, command_mode: str, lang: str, generation: int | None = None) -> None:
@@ -643,9 +645,8 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
             header, keyboard = _build_menu_keyboard(command_mode, lang)
             await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
         elif target == "status":
-            info_text = await _compile_status_text(api, lang)
-            header, keyboard = _build_menu_status(command_mode, lang, info_text)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            async with telegram_i18n.panel_draw(lang):
+                await _edit_status_panel(api, client, cb_chat_id, cb_message_id, command_mode, lang)
         elif target == "mind":
             bg_enabled = _is_bg_consciousness_active(api)
             header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
@@ -654,10 +655,11 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
             header, keyboard = _build_language_keyboard(lang)
             await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
         elif target == "tasks":
-            header, keyboard = await asyncio.to_thread(  # the window's works (/api/state)
-                _build_menu_tasks, await _load_runtime_state(api), command_mode, lang
-            )
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            async with telegram_i18n.panel_draw(lang):
+                header, keyboard = await asyncio.to_thread(  # the window's works (/api/state)
+                    _build_menu_tasks, await _load_runtime_state(api), command_mode, lang
+                )
+                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard, parse_mode="")
         elif target == "settings":
             header, keyboard = _build_menu_settings(api, command_mode, lang)
             await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
@@ -668,10 +670,9 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
         action = cb_data.split(":", 1)[1]
 
         if action == "update_status":
-            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["updating_status"])
-            info_text = await _compile_status_text(api, lang)
-            header, keyboard = _build_menu_status(command_mode, lang, info_text)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            async with telegram_i18n.panel_draw(lang):
+                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["updating_status"])
+                await _edit_status_panel(api, client, cb_chat_id, cb_message_id, command_mode, lang)
             return lang
 
         elif action == "toggle_silent":

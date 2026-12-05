@@ -716,7 +716,7 @@ def _start_service(
                 cwd_base=str(binding.base_path),
                 cwd_source=binding.source,
                 skill_name=binding.skill_name,
-                readiness=dict(readiness or {}),
+                readiness={**readiness, "timeout_sec": readiness_timeout} if readiness else {},
                 outputs=declared_outputs,
                 before_outputs=before_outputs,
                 keep_alive=keep_alive,

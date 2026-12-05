@@ -1371,7 +1371,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
         sends.append(request.headers["Idempotency-Key"])
         raise httpx.ReadTimeout("Lost daemon reply", request=request)
 
-    def connect(**_kwargs):
+    def connect():
         gateway = object.__new__(ClaudexorGateway)
         gateway._client = httpx.Client(base_url="http://daemon.test", transport=httpx.MockTransport(fail))
         gateway.operations = lambda **_kwargs: []
@@ -1379,8 +1379,12 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
             gateway.upload_model_request = lambda *_args, **_kwargs: REF
         return gateway
 
-    monkeypatch.setattr(transport, "ensure_owned_gateway", connect)
-    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.01)
+    # Built before the call, and a send window of 50 ms below: the window is checked right after the gateway is
+    # obtained, and on Windows before Python 3.13 the monotonic clock moves in ticks of 15.6 ms, so a 10 ms window
+    # could end, unsent, on one tick. Such an attempt is not the lost upload reply under test.
+    ready = [connect() for _ in range(4)]
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: ready.pop() if ready else connect())
+    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.05)
     monkeypatch.setattr(transport.time, "sleep", slept.append)
     usage = {}
     answer, _ = call_llm_with_retry(client, [{"role": "user", "content": "hello"}], MODEL, None, "high", 3,
@@ -1609,6 +1613,32 @@ def test_only_a_completed_reply_no_native_continuation_carries_is_stated_statele
     assert facts["finish_reason_present"] is (case == "incomplete")
     _replace_response_meta(facts, {**usage, "provider": "openrouter"}, answer)
     assert "stateless_completed" not in facts
+
+
+@pytest.mark.parametrize(("context", "admission", "round_fact"), [
+    ({}, "incomplete", {}),
+    ({"reason": None}, "incomplete", {"finish_reason": None}),
+    ({"reason": "max_output_tokens"}, "length", {"finish_reason": "max_output_tokens"}),
+    ({"reason": "engine_specific_cut"}, "incomplete", {"finish_reason_unrecognized": True}),
+    ({"reason": "error"}, "incomplete", {"finish_reason": "error"}),
+])
+def test_an_incomplete_reply_keeps_the_engine_own_finish_fact(setup, turn_engine, context, admission, round_fact):
+    """The engine's own typed reason for a cut reply is this round's finish fact, with its presence: a synthesized
+    Chat label ("length", "incomplete") would lose both the exact reason and whether one was stated at all."""
+    from ouroboros._usage_response import finish_reason_field
+    from ouroboros.loop_llm_call import _replace_response_meta
+
+    _, gateway, client = setup
+    value = result(outcome="incomplete", problem={"code": "provider_incomplete", "context": dict(context)})
+    value["message"].pop("nativeContinuation")
+    gateway.results = [value]
+    answer, usage = client.chat([{"role": "user", "content": "hi"}], MODEL,
+                               model_turn_state=transport.ModelTurnState())
+    assert usage["response_finish_reason"] == admission
+    assert finish_reason_field(usage, answer) == round_fact
+    facts = {}
+    _replace_response_meta(facts, usage, answer)
+    assert facts["finish_reason_present"] and facts["finish_reason"] == admission
 
 
 def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(setup, turn_engine):

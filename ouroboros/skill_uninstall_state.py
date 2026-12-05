@@ -18,12 +18,14 @@ as ``removal`` and the Skills card renders exactly that, never its own derivatio
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import pathlib
 import shutil
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.contracts.schema_versions import with_schema_version
+from ouroboros.contracts.skill_payload_policy import skill_state_dir_path
 from ouroboros.marketplace.provenance import PUBLICATION_FILENAME
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
@@ -177,17 +179,28 @@ def delete_local_skill(
     }
 
 
-def write_uninstall_tombstone(drive_root: pathlib.Path, name: str, *, source: str) -> None:
-    """Durably mark a skill's payload as uninstalled. Never raises."""
+def write_uninstall_tombstone(drive_root: pathlib.Path, name: str, *, source: str,
+                              removed: Optional[Dict[str, Any]] = None, bucket: str = "") -> None:
+    """Durably mark a skill's payload as uninstalled, then let the starter list and connection cards note it
+    (``skill_starter.after_owner_uninstall``): the one remover of every source. Under a Reset the mark also keeps
+    which starter choice the removed install record (``removed``) named (``starter``): a Hub, Git or built-in choice
+    whose entry is this folder is not installed again by that Reset even if the marker's note was cut short or the
+    choice was committed while the marker was still fresh. It also keeps the removed folder's ``bucket``: a starter
+    choice of this Reset that would land in that bucket and folder is not installed again whatever item names it
+    (``starter_folder_uninstalled``, checked where the folder is final: before a Hub, Git or built-in landing, and by
+    the registry writer once it chose its folder). Never raises."""
     from ouroboros.skill_grant_follow import end_receipt
     from ouroboros.skill_loader import SKILL_OWNER_STATE_SCHEMA_VERSION, skill_state_dir
+    from ouroboros.skill_starter import after_owner_uninstall
 
     try:
         end_receipt(drive_root, name)  # the payload is gone: a reinstall starts unconfirmed
+        starter = _starter_fact(pathlib.Path(drive_root), removed, bucket)
         atomic_write_json(
             skill_state_dir(pathlib.Path(drive_root), name) / UNINSTALL_TOMBSTONE_FILENAME,
             with_schema_version(
-                {"uninstalled_at": utc_now_iso(), "source": str(source or "")},
+                {"uninstalled_at": utc_now_iso(), "source": str(source or ""),
+                 **({"starter": starter} if starter else {})},
                 SKILL_OWNER_STATE_SCHEMA_VERSION,
             ),
         )
@@ -195,6 +208,62 @@ def write_uninstall_tombstone(drive_root: pathlib.Path, name: str, *, source: st
         artifact_changed(drive_root, immediate=True)
     except Exception:
         log.debug("uninstall tombstone write failed for %s", name, exc_info=True)
+    after_owner_uninstall(pathlib.Path(drive_root), name, removed)  # never raises
+
+
+def removed_starter_view(removed: Optional[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    """The starter item a removed install record names (``<source id>/<entry>``) and its source's view key
+    (``source_key``: one for the Official and Community views of a repository), or ("", None)."""
+    from ouroboros.skill_sources import source_key
+
+    source = (removed or {}).get("source") or {}
+    entry = (removed or {}).get("entry")
+    if not isinstance(source, dict):
+        return "", None
+    named = f"{source['id']}/{entry}" if source.get("id") and entry else ""
+    return named, (source_key(source) if source else None)
+
+
+def _starter_fact(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]], bucket: str = "") -> Dict[str, Any]:
+    """The Reset this root is under, with the removed record's item and view key and the removed folder's bucket;
+    ``{}`` where no Reset governs."""
+    from ouroboros.skill_starter import read_marker
+
+    try:
+        reset_id = str(read_marker(drive_root).get("reset_id") or "")
+        named, key = removed_starter_view(removed)
+    except Exception:  # noqa: BLE001 — nothing of a Reset is known: the marker's own note still applies
+        return {}
+    return {"reset_id": reset_id, **({"item": named} if named else {}), **({"key": key} if key else {}),
+            **({"bucket": bucket} if bucket else {})} if reset_id else {}
+
+
+def starter_uninstall_recorded(drive_root: pathlib.Path, item_id: str, reset_id: str, key: Optional[str]) -> bool:
+    """Whether the uninstall mark of the folder named by the item's entry says the owner uninstalled it under this
+    Reset: the same item, or that folder from the same repository in another view. One read per target. A Hub, Git
+    or built-in entry is its folder; a registry slug may not be, and then this says nothing. A mark a reinstall
+    retired, one of another Reset, or an unreadable one says nothing."""
+    try:
+        path = skill_state_dir_path(pathlib.Path(drive_root), item_id.partition("/")[2]) / UNINSTALL_TOMBSTONE_FILENAME
+        fact = (json.loads(path.read_text(encoding="utf-8")) or {}).get("starter") if path.is_file() else None
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(fact, dict) and fact.get("reset_id") == reset_id and (
+        fact.get("item") == item_id or bool(key and fact.get("key") == key))
+
+
+def starter_folder_uninstalled(drive_root: pathlib.Path, bucket: str, name: str, reset_id: str) -> bool:
+    """Whether the uninstall mark of folder ``name`` says the owner uninstalled it from ``bucket`` under this Reset:
+    a starter landing there is then not installed again, whichever item of the list names it. Ask with the folder
+    the landing will write (a registry's is known only after its writer chose it). A mark without a bucket, of
+    another Reset, one a reinstall retired or an unreadable one says nothing."""
+    try:
+        path = skill_state_dir_path(pathlib.Path(drive_root), name) / UNINSTALL_TOMBSTONE_FILENAME
+        fact = (json.loads(path.read_text(encoding="utf-8")) or {}).get("starter") if path.is_file() else None
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(bucket and name and reset_id) and isinstance(fact, dict) and fact.get("reset_id") == reset_id \
+        and fact.get("bucket") == bucket
 
 
 def sweep_uninstalled_skill_state(drive_root: pathlib.Path) -> Dict[str, Any]:
@@ -252,6 +321,9 @@ __all__ = [
     "UNINSTALL_TOMBSTONE_FILENAME",
     "delete_local_skill",
     "removal_action",
+    "removed_starter_view",
+    "starter_folder_uninstalled",
+    "starter_uninstall_recorded",
     "sweep_uninstalled_skill_state",
     "write_uninstall_tombstone",
 ]

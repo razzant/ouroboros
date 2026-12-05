@@ -48,6 +48,12 @@ def test_the_raw_error_the_mind_read_in_an_older_row_stays_in_its_view():
     stepped = {"text": "The total budget is spent, so this turn did not start.",
                **host_notice.fields("budget_exhausted", step="raise_total_budget")}
     assert dialogue_text(stepped).endswith(f"\n[Step: {host_notice.STEPS['raise_total_budget']}]")
+    instructed = {
+        "text": "The update was rolled back, and your saved local changes are still preserved.",
+        **host_notice.fields("rollback_stash_kept", step="restore_kept_changes",
+                             instruction="git stash apply rescue-local-1", details="conflict in app.py"),
+    }
+    assert "\n[Instruction: git stash apply rescue-local-1]\n[Details: conflict in app.py]" in dialogue_text(instructed)
     from ouroboros.memory import Memory
 
     line = Memory._format_chat_line({**notice, "ts": "2026-11-21T12:00:00Z"}, compact=True)

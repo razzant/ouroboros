@@ -51,7 +51,7 @@ export const ROWS = [
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Shell commands and scripts are read first too. File edits are not.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
@@ -59,11 +59,11 @@ export const ROWS = [
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Shell commands and scripts are read first too. File edits are not.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'permissions:rules', keys: [], page: 'permissions', fold: false,
-        name: 'Your rules', meta: 'Ouroboros reads them every time; the Supervisor reads them before actions.', more: '',
+        name: 'Your rules', meta: 'Ouroboros reads them every time; the Supervisor reads them when it checks an action.', more: '',
         control: { kind: 'door', to: 'rules' }, aliases: ['rules'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:supervisor', keys: [], page: 'permissions', fold: false,
         name: 'Supervisor model', meta: '', more: '',
@@ -223,8 +223,12 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
-        control: { kind: 'pair', unit: 's', min: 60, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] },
-        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval'],
+        // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
+        // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
+        control: { kind: 'pair', min: 60, units: [
+            { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
+            { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
+        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
         writer: 'wakeRange', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'dashboard:consciousness', fold: false,
         name: 'Own tasks at once', meta: 'Zero: it thinks and writes, and starts no tasks.', more: '',
@@ -247,7 +251,7 @@ export const ROWS = [
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'consciousness-safety', keys: [], page: 'dashboard:consciousness', fold: false,
-        name: 'Its actions are checked', meta: '', more: '',
+        name: 'Safety checks', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
@@ -385,6 +389,13 @@ export const ROWS = [
         control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_STANDING_TOOLS', keys: ['OUROBOROS_STANDING_TOOLS'], page: 'models', fold: true,
+        name: 'Standing tools from task start',
+        meta: 'Extra built-in tool or extension skill names loaded in Low and Max from task start (comma-separated). Nano keeps its compact set.',
+        more: 'Tools outside the standing set stay callable from round one via call_tool without changing the request tools array. Applies to new tasks.',
+        control: { kind: 'text' },
+        aliases: ['Standing tools', 'Schemas from task start', 'Tool residency', 'OUROBOROS_STANDING_TOOLS'],
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
     // Settings › Models › Local model (settings_local_model.js): what Start launches. A saved change applies when
     // the local model is stopped and started again, never by restarting Ouroboros.
@@ -410,7 +421,7 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_PORT', keys: ['LOCAL_MODEL_PORT'], page: 'models/local', fold: true,
         name: 'Port', meta: 'Where the local model listens on this computer.', more: '',
-        control: { kind: 'number', min: 1, max: 65535 },
+        control: { kind: 'number', min: 1, max: 65535, integer: 'exact' },  // as Start reads it (`launchPort`)
         aliases: ['Local model port'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_CHAT_FORMAT', keys: ['LOCAL_MODEL_CHAT_FORMAT'], page: 'models/local', fold: true,
@@ -458,13 +469,13 @@ export const ROWS = [
     // rows of the same kind that the page learns of when it reads. The legacy base address stands in the fold of the
     // OpenAI key's page.
     { id: 'GITHUB_TOKEN', keys: ['GITHUB_TOKEN'], page: 'accounts', fold: false,
-        name: 'GitHub token', meta: 'Pull requests, issues and its own repository.', more: '',
+        name: 'GitHub token', meta: 'Gives tools access to issues and pull requests without connecting a code copy.', more: '',
         control: { kind: 'secret' }, aliases: ['GitHub Token', 'Stored Secrets', 'Secrets', 'personal access token', 'PAT'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'GITHUB_REPO', keys: ['GITHUB_REPO'], page: 'accounts', fold: false,
-        name: 'GitHub repository', meta: 'Where Ouroboros keeps its own code, as owner/name.', more: '',
-        control: { kind: 'text', empty: 'none' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        name: 'GitHub code copy', meta: 'Optional destination for changes to Ouroboros itself.', more: '',
+        control: { kind: 'door', to: 'accounts/github-code' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OPENAI_BASE_URL', keys: ['OPENAI_BASE_URL'], page: 'accounts/key/openai', fold: true,
         name: 'Legacy base address', meta: 'An older OpenAI-style server reached with the OpenAI key. Empty uses OpenAI itself.',
         more: 'For installs that still use one. A new custom server gets its own key under OpenAI Compatible. '
@@ -520,7 +531,7 @@ export const HAND_WRITTEN = [
     { id: 'models:light', keys: ['OUROBOROS_MODEL_LIGHT', 'USE_LOCAL_LIGHT'], page: 'models', name: 'Light',
         meta: 'Small jobs: titles, summaries, quick checks.', aliases: ['Light model'], writer: 'checker' },
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
-        meta: 'Reads a step before it runs. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
+        meta: 'Checks selected actions before they run. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
     { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision model',
         meta: 'Describes images for models without vision.', aliases: ['Vision'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',

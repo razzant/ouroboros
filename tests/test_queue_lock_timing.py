@@ -193,3 +193,75 @@ def test_with_releases_on_an_exception_for_both_lock_types(lock_type):
             raise ValueError("inside")
     assert lock._is_owned() is False and lock.acquire(blocking=False) is True
     lock.release()
+
+
+def test_schedule_phases_move_with_the_outer_hold_across_a_drain(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from supervisor import loop_load, queue, queue_schedules as schedules
+
+    lock = MeasuredRLock()
+    monkeypatch.setattr(queue, "_queue_lock", lock)
+    elapsed, refuse = 0.0, False
+    monkeypatch.setattr(loop_load, "time", SimpleNamespace(
+        perf_counter=lambda: elapsed, monotonic=time.monotonic))
+    decode, write_json = schedules.json.loads, schedules.atomic_write_json
+
+    def acquire(_path, *, outcome, **_kwargs):
+        nonlocal elapsed
+        elapsed += 3.0
+        outcome["reason"] = "contention" if refuse else "acquired"
+        return None if refuse else 0
+
+    def loads(raw):
+        nonlocal elapsed
+        elapsed += 5.0
+        return decode(raw)
+
+    def write(*args, **kwargs):
+        nonlocal elapsed
+        elapsed += 7.0
+        return write_json(*args, **kwargs)
+
+    monkeypatch.setattr(schedules, "acquire_exclusive_file_lock", acquire)
+    monkeypatch.setattr(schedules, "release_exclusive_file_lock", lambda _path, _fd: None)
+    monkeypatch.setattr(schedules, "json", SimpleNamespace(loads=loads))
+    monkeypatch.setattr(schedules, "atomic_write_json", write)
+
+    with schedules.schedule_table_transaction(tmp_path):
+        schedules._write_scheduled_tasks({"tasks": []}, tmp_path)
+        assert schedules.load_schedule_store(tmp_path)["tasks"] == []
+    assert "longest_schedule_hold" not in lock.drain()
+
+    with lock:
+        with schedules.schedule_transaction(tmp_path), schedules.schedule_transaction(tmp_path):
+            data = schedules.load_schedule_store(tmp_path)
+            early = lock.drain()
+            assert early["count"] == 0 and "longest_schedule_hold" not in early
+            schedules._write_scheduled_tasks(data, tmp_path)
+        after_inner = lock.drain()
+        assert after_inner["count"] == 0 and "longest_schedule_hold" not in after_inner
+    with lock:
+        elapsed += 30.0  # an unrelated, longer hold in the same window
+    facts = lock.drain()
+    assert facts["count"] == 2 and facts["hold_max_sec"] == 30.0
+    sample = facts["longest_schedule_hold"]
+    assert sample["site"].startswith("tests/test_queue_lock_timing.py:")
+    assert sample["site"] != facts["hold_max_site"] and sample["hold_sec"] == 15.0
+    assert sample["phases"] == {
+        "sidecar_acquire": {"count": 1, "failed": 0, "total_sec": 3.0},
+        "table_read": {"count": 1, "failed": 0, "total_sec": 5.0},
+        "table_write": {"count": 1, "failed": 0, "total_sec": 7.0},
+    }
+
+    refuse = True
+    with pytest.raises(schedules.ScheduleLockTimeout) as error:
+        with schedules.automatic_acquisitions(), schedules.schedule_transaction(tmp_path):
+            pytest.fail("a refused sidecar entered the mixed transaction")
+    assert error.value.reason == "contention"
+    failed = lock.drain()
+    assert failed["count"] == 1 and failed["longest_schedule_hold"]["hold_sec"] == 3.0
+    assert failed["longest_schedule_hold"]["phases"] == {
+        "sidecar_acquire": {"count": 1, "failed": 1, "total_sec": 3.0},
+    }
+    assert "longest_schedule_hold" not in lock.drain()

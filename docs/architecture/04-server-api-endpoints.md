@@ -81,6 +81,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/settings` | effects, tokens (§7) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
+| GET | `/api/settings/github-origin` | Current local code copy and saved choice; HEAD gives the same status without a body. No GitHub request. |
+| POST | `/api/settings/github-origin` | Preview a destination, confirm it or keep code local. A timed-out write has unknown outcome (§7). |
 | GET | `/api/review-pool` | |
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |
@@ -178,7 +180,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
 | POST | `/api/tasks/{task_id}/resume` | |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | |
+| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |

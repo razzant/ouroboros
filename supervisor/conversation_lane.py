@@ -41,12 +41,15 @@ pool's own growth.
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
+import threading
 import time
 import uuid
 from contextlib import nullcontext
 from typing import Any, Dict, List
 
+from ouroboros.platform_layer import IS_MACOS
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
 from supervisor.queue import _queue_lock
 
@@ -131,11 +134,76 @@ def carrier_rss() -> Dict[str, Any]:
     return {"rss_bytes": int(rss), "rss_measure": measure} if rss is not None else {}
 
 
-def note_carrier_rss(slot: Any, sample: Any) -> None:
-    """In the server: a worker's own report (``carrier_rss``, riding every task's heartbeat, both lanes) stays on its
-    slot: the lane's vitals read it, and memory admission's typical worker size (``pool_admission.typical_size``)."""
-    if slot is not None and isinstance(sample, dict) and type(sample.get("rss_bytes")) is int:
-        slot.rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or "")}
+_READING_LOCK = threading.Lock()  # a worker's own size readings, one at a time (``_reading``)
+
+
+def _reading(**facts: Any) -> Dict[str, Any]:
+    """In a worker on macOS: its own size read now (``carrier_rss``) with ``facts``, named for this process and marked
+    with the moment of its read (``at``), taken just before it under one short lock of this process: its beat thread
+    and its task thread mark their readings in the order they read, so neither a thread switched out between mark and
+    read or after the read, nor a late delivery, puts an earlier reading after a later one. {} when unobserved."""
+    with _READING_LOCK:
+        at, sample = time.monotonic(), carrier_rss()  # monotonic, not the wall clock: compared within one process only
+    return {**sample, **facts, "pid": os.getpid(), "at": at} if sample else {}
+
+
+def loaded_rss(phase: str) -> Dict[str, Any]:
+    """In a worker on macOS (the only admission that reads it, ``pool_admission.loaded_size``): its own size measured
+    now, once its task's working context is in it (``phase`` a Main call's, ``requested`` on, or a review lease's jump
+    there; read by the caller before this measures: ``worker_chat_lane.TurnPhaseFrames``), marked ``loaded``, named
+    for this process and with the moment of its read (``_reading``). ``context_built`` is too early: a cold resume
+    passes it on its rebuilt opening, before the loop restores the saved transcript. {} before that and on other
+    platforms, which keep their heartbeat sizes alone."""
+    from supervisor.active_activity import CALL_PHASES
+
+    return _reading(loaded=True) if IS_MACOS and phase in CALL_PHASES else {}
+
+
+def beat_rss(phase_generation: str) -> Dict[str, Any]:
+    """In a worker: the size riding its task's heartbeat (``log_addressing.TurnEventQueue.stamp``). On macOS it also
+    names this process, the physical handoff its endpoint was made for (the dispatcher's ``phase_generation``, by
+    value) and the moment of its read (``_reading``), so the server never credits it to another process, task or
+    handoff, nor orders it by delivery or the wall clock (``note_carrier_rss``). Other platforms keep the plain size."""
+    return _reading(phase_generation=str(phase_generation or "")) if IS_MACOS else carrier_rss()
+
+
+def _holds(slot: Any, sample: Dict[str, Any], task_id: str) -> bool:
+    """Whether a report names the process in ``slot`` and that slot holds its task now (held slot identity)."""
+    return (type(sample.get("pid")) is int and sample["pid"] == getattr(getattr(slot, "proc", None), "pid", None)
+            and bool(task_id) and getattr(slot, "busy_task_id", None) == task_id)
+
+
+def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, generation: Any = "") -> None:
+    """Record a worker heartbeat for vitals. A macOS report also reaches admission under Q
+    after the caller resolves its current RUNNING row and its process and handoff match."""
+    if slot is None or not isinstance(sample, dict) or type(sample.get("rss_bytes")) is not int:
+        return
+    report = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
+              "task_id": str(task_id or ""), "at": at if type(at) in (int, float) else None}
+    if "pid" not in sample:
+        slot.rss = report
+        return
+    from supervisor.pool_admission import note_beat
+
+    generation = str(generation or "")
+    if (_holds(slot, sample, report["task_id"]) and sample.get("phase_generation") == generation
+            and type(sample.get("at")) in (int, float)):
+        note_beat(slot, {**report, "pid": sample["pid"], "phase_generation": generation, "at": sample["at"]})
+
+
+def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any = "") -> None:
+    """Under Q: retain this process's latest genuine first-call reading, even when it is smaller.
+    The phase handler has already matched the execution. Compare read times across its handoffs."""
+    if not (slot is not None and isinstance(sample, dict) and _holds(slot, sample, str(task_id or ""))
+            and sample.get("loaded") is True and type(sample.get("rss_bytes")) is int
+            and type(sample.get("at")) in (int, float)):
+        return
+    prior = getattr(slot, "loaded_rss", None)
+    if prior and prior["pid"] == sample["pid"] and sample["at"] <= prior["at"]:
+        return
+    slot.loaded_rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
+                       "pid": sample["pid"], "task_id": str(task_id or ""), "phase_generation": str(generation or ""),
+                       "at": sample["at"]}
 
 
 def carrier_vitals() -> Dict[str, Any]:
@@ -666,7 +734,8 @@ def handle_direct_turn_phase(evt: Dict[str, Any], ctx: Any) -> None:
     census, in either lane. A row is fresh for each dispatch and names the slot holding it (``worker_id``): a frame
     of another slot moves nothing, and on the slot the first execution of its attempt to report owns it
     (``turn_execution``, a pooled task's own first frame), so a late frame of another execution (a Resume that kept
-    the attempt) moves nothing either."""
+    the attempt) moves nothing either. A frame that passed these checks with a loaded size (``loaded_rss``) leaves it
+    on that slot; this control frame is served before its task's ``task_done``, a telemetry beat may not be."""
     from supervisor.active_activity import TURN_PHASES
 
     task_id, phase = str(evt.get("task_id") or ""), str(evt.get("phase") or "")
@@ -697,6 +766,9 @@ def handle_direct_turn_phase(evt: Dict[str, Any], ctx: Any) -> None:
         current = str(meta.get("turn_phase") or TURN_PHASES[0])
         if TURN_PHASES.index(phase) >= TURN_PHASES.index(current):  # facts only move forward
             meta["turn_phase"] = phase
+        if evt.get("_carrier_rss"):  # its process's size with the task's context in it
+            note_loaded_rss(getattr(ctx, "WORKERS", {}).get(meta.get("worker_id")), evt["_carrier_rss"], task_id,
+                            current_generation)
 
 
 BOUND_FACTS = ("_project_admission", "project_id")  # the carrier's first-step facts a row rebuilds from

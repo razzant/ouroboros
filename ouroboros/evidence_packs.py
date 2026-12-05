@@ -18,6 +18,9 @@ import zlib
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import store
+from ouroboros.evidence_xz import FRAME_KEY, ORIGIN, frame_at, frame_map, verified_bytes, verify_frames
+from ouroboros.evidence_xz import EvidenceCorrupt as EvidenceCorrupt
+from ouroboros.evidence_xz import PackReader as _PackReader
 from ouroboros.shared_values import splice_chunks
 from ouroboros.utils import _atomic_overwrite, atomic_write_json, replace_atomic, utc_now_iso, write_bytes_atomic
 
@@ -29,6 +32,7 @@ INDEX_WAIT_SEC = 5.0
 FORMAT_VERSION = 1
 INDEX_SCHEMA_VERSION = 2
 CODEC, PRESET = "xz", 1
+XZ_FRAME_BYTES = 4 << 30  # target uncompressed bytes per stream; a member stays whole
 MIN_DICT_SIZE, MAX_DICT_SIZE = 4096, 64 << 20
 CHECKPOINTS_REL = pathlib.PurePosixPath("source_handles/context_checkpoints")
 CHECKPOINT = "checkpoint"
@@ -39,6 +43,11 @@ SHARED_PLACEMENT_SUFFIX = ".shared.gz"
 PART_CACHE_BYTES = 64 << 20  # memory one pack write lends to reassembling views that share most parts
 USAGE_ARCHIVE_REL = pathlib.Path("archive/usage_ledger")
 _APPLICATION_ID = {store.TIER_ENFORCED: 0x4F555045, store.TIER_NAME: 0x4F55504E}  # 'OUPE' / 'OUPN'
+_FRAMES_TABLE = """CREATE TABLE IF NOT EXISTS xz_frames (
+  task_id TEXT NOT NULL, generation INTEGER NOT NULL,
+  raw_start INTEGER NOT NULL CHECK (typeof(raw_start) = 'integer'),
+  packed_start INTEGER NOT NULL CHECK (typeof(packed_start) = 'integer'),
+  PRIMARY KEY (task_id, generation, raw_start)) WITHOUT ROWID"""
 _INDEX_SCHEMA = """
 CREATE TABLE packs (task_id TEXT NOT NULL, generation INTEGER NOT NULL, path TEXT NOT NULL,
   raw_total INTEGER NOT NULL, packed_total INTEGER NOT NULL, verified_at TEXT, members INTEGER NOT NULL,
@@ -49,17 +58,13 @@ CREATE TABLE handles (task_id TEXT NOT NULL, rel_path TEXT NOT NULL, sha256 TEXT
   generation INTEGER NOT NULL, PRIMARY KEY (task_id, rel_path));
 CREATE TABLE swept (task_id TEXT PRIMARY KEY, stamps TEXT NOT NULL);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"""
+""" + _FRAMES_TABLE + ";"
 _READ_CHUNK = 1 << 20
 _PART_CACHE: contextvars.ContextVar = contextvars.ContextVar("evidence_part_cache", default=None)
 _READERS: Dict[str, "_PackReader"] = {}
 _READERS_LOCK = threading.Lock()
 _READERS_MAX = 4
 _KEPT: Tuple[str, Dict[str, tuple]] = ("", {})  # the task read last: per sidecar path, (file state, brief)
-
-
-class EvidenceCorrupt(ValueError):
-    """``evidence_corrupt``: a located pack member failed verification; never empty bytes."""
 
 
 class SidecarCorrupt(OSError):
@@ -97,7 +102,7 @@ def dict_size_for(raw_total: int) -> int:
 
 
 def read_sidecar(path: pathlib.Path, *, raw: Optional[bytes] = None) -> Dict[str, Any]:
-    """Read the publication authority; a torn or invalid sidecar is never absence."""
+    """Validate member authority; frame_map only supplies hints, and verify_pack tests them before unlink."""
     try:
         data = json.loads(path.read_text(encoding="utf-8") if raw is None else raw)
         if (not isinstance(data, dict) or data.get("format_version") != FORMAT_VERSION or data.get("codec") != CODEC
@@ -110,6 +115,7 @@ def read_sidecar(path: pathlib.Path, *, raw: Optional[bytes] = None) -> Dict[str
             raise ValueError("invalid pack header")
         offset, blobs = 0, False
         for member in sorted(data["members"], key=lambda m: m["offset"]):
+            member.pop("frame", None)  # reader annotation, derived only from the generation's map
             if (member["kind"] not in BLOB_KINDS | {CHECKPOINT}
                     or any(type(member[key]) is not int for key in ("size", "offset"))
                     or member["size"] < 0 or member["offset"] != offset
@@ -178,69 +184,37 @@ def list_sidecars(root: Any, *, errors: Optional[list] = None,
 
 
 
-class _PackReader:
-    """Locked cursor; LZMAFile seeks forward cheaply and rewinds for earlier offsets."""
-
-    def __init__(self, path: pathlib.Path) -> None:
-        self.path = pathlib.Path(path)
-        self._lock = threading.Lock()
-        self._identity = self._stream = None
-
-    def read_at(self, offset: int, size: int, sink: Callable[[bytes], None]) -> None:
-        with self._lock:
-            try:
-                info = self.path.stat()
-                identity = (info.st_ino, info.st_dev, info.st_size, info.st_mtime_ns)
-                if self._stream is None or identity != self._identity:
-                    if self._stream is not None:
-                        self._stream.close()
-                    self._stream = lzma.LZMAFile(self.path, "rb")
-                    self._identity = identity
-                self._stream.seek(offset)
-                while size:
-                    chunk = self._stream.read(min(size, _READ_CHUNK))
-                    if not chunk:
-                        raise EvidenceCorrupt(f"evidence_corrupt: pack stream ends early: {self.path.name}")
-                    size -= len(chunk)
-                    sink(chunk)
-            except Exception as exc:
-                if self._stream is not None:
-                    self._stream.close()
-                    self._stream = None
-                if isinstance(exc, (lzma.LZMAError, EOFError)):
-                    raise EvidenceCorrupt(f"evidence_corrupt: pack stream unreadable: {self.path.name}") from exc
-                raise
-
-
 def _reader(path: pathlib.Path) -> _PackReader:
     key = str(path)
     with _READERS_LOCK:
         reader = _READERS.get(key)
         if reader is None:
             if len(_READERS) >= _READERS_MAX:
-                _READERS.pop(next(iter(_READERS)))
+                # A caller still decoding owns its reader until the read returns.
+                _evicted = _READERS.pop(next(iter(_READERS)))  # release outside the cache lock
             reader = _READERS[key] = _PackReader(path)
-        return reader
+    return reader
 
 
 def member_bytes(pack_path: pathlib.Path, member: Dict[str, Any], *, anchor: Any = None) -> bytes:
-    """One member's exact bytes, verified against the sidecar's size and sha256."""
-    parts: List[bytes] = []
+    """Verify a member with or without an optional seek hint, using a confined descriptor when supplied."""
+    offset, size, sha = int(member["offset"]), int(member["size"]), member["sha256"]
+    frame = member.get("frame") or ORIGIN
     if anchor is None:
-        _reader(pack_path).read_at(int(member["offset"]), int(member["size"]), parts.append)
-    else:
-        from ouroboros.confined_files import open_confined_file
-        handle, _ = open_confined_file(anchor, pack_path.relative_to(anchor).parts)
-        try:
-            with handle, lzma.LZMAFile(handle, "rb") as stream:
-                stream.seek(int(member["offset"]))
-                parts.append(stream.read(int(member["size"])))
-        except (lzma.LZMAError, EOFError) as exc:
-            raise EvidenceCorrupt(f"evidence_corrupt: pack stream unreadable: {pack_path.name}") from exc
-    raw = b"".join(parts)
-    if len(raw) != int(member["size"]) or hashlib.sha256(raw).hexdigest() != member["sha256"]:
-        raise EvidenceCorrupt(f"evidence_corrupt: member {member['sha256'][:12]} of {pack_path.name} failed verification")
-    return raw
+        return _reader(pack_path).read_verified(offset, size, sha, frame=frame)
+    from ouroboros.confined_files import open_confined_file
+
+    handle, _ = open_confined_file(anchor, pack_path.relative_to(anchor).parts)
+    with handle:
+        if frame != ORIGIN:
+            handle.seek(frame[1])
+            try:
+                with lzma.LZMAFile(handle, "rb") as stream:
+                    return verified_bytes(stream, offset - frame[0], size, sha, pack_path.name)
+            except EvidenceCorrupt:
+                handle.seek(0)  # retry on the admitted descriptor, not by path
+        with lzma.LZMAFile(handle, "rb") as stream:
+            return verified_bytes(stream, offset, size, sha, pack_path.name)
 
 
 def verify_pack(pack_path: pathlib.Path, sidecar: Dict[str, Any]) -> None:
@@ -249,8 +223,15 @@ def verify_pack(pack_path: pathlib.Path, sidecar: Dict[str, Any]) -> None:
     with open(pack_path, "rb") as handle:
         while chunk := handle.read(_READ_CHUNK):
             digest.update(chunk)
-    if digest.hexdigest() != sidecar.get("pack_sha256"):
-        raise EvidenceCorrupt(f"evidence_corrupt: pack file sha256 mismatch: {pack_path.name}")
+        if handle.tell() != sidecar["packed_total"] or digest.hexdigest() != sidecar.get("pack_sha256"):
+            raise EvidenceCorrupt(f"evidence_corrupt: pack file size or sha256 mismatch: {pack_path.name}")
+        if FRAME_KEY in sidecar:
+            frames = frame_map(sidecar)
+            if not frames:
+                raise EvidenceCorrupt(f"evidence_corrupt: invalid XZ frame map: {pack_path.name}")
+            handle.seek(0)
+            verify_frames(handle, sidecar, frames, pack_path.name)
+            return
     reader = _PackReader(pack_path)  # a private cursor: verification never shares a resolver's position
     for member in sorted(sidecar["members"], key=lambda item: int(item["offset"])):
         member_digest, seen = hashlib.sha256(), [0]
@@ -315,6 +296,10 @@ def _index_rows(conn: sqlite3.Connection, pack_path: pathlib.Path, sidecar: Dict
         if member["kind"] == CHECKPOINT and member.get("path"):
             conn.execute("INSERT OR REPLACE INTO handles VALUES (?,?,?,?)",
                          (task_id, str(member["path"]), member["sha256"], generation))
+    if frames := frame_map(sidecar):
+        conn.execute(_FRAMES_TABLE)  # additive; old schema-2 readers and writers use their tables unchanged
+        conn.executemany("INSERT OR REPLACE INTO xz_frames VALUES (?,?,?,?)",
+                         ((task_id, generation, raw, packed) for raw, packed in frames[1:]))
 
 
 def _index_wait(wait_sec: float = INDEX_WAIT_SEC) -> float:
@@ -431,74 +416,108 @@ def _own_members(path: pathlib.Path, task_id: str) -> tuple:
     briefs, state = kept[1], (info.st_size, info.st_mtime_ns, info.st_ino)
     if briefs.get(str(path), (None,))[0] != state:
         brief = _brief(path)
-        briefs[str(path)] = (state, brief if brief[0] == task_id else (brief[0], brief[1], {}, {}))
+        briefs[str(path)] = (state, brief if brief[0] == task_id else (brief[0], brief[1], {}, {}, ()))
     return briefs[str(path)][1]
 
 
 def _brief(path: pathlib.Path) -> tuple:
-    """``(task_id, generation, blobs, handles)``: ``(sha256, kind) -> (offset, size)`` and, for its checkpoint
-    handles, ``path -> (sha256, offset, size)``, without the rest of the sidecar's JSON."""
+    """Task/generation, blob and handle lookup rows, and optional frame starts."""
     sidecar = read_sidecar(path)
     members = sidecar["members"]
     return (sidecar["task_id"], sidecar["generation"], {(m["sha256"], m["kind"]): (m["offset"], m["size"]) for m in members},
-            {m["path"]: (m["sha256"], m["offset"], m["size"]) for m in members if m["kind"] == CHECKPOINT and m.get("path")})
+            {m["path"]: (m["sha256"], m["offset"], m["size"]) for m in members if m["kind"] == CHECKPOINT and m.get("path")},
+            frame_map(sidecar))
+
+
+def _with_frame(member, frames):
+    frame = frame_at(frames, member["offset"])
+    return {**member, "frame": frame} if frame[1] else member
 
 
 def _own_placements(root: pathlib.Path, task_id: str, *, key: Optional[tuple] = None,
-                    rel_path: str = "") -> Tuple[list, list]:
+                    rel_path: str = "", seek: bool = False) -> Tuple[list, list]:
     """``(placements, errors)``: in this task's own sidecars, found by their names generation after generation
     (``_task_sidecar_names``: no listing, lock or index), the blob ``key`` (``(sha256, kind)``: the first that holds
     it ends the walk) or else its handles (``rel_path``: that one); and the task's sidecars found unreadable."""
     directory, found, errors = packs_dir(root), [], []
     for name in _task_sidecar_names(root, task_id):
         try:
-            owner, generation, blobs, handles = _own_members(directory / name, task_id)
+            owner, generation, blobs, handles, frames = _own_members(directory / name, task_id)
         except SidecarCorrupt as exc:
             errors.append(exc)
             continue
         if owner != task_id:
             continue  # a homonym's sidecar (``a.2`` generation 1 beside ``a``) is not this task's
+        frames = frames if seek else ()
         pack = directory / pack_name(task_id, generation)
         if key is not None and key in blobs:
-            found.append((pack, {"sha256": key[0], "kind": key[1], "offset": blobs[key][0], "size": blobs[key][1]}))
+            offset, size = blobs[key]
+            found.append((pack, _with_frame({"sha256": key[0], "kind": key[1], "offset": offset, "size": size}, frames)))
             break  # later generations and look-alikes stay unopened
         elif key is None:
-            found += [(pack, {"sha256": sha, "kind": CHECKPOINT, "offset": offset, "size": size, "path": path})
+            found += [(pack, _with_frame({"sha256": sha, "kind": CHECKPOINT, "offset": offset, "size": size,
+                                         "path": path}, frames))
                       for path, (sha, offset, size) in handles.items() if rel_path in ("", path)]
     return found, errors
 
 
-_MEMBER_SQL = ("SELECT p.path AS pack, m.sha256, m.offset, m.size, m.kind, m.task_id, m.generation FROM members m "
+_MEMBER_SQL = ("SELECT p.path AS pack, p.raw_total, p.packed_total, m.sha256, m.offset, m.size, m.kind, "
+               "m.task_id, m.generation FROM members m "
                "JOIN packs p ON p.task_id=m.task_id AND p.generation=m.generation WHERE m.sha256=? AND m.kind=? "
                "AND (m.task_id, m.generation) > (?, ?) ORDER BY m.task_id, m.generation LIMIT 1")  # one copy, by key
-_HANDLES_SQL = ("SELECT p.path AS pack, m.sha256, m.offset, m.size, m.kind, h.rel_path AS path FROM handles h "
+_HANDLES_SQL = ("SELECT p.path AS pack, p.raw_total, p.packed_total, m.sha256, m.offset, m.size, m.kind, "
+                "h.rel_path AS path, m.task_id, m.generation FROM handles h "
                 "JOIN members m ON m.sha256=h.sha256 AND m.task_id=h.task_id AND m.generation=h.generation "
                 "JOIN packs p ON p.task_id=h.task_id AND p.generation=h.generation WHERE h.task_id=? AND m.kind=?")
+_FRAME_SQL = ("SELECT raw_start, packed_start FROM xz_frames WHERE task_id=? AND generation=? "
+              "AND raw_start<=? ORDER BY raw_start DESC LIMIT 1")
+
+
+def _add_indexed_frames(conn: sqlite3.Connection, rows: list) -> None:
+    for row in rows:
+        raw_total, packed_total = row["raw_total"], row["packed_total"]
+        if (not row["offset"] or type(raw_total) is not int or raw_total <= XZ_FRAME_BYTES
+                or type(packed_total) is not int):
+            continue
+        frame = conn.execute(_FRAME_SQL, (row["task_id"], row["generation"], row["offset"])).fetchone()
+        if frame and all(type(n) is int for n in frame):
+            raw, packed = frame
+            if 0 < raw < raw_total and raw <= row["offset"] and 0 < packed < packed_total:
+                row["frame"] = (raw, packed)
 
 
 def _indexed_placements(root: pathlib.Path, query: str, params: tuple, first: bool = True,
-                        whole: bool = False) -> List[Tuple[pathlib.Path, Dict[str, Any]]]:
+                        whole: bool = False, seek: bool = False) -> List[Tuple[pathlib.Path, Dict[str, Any]]]:
     """The shared index's rows for one lookup, read under its lock within the caller's wait. An index that
     cannot answer now (held, missing or damaged: never rebuilt or walked around here) is ``EvidenceUnavailable``;
     no row on a lookup's ``first`` question (past a copy, the copies only end) beside a sidecar it recorded as
     unreadable is that sidecar's ``SidecarCorrupt``, and with ``whole`` so are rows (they may lack its generation)."""
+    hint_error = None
     try:
         with open_index(root) as conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = [dict(row) for row in conn.execute(query, params)]
             recorded = None if (rows and not whole) or not first else conn.execute(
                 "SELECT value FROM meta WHERE key='sidecar_errors'").fetchone()
             unreadable = json.loads(recorded[0]) if recorded else []
+            if seek:
+                try:
+                    _add_indexed_frames(conn, rows)
+                except sqlite3.DatabaseError as exc:
+                    hint_error = exc
+                    raise  # open_index ends the transaction and marks confirmed damage
     except (store.StoreError, sqlite3.Error, OSError, ValueError) as exc:
-        reason = "busy" if isinstance(exc, store.StoreBusy) or store.busy(exc) else "damaged"
-        raise EvidenceUnavailable(f"evidence_unavailable: the evidence index cannot answer now ({reason}); "
-                                  "the address stays good", reason=reason) from exc
+        if exc is not hint_error:  # a failed hint alone leaves the resolved placements usable
+            reason = "busy" if isinstance(exc, store.StoreBusy) or store.busy(exc) else "damaged"
+            raise EvidenceUnavailable(f"evidence_unavailable: the evidence index cannot answer now ({reason}); "
+                                      "the address stays good", reason=reason) from exc
+        del hint_error  # release the failed statement's traceback with its read
     if unreadable:
         raise SidecarCorrupt(unreadable[0])
-    return [(packs_dir(root) / row["pack"], dict(row)) for row in rows]
+    return [(packs_dir(root) / row["pack"], row) for row in rows]
 
 
 def _placements(root: pathlib.Path, *, sha256: str = "", kind: str = "", task_id: str = "", rel_path: str = "",
-                handles: bool = False, after: tuple = ("", 0)) -> List[Tuple[pathlib.Path, Dict[str, Any]]]:
+                handles: bool = False, after: tuple = ("", 0), seek: bool = False) -> List[Tuple[pathlib.Path, Dict[str, Any]]]:
     """Where one lookup's bytes lie in ``root``'s packs, in one order for a task's checkpoint handles
     (``handles``; ``rel_path``: that one) and its blobs: the task's own sidecars, then the shared index.
     A handle lives only in its task's packs, so those sidecars answer it whole, the index only when one
@@ -510,14 +529,14 @@ def _placements(root: pathlib.Path, *, sha256: str = "", kind: str = "", task_id
         return []  # a root without packs is left untouched (no cache, no lock file)
     handles = handles or bool(rel_path)
     found, errors = _own_placements(root, task_id, key=None if handles else (sha256, kind),
-                                    rel_path=rel_path) if task_id else ([], [])
+                                    rel_path=rel_path, seek=seek) if task_id else ([], [])
     if (found and not (errors and handles and not rel_path)) or (handles and not errors):
         return found
     query, params = (_MEMBER_SQL, (sha256, kind, *after)) if not handles else (
         (_HANDLES_SQL + " AND h.rel_path=?", (task_id, CHECKPOINT, rel_path)) if rel_path
         else (_HANDLES_SQL, (task_id, CHECKPOINT)))
     try:
-        indexed = _indexed_placements(root, query, params, first=not after[0])
+        indexed = _indexed_placements(root, query, params, first=not after[0], seek=seek)
     except (EvidenceUnavailable, SidecarCorrupt):
         if not errors:
             raise
@@ -534,8 +553,8 @@ def _task_handles(root: pathlib.Path, task_id: str, rel_path: str = "") -> List[
     return _placements(pathlib.Path(root), task_id=task_id, rel_path=rel_path, handles=True)
 
 
-def _locate(root: pathlib.Path, **identity: str) -> Optional[Tuple[pathlib.Path, Dict[str, Any]]]:
-    return next(iter(_placements(root, **identity)), None)
+def _locate(root: pathlib.Path, *, seek: bool = False, **identity: str) -> Optional[Tuple[pathlib.Path, Dict[str, Any]]]:
+    return next(iter(_placements(root, seek=seek, **identity)), None)
 
 
 def read_position(root: Any, *, sha256: str = "", kind: str = "", task_id: str = "",
@@ -730,9 +749,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
             while after:
                 try:
                     if indexed:
-                        placements = _placements(candidate, sha256=sha256, kind=kind, after=after)
+                        placements = _placements(candidate, sha256=sha256, kind=kind, after=after, seek=True)
                     else:
-                        placements, unreadable = _own_placements(candidate, task_id, key=(sha256, kind))
+                        placements, unreadable = _own_placements(candidate, task_id, key=(sha256, kind), seek=True)
                         failure = unreadable[0] if unreadable else failure  # the task's own damage is never an absence
                 except EvidenceUnavailable as exc:
                     unknown = unknown or exc  # neither absence nor a copy's damage is proven: the address stays good
@@ -815,7 +834,7 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
     from ouroboros.task_store import read_document
 
     if root == anchor or recorded_execution_drive(read_document(anchor, task_id) or {}, root, spellings):
-        located = _locate(root, task_id=task_id, rel_path=rel_path)
+        located = _locate(root, task_id=task_id, rel_path=rel_path, seek=not info_only)
         if located is not None:
             return ({"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
                     if info_only else member_bytes(*located, anchor=anchor))
@@ -849,7 +868,7 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
                         if info_only:
                             return {"size": int(member["size"]), "sha256": member["sha256"], "loose": False}
                         return member_bytes(packs_dir(root) / pack_name(task_id, sidecar["generation"]),
-                                            member, anchor=anchor)
+                                            _with_frame(member, frame_map(sidecar)), anchor=anchor)
                 except SidecarCorrupt as exc:
                     errors.append((name, exc))
             if errors:
@@ -878,7 +897,7 @@ def handle_bytes(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) 
             failure = EvidenceCorrupt(f"evidence_corrupt: loose handle {rel.name} failed sha256 verification")
     except FileNotFoundError:
         pass
-    located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix())
+    located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)
     if located is None:
         raise failure or FileNotFoundError(str(loose))
     return member_bytes(*located)
@@ -979,7 +998,7 @@ def materialize_handle(root: Any, task_id: str, rel_path: str) -> Optional[pathl
     target = _handle_path(root, task_id, rel.as_posix())
     if target.exists() or rel.parts[:2] != CHECKPOINTS_REL.parts:
         return target if target.exists() else None
-    located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix())
+    located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)
     if located is None:
         return None
     from ouroboros.saved_state_retirement import owe_written_back, worked_copy
@@ -1185,8 +1204,8 @@ def _member_source_bytes(root: pathlib.Path, task_id: str, member: Dict[str, Any
 def write_pack(root: Any, task_id: str, generation: int, members: List[Dict[str, Any]]) -> Tuple[pathlib.Path, Dict[str, Any]]:
     """Pack + sidecar to temp names, fsync both, then under one hold of the index lock publish the pack,
     then the sidecar LAST: a lock held past the wait publishes neither, so the generation stays free.
-    Checkpoints lead (the sidecar's prefix rule), then blobs smallest first by ``(size, sha256)``: in one
-    stream a small response or error decodes from a short prefix; the sidecar's offsets stay the readers' only map."""
+    Checkpoints lead, then blobs smallest first by ``(size, sha256)``. Large generations concatenate XZ
+    streams between members without changing their global offsets; small ones use one stream."""
     members = sorted(members, key=lambda m: (0, 0, "", "") if m["kind"] == CHECKPOINT
                      else (1, int(m["size"]), m["sha256"], m["kind"]))
     root, directory = pathlib.Path(root), packs_dir(root)
@@ -1198,8 +1217,12 @@ def write_pack(root: Any, task_id: str, generation: int, members: List[Dict[str,
     dict_size = dict_size_for(raw_total)
     suffix = f".tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
     tmp_pack, tmp_sidecar = directory / f".{pack_path.name}{suffix}", directory / f".{sidecar_path.name}{suffix}"
-    compressor = lzma.LZMACompressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
-                                     filters=[{"id": lzma.FILTER_LZMA2, "preset": PRESET, "dict_size": dict_size}])
+
+    def new_compressor():
+        return lzma.LZMACompressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
+                                   filters=[{"id": lzma.FILTER_LZMA2, "preset": PRESET, "dict_size": dict_size}])
+
+    compressor, frames = new_compressor(), [[0, 0]]
     digest, packed_total, offset, recorded = hashlib.sha256(), 0, 0, []
     try:
         with open(tmp_pack, "wb") as handle, part_cache_scope():
@@ -1212,6 +1235,12 @@ def write_pack(root: Any, task_id: str, generation: int, members: List[Dict[str,
 
             for member in members:
                 raw = _member_source_bytes(root, task_id, member)
+                prefix = offset - frames[-1][0]
+                if raw and prefix and prefix + len(raw) > XZ_FRAME_BYTES:
+                    emit(compressor.flush())
+                    del compressor  # release the old encoder before allocating another dictionary
+                    frames.append([offset, packed_total])
+                    compressor = new_compressor()
                 emit(compressor.compress(raw))
                 recorded.append({**{key: member[key] for key in ("sha256", "kind", "size", "path") if key in member}, "offset": offset})
                 offset += len(raw)
@@ -1221,6 +1250,8 @@ def write_pack(root: Any, task_id: str, generation: int, members: List[Dict[str,
         sidecar = {"task_id": str(task_id), "generation": int(generation), "format_version": FORMAT_VERSION, "codec": CODEC,
                    "preset": PRESET, "dict_size": dict_size, "raw_total": raw_total, "packed_total": packed_total,
                    "pack_sha256": digest.hexdigest(), "created_at": utc_now_iso(), "members": recorded}
+        if len(frames) > 1:
+            sidecar[FRAME_KEY] = frames
         with open(tmp_sidecar, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, ensure_ascii=False, indent=1)
             handle.flush()

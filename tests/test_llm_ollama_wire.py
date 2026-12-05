@@ -3,6 +3,7 @@ import copy
 import json
 import httpx
 import pytest
+from ouroboros._usage_response import finish_reason_field
 from tests._ollama import (
     MESSAGES, TARGET, TOOLS, completed, OllamaHTTP,
     chat, install_http as install_http,
@@ -84,8 +85,9 @@ def test_full_prompt_count_is_not_reduced_by_cached_tokens(install_http, tmp_pat
 @pytest.mark.parametrize("stream", [False, True])
 def test_generation_boundary_is_length_not_successful_stop(install_http, stream):
     install_http(OllamaHTTP(completed(done_reason="length", prompt_eval_count=79_818, eval_count=310)))
-    _, usage = chat(stream=stream, max_tokens=512)
+    message, usage = chat(stream=stream, max_tokens=512)
     assert usage["response_finish_reason"] == "length"
+    assert finish_reason_field(usage, message) == {"finish_reason": "length"}
     assert usage["completion_tokens"] == 310
 
 
@@ -97,7 +99,9 @@ def test_stream_preserves_two_calls_and_keeps_thinking_out_of_content(install_ht
               {"message": {"role": "assistant", "content": "Checking.", "tool_calls": [calls[1]]}, "done": False},
               completed(message={"role": "assistant", "content": ""}, prompt_eval_count=314, eval_count=50)]
     server = install_http(OllamaHTTP(chunks))
-    message, _ = chat(stream=True, tools=TOOLS)
+    message, usage = chat(stream=True, tools=TOOLS)
+    assert usage["response_finish_reason"] == "tool_calls"
+    assert finish_reason_field(usage, message) == {"finish_reason": "stop"}
     assert message["content"] == "Checking."
     assert message["reasoning"] == "Read both values."
     assert len(message["tool_calls"]) == 2
@@ -570,6 +574,68 @@ def test_malformed_replayed_arguments_are_terminal_before_dispatch(install_http,
         chat(asynchronous=asynchronous, messages=messages)
     assert not server.posts
     assert classify_llm_exception(raised.value).retry_same_request is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("arguments", "expected"), [
+    ('{"broken":', {"raw": '{"broken":'}),
+    ('{"x": NaN}', {"raw": '{"x": NaN}'}),
+    ('[1, 2]', {"value": [1, 2]}),
+])
+def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispatch(
+    install_http, asynchronous, arguments, expected,
+):
+    """D2-A: a paired historical tool episode (assistant call + tool result) normalizes malformed/NaN/non-dict
+    arguments to a strict JSON object before Ollama dispatch while unpaired calls still fail closed above."""
+    server = install_http(OllamaHTTP())
+    messages = [
+        {"role": "user", "content": "run"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": arguments}}]},
+        {"role": "tool", "tool_call_id": "call1", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(messages)
+    message, _usage = chat(asynchronous=asynchronous, messages=messages)
+    assert message["content"] == "391" and len(server.posts) == 1
+    sent_call = server.posts[0]["messages"][1]["tool_calls"][0]
+    assert sent_call["function"]["arguments"] == expected
+    assert messages == before
+
+
+@pytest.mark.parametrize("bad_args", ['{"x": 1e400}', {"x": float("nan")}])
+def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(install_http, bad_args):
+    """B8 / WARN-2: unpaired 1e400 overflow, non-finite dicts, and duplicate call IDs stay terminal."""
+    from ouroboros.llm_ollama_wire import OllamaUnsupportedRequest
+
+    server = install_http(OllamaHTTP())
+    unpaired = [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": bad_args}}]}]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=unpaired)
+    assert not server.posts
+
+    dup = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "dup", "type": "function", "function": {"name": "get_value", "arguments": "{}"}},
+            {"id": "dup", "type": "function", "function": {"name": "get_value", "arguments": '{"broken":'}},
+        ]},
+        {"role": "tool", "tool_call_id": "dup", "content": "ok"},
+    ]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=dup)
+    assert not server.posts
+
+    dup_results = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_value", "arguments": '{"broken":'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+        {"role": "tool", "tool_call_id": "c1", "content": "r2"},
+    ]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=dup_results)
+    assert not server.posts
+
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

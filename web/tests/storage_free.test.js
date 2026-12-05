@@ -65,8 +65,8 @@ test('ready names the exact composition and its observed size, one Remove last, 
     assert.match(ready, /Results, messages and model history of these tasks are already saved/);
     assert.match(ready, /free space can grow by less\./);
     assert.match(ready, /Each item is removed whole, with whatever was installed in it\./);
-    assert.match(ready, /<summary[^>]*>Review the 3 items<\/summary>/);
-    assert.match(ready, /<summary[^>]*>Kept ·[^<]+<\/summary>/);
+    assert.match(ready, /<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Review the 3 items<\/summary>/);
+    assert.match(ready, /<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Kept ·[^<]+<\/summary>/);
     assert.match(ready, /data-free-cancel[^>]*>Cancel<[\s\S]*btn-primary[^>]*data-free-go[^>]*>Remove 3 selected items</);
     assert.equal((ready.match(/btn-danger/g) || []).length, 0, 'the ordinary action is no danger capsule');
     assert.ok(ready.lastIndexOf('data-free-go') > ready.lastIndexOf('data-free-cancel'));
@@ -267,7 +267,7 @@ test('each item keeps its own outcome and reason, in the server’s order; a los
         entry('c', { outcome: 'not_started', kind: 'environment' }), entry('d', { outcome: 'deleting' }), entry('e', { outcome: 'removed' }), entry('f', { outcome: 'stuck' }),
     ] };
     const html = trayHtml(free('done', { run: run({ selected: 6 }) }), { ...read(), outcomes });
-    assert.match(html, /<summary[^>]*>Each item \(4\)<\/summary>/);
+    assert.match(html, /<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Each item \(4\)<\/summary>/);
     assert.match(html, /data-outcome="failed"[\s\S]*Work folder · Could not be deleted\./);
     assert.match(html, /data-outcome="kept"[\s\S]*Worktree · Kept: changed after the check\./);
     assert.match(html, /data-outcome="not_started"[\s\S]*Temporary environment · Not started: left as it was\./);
@@ -540,7 +540,7 @@ test('the copies screen lists every copy unchosen, with what it would lose said 
     assert.match(html, /Task m1[\s\S]*size unknown[\s\S]*61 files not verified saved · 9\.0 MB\./);
     assert.match(html, /Show the 50 largest of 61 files[\s\S]*11 more are not listed\./, 'the sample is disclosed as a sample');
     assert.match(html, /Task m2[\s\S]*No file in it is unsaved\. Its branch and the commits on it stay\./);
-    assert.equal((html.match(/<summary[^>]*>Show the /g) || []).length, 2, 'a copy with nothing to list has no list');
+    assert.equal((html.match(/<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Show the /g) || []).length, 2, 'a copy with nothing to list has no list');
     assert.doesNotMatch(html, /only copy|only version|unique|nothing else|will be lost/i, 'not verified saved is the claim, never that it is the only one');
     assert.doesNotMatch(html, AVOIDED);
     assert.match(html, /data-free-manual-back[^>]*>Back</);

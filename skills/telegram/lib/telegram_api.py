@@ -1214,4 +1214,5 @@ _MENU_TEXTS_EN = {
 # Every line the bridge composes is English source here and translated by the install's
 # memory under the one interface language (lib/telegram_i18n.py); the skill ships no
 # dictionary, the light model fills the memory when a language is chosen.
-_LOCALIZED_TEXTS = Index("menu", _MENU_TEXTS_EN, "the Telegram bot's control panel: titles, buttons, notices, command descriptions")
+_LOCALIZED_TEXTS = Index("menu", _MENU_TEXTS_EN, "the Telegram bot's control panel: titles, buttons, notices, command descriptions",
+                         asked={"unavailable": "unavailable"})

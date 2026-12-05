@@ -79,7 +79,46 @@ def test_long_queued_captions_survive_flush_and_close_and_reach_the_peer_whole(r
                 if m["type"] == "caption"] == [("ouroboros", LONG_WORDS, False, "answer"), ("owner", monologue, True, "words"),
                                                ("ouroboros", LONG_WORDS + "!", True, "answer")]
         assert socket.sent[-1]["type"] == "state" and socket.sent[-1]["state"] == cp.STATE_CLOSED
-        assert socket.closed and all(reason == {"code": 1000} for reason in socket.closed)
+        assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("timing", ["before_hello", "after_empty_read"])
+def test_ended_call_names_its_close_even_when_the_peer_misses_the_final_state(monkeypatch, timing):
+    async def scenario():
+        hub = LiveCallHub(cp.CallSpec("synthetic-ended", 1, "synthetic", "synthetic"))
+        if timing == "before_hello":
+            socket = PeerSocket()
+            hub.close("finished")
+        else:
+            socket = PeerSocket(hello())
+            read = hub.next_outgoing
+
+            def close_after_empty_read(peer_id):
+                message = read(peer_id)
+                if message is None:
+                    hub.close("finished")
+                return message
+
+            monkeypatch.setattr(hub, "next_outgoing", close_after_empty_read)
+        await asyncio.wait_for(serve_peer(socket, hub, role=cp.PEER_OWNER), 5)
+        assert not any(m.get("state") == cp.STATE_CLOSED for m in socket.sent)
+        assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}
+
+    asyncio.run(scenario())
+
+
+def test_send_timeout_keeps_its_close_reason_on_a_live_call():
+    class TimedOutPeer(PeerSocket):
+        async def send_text(self, text):
+            raise asyncio.TimeoutError
+
+    async def scenario():
+        hub = LiveCallHub(cp.CallSpec("synthetic-timeout", 1, "synthetic", "synthetic"))
+        socket = TimedOutPeer(hello())
+        await asyncio.wait_for(serve_peer(socket, hub, role=cp.PEER_OWNER), 5)
+        assert socket.closed[0] == {"code": 1008, "reason": "peer_send_timeout"}
+
     asyncio.run(scenario())
 
 
@@ -163,7 +202,7 @@ def test_a_quiet_joined_peer_wakes_the_door_only_for_its_messages_and_the_end_of
     assert quiet == [], "a quiet joined peer's door armed a timer"
     assert control.message == {"type": "mute", "muted": True}, "the door still reads a joined peer's messages"
     assert socket.sent[-1]["type"] == "state" and socket.sent[-1]["state"] == cp.STATE_CLOSED
-    assert socket.closed and all(reason == {"code": 1000} for reason in socket.closed), "the sender's end ends the door"
+    assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}, "the sender's end ends the door"
 
 
 def test_the_doors_periodic_waits_outlast_one_tick_of_the_loops_clock():
@@ -333,6 +372,47 @@ def test_mixed_audio_and_meeting_bye_keep_nonowner_provenance():
     hub.receive_control("owner", {"type": "bye"})
     assert hub.ended_by_owner
     hub.close("fixture_cleanup")
+
+
+def test_a_slow_uploads_picture_reaches_every_surface_once_and_a_late_one_on_joining():
+    """The page's quiet line about a reduced or paused picture (#2466): news once per change, replayed to a
+    surface that joins while it holds, and nothing to replay once the picture is whole again."""
+    hub = LiveCallHub(cp.CallSpec("synthetic-video-status", 1, "synthetic", "synthetic"), rates=(24000, 24000))
+
+    def received(peer_id):
+        messages = []
+        while (text := hub.next_outgoing(peer_id)) is not None:
+            messages.append(json.loads(text))
+        return [message for message in messages if message["type"] == "video"]
+
+    try:
+        hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 24000)
+        assert received("owner") == [], "a joining surface starts with the whole picture"
+        hub.send_video(cp.VIDEO_REDUCED, "screen")
+        hub.send_video(cp.VIDEO_REDUCED, "screen")
+        assert received("owner") == [{"type": "video", "status": "reduced", "kind": "screen"}]
+        hub.send_video(cp.VIDEO_PAUSED, "screen")
+        assert received("owner") == [{"type": "video", "status": "paused", "kind": "screen"}]
+        hub.join(cp.PeerInfo("late", cp.PEER_OWNER, True, True), 24000)
+        assert received("late") == [{"type": "video", "status": "paused", "kind": "screen"}]
+        hub.send_video(cp.VIDEO_OK, "screen")
+        assert received("owner") == received("late") == [{"type": "video", "status": "ok", "kind": "screen"}]
+        hub.join(cp.PeerInfo("later", cp.PEER_OWNER, True, True), 24000)
+        assert received("later") == [], "a whole picture is not news to a joining surface"
+        with pytest.raises(ValueError):
+            hub.send_video("blurred", "screen")
+        with pytest.raises(ValueError):
+            hub.send_video(cp.VIDEO_PAUSED, "window")
+    finally:
+        hub.close("fixture_cleanup")
+
+
+def test_the_video_status_is_a_published_server_message():
+    from ouroboros.gateway.call_contracts import socket_contract
+
+    message = {"type": "video", "status": cp.VIDEO_PAUSED, "kind": ""}
+    assert json.loads(cp.encode_control(message)) == message
+    assert socket_contract()["server_messages"]["video"] == "CallVideo"
 
 
 @pytest.mark.parametrize("claimed_role", ["owner", "meeting"])

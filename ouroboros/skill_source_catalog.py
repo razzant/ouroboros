@@ -34,7 +34,7 @@ import pathlib
 import re
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.skill_identity import is_release_digest
 from ouroboros.skill_source_git import (
@@ -326,9 +326,10 @@ def _skill_folders(root: pathlib.Path, problems: List[str]) -> Iterable[pathlib.
     yield from standard_skill_dirs(root, listdir=listed)
 
 
-def parse_plain_tree(root: pathlib.Path, *, repo_name: str = "") -> Dict[str, Any]:
+def parse_plain_tree(root: pathlib.Path, *, repo_name: str = "",
+                     digest_of: Optional[Callable[..., str]] = None) -> Dict[str, Any]:
     """Snapshot of a plain skills repository or folder: every folder with a manifest is a skill, the first
-    folder of a name wins and a later one is a problem naming both paths."""
+    folder of a name wins and a later one is a problem naming both paths (``digest_of`` reads each release)."""
     from ouroboros.skill_loader import _sanitize_skill_name
 
     entries: List[Dict[str, Any]] = []
@@ -350,7 +351,7 @@ def parse_plain_tree(root: pathlib.Path, *, repo_name: str = "") -> Dict[str, An
                                  "owner": "", "withdrawn": None, "source": {"kind": "folder", "path": where},
                                  **_manifest_facts(manifest, folder)}
         try:
-            entry["digest"] = tree_release_digest(folder, manifest)
+            entry["digest"] = (digest_of or tree_release_digest)(folder, manifest)
         except Exception as exc:
             entry["digest"] = ""
             problems.append(f"{where}: {exc}")
@@ -414,7 +415,7 @@ def builtin_snapshot(repo_dir: pathlib.Path) -> Dict[str, Any]:
     """The bundled skills folder as a source snapshot (memoized per process: it ships with the app);
     a built-in whose manifest ``os`` excludes this host is not offered here."""
     from ouroboros.contracts.skill_manifest import host_platform
-    from ouroboros.skill_builtin import applies_here
+    from ouroboros.skill_builtin import applies_here, bundled_release_digest
 
     key = f"{pathlib.Path(repo_dir).resolve()}\0{host_platform()}"
     with _MEMO_LOCK:
@@ -424,7 +425,7 @@ def builtin_snapshot(repo_dir: pathlib.Path) -> Dict[str, Any]:
     root = pathlib.Path(repo_dir) / "skills"
     index = _read_json(root / "builtin.json")
     marks = {str(item.get("name")): item for item in ((index or {}).get("skills") or []) if isinstance(item, dict)}
-    snapshot = parse_plain_tree(root)
+    snapshot = parse_plain_tree(root, digest_of=bundled_release_digest)  # the files a landing copies
     snapshot["entries"] = [entry for entry in snapshot["entries"]
                            if applies_here(root / entry["source"]["path"])]
     for entry in snapshot["entries"]:

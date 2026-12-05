@@ -200,6 +200,46 @@ def test_both_lists_and_their_editors_fit_the_window_without_sideways_scroll(sub
     page.close()
 
 
+@pytest.fixture(params=["chromium", "webkit"])
+def both_engines_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    return request.getfixturevalue("subscription_ui")
+
+
+# Where a server's controls stand on a phone: the row, its switch, Sign in (and whether a press at its middle reaches it),
+# and the switch of an ordinary server for the column the switches make.
+ENDS = """() => {
+    const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.right, r.top, r.bottom]; };
+    const head = (id) => document.querySelector(`.page.active [data-entry-id="${id}"]`);
+    const asking = head('slack'), plain = head('github'), signIn = asking.querySelector('[data-entry-sign-in]');
+    const at = box(signIn);
+    return {rtl: getComputedStyle(asking).direction === 'rtl', row: box(asking), switch: box(asking.querySelector('.ui-switch')),
+        plain: box(plain.querySelector('.ui-switch')), signIn: at, title: box(asking.querySelector('.ui-row-title')),
+        reach: signIn.contains(document.elementFromPoint((at[0] + at[1]) / 2, (at[2] + at[3]) / 2))};
+}"""
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines_ui, direction):
+    """On a phone a server that asks to sign in puts Sign in and its switch on a line of their own under its name: the
+    switch still ends the row, in the column the other servers' switches make, and Sign in stays within reach at the
+    line's start (#4373 item 10: one control at the row's end), in either reading direction."""
+    page, _server = _page(both_engines_ui, 390, 844)
+    if direction == "rtl":
+        page.evaluate("document.documentElement.dir = 'rtl'")
+    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
+    page.locator('#page-skills [data-extensions-open="tools"]').click()
+    level = _settled(page, "tools")
+    level.locator('[data-entry-id="slack"] [data-entry-sign-in]').wait_for(state="visible")
+    ends = page.evaluate(ENDS)
+    end, start = (0, 1) if ends["rtl"] else (1, 0)  # a side's x: left is [0], right is [1]
+    assert ends["rtl"] == (direction == "rtl") and ends["signIn"][2] >= ends["title"][3] - 1, ends  # its own line, under
+    assert abs(ends["switch"][end] - ends["plain"][end]) <= 1, ends  # the switches' column at the row's end
+    assert ends["reach"] and abs(ends["signIn"][start] - ends["title"][start]) <= 1, ends  # Sign in where the line starts
+    setup_browser.capture(page, f"mcp-sign-in-phone-{direction}")
+    page.close()
+
+
 @pytest.mark.parametrize("width,height", SIZES)
 def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refused(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)

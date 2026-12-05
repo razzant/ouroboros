@@ -206,10 +206,11 @@ def test_partial_account_refresh_keeps_draft_and_only_failed_account_history(acc
     assert not any(claim in shared for claim in ACCOUNT_CLAIMS)
     if consumer == "Native actor":
         account.select_option("personal")
-        # The draft is not in this account's list: the chooser says so beside the field (model_chooser.js).
+        # The draft is not in this account's list: the chooser invites the typed id beside the field (model_chooser.js;
+        # owner decision 27.11.2026), never a refusal.
         custom = row.locator('[data-model-custom]')
         expect(custom).to_be_visible()
-        assert custom.inner_text() == "Custom ID · Not in this list"
+        assert custom.inner_text() == "You can enter a model ID your source supports."
         account.select_option("work")
         status = row.locator("[data-subagent-status]")
         # The unread account catalog is disclosed in the row's own visible status sentence.

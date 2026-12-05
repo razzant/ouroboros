@@ -305,7 +305,7 @@ def test_physical_floor_keeps_account_and_pending_correction_without_claiming_in
     # selected account, whole with the pending correction beside it, which no form shortens.
     assert "### Physical floor" in room and "Reduced forms — my telling:" in room and "emergency without my telling:" in room
     assert "Holding the room (tokens): accounts " in room
-    assert "2026-09-03 00:00 → 2026-09-03 00:03" in short
+    assert "2026-09-03 00:00Z → 2026-09-03 00:03Z" in short
     assert "incorporated" not in short and "not in this account" in short
     exact, _ = _read_all(tmp_path, account)
     assert f"revision {page} used; later corrections not in this account: {fix}" in exact

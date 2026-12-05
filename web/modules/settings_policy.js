@@ -1,5 +1,5 @@
-// What the owner's policy says in Settings rows: the facts of the gateway's `policy_state` (Access, the Safety levels,
-// review enforcement) and a managed deployment's part of it (`policy_state.deployment`, also the wizard's
+// What the owner's policy says in Settings rows: the gateway's `policy_state` (Access and the Safety levels)
+// and its managed deployment (`policy_state.deployment`, also the wizard's
 // `bootstrap.deployment`), read here once. A control offers only what the policy file allows and its row says whose
 // limit that is; what it fixes is said, never edited and never hidden.
 import { rowById } from './settings_rows.js';
@@ -73,6 +73,10 @@ export function policyValueLabel(value, axis = '') {
 }
 
 const AXES = { OUROBOROS_RUNTIME_MODE: 'access', OUROBOROS_SAFETY_MODE: 'coverage', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'coverage' };
+const COVERAGE_ROWS = { OUROBOROS_SAFETY_MODE: 'supervisor', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'consciousness_supervisor' };
+
+const COVERAGE_ORIGINS = { saved: 'Saved in Settings.', environment: 'From the launch environment.', default: 'Uses the default.',
+    legacy: 'Same level if Settings initializes it at task start.' };
 
 /**
  * The rows of Permissions and checks as this installation's policy leaves them (`rows`: copies of the descriptors,
@@ -88,9 +92,29 @@ export function applyPolicyToRows(rows, settings, described = (id) => null) {
         if (axis) {
             const note = deploymentNote(deployment, axis);
             const options = allowedOptions(base.control.options, deployment, axis);
+            const facts = state?.[COVERAGE_ROWS[row.id]];
             row.meta = note || base.meta;
-            row.control = { ...base.control, options: options.map((option) => (
-                note && axis === 'coverage' ? { ...option, note: `${option.note} ${note}.` } : { ...option })) };
+            if (axis === 'coverage') {
+                delete row.pendingCoverage;
+                if (settings && settings[row.id] === undefined && (!state || facts?.source === 'unknown')) {
+                    const after = facts?.after_legacy_upgrade;
+                    const without = facts?.without_legacy_upgrade;
+                    const possible = [after, without];
+                    // A conditional read authorizes no guess: either value must be a real option under the same policy.
+                    if (after !== without && possible.every((value) => options.some((option) => option.value === value))) {
+                        row.pendingCoverage = possible;
+                    }
+                    const words = row.pendingCoverage
+                        ? `At task start: ${policyValueLabel(after, 'coverage')} if Settings initializes this level, otherwise ${policyValueLabel(without, 'coverage')}. Choose a level for new tasks.`
+                        : 'Could not read the Safety level. Reopen Settings to try again.';
+                    row.meta = [words, note && `${note}.`].filter(Boolean).join(' ');
+                }
+            }
+            row.control = { ...base.control, options: options.map((option) => {
+                if (axis !== 'coverage') return { ...option };
+                const source = option.value === facts?.next_task ? COVERAGE_ORIGINS[facts?.source] : '';
+                return { ...option, note: [option.note, source, note && `${note}.`].filter(Boolean).join(' ') };
+            }) };
         }
     }
     return rows;

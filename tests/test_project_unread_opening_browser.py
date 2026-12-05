@@ -152,7 +152,7 @@ def test_an_unread_room_opens_on_its_reply_however_deep_its_childrens_words_bury
     three pages the pager keeps; 1310 outrun the recent read's bounded search (its window of the room's
     newest rows and the rows it searches past it), so its quiet chain carries the search on, eight pages
     down. The opening reads the older pages itself, lands on the reply and reads it; a later read never
-    pages again, and the room reopened once read opens at its bottom."""
+    pages again, and the room reopened once read is found as it was left, on its reply."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]
@@ -175,12 +175,14 @@ def test_an_unread_room_opens_on_its_reply_however_deep_its_childrens_words_bury
             seconds = round(time.monotonic() - started, 2)  # opening to acknowledgement, every page included
             room.settled(300)
             landed, pages = room.shown(), len(room.older)
+            below = room.messages.evaluate("n => n.scrollHeight - n.scrollTop - n.clientHeight")
             name = f"unread-opening-{engine}-{project_id}"
             evidence = _evidence(data, name, landed=landed, older=room.older, acks=room.acks, window=window,
                                  seconds=seconds)
             room.page.screenshot(path=str(evidence / f"{name}.png"))
             assert read and _on_screen(landed), ("the opening lands on the reply and reads it", landed, room.acks)
             assert pages >= {160: 1, 900: 5, 1310: 8}[children], ("it read the older pages itself", room.older)
+            assert below > 1, ("its children's cards, later than the reply, stand below it (#4666)", below)
             _unread(room.row).wait_for(state="detached")
 
             _emit_ws_frame(room.page, {"type": "projects_changed"})
@@ -189,8 +191,13 @@ def test_an_unread_room_opens_on_its_reply_however_deep_its_childrens_words_bury
             room.page.locator("#project-panel-close").evaluate("el => el.click()")
             room.open()
             room.settled()
+            # Reopened in the same page session once read, it is found as it was left (owner 2026-11-03, DESIGN
+            # "History edges"; the read-band test's tail room): on the reply where the opening landed, the rows below it
+            # (its children's cards, #4666) still below, at the bottom only when nothing follows the reply.
             gap = room.messages.evaluate("n => n.scrollHeight - n.scrollTop - n.clientHeight")
-            assert len(room.older) == pages and gap <= 1, ("a read room reopens at its bottom", gap, room.older)
+            back = room.shown()
+            assert len(room.older) == pages and _on_screen(back) and abs(back["top"] - landed["top"]) <= 2 \
+                and abs(gap - below) <= 2, ("a read room reopens as it was left, on its reply", landed, back, below, gap)
         finally:
             browser.close()
 

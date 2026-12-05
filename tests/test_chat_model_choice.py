@@ -5,6 +5,7 @@ tracks Main live. Every separately started owner root reads its own destination.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import types
 
@@ -15,7 +16,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import config, projects_registry as projects
 from ouroboros.composer_cognition import (
-    main_chat_choice, model_choice_token, normalize_model_choice, read_model_choice, saved_choice,
+    main_chat_choice, model_choice_token, new_room_choice, normalize_model_choice, read_model_choice, saved_choice,
 )
 from ouroboros.gateway.owner_effort import _write_main_route, api_owner_chat_model
 from ouroboros.model_slots import (
@@ -37,6 +38,9 @@ OWNER = {
 }
 CHOSEN = {"kind": "model", "model": ASTRA, "use_local": False}
 LEAD = {"source": "room", "model": ASTRA, "use_local": False}
+FIRST = {"kind": "model", "model": SOL, "use_local": False}  # what a room made while Main is SOL starts with
+FIRST_LEAD = {"source": "room", "model": SOL, "use_local": False, "copied": True}
+LONG_ROUTE = "openai-compatible@work::my/" + "m" * 400  # a route Settings keeps as typed, however long
 MAIN_CHAT = {"scope": "main_chat"}  # how a composer write names the Main chat; a room is named by its project_id
 TOOL = {"surface": "tool", "actor": "ouroboros", "actor_task_id": "task"}
 
@@ -74,10 +78,19 @@ def test_the_choice_is_checked_by_the_route_grammar_never_by_a_catalog():
                   "vendor/model"):
         assert normalize_model_choice({"kind": "model", "model": f" {model} "}) == {"kind": "model", "model": model, "use_local": False}
     assert normalize_model_choice({"kind": "model", "model": "qwen3 (local)"}) == {"kind": "model", "model": "qwen3", "use_local": True}
+    # A choice that states the network lane keeps a trailing label as its id's own text; one stating the local lane,
+    # or no lane, reads it as that lane.
+    for model in ("openai-compatible@work::my/model (local)", "claudexor@x::codex=m (local)"):
+        assert normalize_model_choice({"kind": "model", "model": model, "use_local": False}) == {
+            "kind": "model", "model": model, "use_local": False}
+    assert normalize_model_choice({"kind": "model", "model": "qwen3 (local)", "use_local": True})["model"] == "qwen3"
+    # A subscription's id is never local, labelled or not: refused on its first reading, never stored for the next.
+    labelled = [{"kind": "model", "model": f"{model} (local)", **lane} for model in (ASTRA, "claudexor@x::codex=m")
+                for lane in ({}, {"use_local": True})]
     for bad in ({"kind": "fallback"}, {"kind": "pin"}, {"kind": "model", "model": ""}, {"kind": "model", "model": "claudexor::codex"},
                 {"kind": "model", "model": "claudexor@X Y::codex=m"}, {"kind": "model", "model": "a\nb"},
                 {"kind": "model", "model": ASTRA, "use_local": True}, {"kind": "model", "model": ASTRA, "use_local": "yes"},
-                "not json", [CHOSEN]):
+                *labelled, "not json", [CHOSEN]):
         with pytest.raises(ValueError):
             normalize_model_choice(bad)
 
@@ -102,7 +115,7 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
     assert reply.status_code == 200 and reply.json()["model_choice"] == CHOSEN
     assert reply.json()["choice_token"] == model_choice_token("alpha", CHOSEN) != model_choice_token("", CHOSEN)
     assert _registry_row(root, "alpha")["model_choice"] == CHOSEN
-    assert "model_choice" not in _registry_row(root, "beta")
+    assert _registry_row(root, "beta")["model_choice"] == FIRST, "another room keeps the model it started with"
     assert read_model_choice(root) == {"kind": "main"}
     assert read_model_choice(root, "alpha") == CHOSEN
     assert client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "alpha"}).json()["previous_model_choice"] == CHOSEN
@@ -111,8 +124,8 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
     back = client.post("/api/owner/chat-model", json={"kind": "main", **MAIN_CHAT}).json()
     assert (back["model_choice"], back["previous_model_choice"]) == ({"kind": "main"}, CHOSEN)
     assert _saved()["OUROBOROS_MAIN_CHAT_MODEL"] == "" and _saved()["OUROBOROS_MODEL"] == SOL
-    # A local model reads back as it was saved, a name that fills the grammar's length included: its stored label
-    # is its locality, never part of the name the length rule counts.
+    # A local model reads back as it was saved, however long its name: its stored label is its locality, never part
+    # of the name.
     for name in ("qwen3", "fictional-local/" + "m" * 384):
         local = {"kind": "model", "model": name, "use_local": True}
         reply = client.post("/api/owner/chat-model", json={**local, **MAIN_CHAT})
@@ -122,28 +135,49 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
         assert saved_choice(root)["choice_token"] == reply.json()["choice_token"]
 
 
-def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
+@pytest.mark.parametrize("network", ["m (local)", "openai-compatible@work::m (local)"])
+def test_the_main_chats_text_refuses_a_network_id_ending_in_its_local_label_and_a_room_keeps_it(room, network):
+    """The Main chat keeps its model as text whose `` (local)`` label is the lane (``main_chat_route_setting``): a
+    network id that itself ends so is refused before anything is written, never answered as saved nor kept as a blank
+    that follows Main, so the chat keeps its choice and token. A room keeps the pair; the chat's other routes save."""
     root, client = room
-    # Nothing chosen: the new room follows Main as it always did, and no model name is written for it.
-    projects.create_project(root, "followed", origin="owner_ui")
-    assert not {"model_choice", "model_choice_copied", "processing_choice"} & set(_registry_row(root, "followed"))
-    # A tier alone is copied without materializing a model.
+    local = {"kind": "model", "model": "m", "use_local": True}
+    first = client.post("/api/owner/chat-model", json={**local, **MAIN_CHAT})
+    assert first.status_code == 200, first.text
+    before, pair = _saved(), {"kind": "model", "model": network, "use_local": False}
+    reply = client.post("/api/owner/chat-model", json={**pair, **MAIN_CHAT})
+    assert reply.status_code == 400, reply.text
+    assert (reply.json()["saved"], reply.json()["code"]) == (False, "chat_model_invalid")
+    assert _saved() == before and main_chat_choice()["model_choice"] == local
+    assert saved_choice(root)["choice_token"] == first.json()["choice_token"]
+    reply = client.post("/api/owner/chat-model", json={**pair, "project_id": "alpha"})
+    assert reply.status_code == 200 and _registry_row(root, "alpha")["model_choice"] == pair, reply.text
+    api = {"kind": "model", "model": network.removesuffix(" (local)"), "use_local": False}
+    reply = client.post("/api/owner/chat-model", json={**api, **MAIN_CHAT})
+    assert reply.status_code == 200 and main_chat_choice()["model_choice"] == api, reply.text
+
+
+def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
+    root, client = room
+    # The Main chat follows Main: the room starts with Main's route by name, and never with the tier Main runs it on.
+    projects.create_project(root, "from-main", origin="owner_ui")
+    row = _registry_row(root, "from-main")
+    assert (row["model_choice"], row["model_choice_copied"]) == (FIRST, True) and "processing_choice" not in row
+    # The Main chat's own tier comes with it.
     save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"})
     projects.create_project(root, "tiered", origin="owner_ui")
     row = _registry_row(root, "tiered")
-    assert row["processing_choice"] == "fast" and "model_choice" not in row and "model_choice_copied" not in row
-    # A chosen model is copied once and marked a copy; the rooms that exist keep what they had.
+    assert (row["model_choice"], row["model_choice_copied"], row["processing_choice"]) == (FIRST, True, "fast")
+    # A model saved for the Main chat itself is what new work there runs on; the rooms that exist keep theirs.
     save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_MODEL": "local-model (local)", "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
     projects.create_project(root, "copied", origin="owner_ui")
     row = _registry_row(root, "copied")
-    assert row["model_choice"] == {"kind": "model", "model": "local-model", "use_local": True}
-    assert row["model_choice_copied"] is True and row["processing_choice"] == "economy"
-    assert "model_choice" not in _registry_row(root, "followed") and "model_choice" not in _registry_row(root, "tiered")
+    local = {"kind": "model", "model": "local-model", "use_local": True}
+    assert (row["model_choice"], row["model_choice_copied"], row["processing_choice"]) == (local, True, "economy")
     rows = {row["id"]: row["model_choice"] for row in projects.projects_summary(root, limit=10)}
-    assert rows == {"alpha": {"kind": "main"}, "beta": {"kind": "main"}, "followed": {"kind": "main"},
-                    "tiered": {"kind": "main"}, "copied": {"kind": "model", "model": "local-model", "use_local": True}}
-    # Work in that room runs on the copy and says so in its route, its card's fact and the words about it: nobody
-    # chose that model there. The Main chat's own choice, made on purpose, is told apart from it.
+    assert rows == {**dict.fromkeys(("alpha", "beta", "from-main", "tiered"), FIRST), "copied": local}
+    # Work in that room runs on the model it started with and says so in its route, its card's fact and the words
+    # about it: nobody chose it there. The Main chat's own choice, made on purpose, is told apart from it.
     from ouroboros import lead_fact
 
     copy = {"source": "room", "model": "local-model", "use_local": True, "copied": True}
@@ -154,10 +188,11 @@ def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
     assert in_main["metadata"]["lead"] == {"source": "room", "model": "local-model", "use_local": True}
     assert lead_fact.project_lead(task=work, queued=True) == {"model": "local-model", "use_local": True, "basis": "room", "copied": True}
     assert "copied" not in lead_fact.project_lead(task=in_main, queued=True)
-    assert lead_fact.chooser_words("room", copy) == "copied from the Main chat's model when this chat was made"
+    assert lead_fact.chooser_words("room", copy) == "the initial model of this room; my human did not choose it here"
     assert lead_fact.chooser_words("room", in_main["metadata"]["lead"]) == "set by my human for this chat"
     assert "copied" not in route_choice.lead_snapshot({**copy, "source": "owner"}), "only a room's model is a copy"
-    # The Main chat's later choice reaches no room that exists; a pick in the room makes its model the owner's own.
+    # The Main chat's later choice reaches no room that exists; a pick in the room makes its model the owner's own,
+    # and so does picking the very model it started with.
     client.post("/api/owner/chat-model", json={**CHOSEN, **MAIN_CHAT})
     assert _registry_row(root, "copied")["model_choice"]["model"] == "local-model"
     client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "copied"})
@@ -165,6 +200,262 @@ def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
     chosen = {"id": "after-the-pick", "project_id": "copied"}
     route_choice.capture_lead(chosen, root)
     assert chosen["metadata"]["lead"] == LEAD and lead_fact.chooser_words("room", LEAD) == "set by my human for this chat"
+    client.post("/api/owner/chat-model", json={**FIRST, "project_id": "from-main"})
+    row = _registry_row(root, "from-main")
+    assert row["model_choice"] == FIRST and "model_choice_copied" not in row
+
+
+def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_there(room):
+    root, client = room
+    projects.create_project(root, "orchard", origin="owner_ui")  # made while Main is SOL
+    admitted = {"id": "before", "project_id": "orchard"}
+    route_choice.capture_lead(admitted, root)
+    save_owner({**OWNER, "OUROBOROS_MODEL": OPUS})
+    after = {"id": "after", "project_id": "orchard"}
+    route_choice.capture_lead(after, root)
+    for task in (admitted, after):  # the room's own route: Auto, its own window and no tier of Main's
+        assert task["metadata"]["lead"] == FIRST_LEAD
+        assert task_model_binding({"task_metadata": task["metadata"]}) == ("lead", "")
+        assert task_processing_preference({"task_metadata": task["metadata"]}, model_role="lead") == ""
+    # Following Main is the owner's choice there; from then on the room's new work moves with Main again.
+    assert client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "orchard"}).status_code == 200
+    assert not {"model_choice", "model_choice_copied"} & set(_registry_row(root, "orchard"))
+    follower = {"id": "follower", "project_id": "orchard"}
+    route_choice.capture_lead(follower, root)
+    assert follower["metadata"]["lead"] == {"source": "main"}
+    assert task_model_binding({"task_metadata": follower["metadata"]}) == ("main", None)
+    assert read_model_choice(root, "orchard") == {"kind": "main"}
+    # Pinning the model it follows is a choice like any other: the next Main reaches the room no more.
+    client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, "project_id": "orchard"})
+    save_owner({**OWNER, "OUROBOROS_MODEL": LUNA})
+    pinned = {"id": "pinned", "project_id": "orchard"}
+    route_choice.capture_lead(pinned, root)
+    assert pinned["metadata"]["lead"] == {"source": "room", "model": OPUS, "use_local": False}
+    for task, lead in ((admitted, FIRST_LEAD), (after, FIRST_LEAD), (follower, {"source": "main"})):
+        route_choice.capture_lead(task, root)
+        assert task["metadata"]["lead"] == lead, "admitted work keeps the lead it was admitted with"
+
+
+def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_follows_main(room):
+    """Main's pinned account, manual window and tier stay Main's: the same model in a new room runs on Auto, its own
+    window and the default tier, so a window Main's pin is known by is not the room's."""
+    from ouroboros.context_fit import _context_route
+
+    root, client = room
+
+    def binding(project_id):
+        task = {"id": f"in-{project_id or 'main'}", "project_id": project_id}
+        route_choice.capture_lead(task, root)
+        route, settings = _context_route({"metadata": task["metadata"]})
+        return (route["model"], route["options"]["credential_profile_id"],
+                model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings),
+                task_processing_preference({"task_metadata": task["metadata"]}, model_role=route["model_role"]))
+
+    assert binding("") == (SOL, "acc-main", 123456, "fast")
+    assert binding("alpha") == (SOL, "", 0, "")
+    client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "alpha"})
+    assert binding("alpha") == binding("")
+
+
+@pytest.mark.parametrize("main,choice", [
+    ({"OUROBOROS_MODEL": "openai-compatible@work::my/model"}, "openai-compatible@work::my/model"),
+    ({"OUROBOROS_MODEL": "claudexor@x::codex=m"}, "claudexor@x::codex=m"),
+    ({"OUROBOROS_MODEL": "qwen3", "USE_LOCAL_MAIN": True}, ("qwen3", True)),
+    ({"OUROBOROS_MODEL": "qwen3 (local)"}, ("qwen3", True)),
+    # Under an unchecked box a headed id that itself ends in the label is a network id (``parse_model_route``).
+    ({"OUROBOROS_MODEL": "openai-compatible@work::my/model (local)"}, "openai-compatible@work::my/model (local)"),
+    ({"OUROBOROS_MODEL": "claudexor@x::codex=m (local)"}, "claudexor@x::codex=m (local)"),
+    ({"OUROBOROS_MODEL": "openai/gpt-6.1", "OPENAI_API_KEY": "sk-test-not-a-real-key"}, "openai::gpt-6.1"),
+    ({"OUROBOROS_MODEL": ""}, config.SETTINGS_DEFAULTS["OUROBOROS_MODEL"]),
+    ({"OUROBOROS_MODEL": LONG_ROUTE}, LONG_ROUTE),
+])
+def test_a_new_room_names_mains_effective_route(room, main, choice):
+    """The resolver every route consumer shares names it: a named connection, the local lane, the one provider a key
+    reaches, the shipped default. Settings bounds no route's length, so neither does a room or a lead. The lane it
+    states is kept beside the model through the room's row to the first work's binding, never read again from the
+    text: on its own Auto account."""
+    from ouroboros.model_slots import route_binding
+    from ouroboros.provider_models import provider_for_model
+
+    root, _client = room
+    save_owner({**{key: value for key, value in OWNER.items() if key != "OUROBOROS_MODEL"}, **main})
+    projects.create_project(root, "orchard", origin="owner_ui")
+    row = _registry_row(root, "orchard")
+    model, use_local = choice if isinstance(choice, tuple) else (choice, False)
+    assert row["model_choice"] == {"kind": "model", "model": model, "use_local": use_local} and row["model_choice_copied"] is True
+    work = {"id": "work", "project_id": "orchard"}
+    route_choice.capture_lead(work, root)
+    assert work["metadata"]["lead"] == {"source": "room", "model": model, "use_local": use_local, "copied": True}
+    assert task_model_binding({"task_metadata": work["metadata"]}) == ("lead", "")
+    assert route_binding(model, use_local, "lead") == (model, use_local, "")
+    assert (provider_for_model(model, use_local=use_local) == "local") is use_local
+
+
+@pytest.mark.parametrize("model", ["claudexor::codex", "vendor/a\nb"])
+def test_a_main_whose_route_is_no_model_choice_leaves_a_new_room_following_it(model):
+    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"processing_choice": "fast"}
+
+
+def test_a_room_made_while_main_runs_locally_keeps_that_model_when_mains_local_box_is_cleared(room):
+    """Main's subscription route with its Local box runs the configured local model (``llm_local``): a new room fixes
+    that model by the name the catalog's Local row gives it, so clearing the box later moves Main alone."""
+    root, _client = room
+    local = {**OWNER, "LOCAL_MODEL_SOURCE": "Qwen/Qwen3-8B-GGUF", "LOCAL_MODEL_FILENAME": "qwen3-8b-q4_k_m.gguf"}
+    save_owner({**local, "USE_LOCAL_MAIN": True})
+    projects.create_project(root, "orchard", origin="owner_ui")
+    assert _registry_row(root, "orchard").get("model_choice") == {"kind": "model", "model": "qwen3-8b-q4_k_m.gguf", "use_local": True}
+    save_owner({**local, "USE_LOCAL_MAIN": False})
+    work = {"id": "work", "project_id": "orchard"}
+    route_choice.capture_lead(work, root)
+    assert work["metadata"]["lead"] == {"source": "room", "model": "qwen3-8b-q4_k_m.gguf", "use_local": True, "copied": True}
+
+
+def test_a_room_takes_its_first_model_from_one_settings_read_before_the_registry_lock(room, monkeypatch):
+    root, _client = room
+    held, reads = [], []
+    lock, load = projects._file_write_lock, config.load_settings
+
+    @contextlib.contextmanager
+    def locked(*args, **kwargs):
+        with lock(*args, **kwargs):
+            held.append(args)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    def counted(*args, **kwargs):
+        assert not held, "settings are never read while the registry is held"
+        reads.append(1)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(projects, "_file_write_lock", locked)
+    monkeypatch.setattr(config, "load_settings", counted)
+    projects.create_project(root, "orchard", origin="owner_ui")
+    assert len(reads) == 1
+    monkeypatch.undo()
+    assert _registry_row(root, "orchard")["model_choice"] == FIRST
+
+
+def test_an_unreadable_settings_document_refuses_only_a_new_room(room):
+    """A settings document that is there but cannot be read leaves a new room's first model unknown, so none is
+    guessed into it: that registration refuses and writes no row, while a room that exists replays as it is. Once
+    the document reads again the same id registers on its model; with no document the defaults are the settings."""
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
+
+    root, _client = room
+    alpha, saved = _registry_row(root, "alpha"), config.SETTINGS_PATH.read_bytes()
+    config.SETTINGS_PATH.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SettingsDocumentUnknown):
+        projects.create_project(root, "orchard", origin="owner_ui")
+    assert projects.get_project(root, "orchard") is None, "no row, so no guessed default"
+    assert projects.create_project(root, "alpha", origin="owner_ui")["created"] is False
+    assert _registry_row(root, "alpha") == alpha, "a replay reads no settings and changes nothing"
+    config.SETTINGS_PATH.write_bytes(saved)
+    assert projects.create_project(root, "orchard", origin="owner_ui")["created"] is True
+    assert _registry_row(root, "orchard")["model_choice"] == FIRST
+    config.SETTINGS_PATH.unlink()
+    defaults = new_room_choice(config.load_settings(strict=True))
+    assert projects.create_project(root, "meadow", origin="owner_ui")["created"] is True
+    assert _registry_row(root, "meadow").get("model_choice") == defaults.get("model_choice")
+
+
+def test_an_unreadable_settings_document_refuses_a_cloned_room_before_its_clone(room, monkeypatch, tmp_path):
+    """The two doors that clone a new room's folder before registering it, the owner's New project and a start's
+    ``source=``, read that room's one settings snapshot first: an unreadable document refuses with nothing cloned, and
+    once it reads again the same request clones and registers the room. A room that exists still replays."""
+    import asyncio
+    import subprocess
+
+    from ouroboros import project_sources
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.promotion_source import resolve_promote_source
+    from tests._workspace_git import git_repository
+
+    root, _client = room
+    source, cloned, run = git_repository(tmp_path / "source"), tmp_path / "projects", subprocess.run
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(cloned))
+
+    def clone_locally(args, *a, **kw):  # any URL clones the local repository: no network, the clone's own folders
+        return run([*args[:3], str(source), *args[4:]] if list(args[:3]) == ["git", "clone", "--"] else args, *a, **kw)
+
+    monkeypatch.setattr(project_sources, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": clone_locally}))
+
+    class _Request:
+        app = types.SimpleNamespace(state=types.SimpleNamespace(drive_root=root, repo_dir=config.REPO_DIR))
+
+        def __init__(self, body):
+            self._body = body
+
+        async def json(self):
+            return self._body
+
+    def post(body):
+        response = asyncio.run(api_projects_create(_Request(body)))
+        return response.status_code, json.loads(response.body)
+
+    ctx, orchard = types.SimpleNamespace(DRIVE_ROOT=root, REPO_DIR=config.REPO_DIR), {
+        "name": "Orchard", "git_url": "https://example.com/orchard.git"}
+    saved = config.SETTINGS_PATH.read_bytes()
+    config.SETTINGS_PATH.write_text("{not json", encoding="utf-8")
+    refusals = [post(orchard), post({"name": "Plain"})]
+    meadow = resolve_promote_source(ctx, "https://example.com/meadow.git", "meadow")
+    assert not cloned.exists() or not any(cloned.iterdir()), "no clone outlives a refusal"
+    assert [(status, body["error_code"]) for status, body in refusals] == [(409, "settings_unreadable")] * 2
+    assert meadow[2].startswith("register: SettingsDocumentUnknown: ") and meadow[4] is False
+    assert [projects.get_project(root, pid) for pid in ("orchard", "plain", "meadow")] == [None] * 3
+    assert post({"id": "alpha"})[0] == 200, "a room that exists replays without its settings"
+    config.SETTINGS_PATH.write_bytes(saved)
+    assert post(orchard)[0] == 200
+    assert resolve_promote_source(ctx, "https://example.com/meadow.git", "meadow")[2:] == ("", "meadow", True)
+    for pid in ("orchard", "meadow"):
+        row = _registry_row(root, pid)
+        assert (row["working_dir"], row["provenance"], row["model_choice"]) == (str(cloned / pid), "cloned", FIRST)
+        assert (cloned / pid / ".git").is_dir()
+
+
+def test_an_unreadable_settings_document_refuses_a_works_new_room_before_its_naming(room, monkeypatch):
+    """Turn into project reads the new room's settings before a model is asked for its name: an unreadable document
+    refuses with nothing named, registered or bound, and once it reads again the same press names and makes the room."""
+    from ouroboros import project_naming
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from tests._project_conversion_shared import _convert, _origin
+
+    root, _client = room
+    text, named = "Draw the coastline near the old harbor.", []
+
+    async def name(words, **_kwargs):
+        named.append(words)
+        return "Harbor map"
+
+    monkeypatch.setattr(project_naming, "llm_project_name_async", name)
+    write_task_result(root, "work", STATUS_RUNNING, objective=text, origin_message_ref=_origin(text), origin_message_text=text)
+    saved = config.SETTINGS_PATH.read_bytes()
+    config.SETTINGS_PATH.write_text("{not json", encoding="utf-8")
+    status, refused = _convert(root, task_id="work")
+    assert (status, refused.get("error_code"), named) == (409, "settings_unreadable", [])
+    assert projects.get_project(root, "task-work") is None and not projects.project_binding_for_task(root, "work")
+    config.SETTINGS_PATH.write_bytes(saved)
+    status, made = _convert(root, task_id="work")
+    assert (status, named, made.get("reason")) == (200, [text], "created"), made
+    row = _registry_row(root, "task-work")
+    assert (row["name"], row["model_choice"]) == ("Harbor map", FIRST)
+
+
+def test_a_row_that_exists_never_takes_a_starts_model(room):
+    root, client = room
+    assigned = {"model_choice": CHOSEN}
+    client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "beta"})  # a follower, as every older row is
+    before = json.loads((root / "state/projects.json").read_text(encoding="utf-8"))
+    for pid in ("alpha", "beta"):
+        replay = projects.create_project(root, pid, name="Another name", initial_choice=assigned)
+        assert replay["created"] is False and replay.get("model_choice") == (FIRST if pid == "alpha" else None)
+    assert json.loads((root / "state/projects.json").read_text(encoding="utf-8")) == before
+    projects.begin_project_deletion(root, "alpha")
+    closing = _registry_row(root, "alpha")
+    with pytest.raises(ValueError, match="permanently reserved"):
+        projects.create_project(root, "alpha", initial_choice=assigned)
+    assert _registry_row(root, "alpha") == closing
 
 
 @pytest.mark.parametrize("model,local,account,pin,reset", [
@@ -175,6 +466,7 @@ def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
     (OPUS, False, "none", "", True),
     ("local-model", True, "none", "", True),
     (SOL, False, "kept", "acc-main", False),
+    (f"{ASTRA} (local)", False, "kept", "acc-main", True),  # off its local lane an id keeps its ending and its source
 ])
 def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_only_changed_model(
         room, model, local, account, pin, reset):
@@ -191,18 +483,37 @@ def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_on
     assert saved.get("OUROBOROS_MAIN_CHAT_MODEL", "") == ""  # the role's write names no chat's model
 
 
+@pytest.mark.parametrize("main", ["claudexor@vps::codex=gpt-6.1-sol", "claudexor@vps::codex=gpt-6.1-sol (local)"])
 @pytest.mark.parametrize("model,account,pin", [
     ("claudexor@vps::codex=gpt-6-astra", "kept", "vps-acc"),  # same source and engine: its account stays
     (ASTRA, "auto", ""),  # the owned engine never receives a server's pin
     ("claudexor@lab::codex=gpt-6-astra", "auto", ""),
 ])
-def test_a_remote_mains_pin_stays_on_its_engine(room, model, account, pin):
-    save_owner({**OWNER, "OUROBOROS_MODEL": "claudexor@vps::codex=gpt-6.1-sol",
+def test_a_remote_mains_pin_stays_on_its_engine(room, main, model, account, pin):
+    save_owner({**OWNER, "OUROBOROS_MODEL": main,
                 "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "vps-acc"})})
     result = _write_main_route(None, {"kind": "model", "model": model, "use_local": False}, origin=TOOL)
     assert result["account"] == account
     assert json.loads(_saved()["OUROBOROS_MODEL_ACCOUNTS"])["main"] == pin
     assert not _saved().get("OUROBOROS_MAIN_CHAT_MODEL")
+
+
+def test_mains_role_writer_never_moves_a_supervisor_that_follows_main(room):
+    """On a subscription Main a Light nobody chose stays empty, so Light and the Safety Supervisor are Main's own route.
+    A cited change of Main is then the owner's to make in Settings, exactly as with a Light saved blank; a Light of
+    its own frees it. Nothing is saved by the refused write."""
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    write = {"kind": "model", "model": ASTRA, "use_local": False}
+    unset = {key: value for key, value in OWNER.items() if key != "OUROBOROS_MODEL_LIGHT"}
+    for document in (unset, {**unset, "OUROBOROS_MODEL_LIGHT": ""}):
+        save_owner(document)
+        before = config.SETTINGS_PATH.read_bytes()
+        with pytest.raises(SupervisorOwnerRefusal):
+            _write_main_route(None, write, origin=TOOL)
+        assert config.SETTINGS_PATH.read_bytes() == before
+    save_owner(OWNER)
+    assert _write_main_route(None, write, origin=TOOL)["main_route"]["model"] == _saved()["OUROBOROS_MODEL"] == ASTRA
 
 
 def test_mains_role_writer_keeps_the_manual_window_on_a_locality_change_and_records_its_receipt(room, monkeypatch):
@@ -256,6 +567,7 @@ def test_main_writer_refusals_pass_through_without_recording_a_recent(room, monk
     ({"kind": "model", "model": ASTRA, "if_unchanged": {"OUROBOROS_MODEL": "token"}}, 400, "chat_model_invalid"),
     ({"kind": "fallback", "project_id": "alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": "claudexor::codex"}, 400, "chat_model_invalid"),
+    ({"kind": "model", "model": f"{ASTRA} (local)", "project_id": "alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": ASTRA, "project_id": "../alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": ASTRA, "project_id": "nowhere"}, 404, "project_unavailable"),
 ])
@@ -269,6 +581,7 @@ def test_a_refused_choice_says_nothing_was_saved(room, body, status, code):
 
 def test_admission_snapshots_the_room_once_and_records_mains_reference(room, monkeypatch):
     root, client = room
+    client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "alpha"})
     main, follower = {"id": "main"}, {"id": "follower", "project_id": "alpha"}
     for task in (main, follower):
         route_choice.capture_lead(task, root)
@@ -460,7 +773,8 @@ def test_main_reference_resolves_from_live_settings(room):
     assert route_choice.configured_references() == {"main": {"model": ASTRA, "use_local": False}}
 
 
-@pytest.mark.parametrize("value", [{"kind": "fallback"}, "garbage", {"kind": "pin"}])
+@pytest.mark.parametrize("value", [{"kind": "fallback"}, "garbage", {"kind": "pin"},
+                                   {"kind": "model", "model": ASTRA, "use_local": True}])  # an older write of `` (local)``
 def test_stored_invalid_room_choice_reads_as_main_with_warning(value, caplog):
     from ouroboros.composer_cognition import project_model_choice
 
@@ -482,7 +796,7 @@ def test_lead_sources_are_validated_and_a_stray_root_model_stays_inert(source):
 
 @pytest.mark.parametrize("address,metadata,expected", [
     ({"project_id": "alpha"}, {}, LEAD),
-    ({"project_id": "beta"}, {}, {"source": "main"}),
+    ({"project_id": "beta"}, {}, FIRST_LEAD),
     ({"chat_id": 1, "source": "web"}, {}, {"source": "main"}),
     ({}, {}, {"source": "main"}),
     ({"project_id": "alpha"}, {"model_role": "light"}, None),
@@ -514,8 +828,9 @@ def test_api_room_admission_reads_the_canonical_choice_not_the_fork(room, tmp_pa
     assert task["metadata"].get("lead") == expected
 
 
-@pytest.mark.parametrize("metadata", [{"lead": LEAD}, {"model_role": "lead", "model": OPUS, "use_local_model": True}])
-def test_api_clients_cannot_mint_a_lead(room, monkeypatch, metadata):
+@pytest.mark.parametrize("metadata", [{"lead": LEAD}, {"model_role": "lead", "model": OPUS, "use_local_model": True},
+                                      {"room_choice": {"model_choice": {**CHOSEN, "model": OPUS}}}])
+def test_api_clients_cannot_mint_a_lead_or_a_rooms_first_model(room, monkeypatch, metadata):
     from ouroboros.gateway.tasks import api_tasks_create
 
     root, client = room
@@ -527,7 +842,7 @@ def test_api_clients_cannot_mint_a_lead(room, monkeypatch, metadata):
     assert response.status_code == 200, response.text
     from supervisor import queue
     admitted = queue.PENDING[-1]["metadata"]
-    assert admitted["lead"] == LEAD
+    assert admitted["lead"] == LEAD and "room_choice" not in admitted
     ctx = _ctx(admitted)
     route_choice.bind_task_route(ctx, admitted, presence=False)
     assert (ctx.task_model_override, ctx.task_use_local_override) == (ASTRA, False)
@@ -559,10 +874,12 @@ def test_schedule_api_refuses_a_carrier_and_an_ordinary_occurrence_takes_its_roo
     app = Starlette(routes=[Route("/api/schedules", api_schedules_upsert, methods=["POST"])])
     app.state.drive_root = root
     body = {"id": "model-choice", "trigger": {"type": "once", "run_at": "2099-01-01T12:00:00Z"},
-            "task": {"description": "Read", "project_id": "alpha", "metadata": {"lead": LEAD}}}
+            "task": {"description": "Read", "project_id": "alpha"}}
     with TestClient(app) as schedules:
-        refused = schedules.post("/api/schedules", json=body)
-        assert refused.status_code == 400 and "reserved" in refused.text
+        for carrier in ({"lead": LEAD}, {"room_choice": {"model_choice": CHOSEN}}):
+            body["task"]["metadata"] = carrier
+            refused = schedules.post("/api/schedules", json=body)
+            assert refused.status_code == 400 and "reserved" in refused.text
         body["task"]["metadata"] = {}
         accepted = schedules.post("/api/schedules", json=body)
     assert accepted.status_code == 200, accepted.text
@@ -666,6 +983,241 @@ def test_promotion_keeps_the_primary_and_only_owner_choices_enter_recents(room, 
         assert successor['metadata']['lead'] == task['metadata']['lead'] and not successor['metadata']['owner_corpus']
     elif cited:
         assert task['metadata']['owner_corpus'][-1]['content'] == ctx._owner_directives[0]['content']
+
+
+@pytest.fixture
+def starts(room, monkeypatch):
+    """A start in Cyber Pro in its own steps: the tool's event, reserved as the supervisor reserves it (``named``), the
+    half that prepares its source (``sourced``) and the admission (``admitted``)."""
+    import queue as thread_queue
+
+    from ouroboros.tools.control_routing import _start_task
+    from supervisor import events_project_routing, queue, workers
+
+    root, _client = room
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission", lambda *a, **kw: {"status": "scheduled"})
+    bus = thread_queue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+                                 load_state=lambda **kw: {"owner_chat_id": 1}, DRIVE_ROOT=root, REPO_DIR=config.REPO_DIR)
+
+    def named(model, cited, **arguments):
+        events = []
+        ctx = types.SimpleNamespace(
+            pending_events=events, event_queue=None, current_chat_id=1, drive_root=root, project_id="", task_id="owner-turn",
+            task_metadata={"origin_suppressed": True},
+            _owner_directives=[{"source": "initial_user", "content": "Keep the report whole. Use the other route."}])
+        text = _start_task(ctx, "Do the work", title="Report", model=model,
+                           owner_words="Use the other route" if cited else "", **arguments)
+        assert text.startswith("OK: task"), text
+        [event] = events
+        assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)["status"] == "reserved"
+        return event
+
+    def sourced(event):
+        events_project_routing._prepare_promote_source_off_loop(event, host)
+        event = bus.get_nowait()
+        assert not event["_source_error"] and event["project_id"] == "orchard-plans"
+        return event
+
+    return types.SimpleNamespace(named=named, sourced=sourced, host=host,
+                                 admitted=lambda event: workers.promote_chat_to_task(event, host))
+
+
+@pytest.mark.parametrize("cited,scope", [(True, "new_room"), (True, ""), (True, "work"), (False, "")],
+                         ids=["words for the room", "words for the work", "this work alone", "mind"])
+@pytest.mark.parametrize("where", ["named", "source"])
+def test_the_next_work_of_a_room_a_start_registers_runs_on_what_the_start_gave_the_room(
+        room, starts, tmp_path, where, cited, scope):
+    """From the tool through the supervisor's own halves: the first work runs on the model the start named, on its own
+    basis. The row registered (where a source registers it first, too) begins on that model as well, my human's choice
+    only where the start said their words were about the room, or on the one new rooms get where it kept the model to
+    the work. Work admitted after Main moved starts on the room's; another start of that room leaves its row alone."""
+    from supervisor import queue
+
+    root, _client = room
+    folder = tmp_path / "orchard-plans"
+    folder.mkdir()
+    named = {"project_name": "Orchard Plans", "workspace": "none"} if where == "named" else {"source": str(folder)}
+    if scope:
+        named["model_scope"] = scope
+
+    def started(model):
+        event = starts.named(model, cited, **named)
+        outcome = starts.admitted(starts.sourced(event) if where == "source" else event)
+        assert outcome["status"] == "scheduled", outcome
+        return queue.PENDING[-1]
+
+    first = started(OPUS)
+    row = _registry_row(root, "orchard-plans")
+    began = FIRST if scope == "work" else {"kind": "model", "model": OPUS, "use_local": False}
+    copied = {} if scope == "new_room" else {"copied": True}
+    assert row["model_choice"] == began and row.get("model_choice_copied", False) is bool(copied)
+    basis = {"source": "owner_words", "cited": "Use the other route"} if cited else {"source": "mind"}
+    assert first["project_id"] == "orchard-plans" and first["metadata"]["lead"] == {**basis, "model": OPUS, "use_local": False}
+    assert "room_choice" not in first["metadata"], "the room's, never the work's"
+    save_owner({**OWNER, "OUROBOROS_MODEL": LUNA})
+    later = {"id": "later", "project_id": "orchard-plans"}
+    route_choice.capture_lead(later, root)
+    assert later["metadata"]["lead"] == {"source": "room", "model": began["model"], "use_local": False, **copied}
+    assert started(ASTRA)["metadata"]["lead"] == {**basis, "model": ASTRA, "use_local": False}
+    after = _registry_row(root, "orchard-plans")
+    assert (after["model_choice"], after.get("model_choice_copied")) == (row["model_choice"], row.get("model_choice_copied"))
+    # A start naming the model the room only began with runs on the room's model, which is still not my human's
+    # choice there: no owner model act, so it never enters their recents (a cited start's model does).
+    again = started(OPUS)["metadata"]["lead"]
+    prefs = root / "state/ui_preferences.json"
+    recents = [item["model"] for item in (json.loads(prefs.read_text(encoding="utf-8")).get("model_recents") or [])
+               ] if prefs.exists() else []
+    if cited:
+        assert again == {**basis, "model": OPUS, "use_local": False} and OPUS in recents
+    else:
+        assert again == {"source": "room", "model": OPUS, "use_local": False, "copied": True} and not recents
+
+
+@pytest.mark.parametrize("scope", ["new_room", ""], ids=["chosen", "began"])
+def test_an_uncited_start_meets_the_choice_of_a_room_registered_meanwhile(room, starts, scope):
+    """Two starts both found no room. The first, on my human's words, registers it; the uncited second named another
+    model, so on the committed row it is refused as its own start would have been where those words chose for the room,
+    and admitted where the room only began on the first start's model."""
+    from supervisor import queue
+
+    root, _client = room
+    orchard = {"project_name": "Orchard Plans", "workspace": "none"}
+    first = starts.named(OPUS, True, **orchard, **({"model_scope": scope} if scope else {}))
+    second = starts.named(ASTRA, False, **orchard)
+    assert "room_choice" in first["metadata"] and "room_choice" in second["metadata"], "each start found no room"
+    assert starts.admitted(first)["status"] == "scheduled"
+    assert _registry_row(root, "orchard-plans").get("model_choice_copied", False) is not bool(scope)
+    outcome = starts.admitted(second)
+    if scope:
+        assert (outcome["status"], outcome.get("reason")) == ("needs_manual_target", "project_routing_fence_changed"), outcome
+        assert "binds" in outcome["detail"] and all(task["id"] != second["task_id"] for task in queue.PENDING)
+    else:
+        assert outcome["status"] == "scheduled", outcome
+        assert queue.PENDING[-1]["metadata"]["lead"] == {"source": "mind", "model": ASTRA, "use_local": False}
+
+
+def test_my_humans_choice_between_the_halves_of_a_source_start_binds_the_start_that_made_the_room(room, starts, tmp_path):
+    """The source half of an uncited start registers the room, on the start's own model. My human finds it there and
+    chooses another before the admission half: their choice binds that start as it binds any, and nothing is queued."""
+    from supervisor import queue
+
+    root, client = room
+    folder = tmp_path / "orchard-plans"
+    folder.mkdir()
+    event = starts.sourced(starts.named(OPUS, False, source=str(folder)))
+    assert event["_source_created"] and _registry_row(root, "orchard-plans")["model_choice_copied"] is True
+    assert client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "orchard-plans"}).status_code == 200
+    outcome = starts.admitted(event)
+    assert (outcome["status"], outcome.get("reason")) == ("needs_manual_target", "project_routing_fence_changed"), outcome
+    assert "binds" in outcome["detail"] and all(task["id"] != event["task_id"] for task in queue.PENDING)
+    row = _registry_row(root, "orchard-plans")
+    assert row["model_choice"] == CHOSEN and "model_choice_copied" not in row
+
+
+def test_a_start_on_the_model_a_room_only_began_with_meets_the_choice_made_there_since(room, starts):
+    """An uncited start found its room on the model the room only began with and named that one: it runs on it as the
+    room's, not my human's. They choose another there before its admission: their choice binds it, nothing is queued."""
+    from supervisor import queue
+
+    root, client = room
+    orchard = {"project_name": "Orchard Plans", "workspace": "none"}
+    assert starts.admitted(starts.named(OPUS, False, **orchard))["status"] == "scheduled"  # the room begins on OPUS
+    event = starts.named(OPUS, False, **orchard)
+    assert event["metadata"]["lead"] == {"source": "room", "model": OPUS, "use_local": False, "copied": True}
+    assert client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "orchard-plans"}).status_code == 200
+    outcome = starts.admitted(event)
+    assert (outcome["status"], outcome.get("reason")) == ("needs_manual_target", "project_routing_fence_changed"), outcome
+    assert "binds" in outcome["detail"] and all(task["id"] != event["task_id"] for task in queue.PENDING)
+
+
+@pytest.mark.parametrize("cited,pin,refused", [(False, OPUS, True), (False, ASTRA, False), (True, OPUS, False)],
+                         ids=["another model", "the start's own model", "cited words"])
+def test_my_humans_choice_made_while_a_start_is_promoted_binds_it_at_its_admission(
+        room, starts, monkeypatch, cited, pin, refused):
+    """My human chooses the room's model after the start's promotion read the room, before the queue admits it: the
+    queue's committed row still holds an uncited start to that choice. A start on the chosen model, or on their cited
+    words, is admitted on its own lead."""
+    from supervisor import queue
+
+    _root, client = room
+    orchard = {"project_name": "Orchard Plans", "workspace": "none"}
+    assert starts.admitted(starts.named(OPUS, False, **orchard))["status"] == "scheduled"  # the room begins on OPUS
+    event = starts.named(ASTRA, cited, **orchard)
+
+    def chosen_meanwhile(task):
+        assert client.post("/api/owner/chat-model", json={
+            "kind": "model", "model": pin, "use_local": False, "project_id": "orchard-plans"}).status_code == 200
+        return queue.enqueue_task(task)
+
+    monkeypatch.setattr(starts.host, "enqueue_task", chosen_meanwhile)
+    outcome = starts.admitted(event)
+    if refused:
+        assert (outcome["status"], outcome.get("reason")) == ("needs_manual_target", "project_routing_fence_changed"), outcome
+        assert "binds" in outcome["detail"] and all(task["id"] != event["task_id"] for task in queue.PENDING)
+    else:
+        assert outcome["status"] == "scheduled", outcome
+        assert queue.PENDING[-1]["metadata"]["lead"]["model"] == ASTRA
+
+
+@pytest.mark.parametrize("box,named,local", [
+    ({"USE_LOCAL_MAIN": True}, SOL, False),
+    ({"OUROBOROS_MODEL_LIGHT": ASTRA, "USE_LOCAL_LIGHT": True}, ASTRA, False),
+    ({"USE_LOCAL_LIGHT": True}, "openai::light-model", False),
+    ({"OUROBOROS_MODEL": "vendor/cloud-model", "USE_LOCAL_MAIN": True}, "vendor/cloud-model", False),
+    ({"USE_LOCAL_MAIN": True}, "qwen3-8b-q4_k_m.gguf", True),
+], ids=["Main's subscription", "Light's subscription", "Light's API connection", "Main's bare cloud id", "the local model"])
+def test_a_start_runs_on_the_model_it_names_whatever_local_box_a_role_keeps_it_under(
+        room, starts, monkeypatch, box, named, local):
+    """A role's Local box runs the configured local model, never the id the role keeps under it: a cited start naming
+    that id (a subscription's, an API connection's, a bare cloud id) runs on that route, and the room it registers keeps
+    it as my human's choice, for its next work too. The configured local model, named, is the local lane. A
+    subscription with a local label is no choice: refused, never followed."""
+    from ouroboros.tools.control_models import resolve_model
+    from supervisor import queue
+
+    root, _client = room
+    configured = {"LOCAL_MODEL_SOURCE": "Qwen/Qwen3-8B-GGUF", "LOCAL_MODEL_FILENAME": "qwen3-8b-q4_k_m.gguf"}
+    for key, value in configured.items():  # not route keys: a start reads its task's settings, else this environment
+        monkeypatch.setenv(key, value)
+    save_owner({**OWNER, **configured, **box})
+    event = starts.named(named, True, project_name="Orchard Plans", workspace="none", model_scope="new_room")
+    assert starts.admitted(event)["status"] == "scheduled"
+    pair = {"model": named, "use_local": local}
+    assert queue.PENDING[-1]["metadata"]["lead"] == {"source": "owner_words", "cited": "Use the other route", **pair}
+    row = _registry_row(root, "orchard-plans")
+    assert row["model_choice"] == {"kind": "model", **pair} and row.get("model_choice_copied", False) is False
+    later = {"id": "later", "project_id": "orchard-plans"}
+    route_choice.capture_lead(later, root)
+    assert later["metadata"]["lead"] == {"source": "room", **pair}
+    # The room's next start naming the same id meets the same route: the room's own choice, never a refused other one.
+    assert starts.named(named, False, project_name="Orchard Plans", workspace="none")["metadata"]["lead"] == {
+        "source": "room", **pair}
+    with pytest.raises(ValueError, match="never runs on the local lane"):
+        resolve_model(f"{SOL} (local)")
+
+
+def test_suggested_routes_keep_the_lane_each_slot_states_and_no_box_relabels_an_id(room, monkeypatch):
+    """A role's suggested row is the route its id names: under an unchecked box a trailing label is a network id's own
+    text, a checked box leaves the id the route it names (the configured local model is the lane's own row), and a slot
+    without a box states its lane by its label. A typed id states no lane, so its label still names the local lane."""
+    from ouroboros.tools.control_models import known_models, resolve_model
+
+    named = "claudexor@x::codex=m (local)"
+    configured = {"LOCAL_MODEL_SOURCE": "Qwen/Qwen3-8B-GGUF", "LOCAL_MODEL_FILENAME": "qwen3-8b-q4_k_m.gguf"}
+    for key, value in configured.items():
+        monkeypatch.setenv(key, value)
+    save_owner({**OWNER, **configured, "OUROBOROS_MODEL": named, "USE_LOCAL_LIGHT": True,
+                "OUROBOROS_MODEL_VISION": "fixture-gguf (local)"})
+    assert {(row["model"], row["use_local"]) for row in known_models() if row["source"] == "local configuration"} == {
+        (named, False), ("openai::light-model", False), ("fixture-gguf", True), (LUNA, False),
+        ("qwen3-8b-q4_k_m.gguf", True)}
+    with pytest.raises(ValueError, match="never runs on the local lane"):
+        resolve_model(named)
+    with pytest.raises(ValueError, match=r"\n- fixture-gguf \(local\) \[local configuration\]"):
+        resolve_model("fixture")
 
 
 def test_a_minds_primary_uses_the_same_carrier_and_cannot_be_recaptured(room):

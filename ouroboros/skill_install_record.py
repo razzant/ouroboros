@@ -22,9 +22,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import pathlib
 import re
 import shutil
+import stat
 from typing import Any, Dict, List, Optional
 
 from ouroboros.skill_loader import skill_state_dir, skill_state_dir_path
@@ -406,7 +408,8 @@ def _legacy_clawhub_record(drive_root: pathlib.Path, name: str, rows: List[Dict[
 
 
 def convert_legacy_records(drive_root: pathlib.Path, rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Write install records for sidecar-era installs that have none. Idempotent; never raises."""
+    """Write install records for sidecar-era installs that have none. Idempotent; never raises. A folder a Reset's
+    starter publication still owns (``published_starter_claim``) is deferred to that publication's recovery."""
     report: Dict[str, Any] = {"converted": [], "skipped": []}
     try:
         if rows is None:
@@ -420,6 +423,11 @@ def convert_legacy_records(drive_root: pathlib.Path, rows: Optional[List[Dict[st
                     if root.is_dir() else []:
                 name = payload.name
                 if not (payload / marker).is_file() or install_record_path(drive_root, name).is_file():
+                    continue
+                if published_starter_claim(pathlib.Path(drive_root), payload) is not None:
+                    # A Reset's own publication that stopped before its record: only that choice's recovery
+                    # finishes it, with the exact record its journal holds; a legacy record here would hide it.
+                    report.setdefault("deferred", []).append(name)
                     continue
                 if bucket == "ouroboroshub":
                     record = legacy_hub_record(read_json_dict(payload / marker) or {}, rows, payload)
@@ -435,8 +443,68 @@ def convert_legacy_records(drive_root: pathlib.Path, rows: Optional[List[Dict[st
     return report
 
 
+# A post-Reset starter's exclusive publication: the journal beside the install record binds the published folder
+# (directory inode, manifest pinned by inode) to the record that completes it. The source installer and the
+# registry adapter both publish this way, so it lives here, below both of them.
+def starter_landing_paths(drive_root: pathlib.Path, target: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    journal = install_record_path(drive_root, target.name).with_name("starter_landing.json")
+    # Pin the staged manifest's inode on its own filesystem until the install record is written.
+    pin = target.parent / ".staging" / f".{target.name}.starter-manifest"
+    return journal, pin
+
+
+def published_starter_claim(drive_root: pathlib.Path, target: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """This landing's journal when ``target`` is still exactly the directory it published (same directory inode,
+    manifest pinned by inode), else None: a folder someone else put there is never finished as ours."""
+    journal, pin = starter_landing_paths(drive_root, target)
+    claim = read_json_dict(journal) or {}
+    if not isinstance(claim.get("record"), dict) or claim.get("manifest") not in ("SKILL.md", "skill.json"):
+        return None
+    try:
+        directory = target.lstat()
+        local = (target / claim["manifest"]).lstat()
+        if (stat.S_ISDIR(directory.st_mode) and claim.get("directory") == [directory.st_dev, directory.st_ino]
+                and stat.S_ISREG(local.st_mode) and os.path.samestat(pin.lstat(), local)):
+            return claim
+    except OSError:
+        pass
+    return None
+
+
+def own_publication(drive_root: pathlib.Path, target: pathlib.Path, record: Dict[str, Any]) -> bool:
+    """Whether ``target`` is still the folder this landing journaled for exactly ``record``
+    (``published_starter_claim``), read again right before each write that completes it."""
+    claim = published_starter_claim(drive_root, target)
+    return bool(claim) and claim["record"] == json.loads(json.dumps(record))
+
+
+def journal_starter_publication(drive_root: pathlib.Path, staging: pathlib.Path, target: pathlib.Path,
+                                record: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None) -> None:
+    """Before a starter's exclusive publication, bind the staged directory and its manifest (pinned by inode on
+    the same filesystem) to the record, and a registry landing's provenance, that complete it."""
+    journal, pin = starter_landing_paths(drive_root, target)
+    directory = staging.stat()
+    manifest = "SKILL.md" if (staging / "SKILL.md").is_file() else "skill.json"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.unlink(missing_ok=True)
+    os.link(staging / manifest, pin)
+    atomic_write_json(journal, {"record": record, "manifest": manifest,
+                                "directory": [directory.st_dev, directory.st_ino],
+                                **({"provenance": provenance} if provenance is not None else {})}, fsync=True)
+
+
+def drop_starter_publication(drive_root: pathlib.Path, target: pathlib.Path) -> None:
+    journal, pin = starter_landing_paths(drive_root, target)
+    try:
+        pin.unlink(missing_ok=True)
+        journal.unlink(missing_ok=True)
+    except OSError:
+        log.warning("Could not remove the completed landing evidence for %s", target.name, exc_info=True)
+
+
 __all__ = [
     "INSTALL_BASES", "INSTALL_RECORD_FILENAME", "LEGACY_HUB_SOURCE_ID", "clear_install_record",
-    "convert_legacy_records", "install_record_path", "landing_of", "legacy_hub_record", "read_install_record",
-    "update_install_record", "write_install_record",
+    "convert_legacy_records", "drop_starter_publication", "install_record_path", "journal_starter_publication",
+    "landing_of", "legacy_hub_record", "own_publication", "published_starter_claim", "read_install_record",
+    "starter_landing_paths", "update_install_record", "write_install_record",
 ]

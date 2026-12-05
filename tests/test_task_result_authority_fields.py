@@ -318,3 +318,67 @@ def test_continuation_envelope_and_projection_digests_have_distinct_names_and_re
     result, unchanged = _read(ctx, **{k: v for k, v in arguments.items() if k != "task_id"})
     assert result.status == "ok" and unchanged["status"] == "available"
     assert unchanged["authority_projection_sha256"] == metadata["authority_projection_sha256"]
+
+def test_selected_read_index_is_compact_with_one_common_reread_recipe(tmp_path):
+    """#4409: a one-field read must not repeat a full reread recipe per omitted field."""
+    ctx = _ctx(tmp_path)
+    extras = {f"bench_{i:02d}": {"v": "x" * 20} for i in range(40)}
+    _write(ctx, **extras)
+    authority = _canonical(ctx)
+    chosen = "bench_00"
+
+    # The [] full-index door keeps every field's own recipe: that per-row shape
+    # is what a non-empty selected read used to carry for all its omissions.
+    _, full = _read(ctx, authority_fields=[])
+    full_rows = {row["field"]: row for row in full["omitted_fields"]}
+    assert all("source" in row for row in full["omitted_fields"])
+
+    _, selected = _read(ctx, authority_fields=[chosen])
+    assert selected["authority"] == {chosen: authority[chosen]}  # whole exact value
+    compact = {row["field"]: row for row in selected["omitted_fields"]}
+    assert set(compact) == set(full_rows) - {chosen}  # every name still listed
+    assert all("source" not in row for row in compact.values())
+    for name, row in compact.items():
+        # Names, lengths and hashes are identical to the full index, on the SAME result.
+        assert (row["complete_chars"], row["bytes"], row["complete_sha256"]) == (
+            full_rows[name]["complete_chars"], full_rows[name]["bytes"],
+            full_rows[name]["complete_sha256"])
+        # Each length describes the wrapped single-key JSON object, not the bare value.
+        text = _json({name: authority[name]})
+        assert row["complete_chars"] == len(text)
+        assert row["bytes"] == len(text.encode("utf-8"))
+        assert row["complete_sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    # ONE common recipe, not one per row; it stays usable to read a single field.
+    assert "omitted_fields_note" in selected
+    recipe = selected["omitted_fields_source"]
+    assert recipe["arguments"]["authority_fields"] == []
+    reread = {k: v for k, v in recipe["arguments"].items() if k != "task_id"}
+    other = sorted(compact)[0]
+    reread["authority_fields"] = [other]
+    _, whole = _read(ctx, **reread)
+    assert whole["authority_source"]["complete_chars"] == compact[other]["complete_chars"]
+
+    # Measured on the SAME record: the selected answer with one recipe, the
+    # same answer before the change (a recipe per omitted row) and the full
+    # index door. The one claim this test makes is that the compact form is
+    # smaller than the repeated-recipe form on this record; it is NOT smaller
+    # than every possible read.
+    previous = {key: value for key, value in selected.items()
+                if key not in {"omitted_fields_source", "omitted_fields_note"}}
+    previous["omitted_fields"] = [row for name, row in sorted(full_rows.items())
+                                 if name != chosen]
+    sizes = (len(_json(selected)), len(_json(previous)), len(_json(full)))
+    assert sizes[0] < sizes[1], (
+        "compact index is not smaller than the repeated-recipe index "
+        f"(selected={sizes[0]}, previous={sizes[1]}, full={sizes[2]})")
+
+    # Identity mismatch still wins before any values are served.
+    _, mismatch = _read(ctx, authority_fields=[chosen], authority_projection_sha256="f" * 64)
+    assert mismatch["reason"] == "authority_identity_mismatch"
+    assert "authority" not in mismatch
+
+    _, everything = _read(ctx, authority_fields=sorted(authority))
+    assert everything["authority"] == authority and everything["omitted_fields"] == []
+    assert "omitted_fields_source" not in everything
+    assert "omitted_fields_note" not in everything

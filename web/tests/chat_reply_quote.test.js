@@ -7,6 +7,7 @@ import { clampWithToggle, createRelayQuote, createReplyQuote, normalizeReplyRef,
     replySnippet } from '../modules/chat_reply_quote.js';
 import { applyPayload, CODE_PREFIX, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { fluentIcon } from '../modules/page_icons.js';
 
 function withDom(run) {
     const env = installDom();
@@ -56,7 +57,7 @@ test('a quoted row in another room names that room and ends its head with the ar
     assert.deepEqual([...head.children].map((part) => part.className),
         ['chat-quote-author', 'chat-quote-room', 'chat-quote-when', 'chat-quote-away']);
     assert.equal(head.children[1].textContent, '· Main');
-    assert.equal(head.children[3].textContent, '↗');
+    assert.equal(head.children[3].innerHTML, fluentIcon('arrow-up-right', 14, 'regular'), 'the set\'s ↗, as every place that leaves draws it');
     assert.equal(head.children[3].getAttribute('aria-hidden'), 'true');
     assert.equal(main.getAttribute('aria-label'), 'Reply to Ouroboros, opens in Main, 00:37: Which report format?');
     main.click();
@@ -114,6 +115,37 @@ test('a relay quote names the owner, where and when he wrote, carries his comple
     const toggle = head.children.find((node) => node.tagName === 'BUTTON');
     assert.ok(toggle?.hidden, 'the toggle stays hidden until a measure finds hidden text');
     assert.equal(createRelayQuote({ text: '   ' }), null, 'an empty relay draws nothing');
+}));
+
+test('a saved tea form without recorded authorship shows submitted data separately from the host text', () => withDom(() => {
+    const notice = 'Form submitted. Independently entered text was not recorded.';
+    const submitted_values = { tea: 'green', size: 'large', note: '  no ice; lemon  ' };
+    for (const [input_source, text] of [['owner_card_input', notice],
+        ['owner_mailbox', Object.values(submitted_values).join('\n')]]) {
+        for (const card of [false, true]) {
+            const panel = createRelayQuote({ text, form: true, input_source, submitted_values,
+                source: { address: 'row:1@tea#1', label: 'Main' } }, { formatTime: () => null, card });
+            assert.equal(panel.dataset.author, 'system');
+            assert.equal(panel.dataset.relayAct, '1');
+            assert.equal(panel.dataset.address, 'row:1@tea#1');
+            assert.equal(panel.querySelector('.chat-quote-author').textContent, 'Form submitted by you · System');
+            assert.equal(panel.querySelector('.chat-quote-text').textContent, notice);
+            const details = panel.querySelector('details');
+            assert.equal(details.children[0].textContent, 'Submitted fields');
+            assert.deepEqual([...panel.querySelectorAll('dt')].map((item) => item.textContent), ['tea', 'size', 'note']);
+            assert.deepEqual([...panel.querySelectorAll('dd')].map((item) => item.textContent),
+                ['"green"', '"large"', '"  no ice; lemon  "']);
+        }
+    }
+}));
+
+test('a relayed tea selection has a panel without claiming any words were entered', () => withDom(() => {
+    const panel = createRelayQuote({ text: 'Order tea', input_source: 'owner_press', form: true,
+        card_id: 'card_tea', submitted_values: { tea: 'green' }, entered_fields: [],
+        source: { chat_id: 1, label: 'Main', address: 'row:1@tea#1' } }, { card: true, formatTime: () => null });
+    assert.equal(panel.dataset.relayAct, '1');
+    assert.equal(panel.querySelector('.chat-quote-author').textContent, 'Form submitted by you · System');
+    assert.equal(panel.querySelector('dd').textContent, '"green"');
 }));
 
 test('a captionless photo or file relayed into a work still draws its panel: who, where, when and the files', () => withDom(() => {

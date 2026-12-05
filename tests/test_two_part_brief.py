@@ -31,17 +31,17 @@ def _git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
 
 
-def _subject(tmp_path):
+def _subject(tmp_path, *, before="def f():\n    return 1\n", after="def f():\n    return 2\n"):
     repo = tmp_path / "system"
     repo.mkdir()
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (repo / "mod.py").write_text(before, encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
-    (repo / "mod.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (repo / "mod.py").write_text(after, encoding="utf-8")
     _git(repo, "add", "-A")
     data = tmp_path / "data"
     (data / "logs").mkdir(parents=True)
@@ -225,19 +225,49 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # Since the packet's own room settles what the inline share selected (``governance_context.settled_by_fit``,
 # razzant/ouroboros#4419), a packet too large with that selection gives its units up in the share's order before
 # it is refused: ``SELECTED`` holds the units each such size carries, and the refusal is the irreducible packet's.
+# Re-measured 3 Dec 2026 against the target at e915c1724d: the DESIGN.md text every body packet inlines (its heading
+# map and the design bible section) changed with the DESIGN edits merged since razzant/ouroboros#4557 restored these
+# rows; the irreducible packet is about three fixture lines (~60 tokens) smaller, the design bible section 217
+# characters longer. Each boundary moved one line on (three for the refusal), named beside each row as before.
+# Re-measured again 3 Dec 2026 at d94d2b0788: razzant/ouroboros#4762 shortened chapter 12's opening paragraph (its
+# Safety identity sentence moved into a section of its own), which the books' navigation inlines; the packet is 14
+# characters smaller, the last reviewed size moved one line on (587 -> 588) and the last whole source too (287 -> 288).
+# Re-measured again 3 Dec 2026 at 1e8e05a7d8 (the target at abb481e562 merged in): razzant/ouroboros#4789 lengthened
+# the paragraph after invariant 32 of chapter 10 (``park_task`` and the closed stop/refusal projections), which every
+# body packet inlines whole; reverting that chapter alone gives every earlier row back. Each boundary moved four lines
+# back: the whole design bible through 277 (was 281), the last reviewed size 584 (was 588), the last whole source 284.
+# Re-measured again 4 Dec 2026 at 037e3d70fa: razzant/ouroboros#4818 (#4736) added a residency-seed clause to row 13 of
+# docs/CHECKLISTS.md, which every body packet inlines; the packet grew 169 characters (a dump at abb481e562 against
+# this tree differs only there and in line numbers of chapter maps). Each boundary moved two lines back: the whole
+# design bible through 275, the last reviewed size 582, the last whole source 282.
+# Re-measured again 5 Dec 2026 at 992a11329f: razzant/ouroboros#4896 added one sentence (145 characters, on contributor
+# API receipts and routing drift) to docs/development/05-review-and-commit-protocol.md, which every body packet
+# inlines whole; a dump at 998836bfc2 against fe6c24b04a differs only there, and the tip with that sentence alone
+# removed passes every earlier row. Each boundary moved two lines back: the whole design bible through 274 (was 276),
+# the last whole source 280 (was 282); the last reviewed size stays 582, where the protocol is left out.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 280, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
-    (150, 281, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 273, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
+                                     # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277; 998836bfc2: 276)
+    (150, 274, 100_000, "diff"),     # the last size that does: one line more than 273, still the whole design section
+    (150, 275, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+                                     # The pair 274/275 moves with any inlined text (the 06-1 preamble lost 3
+                                     # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
+                                     # release cut). 273, 274 (whole) and 275 (principles) were measured on both the
+                                     # development and the release title, as were 582/583, 280/281 and the history
+                                     # windows below.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 584, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 582, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
-                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back)
-    (150, 585, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
+                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
+                                     # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8)
+    (150, 583, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (280, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+                                     # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282; 281 gives
+                                     # the diff)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -245,13 +275,14 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 273): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 274): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 275): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 584): _RULES,
+    (150, 582): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 273): None, (150, 400): None, (150, 582): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -402,7 +433,7 @@ TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbat
     ('ouroboros/review_slot_cancel.py', 'review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")'),
     ('web/modules/settings_language.js', 'i18n.js, settings_language.js — chrome-only translation overlay; chat prose, logs, code and owner names never walked (§3 Settings)'),
     ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — sole Project and Main task doors (DESIGN)'),
-    ('web/modules/model_chooser.js', 'model_roles.js, model_chooser.js — the Models editor and editable chooser shared by Settings, onboarding and route editors; catalog arrival never assigns a value (§3 Navigation)'),
+    ('web/modules/model_chooser.js', 'model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)'),
     ('supervisor/task_admission.py', 'task_admission.py — duplicate-ingress reservation fences before effects (§5)'),
     ('supervisor/schedule_occurrence.py', 'schedule_time.py, schedule_occurrence.py — cron/tz parsing; at most one root per occurrence'),
     ('supervisor/direct_roots.py', 'direct_roots.py — retired: old file folded/removed at boot (§5)'),
@@ -501,8 +532,15 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 
 # Real history replayed by a reviewer (rev-pr2j), frozen as synthetic files of the same names and sizes and the same
 # numbers of changed lines: (paths with (added, deleted, bytes before), window, the target's rung, the governance units
-# it selected, by the address the packet heads each with). The window is the smallest 250-token step at which this
-# packet carries both units (``MEASURED_DELIVERY``'s comment; that target: 100,000 for both).
+# it selected, by the address the packet heads each with). The window is the smallest 50-token step at which this
+# packet carries both units (``MEASURED_DELIVERY``'s comment; that target: 100,000 for both), one step less leaves the
+# directory's rows out and names them as left out. Re-measured 3 Dec 2026 at 1e8e05a7d8: razzant/ouroboros#4789
+# lengthened chapter 10, which every body packet inlines whole (d94d2b0788: 100,250 and 101,350; the same grid with
+# only that chapter reverted gives them back). Re-measured 4 Dec 2026 at 037e3d70fa: razzant/ouroboros#4818's longer
+# CHECKLISTS row 13 (1e8e05a7d8: 100,400 and 101,450). Re-measured 5 Dec 2026 at 992a11329f: razzant/ouroboros#4896's
+# sentence in the review protocol chapter (998836bfc2: 100,450 and 101,550). The first change also leaves the rows out
+# again from 100,650 to 100,800 (998836bfc2: 100,550 to 100,600; 1e8e05a7d8: 100,500 to 100,600; d94d2b0788: 100,300
+# to 100,450), a band the settle step had before these re-measures; it is named as left out.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
@@ -517,9 +555,9 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
              "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
              "tests/test_tool_connections.py": (4, 6, 42_846)}
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_250, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_550, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_350, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_650, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
     # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
     # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
@@ -655,11 +693,11 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     for index, path in enumerate(paths):  # each file's bytes are its own: a body under another's heading is seen
         (subject / path).parent.mkdir(parents=True, exist_ok=True)
         (subject / path).write_text("".join(f"// many{index:02d} ln {k:05d}: " + "x" * 60 + "\n" for k in range(300)),
-                                    encoding="utf-8")
+                                    encoding="utf-8", newline="\n")  # LF on every system: Windows would write CRLF
     _git(subject, "add", "-A")
     _git(subject, "commit", "-qm", "base")
     for path in paths:
-        with (subject / path).open("a", encoding="utf-8") as stream:
+        with (subject / path).open("a", encoding="utf-8", newline="\n") as stream:
             stream.write("// Review one trailing comment.\n")
     _git(subject, "add", "-A")
     ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
@@ -678,23 +716,67 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
 
 
 def test_the_fallback_step_buys_no_second_density_probe(monkeypatch):
-    """A cold overflowing route is probed once: switching to the governance fallback reuses the first pass's
-    calibrated limit instead of re-entering the cold-density rung (a provider without usage would be probed again)."""
+    """The fallback still overflows with the full diff; it fits only after stripping unchanged context."""
     from ouroboros.tools import review as review_tool, review_admission
 
-    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: 1_000)
+    cap = 1_000
+    change = "+One new report title."
+    full_diff = change + "\n" + " Unchanged context.\n" * 60
+    monkeypatch.setattr(review_tool, "estimate_tokens", len)
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: cap)
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
     probes = []
     monkeypatch.setattr(review_admission, "density_probe_before_size_refusal",
                         lambda *a, **k: probes.append(a[1]) or "no_sample")
-    state = {"governance": "x" * 8_000}
+    state = {"governance": "x" * 1_200}
 
     def assemble(files, diff):
         return state["governance"] + files + diff, 0
 
     def fallback():
-        state["governance"] = "small"
+        state["governance"] = "Fallback governance."
     assemble.fallback = fallback
-    prompt, _stable, error = review_admission.fit_triad_prompt(["openai/gpt-y"], assemble, "", "+one line", "a.py",
-                                                               ".", compact_diff=lambda: "+one line")
-    assert not error and prompt.startswith("small") and probes == ["openai/gpt-y"]
+    prompt, _stable, error = review_admission.fit_triad_prompt(["openai/gpt-y"], assemble, "", full_diff, "a.py",
+                                                               ".", compact_diff=lambda: change)
+    assert not error and prompt.startswith("Fallback governance.")
+    assert len(prompt) <= cap < len(full_diff) and prompt.endswith(change) and "Unchanged context." not in prompt
+    assert probes == ["openai/gpt-y"]
+
+
+@pytest.mark.parametrize("entry", ["frozen-brief", "commit-gate"])
+def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, monkeypatch, entry):
+    """The primary selection cannot fit even after dropping optional evidence; the fallback fits the full section."""
+    from ouroboros.review_words import HEADING
+    from ouroboros.tools import review as review_tool, review_admission
+    from ouroboros.tools.governance_context import GovernanceContext
+    from ouroboros.tools.registry import ToolContext
+    from tests.review_pool_rosters import set_review_pool
+
+    old, new = "The notebook is blue.", "The notebook is green."
+    frozen, repo = _subject(tmp_path, before=f'def caption():\n    return "{old}"\n',
+                           after=f'def caption():\n    return "{new}"\n')
+    fallback = "Fixture governance for the fallback packet."
+    governance = GovernanceContext(selected_inline="Selected fixture governance.\n" + "x" * 10_000,
+                                   fallback=GovernanceContext(selected_inline=fallback))
+    monkeypatch.setattr(review_tool, "_load_checklist_section", lambda *a, **k: "Fixture checklist.")
+    monkeypatch.setattr(review_tool, "_triad_governance_context", lambda *a, **k: governance)
+    monkeypatch.setattr(review_tool, "estimate_tokens", len)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: 8_000)
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: "no_sample")
+
+    if entry == "frozen-brief":
+        text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "data")["system"]
+    else:
+        set_review_pool(monkeypatch, [PACKET["model"]])
+        monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+        ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data")
+        prepared, early, exited = review_tool._prepare_unified_review(ctx, "Review this caption")
+        assert not exited and prepared, early
+        text = prepared["prompt"]
+
+    assert fallback in text and "Selected fixture governance." not in text
+    assert text.count(HEADING) == 1
+    words = text.split(HEADING, 1)[1].split("\n## Staged diff", 1)[0]
+    assert words.count(f'"{old}" → "{new}"') == 1
+    assert "OMISSION NOTE" not in words

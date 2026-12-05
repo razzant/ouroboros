@@ -65,10 +65,24 @@ def test_a_refusal_window_names_how_its_number_was_known(tmp_path, monkeypatch, 
     assert (limit.tokens, limit.kind, limit.source, record.usable, record.admitted) == (
         883_899, "input", "refusal", 883_899, 883_899)  # what sizes and admits requests is the number alone
     assert projection["basis"] == limit.basis == (basis or "unrecorded")
-    assert f"window 883,899 input: refusal {limit.observed_at.replace('T', ' ')[:16]} ({words}); usable input 883,899" \
+    assert f"window 883,899 input: refusal {limit.observed_at.replace('T', ' ')[:16]}Z ({words}); usable input 883,899" \
         in projection["text"]
     [*_, row] = ce._load(tmp_path)["main_windows"]["route"]["observations"]
     assert row.get("basis") == (basis or None)  # stored with its refusal; an older row is never rewritten
+
+
+@pytest.mark.parametrize("stamp,shown", [
+    ("2026-11-25T10:02:30+03:00", "2026-11-25 07:02Z"),
+    ("2026-11-25T10:02:30", "2026-11-25 10:02"),
+    ("2026-11-25", "2026-11-25"),
+])
+def test_window_observation_keeps_an_explicit_zone_but_never_invents_one(stamp, shown):
+    from ouroboros.context_window import WindowLimit, WindowRecord
+
+    record = WindowRecord("route", reserve=10_000, total=WindowLimit(25_000, "total", "provider_metadata", stamp))
+    projection = window_projection(record)
+    assert projection["observed_at"] == stamp
+    assert f"server metadata {shown}; usable input" in projection["text"]
 
 
 def test_memory_line_names_the_memory_for_every_integrating_focus_and_none_for_helpers():

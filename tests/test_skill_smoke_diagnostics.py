@@ -18,6 +18,7 @@ from tests import skill_smoke_author as author
 from tests import test_skill_smoke_official as smoke
 
 NAME, TASK, MODEL = "probe", "smoke-task", smoke._REVIEW_MODEL
+LABEL = f"{MODEL} [{author.REVIEWER_SEAT}]"  # the product's label when the reply names the requested model
 
 
 def _payload(data):
@@ -35,7 +36,8 @@ def _wave(data, raw, *, status="clean", operation="settled", record_id="rl-curre
     current ``response`` or ``failure``, or a historical ``pending`` note while it may still answer.
     """
     skill = find_skill(data, NAME)
-    seat = {"seat_id": "critic", "parts": ["skill"], "observed_model": MODEL, "operation_state": operation,
+    seat = {"seat_id": author.REVIEWER_SEAT, "parts": ["skill"], "requested": {"route": "api_chat", "model": MODEL},
+            "reported_model": MODEL, "observed_model": MODEL, "operation_state": operation,
             "status": "pending" if operation in {"in_flight", "pending_dispatch"} else
                       "error" if status == "pending" else "responded",
             "source_refs": [], "raw_text": raw, **facts}
@@ -49,7 +51,7 @@ def _wave(data, raw, *, status="clean", operation="settled", record_id="rl-curre
         verdict={"aggregate": {"clean": "PASS", "warnings": "PASS", "pending": "QUORUM_FAILED", "blockers": "FAIL"}[status]},
         rows=[seat])
     if status == "warnings":
-        record.verdict["advisory_findings"] = [{"seat_id": "critic", "part": "skill", "summary": raw}]
+        record.verdict["advisory_findings"] = [{"seat_id": author.REVIEWER_SEAT, "part": "skill", "summary": raw}]
     ledger.write_record(data, record)
     update_state(data, lambda state: state.attempts.append(CommitAttemptRecord(
         ts="2026-10-22T00:00:00Z", commit_message="", status="reviewed", task_id=TASK,
@@ -59,10 +61,10 @@ def _wave(data, raw, *, status="clean", operation="settled", record_id="rl-curre
     return record
 
 
-def _save_review(data, *, status="clean", record_id="rl-current"):
+def _save_review(data, *, status="clean", record_id="rl-current", label=LABEL):
     save_review_state(data, NAME, SkillReviewState(
         status=status, content_hash=find_skill(data, NAME).content_hash, record_id=record_id,
-        reviewer_models=[MODEL], raw_actor_records=[{"model_id": MODEL, "raw_text": "persisted judgment"}]))
+        reviewer_models=[label], raw_actor_records=[{"model_id": MODEL, "raw_text": "persisted judgment"}]))
 
 
 def _export(tmp_path, monkeypatch, data, credential="unused-credential"):
@@ -107,12 +109,40 @@ def test_smoke_diagnostics_keep_successful_review_actors(tmp_path, monkeypatch):
     _wave(data, raw)
     _save_review(data)
     diagnostic = _export(tmp_path, monkeypatch, data)
-    assert diagnostic["review"]["reviewer_models"] == [MODEL]
+    assert diagnostic["review"]["reviewer_models"] == [LABEL]
     assert diagnostic["review"]["raw_actor_records"] == [{"model_id": MODEL, "raw_text": "persisted judgment"}]
     [actor] = diagnostic["review_history"][0]["raw_actor_records"]
     assert actor["raw_text"] == raw
     assert actor["raw_text_source"] == {"role": "response", "current": True, "status": "retained"}
     assert author.assert_review_evidence(data, NAME, skill.content_hash, TASK, MODEL)["status"] == "clean"
+
+
+@pytest.mark.parametrize("drift", [None, "other_model_answered", "model_not_reported", "other_row", "other_route",
+                                   "adviser_added", "saved_label"])
+def test_one_configured_reviewer_without_drift_is_read_from_the_wave_not_its_label(tmp_path, drift):
+    """The reply's own name decides who answered (#4896): the configured row and route alone, answered by the model
+    that route sends, passes; another answering model, an unnamed one, another row, route or seat, or a saved label
+    the ledger does not support is reviewer drift."""
+    data = tmp_path / "data"
+    skill = _payload(data)
+    facts = {"other_model_answered": {"reported_model": "z-ai/glm-other", "observed_model": "z-ai/glm-other"},
+             "model_not_reported": {"reported_model": "", "observed_model": "unknown"},
+             "other_row": {"seat_id": "other-row"},
+             "other_route": {"requested": {"route": "api_chat", "model": "z-ai/glm-other"}}}.get(drift, {})
+    record = _wave(data, "complete successful review", **facts)
+    if drift == "adviser_added":
+        adviser = {**record.rows[0], "seat_id": "adviser", "additional": True, "source_refs": [], "raw_text": "extra"}
+        ledger._retain_seat_text(data, TASK, record.record_id, adviser)
+        del adviser["raw_text"]
+        record.rows.append(adviser)
+        record.revision += 1
+        ledger.write_record(data, record)
+    _save_review(data, label=f"{MODEL} [other-row]" if drift == "saved_label" else LABEL)
+    if drift is None:
+        assert author.assert_review_evidence(data, NAME, skill.content_hash, TASK, MODEL)["status"] == "clean"
+    else:
+        with pytest.raises(AssertionError, match="reviewer drift"):
+            author.assert_review_evidence(data, NAME, skill.content_hash, TASK, MODEL)
 
 
 def _source_path(data, ref):
@@ -154,7 +184,7 @@ def test_smoke_export_names_each_seats_saved_text_and_its_source(tmp_path, monke
             seat.update(ledger._settled_sources(prior, seat))
         else:
             seat["source_refs"].append(ledger.retain_text_source(
-                data, TASK, record_id=record.record_id, seat_id="critic", role="failure", part="skill", text=""))
+                data, TASK, record_id=record.record_id, seat_id=author.REVIEWER_SEAT, role="failure", part="skill", text=""))
         record.revision += 1
         ledger.write_record(data, record)
     elif case in {"missing", "corrupt"}:

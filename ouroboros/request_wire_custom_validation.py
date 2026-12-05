@@ -47,6 +47,7 @@ class CustomArgumentValidationReceipt:
     valid: bool
     error_code: str = ""
     detail: str = field(default="", compare=False)
+    schema_read: tuple[str, str | None] | None = field(default=None, compare=False, repr=False)
     _binding_token: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -110,6 +111,7 @@ def _violation(error: Any) -> str:
 def _schema_validation_error(
     schema: Mapping[str, Any],
     arguments: Mapping[str, Any],
+    tool_name: str,
 ) -> tuple[str, str]:
     """Contain all jsonschema construction/resolution failures at its boundary.
 
@@ -142,7 +144,35 @@ def _schema_validation_error(
     detail = "; ".join(_violation(item) for item in found[:_VIOLATIONS_SHOWN])
     if len(found) > _VIOLATIONS_SHOWN:
         detail += "; further violations not shown"
+    for item in found[:_VIOLATIONS_SHOWN]:
+        if hint := _canonical_spelling(tool_name, arguments, validator, item):
+            detail += f"; Canonical syntax: {hint}"
+            break
     return "schema_validation_failed", detail
+
+
+def _canonical_spelling(tool_name: str, arguments: Mapping[str, Any], validator: Any, error: Any) -> str:
+    """Illustrate a reported violation only, using the same candidate binding that rejected it."""
+    schema = validator.schema
+    path = tuple(error.absolute_path)
+    if (tool_name == "edit_batch" and "path" in arguments and "path" not in schema.get("properties", {})
+            and error.validator == "required" and len(path) == 2 and path[0] == "edits"
+            and isinstance(path[1], int) and "path" in error.validator_value
+            and isinstance(error.instance, dict) and "path" not in error.instance):
+        hint = "put `path` inside each edit, keep explicit paths, and omit the top-level `path`"
+        example = {"edits": [{"path": "example.txt", "old_str": "before", "new_str": "after"}]}
+        try:
+            if validator.is_valid(example):
+                return hint + "; for example, " + json.dumps(example, separators=(",", ":"))
+        except Exception:
+            pass  # optional example only; an unresolvable branch must not mask the original refusal
+        return hint
+    if (tool_name == "schedule_subagent" and not path and error.validator == "additionalProperties"
+            and error.validator_value is False and "title" in arguments and "title" not in error.schema.get("properties", {})
+            and not error.schema.get("patternProperties") and "objective" in schema.get("properties", {})):
+        required = ", ".join(f"`{name}`" for name in schema.get("required", ()))
+        return "remove `title`. `objective` names the work" + (f"; required here: {required}" if required else "")
+    return ""
 
 
 def issue_custom_argument_validation_receipt(
@@ -183,6 +213,7 @@ def issue_custom_argument_validation_receipt(
     decoded_object = False
     valid = False
     error_code = detail = ""
+    schema_read = None
     try:
         arguments = json.loads(raw_input, parse_constant=_reject_non_json_constant)
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -194,8 +225,18 @@ def issue_custom_argument_validation_receipt(
         elif binding is None:
             error_code = "unknown_tool"
         else:
-            error_code, detail = _schema_validation_error(binding.schema(), arguments)
+            error_code, detail = _schema_validation_error(binding.schema(), arguments, tool_name)
             valid = not error_code
+    if valid and tool_name == "enable_tools" and arguments.get("schema_only") is True:
+        name = arguments.get("tools")
+        if isinstance(name, str) and (name := name.strip()) and "," not in name:
+            selected = catalog.schema_binding(name)
+            if candidate.tool_choice_names and name not in candidate.tool_choice_names:
+                schema_read = (name, None)
+            elif selected is not None:
+                schema_read = (name, selected.schema_json)
+            # A general (not allowed_tools-scoped) discovery read outside this physical
+            # catalog still resolves as ordinary discovery. No snapshot grants access.
     return CustomArgumentValidationReceipt(
         candidate_sha256=candidate.candidate_sha256,
         catalog_sha256=catalog.catalog_sha256,
@@ -207,5 +248,6 @@ def issue_custom_argument_validation_receipt(
         valid=valid,
         error_code=error_code,
         detail=detail,
+        schema_read=schema_read,
         _binding_token=_CUSTOM_ARGUMENT_BINDING_TOKEN,
     )

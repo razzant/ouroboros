@@ -242,18 +242,23 @@ def test_unavailable_output_address_prevents_every_process_consumer(project, mon
     assert not (active / "site" / "marker").exists()
 
 
-def test_unmapped_cwd_selects_host_even_with_docker_metadata(project, monkeypatch):
+def test_an_unmapped_cwd_is_refused_under_a_docker_executor_and_nothing_runs_on_the_host(project, monkeypatch):
+    """A Docker executor's task never falls back to the host shell for a cwd outside its mappings (#4812): nothing
+    starts, its declared output is neither written on the host nor registered, and the Docker route is not probed.
+    A local executor's host fallback is pinned in tests/test_workspace_executor.py."""
     registry, active, outside = project
     docker_context(registry, outside)
     def unexpected(argv):
-        raise AssertionError("an unselected Docker route must not be probed")
+        raise AssertionError("a refused command must not probe the Docker route")
     monkeypatch.setattr("ouroboros.workspace_executor_paths._docker_output_probe", unexpected)
     result = registry.execute_result("run_command", {
         "cwd": str(active / "site"), "outputs": ["../answer.txt"],
         "cmd": [sys.executable, "-c", "from pathlib import Path; Path('../answer.txt').write_text('host')"],
     })
-    assert result.code == "OK" and result.meta["artifact_registered"], result.text
-    assert (active / "answer.txt").read_text() == "host"
+    assert result.code == "SHELL_ERROR" and not result.meta.get("artifact_registered"), result.text
+    assert "outside this task's Docker executor mappings" in result.text, result.text
+    assert "nothing was started, and nothing runs on the host instead" in result.text, result.text
+    assert not (active / "answer.txt").exists(), "the command ran on the host"
 
 
 def test_deliverables_alias_provenance_survives_physical_container_resolution(project, monkeypatch):

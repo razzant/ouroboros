@@ -28,26 +28,36 @@ from supervisor.loop_load import code_place
 from tests._main_followup import main as main
 from tests.test_conversation_lane_presence import lane as lane  # noqa: F401 -- fixture
 from tests.test_owner_wait_pool import pool as pool  # noqa: F401 -- fixture
+from tests.test_g1_followup_policy import register, _assignment_world
 
 Site = Tuple[str, str]  # (the Q acquisition's "path in function", the audited event)
 
 # ---- the inventory: what still touches the disk or the store while Q is owned, and why ------------------------------
 
 ALLOWED: Dict[Site, str] = {
+    # Exact manual Resume is a synchronous control barrier, not a background park acknowledgement.
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.read"):
+        "manual Resume rereads the addressed task, stop, lineage and durable pause under Q before granting",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.write"):
+        "manual Resume records the exact grant before the installed queue snapshot; the same hold projects it",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "open"):
+        "manual Resume reads its source, fresh budget and controls, writes the queue documents and journals the grant",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.mkdir"):
+        "manual Resume's synchronous publication and journal open their state and log directories",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.remove"):
+        "manual Resume removes the prior alive stamp and releases its file-append lock",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename"):
+        "manual Resume publishes queue companion documents and the next alive stamp",
+    ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename:queue_snapshot.json"):
+        "manual Resume atomically publishes the installed grant before returning success; Q stays held",
     ("supervisor/continuation_admission.py in admit_continuation", "store.write"):
         "the successor's receipt (write_task_result) is written under the second hold with the row revalidated still "
         "queued, so a replay under Q never meets a row without it and a Stop's record is never written over",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.write"):
         "the API admission's receipt itself, under the same hold (the launch and the Stop write under Q: one state)",
-    ("supervisor/queue.py in enqueue_task", "store.read"):
-        "the admission's pending-placement read of the bindings (store_bindings.projection) inside enqueue_task's own "
-        "hold, served from the one read taken before Q (queue.bindings_before_q): memory under Q, no store transaction",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
         "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
-        "terminal): the read of that record and the readback of the exact receipt, and the same pending-placement "
-        "read of the bindings, under the second hold",
-    ("supervisor/continuation_admission.py in admit_continuation", "store.read"):
-        "the same pending-placement read of the bindings, under the Continue's admission transaction",
+        "terminal): the read of that record and the readback of the exact receipt, under the second hold",
     ("supervisor/continuation_admission.py in _replay", "store.read"):
         "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
         "one state for the replay); its barrier runs outside Q; a residual named in the journal",
@@ -82,6 +92,30 @@ ALLOWED: Dict[Site, str] = {
         "Phase B's move itself: the drive into the trash the maintenance child removes",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "store.read"):
         "Phase B's occupant recheck of the stored record",
+    # The scheduler pass (#3787): ``check_scheduled_tasks`` decides claims, reconciles settled outcomes and
+    # collects aged withdrawals under Q then the table sidecar, and the occurrence admission writes its durable
+    # receipt under the same hold. ``_drive_schedule_tick`` runs that real pass on a small synthetic table; these
+    # are the I/O sites it leaves under Q. Each is fenced by the mixed decision (lock order Q->sidecar is the
+    # admission interlock; the write commits what Q just decided), so none can leave Q without breaking the
+    # one-writer atomicity or letting a worker see half an admission. Outcome scan and receipt preparation
+    # run outside the hold. The final queue publication is still a barrier under Q, distinct from table I/O.
+    ("supervisor/queue_schedules.py in schedule_transaction", "open"):
+        "the scheduler sweep's table-sidecar lock file, its decision re-read of scheduled_tasks.json, the "
+        "intent-first audit append and the receipt reads its claim/reconcile/retention decide on, all under the "
+        "Q->sidecar interlock that keeps admission and the table write one state",
+    ("supervisor/queue_schedules.py in schedule_transaction", "os.mkdir"):
+        "the same sweep creating the table sidecar's lock directory on a fresh root before it takes the lock",
+    ("supervisor/queue_schedules.py in schedule_transaction", "os.remove"):
+        "the same sweep releasing the audit append's lock file: the intent fence before a withdrawal is removed "
+        "and the outcome disclosure after the durable table write",
+    ("supervisor/queue_schedules.py in schedule_transaction", "os.rename"):
+        "the same sweep's atomic replacement of scheduled_tasks.json committing the claims, outcome reconciliation "
+        "and GC it decided under Q; the replacement cannot leave the sidecar without losing one-writer atomicity",
+    ("supervisor/queue_schedules.py in schedule_transaction", "os.rename:queue_snapshot.json"):
+        "the admitted batch's final queue barrier: the snapshot still supplies Restart with the queued row",
+    ("supervisor/queue_schedules.py in schedule_transaction", "store.write"):
+        "the occurrence admission's durable receipt (enqueue->receipt->admitted row) under the same Q+sidecar hold, "
+        "so a worker never sees half an admission and a replay never meets a row without its receipt",
 }
 
 _EVENTS = frozenset({"open", "os.rename", "os.remove", "os.mkdir", "sqlite3.connect"})
@@ -91,7 +125,7 @@ _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "list_documents", "store.read"),
                 ("ouroboros.task_store", "documents_by_ids", "store.read"),
                 ("ouroboros.task_results", "patch_document", "store.write"),
-                ("ouroboros.store_bindings", "projection", "store.read"),
+                ("ouroboros.store_bindings", "_current", "store.read:bindings_projection"),
                 ("ouroboros.store_bindings", "task_row", "store.read"),
                 ("ouroboros.store_bindings", "bind", "store.write"))
 _CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".so", ".dylib", ".pth", ".zip")
@@ -118,7 +152,12 @@ def _record(event: str, sample: str) -> None:
     import traceback
 
     site = queue._queue_lock._site
-    key = (code_place((site[0], site[2]) if site else None), event)
+    place = code_place((site[0], site[2]) if site else None)
+    if (place in {"supervisor/queue_schedules.py in schedule_transaction",
+                  "supervisor/queue_transitions.py in _resume_budget_paused_task"}
+            and event == "os.rename" and os.path.basename(sample) == "queue_snapshot.json"):
+        event = "os.rename:queue_snapshot.json"
+    key = (place, event)
     with _LOCK:
         if key not in _STATE["seen"]:
             _STATE["seen"].add(key)
@@ -132,7 +171,8 @@ def _hook(event: str, args: tuple) -> None:
         return
     if event == "open" and args and _is_code(os.fsdecode(args[0]) if not isinstance(args[0], int) else ""):
         return
-    _record(event, str(args[0]) if args else "")
+    sample = os.fsdecode(args[1]) if event == "os.rename" and len(args) >= 2 else str(args[0]) if args else ""
+    _record(event, sample)
 
 
 @pytest.fixture
@@ -289,6 +329,59 @@ def _drive_tick() -> None:
     assert queue_publication.publish_queue_changes() in (True, None)
 
 
+def _drive_schedule_tick(tmp_path, monkeypatch) -> None:
+    """The real scheduler pass and its admission on a small synthetic table (#3787).
+
+    ``_drive_tick`` only publishes queue marks; it never ran ``check_scheduled_tasks``, so the
+    mixed Q+sidecar sweep (claim/receipt/GC/table-write) and the occurrence admission were absent
+    from this inventory. A due independent one-shot fires once through the proven follow-up
+    producer; beside it a settled run's outcome is reconciled and an aged withdrawal is collected
+    — the three shapes the pass decides under Q. Setup writes the store outside Q; the pass itself
+    takes Q then the table sidecar, exactly as the live supervisor's off-loop tick does. The world
+    is built here, under the caller's scoped monkeypatch, so it leaks no queue global into a sibling
+    drive when this runs inside the all-drives inventory.
+    """
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+    from supervisor import queue, queue_schedules as schedules
+    from tests.test_schedule_followup import _ctx
+    from tests.test_g1_followup_policy import ORIGIN, BINDING, DEADLINE
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    ctx = _ctx(tmp_path)
+    ctx.current_chat_id = 0
+    ctx.task_metadata["resource_intent"] = {"kind": "system_repo"}
+    root = ctx.drive_root
+    queue.init(root)
+    queue.init_queue_refs([], {}, {"value": 0})
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
+    write_task_result(root, ORIGIN, "running", root_task_id=ORIGIN, billing_group=BINDING, deadline_at=DEADLINE)
+    world = (ctx, root, [])
+    (_ctx, root, pending), _workers, _sent = _assignment_world(world, monkeypatch)
+    scheduled = register(world, "independent")  # a due one-shot, run_at in the past
+    write_task_result(root, "settled-run", STATUS_COMPLETED, result="done", chat_id=0)
+    data = schedules.load_schedule_store(root)
+    data["tasks"].extend([
+        {"id": "settled-row", "name": "Settled synthetic", "timezone": "UTC", "enabled": False,
+         "source": "owner", "followup_relation": {"kind": "independent", "revision": "r2"},
+         "trigger": {"type": "cron", "expr": "0 0 * * *"}, "last_task_id": "settled-run",
+         "task": {"type": "task", "text": "Settled", "chat_id": 0}},
+        {"id": "withdrawn-old", "name": "Withdrawn synthetic", "timezone": "UTC", "enabled": False,
+         "source": "owner", "followup_relation": {"kind": "independent", "revision": "r3"},
+         "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00Z"},
+         "completed_at": "2000-01-01T00:00:01Z",
+         "delete_requested_at": "2000-01-02T00:00:00Z", "delete_requested_by": "owner",
+         "task": {"type": "task", "text": "Withdrawn", "chat_id": 0}},
+    ])
+    schedules._write_scheduled_tasks(data, root)  # setup outside Q
+    _tick_armed()
+    queue.check_scheduled_tasks()
+    fired = [t for t in pending if (t.get("metadata") or {}).get("schedule_id") == scheduled["id"]]
+    assert len(fired) == 1, "the due one-shot fires exactly once"
+    rows = {r["id"]: r for r in schedules.load_schedule_store(root)["tasks"]}
+    assert "withdrawn-old" not in rows, "the aged withdrawal is collected"
+    assert rows["settled-row"].get("last_outcome", {}).get("task_id") == "settled-run"
+
+
 def _drive_settlement(tmp_path) -> None:
     """A settled task's drive moves under Q (``task_settlement_interlock``, Phase B of ``settle_child_drive``)."""
     from ouroboros import task_custody
@@ -330,7 +423,11 @@ def test_no_io_under_q_beyond_the_named_inventory(lane, tmp_path, monkeypatch, a
     with monkeypatch.context() as scoped:
         _drive_exact_pause_and_wake(tmp_path / "sleep", scoped)
     with monkeypatch.context() as scoped:
+        _drive_park_and_manual_publication(tmp_path / "manual", scoped)
+    with monkeypatch.context() as scoped:
         _drive_conversion(tmp_path / "conversion", scoped)
+    with monkeypatch.context() as scoped:
+        _drive_schedule_tick(tmp_path / "schedule", scoped)
     drift = _unnamed_or_gone(set(audited))
     for key in drift.get("unnamed", []):
         sample, stack = _STATE["samples"].get(key, ("", ""))
@@ -394,8 +491,31 @@ def test_a_store_transaction_under_q_is_seen_through_its_seam(audited, store_sea
     assert not any(site.startswith("tests/test_queue_lock_io_inventory.py in test_") for site, _event in seen)
 
 
+def test_binding_projection_cache_hit_is_not_store_io(tmp_path, audited, store_seams):
+    from ouroboros import store_bindings
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+
+    root = tmp_path / "bindings-seam"
+    write_task_result(root, "warm", STATUS_SCHEDULED, description="published store")
+    current = store_bindings.projection(root)  # warm map and connection, outside Q
+
+    def prepared_read():
+        with queue.bindings_before_q(root), queue._queue_lock:
+            assert store_bindings.projection(root) is current
+
+    def ordinary_read():
+        with queue._queue_lock:
+            assert store_bindings.projection(root) is current  # same map, but rechecks SQLite revision
+
+    prepared_read()
+    ordinary_read()
+    event = "store.read:bindings_projection"
+    assert ("tests/test_queue_lock_io_inventory.py in prepared_read", event) not in audited
+    assert ("tests/test_queue_lock_io_inventory.py in ordinary_read", event) in audited
+
+
 def test_every_row_names_a_reason():
-    events = _EVENTS | {event for _module, _attr, event in _STORE_SEAMS}
+    events = _EVENTS | {"os.rename:queue_snapshot.json"} | {event for _module, _attr, event in _STORE_SEAMS}
     for site, why in ALLOWED.items():
         assert site[1] in events and " in " in site[0] and why, site
 
@@ -412,3 +532,30 @@ def _drive_exact_pause_and_wake(tmp_path, monkeypatch):
     _cold_park(tmp_path, monkeypatch, workers, senders=["peer"], barrier=q.publish_queue_snapshot)
     _mail(tmp_path, "sleeper", "ready", sender="peer")
     assert wake_ready_sleepers(q)[0]["ok"]
+
+
+def _drive_park_and_manual_publication(root, monkeypatch):
+    """Drive the same worker park and real synchronous Resume on a healthy empty pool."""
+    from ouroboros import budget_pause
+    from ouroboros.control_actor import owner_door
+    from supervisor import events_budget
+    from tests._budget_pause_exact_helpers import _install_queue, _pause
+
+    q, state, workers = _install_queue(root, monkeypatch)
+    tid = "audit-park"
+    _, _, pause = _pause(root, monkeypatch, task_id=tid)
+    budget_pause.end_dispatch_fence(tid)
+    workers.RUNNING[tid] = {"task": {"id": tid, "type": "task", "root_task_id": tid}, "attempt": 1}
+    # Warm the real ledger as the server has, without replacing the trade-off at the Resume site.
+    assert state.budget_remaining(q.load_state(), strict=True) > 0
+    _tick_armed()
+    queue_publication.start_queue_writer()
+    try:
+        events_budget.install_exact_budget_pause(workers, tid, budget_pause.exact_pause_marker(pause)["checkpoint"])
+        queue_publication.publish_queue_changes()
+        assert queue_publication.drain_writer() and budget_pause.budget_pause_row(root, tid)["state"] == "paused"
+        with owner_door("api_task_resume"):
+            assert q.resume_budget_paused_task(tid)["ok"]
+        assert not workers.WORKERS
+    finally:
+        queue_publication.stop_queue_writer()

@@ -719,3 +719,652 @@ def test_the_hosts_teardown_event_stops_new_batches_and_a_clear_event_lets_them_
     teardown.clear()                                 # the next lifespan clears its event and boots again
     boot(teardown)
     assert client.sizes == [4] and memory.pending_count(tmp_path, "ru") == 0
+
+
+# ---------------------------------------------------------------------------
+# a Telegram panel's own words: the same worker and queue, written quietly
+# ---------------------------------------------------------------------------
+
+_PAUSED = {"code:task.chip.paused": {"source": "Paused", "role": "telegram", "params": []}}
+
+
+class _Echo:
+    """Answers every string with ``RU <text>`` and keeps the rows it was sent; ``meanwhile`` runs during each call."""
+
+    def __init__(self, meanwhile=None):
+        self.rows, self.meanwhile = [], meanwhile
+
+    def chat(self, **kwargs):
+        rows = json.loads(kwargs["messages"][1]["content"].split("\n", 1)[1])
+        self.rows.append(rows)
+        if self.meanwhile is not None:
+            self.meanwhile()
+        return {"content": json.dumps({"translations": [{"id": row["id"], "text": "RU " + row["text"]} for row in rows]})}, {
+            "response_finish_reason": "stop"}
+
+
+@pytest.fixture
+def panel(tmp_path, light):
+    """``run(client)`` runs what was asked of the real worker, on this thread; ``frames`` is what open windows got."""
+    import types
+
+    light.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    _ru(tmp_path)
+    frames, worker = [], gen._Worker()
+    worker.thread = held = types.SimpleNamespace(is_alive=lambda: True, join=lambda timeout=None: None)
+    light.setattr(gen, "_broadcast", lambda frame: frames.append(frame) or True)  # a running loop took it
+    light.setattr(gen, "_WORKER", worker)
+
+    def run(client):
+        worker.client_factory = lambda: client
+        worker._run()
+        worker.thread = held
+        return client
+
+    return types.SimpleNamespace(run=run, frames=frames, worker=worker, root=tmp_path)
+
+
+def _window_asks(root, *items):
+    """What ``POST /api/ui/i18n/missing`` does: the rows, then the gateway's event."""
+    memory.record_missing(root, "ru", list(items))
+    gen.on_language_event("missing", root, "ru")
+
+
+def _waiting(root):
+    """The queue as it is stored."""
+    return json.loads(memory.pending_path(root, "ru").read_text(encoding="utf-8"))["items"]
+
+
+def test_a_panel_buys_its_own_words_and_leaves_another_english_to_whoever_asked(panel):
+    """A window of another version waits for "On hold" under the code the phone reads as "Paused": a press buys what
+    else it lacks, the window's request is served by its own run, and the next press buys the phone's."""
+    window = {"key": "code:task.chip.paused", "context": {"source": "On hold", "page": "board"}}
+    memory.record_missing(panel.root, "ru", [{"key": "Window label", "context": {"role": "button"}}, window])
+    memory.requeue_pending(panel.root, "ru", [(key, {**row, "attempts": 1})
+                                              for key, row in memory.take_pending(panel.root, "ru", 10)])
+    behind = {"behind “{name}”": {"source": "behind “{name}”", "role": "telegram", "params": ["name"]}}
+    gen.request_words(panel.root, "ru", {**_PAUSED, **behind})
+    client = panel.run(_Echo())
+    assert [(row["text"], row["context"]) for row in client.rows[0]] == [
+        ("behind “{name}”", {"role": "telegram", "params": ["name"]})]
+    waiting = _waiting(panel.root)[window["key"]]
+    assert (waiting["context"], waiting["attempts"], waiting.get("panel")) == (window["context"], 1, None)
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(client)
+    assert panel.frames and memory.load_memory(panel.root, "ru")["entries"][window["key"]]["source"] == "On hold"
+    gen.request_words(panel.root, "ru", {**_PAUSED, **behind})
+    assert _texts(panel.run(client)) == [["behind “{name}”"], ["Window label", "On hold"], ["Paused"]]
+
+
+@pytest.mark.parametrize("pressed_again", [False, True])
+def test_a_failed_panel_gives_an_ordinary_request_back_as_it_was(panel, pressed_again):
+    """The same English is bought once whoever queued it, in the panel's context; a failure returns the window's row."""
+    key, context = "code:task.chip.paused", {"source": "Paused", "page": "board", "stale": True}
+    memory.record_missing(panel.root, "ru", [{"key": key, "context": context}])
+    (_, row), = memory.take_pending(panel.root, "ru", 1)
+    memory.requeue_pending(panel.root, "ru", [(key, {**row, "attempts": 2})])
+
+    def press():
+        gen.request_words(panel.root, "ru", _PAUSED)
+
+    press()
+    client = panel.run(_Down(_once(press) if pressed_again else None))
+    assert [row["context"] for rows in client.rows for row in rows] == [{"role": "telegram", "params": []}] * (1 + pressed_again)
+    waiting = _waiting(panel.root)[key]
+    assert (waiting["context"], waiting["attempts"], waiting.get("panel")) == (context, 2, None)
+
+
+def test_a_panels_row_keeps_its_attempts_only_for_the_same_english(panel):
+    key = "code:task.chip.paused"
+    for english, attempts in (("Paused", 2), ("On hold", None)):
+        gen.request_words(panel.root, "ru", _PAUSED)
+        (_, row), = memory.take_pending(panel.root, "ru", 1, _PAUSED)
+        memory.requeue_pending(panel.root, "ru", [(key, {**row, "attempts": 2})])
+        memory.record_missing(panel.root, "ru", [{"key": key, "context": {"source": english}}])
+        waiting = _waiting(panel.root)[key]
+        assert (waiting["context"], waiting.get("attempts"), waiting["panel"]) == ({"source": english}, attempts, False)
+        memory.take_pending(panel.root, "ru", 1)
+
+
+def test_a_panel_never_translates_the_catalogs_other_english_as_its_own(panel):
+    """The catalog's English is the ordinary run's to translate; its own spacing of the panel's words is the same words."""
+    rows = {"paused": "On hold", "title": "Tasks\n\nnow"}
+    gen._EXTRA_CATALOGS["tg.demo"] = (rows, "a demo table")
+    paused, title = "code:tg.demo.paused", "code:tg.demo.title"
+    memory.record_missing(panel.root, "ru", [{"key": paused, "context": {"source": "Paused"}}])  # an older window's copy
+    gen.request_words(panel.root, "ru", {paused: {"source": "Paused", "role": "telegram"},
+                                         title: {"source": rows["title"], "role": "telegram"}})
+    client = panel.run(_Echo())
+    assert _texts(client) == [[rows["title"]]] and list(_waiting(panel.root)) == [paused]
+    gen.on_language_event("missing", panel.root, "ru")
+    assert _texts(panel.run(client)) == [[rows["title"]], ["On hold"]]
+
+
+def test_a_table_registered_anew_while_a_panels_batch_is_put_together_does_not_reword_it(panel, monkeypatch):
+    """The panel uses its one catalog snapshot; late registration queues the new English as ordinary work."""
+    key, real = "code:tg.demo.paused", memory.take_pending
+    gen.register_catalog("tg.demo", {"paused": "Paused"}, "a demo table")
+    reload = _once(lambda: gen.register_catalog("tg.demo", {"paused": "On hold"}, "a demo table"))
+
+    def take(*args):
+        taken = real(*args)
+        reload()
+        return taken
+
+    monkeypatch.setattr(memory, "take_pending", take)
+    gen.request_words(panel.root, "ru", {key: {"source": "Paused", "role": "telegram"}})
+    client = panel.run(_Echo())
+    assert _texts(client) == [["Paused"], ["On hold"]]
+    assert [rows[0]["context"] for rows in client.rows] == [
+        {"role": "telegram"}, {"table": "tg.demo", "note": "a demo table"},
+    ]
+    doc = memory.load_memory(panel.root, "ru")
+    assert doc["entries"][key]["source"] == "On hold" and not _waiting(panel.root)
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": doc["revision"], "applied": 1}]
+
+
+def test_a_press_that_changes_nothing_in_the_queue_writes_nothing(panel, monkeypatch):
+    window = {"key": "code:task.chip.paused", "context": {"source": "On hold"}}
+    composed = {"key": "2 works left", "context": {"source": "2 works left", "role": "telegram"}}
+    memory.record_missing(panel.root, "ru", [window, composed])
+    memory.update_memory(panel.root, "ru", lambda doc: (memory.refuse_keys(doc, ["behind “{name}”"], reason="test"), doc)[1])
+    real, writes = memory.atomic_write_json, []
+    monkeypatch.setattr(memory, "atomic_write_json", lambda path, *args, **kw: (writes.append(path), real(path, *args, **kw))[1])
+    gen.request_words(panel.root, "ru", {"behind “{name}”": {"source": "behind “{name}”", "role": "telegram"}})
+    assert writes == [] and not panel.worker.wake.is_set()
+    assert memory.take_pending(panel.root, "ru", 10, _PAUSED) == [] and writes == []
+    memory.take_pending(panel.root, "ru", 1)  # an ordinary batch still lets an older bridge's sentence go
+    assert len(writes) == 1 and _waiting(panel.root) == {}
+
+
+@pytest.mark.parametrize("window", ["before", "during", "after"])
+def test_a_window_that_wants_the_same_words_pays_nothing_and_hears_once(panel, window):
+    """Whenever the window's own request comes, one purchase and one frame follow, though that request applied nothing."""
+    def ask():
+        _window_asks(panel.root, {"key": "code:task.chip.paused", "context": {"source": "Paused"}})
+
+    if window == "before":
+        ask()
+    gen.request_words(panel.root, "ru", _PAUSED)
+    client = panel.run(_Echo(ask if window == "during" else None))
+    if window == "after":
+        assert panel.frames == []
+        ask()
+        panel.run(client)
+    assert len(client.rows) == 1 and memory.pending_count(panel.root, "ru") == 0
+    revision = memory.load_memory(panel.root, "ru")["revision"]
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": revision, "applied": 0}]
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(client)
+    assert len(panel.frames) == 1, "told once"
+
+
+def _once(act):
+    """``act`` on the first call only: something that happens while one batch is at the model."""
+    left = [act]
+    return lambda: left and left.pop()()
+
+
+def _texts(client):
+    return [[row["text"] for row in rows] for rows in client.rows]
+
+
+class _Down(_Echo):
+    def chat(self, **kwargs):
+        super().chat(**kwargs)
+        raise ConnectionError("provider down")
+
+
+def test_a_panel_that_asks_while_an_ordinary_batch_is_out_stays_quiet(panel):
+    _window_asks(panel.root, {"key": "Window label", "context": {}})
+    client = panel.run(_Echo(_once(lambda: gen.request_words(panel.root, "ru", _PAUSED))))
+    assert _texts(client) == [["Window label"], ["Paused"]]
+    assert [frame["applied"] for frame in panel.frames] == [1], "the window hears of its own words only"
+    _window_asks(panel.root, {"key": "code:task.chip.paused", "context": {"source": "Paused"}})
+    panel.run(client)
+    assert len(client.rows) == 2 and [frame["applied"] for frame in panel.frames] == [1, 0]
+
+
+def test_after_a_failure_each_row_waits_once_for_whoever_asked(panel):
+    _window_asks(panel.root, {"key": "Window label", "context": {}})
+    panel.run(_Down(_once(lambda: gen.request_words(panel.root, "ru", _PAUSED))))
+    assert memory.pending_count(panel.root, "ru") == 2 and panel.frames == []
+    gen.request_words(panel.root, "ru", _PAUSED)  # pressed again
+    client = panel.run(_Echo())
+    assert _texts(client) == [["Paused"]] and panel.frames == []
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(client)
+    assert _texts(client) == [["Paused"], ["Window label"]] and len(panel.frames) == 1
+
+
+def test_a_failed_panel_request_waits_for_the_next_press_and_a_windows_own_does_not(panel):
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Down())
+    gen.on_language_event("missing", panel.root, "ru")
+    client = panel.run(_Echo())
+    assert client.rows == [] and memory.pending_count(panel.root, "ru") == 1
+    _window_asks(panel.root, {"key": "code:task.chip.paused", "context": {"source": "Paused"}})
+    panel.run(_Down(_once(lambda: gen.request_words(panel.root, "ru", _PAUSED))))  # the same key, pressed meanwhile
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(client)
+    assert _texts(client) == [["Paused"]] and len(panel.frames) == 1
+
+
+@pytest.mark.parametrize("imported", [False, True], ids=["older_english", "someone_emptied_it"])
+def test_a_panel_drawn_before_a_batch_landed_reads_what_that_batch_wrote(panel, imported):
+    """The panel found no entry and asked; the batch then out lands an older English under the same code."""
+    def drawn():
+        gen.request_words(panel.root, "ru", _PAUSED)
+        if imported:
+            memory.update_memory(panel.root, "ru", lambda doc: (memory.apply_import(
+                doc, {"entries": {"code:task.chip.paused": {"text": ""}}}), doc)[1])
+
+    _window_asks(panel.root, {"key": "code:task.chip.paused", "context": {"source": "On hold"}})
+    client = panel.run(_Echo(_once(drawn)))
+    entry = memory.load_memory(panel.root, "ru")["entries"]["code:task.chip.paused"]
+    assert (_texts(client), entry["text"]) == (([["On hold"]], "") if imported else ([["On hold"], ["Paused"]], "RU Paused"))
+
+
+def test_a_failed_ordinary_run_says_nothing_and_the_next_frame_covers_the_quiet_write(panel):
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    _window_asks(panel.root, {"key": "Window label", "context": {}})
+    panel.run(_Down())
+    assert panel.frames == [] and panel.worker.quiet
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(_Echo())
+    assert [frame["applied"] for frame in panel.frames] == [1] and not panel.worker.quiet
+
+
+def test_a_panels_request_asked_again_in_smaller_batches_never_takes_another_row(panel):
+    memory.record_missing(panel.root, "ru", [{"key": f"Window {i}", "context": {}} for i in range(5)])
+    gen.request_words(panel.root, "ru", {f"Panel {word}": {"source": f"Panel {word}", "role": "telegram", "params": []}
+                                         for word in ("one", "two", "three")})
+    client = panel.run(_Narrow(fits=1))
+    assert client.sizes == [3, 1, 1, 1]
+    assert sorted(memory.load_memory(panel.root, "ru")["entries"]) == ["Panel one", "Panel three", "Panel two"]
+    assert memory.pending_count(panel.root, "ru") == 5 and panel.frames == []
+
+
+def test_a_request_nothing_was_queued_for_wakes_nothing(panel, monkeypatch):
+    monkeypatch.setattr(memory, "MAX_PENDING", 0)
+    gen.request_words(panel.root, "ru", _PAUSED)
+    gen.request_words(panel.root, "ru", {})
+    assert not panel.worker.wake.is_set() and not panel.worker.asked
+
+
+def test_a_late_report_of_a_reworded_line_is_bought_only_while_its_english_is_new(panel):
+    gen.request_words(panel.root, "ru", _PAUSED)
+    client = panel.run(_Echo())
+    for english, bought in (("Paused", 1), ("Paused for now", 2)):
+        _window_asks(panel.root, {"key": "code:task.chip.paused", "context": {"source": english, "stale": True}})
+        assert len(panel.run(client).rows) == bought
+    assert memory.load_memory(panel.root, "ru")["entries"]["code:task.chip.paused"]["source"] == "Paused for now"
+
+
+def test_a_stale_report_the_catalog_overrules_is_served_as_before(panel):
+    """Only the very English a window names counts as already written: a catalog code it knows by another English does not."""
+    gen._EXTRA_CATALOGS["tg.demo"] = ({"paused": "Paused"}, "a demo table")
+    key = "code:tg.demo.paused"
+    gen.request_words(panel.root, "ru", {key: {"source": "Paused", "role": "telegram"}})
+    client = panel.run(_Echo())
+    for english, bought in (("Paused", 1), ("On hold", 2)):
+        _window_asks(panel.root, {"key": key, "context": {"source": english, "stale": True}})
+        assert len(panel.run(client).rows) == bought
+
+
+def test_a_key_asked_for_again_while_it_is_out_keeps_its_attempts(panel):
+    class Empty(_Echo):
+        def chat(self, **kwargs):
+            super().chat(**kwargs)
+            return {"content": json.dumps({"translations": []})}, {"response_finish_reason": "stop"}
+
+    gen.request_words(panel.root, "ru", _PAUSED)
+    client = panel.run(Empty(lambda: gen.request_words(panel.root, "ru", _PAUSED)))
+    assert len(client.rows) == gen.MAX_ATTEMPTS and memory.pending_count(panel.root, "ru") == 0
+    assert "code:task.chip.paused" in memory.load_memory(panel.root, "ru")["refused"]
+
+
+def test_an_older_bridges_composed_sentence_is_let_go_and_its_text_can_still_be_asked_for(panel):
+    """Telegram 1.6.2 queued a reason's whole sentence as its key. Nobody reads that key now."""
+    old = [{"key": text, "context": {"source": text, "role": "telegram"}} for text in ("2  works left", "Spending limit reached")]
+    memory.record_missing(panel.root, "ru", old)
+    gen.request_words(panel.root, "ru", _PAUSED)
+    client = panel.run(_Echo())
+    assert memory.pending_count(panel.root, "ru") == 2, "a panel's request leaves other rows as they are"
+    _window_asks(panel.root, {"key": "Spending limit reached", "context": {"role": "host-text"}})
+    panel.run(client)
+    assert [[row["text"] for row in rows] for rows in client.rows] == [["Paused"], ["Spending limit reached"]]
+    assert memory.pending_count(panel.root, "ru") == 0
+
+
+_BEHIND = "behind “{name}”"
+_ASKED_BEHIND = {_BEHIND: {"source": _BEHIND, "role": "telegram", "params": ["name"]}}
+
+
+def test_a_panel_leaves_a_windows_other_english_under_a_text_key_as_it_was(panel):
+    """A window's ``fmt`` keys a template apart from its English: its row under ``behind “{name}”`` asks for another
+    sentence (``_source_text`` reads it so). The press for the key's own English never takes, rewords or resets that
+    row: nothing is written or woken, and the window's own run buys the window's English."""
+    window = {"key": _BEHIND, "context": {"source": "queued after {name}", "params": ["name"], "page": "board"}}
+    memory.record_missing(panel.root, "ru", [window])
+    (_, row), = memory.take_pending(panel.root, "ru", 1)
+    memory.requeue_pending(panel.root, "ru", [(_BEHIND, {**row, "attempts": 2})])
+    before = memory.pending_path(panel.root, "ru").read_bytes()
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    assert memory.pending_path(panel.root, "ru").read_bytes() == before
+    assert not panel.worker.wake.is_set() and not panel.worker.asked
+    assert memory.take_pending(panel.root, "ru", 10, _ASKED_BEHIND) == []
+    assert _waiting(panel.root)[_BEHIND]["attempts"] == 2
+    gen.on_language_event("missing", panel.root, "ru")
+    assert _texts(panel.run(_Echo())) == [["queued after {name}"]]
+
+
+def test_a_text_keys_request_of_the_same_english_is_one_whoever_asked(panel):
+    """The same English under the same key is one request: a press takes the window's row, a failure gives it back as it
+    was, the next press buys it once. A failed batch's attempts join a request asked meanwhile only for that English."""
+    window = {"key": _BEHIND, "context": {"source": _BEHIND, "params": ["name"], "page": "board"}}
+    memory.record_missing(panel.root, "ru", [window])
+    (_, row), = memory.take_pending(panel.root, "ru", 1)
+    memory.requeue_pending(panel.root, "ru", [(_BEHIND, {**row, "attempts": 2})])
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    panel.run(_Down())
+    waiting = _waiting(panel.root)[_BEHIND]
+    assert (waiting["context"], waiting["attempts"], waiting.get("panel")) == (window["context"], 2, None)
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    assert _texts(panel.run(_Echo())) == [[_BEHIND]] and memory.pending_count(panel.root, "ru") == 0
+    for english, attempts in ((_BEHIND, 3), ("queued after {name}", None)):
+        memory.record_missing(panel.root, "ru", [{"key": _BEHIND, "context": {"source": english}}])
+        out = memory.take_pending(panel.root, "ru", 1)  # at the model
+        memory.record_missing(panel.root, "ru", [{"key": _BEHIND, "context": {"source": _BEHIND}}])  # asked meanwhile
+        memory.requeue_pending(panel.root, "ru", [(key, {**row, "attempts": 3}) for key, row in out])
+        assert _waiting(panel.root)[_BEHIND].get("attempts") == attempts
+        memory.take_pending(panel.root, "ru", 1)
+
+
+@pytest.mark.parametrize("english", ["queued after {name}", _BEHIND], ids=["other_english", "same_english"])
+def test_a_windows_template_queued_while_a_presss_batch_is_out_is_served_only_by_its_own_english(panel, english):
+    """A press took the key's own English to the model, and a window queued its template
+    under that key meanwhile. The phone's words serve the window only for the same English (one purchase); another
+    English is bought by the window's run and remembered on the entry, and the next press buys the key's own again."""
+    window = {"key": _BEHIND, "context": {"source": english, "params": ["name"], "page": "board"}}
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    client = panel.run(_Echo(_once(lambda: _window_asks(panel.root, window))))
+    other = english != _BEHIND
+    assert _texts(client) == [[_BEHIND]] + [[english]] * other and memory.pending_count(panel.root, "ru") == 0
+    entry = memory.load_memory(panel.root, "ru")["entries"][_BEHIND]
+    assert (entry["text"], entry.get("source")) == ("RU " + english, english if other else None)
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    assert _texts(panel.run(client)) == [[_BEHIND]] + [[english], [_BEHIND]] * other
+    assert "source" not in memory.load_memory(panel.root, "ru")["entries"][_BEHIND], "the key's own English"
+
+
+def _older(root, key, hashed, provenance="generated"):
+    """An entry as a store written before text keys kept their source: the hash of the English it translated."""
+    entry = {"text": "за {name}", "provenance": provenance, "model": "old",
+             **({"source_hash": memory.source_hash(hashed)} if hashed else {})}
+    memory.update_memory(root, "ru", lambda doc: (doc["entries"].__setitem__(key, entry), doc)[1])
+
+
+@pytest.mark.parametrize("hashed, bought", [("queued after {name}", False), (_BEHIND, True), ("after {name}", True),
+                                            (None, True)], ids=["template", "key", "other", "unhashed"])
+def test_an_older_stores_template_is_named_by_its_hash_and_nothing_else_is_adopted(panel, hashed, bought):
+    """#3889/#3992 after an upgrade: a window's template was bought under a text key before text keys kept their
+    source, so the window reads the key as that entry's English and reports it stale. When the entry's hash proves it
+    translates that very template, the run writes the source it names, buys nothing and tells the windows once; the
+    words stay and the next look serves them. Any other hash, or none, proves nothing: the template is bought."""
+    window = "queued after {name}"
+    _older(panel.root, _BEHIND, hashed)
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": window, "params": ["name"], "page": "board",
+                                                          "stale": True}})
+    client = panel.run(_Echo())
+    entry = memory.load_memory(panel.root, "ru")["entries"][_BEHIND]
+    assert _texts(client) == [[window]] * bought and memory.pending_count(panel.root, "ru") == 0
+    assert (entry["text"], entry["source"]) == ("RU " + window if bought else "за {name}", window)
+    assert [frame["applied"] for frame in panel.frames] == [1]
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": window, "params": ["name"], "stale": True}})
+    assert panel.run(client).rows == client.rows[:1] * bought and len(panel.frames) == 1, "nothing more to buy or tell"
+
+
+def test_the_misses_of_a_window_not_given_an_older_row_name_its_template_or_buy_the_keys_own_english(panel):
+    """The window is not given an older row whose hash names its template (``gateway.ui_i18n._readable``), so both its
+    reads are plain misses. The template's is named from the hash with no model call; told in the one frame of a batch
+    that also buys words. The key's own English buys its words."""
+    window = "queued after {name}"
+    _older(panel.root, _BEHIND, window)
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": window, "params": ["name"]}},
+                 {"key": "Window label", "context": {"role": "button"}})
+    client = panel.run(_Echo())
+    doc = memory.load_memory(panel.root, "ru")
+    entry, revision = doc["entries"][_BEHIND], doc["revision"]
+    assert _texts(client) == [["Window label"]] and (entry["text"], entry["source"]) == ("за {name}", window)
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": revision, "applied": 1}]
+    _older(panel.root, _BEHIND, window)
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": _BEHIND, "params": ["name"]}})
+    assert _texts(panel.run(client)) == [["Window label"], [_BEHIND]]
+    entry = memory.load_memory(panel.root, "ru")["entries"][_BEHIND]
+    assert entry["text"] == "RU " + _BEHIND and "source" not in entry
+
+
+def test_a_name_the_memory_could_not_write_goes_back_to_the_queue_as_it_was(panel, light):
+    """A busy memory file: the template's row the run took is queued again, its attempts untouched, and nothing is
+    told; the next run names it."""
+    window = "queued after {name}"
+    _older(panel.root, _BEHIND, window)
+    real = memory.update_memory
+
+    def busy(root, tag, mutate, **kwargs):
+        if getattr(mutate, "__qualname__", "").startswith("_name_sources"):
+            raise TimeoutError("memory lock busy")
+        return real(root, tag, mutate, **kwargs)
+
+    light.setattr(memory, "update_memory", busy)
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": window, "params": ["name"], "stale": True}})
+    assert panel.run(_Echo()).rows == [] and panel.frames == []
+    waiting = _waiting(panel.root)[_BEHIND]
+    assert waiting["context"]["source"] == window and not waiting.get("attempts")
+    assert "source" not in memory.load_memory(panel.root, "ru")["entries"][_BEHIND]
+    light.setattr(memory, "update_memory", real)
+    gen.on_language_event("missing", panel.root, "ru")
+    assert panel.run(_Echo()).rows == [] and len(panel.frames) == 1
+    assert memory.load_memory(panel.root, "ru")["entries"][_BEHIND]["source"] == window
+
+
+def test_regenerate_between_taking_an_older_row_and_naming_it_does_not_drop_the_request(panel, light):
+    window = "queued after {name}"
+    _older(panel.root, _BEHIND, window)
+    real = memory.update_memory
+
+    def regenerated(root, tag, mutate, **kwargs):
+        if getattr(mutate, "__qualname__", "").startswith("_name_sources"):
+            real(root, tag, lambda doc: (memory.regenerate_reset(doc), doc)[1])
+        return real(root, tag, mutate, **kwargs)
+
+    light.setattr(memory, "update_memory", regenerated)
+    _window_asks(panel.root, {"key": _BEHIND, "context": {"source": window, "params": ["name"]}})
+    client = panel.run(_Echo())
+    assert _texts(client) == [[window]] and memory.pending_count(panel.root, "ru") == 0
+    assert memory.load_memory(panel.root, "ru")["entries"][_BEHIND]["source"] == window
+
+
+@pytest.mark.parametrize("provenance", ["generated", "owner", "imported"])
+def test_a_press_is_not_served_by_an_older_stores_words_for_another_english(panel, provenance):
+    """A press for the key's own English: an older generated entry whose hash names a window's template is not its
+    words, so it buys its own, quietly; a person's or an import's words, an empty one too, hold and buy nothing."""
+    _older(panel.root, _BEHIND, "queued after {name}", provenance)
+    gen.request_words(panel.root, "ru", _ASKED_BEHIND)
+    client = panel.run(_Echo())
+    entry = memory.load_memory(panel.root, "ru")["entries"][_BEHIND]
+    generated = provenance == "generated"
+    assert _texts(client) == [[_BEHIND]] * generated and panel.frames == []
+    assert (entry["text"], entry["provenance"]) == ("RU " + _BEHIND if generated else "за {name}", provenance)
+    assert "source" not in entry and memory.name_source(memory.load_memory(panel.root, "ru"), _BEHIND, _BEHIND) is False
+
+
+@pytest.mark.parametrize("key, pin, english", [(_BEHIND, "за {name}", "queued after {name}"), ("On hold", "", "Held")],
+                         ids=["worded", "emptied"])
+def test_a_persons_words_under_a_text_key_answer_every_english_that_asks_and_stay(panel, key, pin, english):
+    """A person's words, an emptied one too, hold whichever English asks under their key: neither a window's other
+    template nor the key's own buys anything, and the words stay as written."""
+    memory.update_memory(panel.root, "ru", lambda doc: (memory.set_owner_entry(doc, key, {"text": pin}), doc)[1])
+    _window_asks(panel.root, {"key": key, "context": {"source": english, "page": "board", "stale": True}})
+    gen.request_words(panel.root, "ru", {key: {"source": key, "role": "telegram"}})
+    assert panel.run(_Echo()).rows == []
+    entry = memory.load_memory(panel.root, "ru")["entries"][key]
+    assert (entry["provenance"], entry["text"]) == ("owner", pin)
+
+
+def test_what_a_person_is_shown_as_waiting_counts_the_ordinary_rows_and_leaves_the_others_queued(panel):
+    """A panel's own row waits for its next press and an older bridge's sentence is let go unbought: the count the
+    status and the language list show leaves both out, the queue keeps them, and a press still takes its own."""
+    memory.record_missing(panel.root, "ru", [{"key": "Window label", "context": {}},
+                                             {"key": "2 works left", "context": {"source": "2 works left", "role": "telegram"}}])
+    gen.request_words(panel.root, "ru", _PAUSED)
+    assert (memory.pending_count(panel.root, "ru"), memory.pending_count(panel.root, "ru", ordinary=True)) == (3, 1)
+    assert [row["pending"] for row in memory.list_languages(panel.root)] == [1]
+    assert [key for key, _ in memory.take_pending(panel.root, "ru", 10, _PAUSED)] == ["code:task.chip.paused"]
+
+
+def test_an_ordinary_run_tells_of_a_presss_quiet_write_once_though_a_refusal_wrote_since(panel):
+    """A run before the press owes nothing, and the press alone says nothing. The next ordinary run sends the one owed
+    frame with the press's revision, though a refusal wrote the file again since without a frame: a newer revision on
+    disk is never read as told. The run after it sends none."""
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(_Echo())
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    quiet = memory.load_memory(panel.root, "ru")["revision"]
+    memory.update_memory(panel.root, "ru", lambda doc: (memory.refuse_keys(doc, ["Wizard step"], reason="test"), doc)[1])
+    assert panel.frames == [] and memory.load_memory(panel.root, "ru")["revision"] == quiet + 1
+    for _ in range(2):
+        gen.on_language_event("missing", panel.root, "ru")
+        panel.run(_Echo())
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": quiet, "applied": 0}]
+
+
+@pytest.mark.parametrize("writer, racing", [("import", False), ("import", True), ("regenerate", False)],
+                         ids=["import_after_the_write", "import_before_its_record", "regenerate"])
+def test_a_settings_frame_covers_a_quiet_write_and_a_windows_own_batch_still_says_itself(panel, monkeypatch, writer,
+                                                                                         racing):
+    """Settings › Import or Regenerate tells every window of its revision (``ui_i18n._announce``), in its unchanged
+    shape: the press's quiet write it covers is owed no frame, also when the import lands between that write and the
+    worker's record of it. A window's own later batch says itself, once."""
+    import asyncio
+    import types
+
+    from ouroboros.gateway import ui_i18n
+
+    monkeypatch.setattr(ui_i18n, "_broadcast", lambda frame: panel.frames.append(frame) or True)
+    posts = {"import": (ui_i18n.api_ui_i18n_import_post, {"language": "ru", "entries": {"Archive": {"text": "Архив"}}}),
+             "regenerate": (ui_i18n.api_ui_i18n_regenerate_post, {})}
+    told = []
+
+    class Request:
+        """What the gateway reads of the ``POST``: its body and the data root."""
+
+        app = types.SimpleNamespace(state=types.SimpleNamespace(drive_root=panel.root))
+
+        async def json(self):
+            return posts[writer][1]
+
+    def written():
+        assert asyncio.run(posts[writer][0](Request())).status_code == 200
+        told.append(memory.load_memory(panel.root, "ru")["revision"])
+
+    real = gen.translate_batch
+
+    def batch(*args, **kwargs):
+        facts = real(*args, **kwargs)
+        if racing and facts.get("revision"):
+            written()
+        return facts
+
+    monkeypatch.setattr(gen, "translate_batch", batch)
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    if not racing:
+        written()
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(_Echo())
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": told[0]}], "nothing repeats it"
+    _window_asks(panel.root, {"key": "Window label", "context": {}})
+    panel.run(_Echo())
+    revision = memory.load_memory(panel.root, "ru")["revision"]
+    assert panel.frames[1:] == [{"type": "ui_i18n_updated", "language": "ru", "revision": revision, "applied": 1}]
+
+
+def test_a_frame_no_running_loop_took_settles_nothing_and_the_next_heard_run_tells_it_once(panel, monkeypatch):
+    """``announce`` counts only a loop's ``True``: a refused catch-up, and a later writer's frame the bridge answered
+    ``None`` to, leave the press's write owed; the next ordinary run that is heard tells it once, the one after none."""
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    quiet, refused = memory.load_memory(panel.root, "ru")["revision"], []
+    monkeypatch.setattr(gen, "_broadcast", lambda frame: refused.append(frame) or False)
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(_Echo())
+    assert gen.announce(panel.root, "ru", quiet + 1, send=refused.append) == "not_taken"
+    assert [frame["revision"] for frame in refused] == [quiet, quiet + 1] and panel.worker.quiet
+    monkeypatch.setattr(gen, "_broadcast", lambda frame: panel.frames.append(frame) or True)
+    for _ in range(2):
+        gen.on_language_event("missing", panel.root, "ru")
+        panel.run(_Echo())
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": quiet, "applied": 0}]
+    assert not panel.worker.quiet
+
+
+def _write_unannounced_example_pin(root, key, words):
+    def write(doc):
+        memory.set_owner_entry(doc, key, {"text": words})
+        return doc
+
+    return memory.update_memory(root, "ru", write)["revision"]
+
+
+def test_a_taken_frame_settles_the_quiet_write_it_covers_however_its_root_and_language_are_spelled(panel):
+    """A taken frame of an older revision leaves the debt; one of its revision through another spelling of the same
+    data root and language settles it, so the next ordinary run repeats nothing. A writer's own frame keeps its shape."""
+    earlier = _write_unannounced_example_pin(panel.root, "Archive", "Архив")
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    quiet, sent = memory.load_memory(panel.root, "ru")["revision"], []
+    assert quiet > earlier > 0
+    assert gen.announce(panel.root, "ru", earlier, send=lambda frame: sent.append(frame) or True) == "taken"
+    assert panel.worker.quiet
+    spelled = panel.root / ".." / panel.root.name
+    assert gen.announce(spelled, "RU", quiet, send=lambda frame: sent.append(frame) or True) == "taken"
+    assert not panel.worker.quiet and sent[-1] == {"type": "ui_i18n_updated", "language": "RU", "revision": quiet}
+    gen.on_language_event("missing", panel.root, "ru")
+    panel.run(_Echo())
+    assert panel.frames == [] and len(sent) == 2
+
+
+def test_a_frame_is_checked_and_enqueued_under_one_lock_and_one_it_is_older_than_sends_nothing(panel):
+    """The worker's lock is held while a frame is enqueued, so the check of what was told and the enqueue are one
+    step. A writer delayed past a newer taken frame (a pin waiting in the host's queue, an Import) sends nothing and
+    leaves a newer quiet write owed; a frame the loop did not take moves nothing; the next ordinary run tells the
+    quiet write once."""
+    older = _write_unannounced_example_pin(panel.root, "Archive", "Архив")
+    earlier = _write_unannounced_example_pin(panel.root, "Settings", "Настройки")
+    gen.request_words(panel.root, "ru", _PAUSED)
+    panel.run(_Echo())
+    quiet, held, sent = memory.load_memory(panel.root, "ru")["revision"], [], []
+    assert quiet > earlier > older > 0
+
+    def send(frame):
+        lock = panel.worker.lock  # a free lock is let go again, so a failing check cannot hang what follows
+        probe = threading.Thread(target=lambda: held.append(lock.acquire(blocking=False) and (lock.release() or True)))
+        probe.start()
+        probe.join()
+        sent.append(frame)
+        return True
+
+    assert gen.announce(panel.root, "ru", earlier, send=send) == "taken" and held == [False]
+    assert [gen.announce(panel.root, "ru", revision, send=send) for revision in (earlier, older)] == [
+        "covered", "covered"]
+    assert gen.announce(panel.root, "ru", quiet, send=lambda frame: None) == "not_taken"
+    assert [frame["revision"] for frame in sent] == [earlier] and list(panel.worker.quiet.values()) == [quiet]
+    assert list(panel.worker.framed.values()) == [earlier]
+    for _ in range(2):
+        gen.on_language_event("missing", panel.root, "ru")
+        panel.run(_Echo())
+    assert panel.frames == [{"type": "ui_i18n_updated", "language": "ru", "revision": quiet, "applied": 0}]

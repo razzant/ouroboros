@@ -174,6 +174,34 @@ def test_consumed_history_is_never_rewritten_even_by_an_overflow(tmp_path, monke
     assert ctx.messages[1]["content"] == FULL and events == []
 
 
+def test_a_reply_that_read_the_wake_leaves_it_as_sent_without_a_row(tmp_path, monkeypatch):
+    """Astra r12: a reply that read the input leaves the read-reply receipt (``transcript_prefix.note_prefix_answer``),
+    an empty one at its output limit too, and no assistant row: what it read stays as sent."""
+    from ouroboros.transcript_prefix import note_prefix_answer
+
+    events = _record_events(monkeypatch)
+    ctx, _ = _ctx(tmp_path, window=120_000)
+    note_prefix_answer(ctx.accumulated_usage, {"prompt_tokens": 90_000, "completion_tokens": 4_096}, ctx.active_model, False)
+    assert _project_wake_input(ctx) is False and _project_wake_input(ctx, overflowed=True) is False
+    assert ctx.messages[1]["content"] == FULL and events == []
+
+
+def test_the_starts_own_assistant_row_is_no_reply_to_the_wake(tmp_path, monkeypatch):
+    """Astra and Opus r12: an assistant row the start's own request carries after the input (a review history's applied
+    capsule, ``core.supplementary_messages_json``) is no reply that read it: the wake is still delivered by its source."""
+    from ouroboros.context_fit import ContextCore
+
+    _record_events(monkeypatch)
+    ctx, _ = _ctx(tmp_path, window=120_000)
+    capsule = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
+    core = ContextCore(base_prompt="", bible_md="", body_map="", development_md="", semi_stable_text="", dynamic_text="",
+                       user_content_json=json.dumps(FULL), supplementary_messages_json=json.dumps([capsule]))
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, core=core)
+    ctx.messages.append(deepcopy(capsule))
+    assert _project_wake_input(ctx) is True and ctx.messages[1]["content"] == PROJECTION
+    assert ctx.messages[2] == capsule  # the start's own row stays
+
+
 def test_only_a_strictly_smaller_delivery_is_swapped_in(tmp_path, monkeypatch):
     events = _record_events(monkeypatch)
     tiny = "Wake facts: one owner line."

@@ -520,14 +520,70 @@ def test_the_local_runtime_install_refuses_before_pip(policy, monkeypatch, manag
     policy(managed)
     installs: list = []
     monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
-        _runtime_status="missing", install_runtime=lambda: installs.append(1)))
+        _runtime_status="missing", install_runtime=lambda launch: installs.append(launch) or True))
     app = Starlette(routes=[Route("/install", api_local_model_install_runtime, methods=["POST"])])
     with TestClient(app) as client:
         answer = client.post("/install")
+        # The last is a repository without its file: a start it could never make, refused before pip.
+        for launch in ({}, {"filename": "model"}, {"source": None}, {"source": "org/model", "n_ctx": "many"}, [],
+                       {"source": "org/model"}, {"source": "/models/m.gguf", "port": 65536},
+                       {"source": "/models/m.gguf", "port": 0}):
+            invalid = client.post("/install", json={"start_after_install": launch})
+            assert invalid.status_code == (403 if managed else 400)
+            assert managed or invalid.json()["error"].startswith("Invalid local model settings"), invalid.json()
+        for body in ({}, {"start_after_install": {"source": " "}}, {"start_after_install": {"source": "/models/m.gguf"}}):
+            assert client.post("/install", json=body).status_code == (403 if managed else 200)
     if managed:
         assert answer.status_code == 403 and answer.json()["code"] == MANAGED and installs == []
     else:
-        assert answer.json() == {"status": "installing"} and installs == [1]
+        assert answer.json() == {"status": "installing"} and installs[:3] == [None] * 3 and len(installs) == 4
+        assert (installs[3]["source"], installs[3]["filename"]) == ("/models/m.gguf", ""), "a local file needs no name"
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_who_installs_the_local_runtime_is_said_alike_at_every_door(policy, monkeypatch, managed, caplog):
+    """The deployment policy alone decides, read on every answer: the status and Start's 412 say who installs a missing
+    runtime in the words Settings and setup show, the 412 gives a pip line only where pip may run, and autostart leaves
+    the same sentence, its log adding that pip line only there. While the policy cannot be read neither is named, and
+    the next good read names it again."""
+    from ouroboros import deployment_policy, local_model, local_model_autostart, local_model_launch
+    from ouroboros.gateway import models
+
+    policy(managed)
+    offer = "managed" if managed else "offered"
+    words = json.loads((pathlib.Path(__file__).resolve().parents[1] / "web" / "tests" / "fixtures"
+                        / "local_model_refusal_parity.json").read_text(encoding="utf-8"))["missing"][offer]
+    manager = local_model.LocalModelManager()
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    absent = "Traceback (most recent call last):\nModuleNotFoundError: No module named 'llama_cpp'\n"
+    monkeypatch.setattr(local_model, "_run_runtime_probe",
+                        lambda script="": subprocess.CompletedProcess(["python"], 1, "", absent))
+    monkeypatch.setattr(models, "load_settings", lambda: {})
+    app = Starlette(routes=[Route("/status", models.api_local_model_status),
+                            Route("/start", models.api_local_model_start, methods=["POST"])])
+    with TestClient(app) as client:
+        status, start = client.get("/status").json(), client.post("/start", json={"source": "/models/fixture.gguf"})
+        after = client.get("/status").json()
+    assert (status["runtime_status"], status["runtime_install"]) == ("missing", offer)
+    assert start.status_code == 412 and {key: start.json().get(key) for key in ("message", "runtime_install")} == {
+        "message": words, "runtime_install": offer}
+    rendered = local_model_launch._get_runtime_hint()  # the install as this platform's shell takes it, quoted its way
+    assert start.json()["hint"] == ("" if managed else rendered)
+    assert (after["status"], after["error"]) == ("error", words)
+    manager._error = None
+    local_model_autostart.auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
+    assert manager._error == words and manager._error in caplog.text
+    assert (f"By hand: {rendered}" in caplog.text, "By hand:" in caplog.text) == (not managed, not managed)
+    if managed:
+        policy_file = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+        policy_file.write_text("{", encoding="utf-8")
+        deployment_policy.reset_for_tests()
+        with TestClient(app) as client:
+            unread = client.get("/status").json()
+        assert "runtime_install" not in unread
+        assert local_model_launch.runtime_missing_words("") == "The local runtime is not installed."
+        policy(True)
+        assert local_model_launch.runtime_install_offer() == "managed"
 
 
 @pytest.mark.parametrize("managed", [True, False])

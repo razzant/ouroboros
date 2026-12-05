@@ -47,7 +47,7 @@ def _require_waking_place(drive_root, admission, event, captured) -> None:
     if admission.place is None:
         decision, details = "silent", {"reason": "disconnected"}
     else:  # Active is read with the owner's other current choices, after capture (``decide_attention``)
-        decision, details = decide_attention(Path(drive_root), admission, event, active_only=True)
+        decision, details = decide_attention(Path(drive_root), admission, event, active_only=True, call=True)
     if decision == "focus" and normalize_level(get_consciousness_autonomy()) == LEVEL_OBSERVE:
         decision, details = "silent", {"reason": "advises"}
     if decision == "retry":

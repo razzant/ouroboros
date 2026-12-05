@@ -111,7 +111,7 @@ function renderCardHtml(tab, contributionVisibility = null) {
 // Full paint — only for a list that has no cards yet.
 function renderShell(host, tabs, contributionVisibility = null) {
     if (!tabs.length) {
-        host.innerHTML = '<div class="muted">No optional widgets yet. Enable a skill with a widget in Extensions to add one.</div>';
+        host.innerHTML = '<p class="ui-empty">No optional widgets yet. Enable a skill with a widget in Extensions to add one.</p>';
         return;
     }
     host.innerHTML = tabs.map((tab) => renderCardHtml(tab, contributionVisibility)).join('');
@@ -1070,7 +1070,7 @@ export function initWidgets(ctx = {}) {
         widgetsVisible = true;
         if (widgetsMounted) return;
         if (!lastTabs) {
-            list.innerHTML = '<div class="muted">Loading widgets…</div>';
+            list.innerHTML = '<p class="ui-empty">Loading widgets…</p>';
         } else if (!hasCards()) {
             paintShell(lastTabs);
         } else {

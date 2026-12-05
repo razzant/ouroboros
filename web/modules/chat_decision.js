@@ -1290,20 +1290,17 @@ export function createChatDecision({
 
     /**
      * One live routing receipt (`message_annotation`, the twin of its saved row) on the owner bubble it names, as a
-     * reload paints it. `own`: the frame is this room's (`isMyThread`): the bubble is found by its room and id, and
-     * this room's local echo keeps the receipt in `journal`, so a re-render restores it. Otherwise only a Project
-     * applies it, and only to the bubble the host showed as exactly that message (`foreignReceiptBubble`): no bubble
-     * is made, and neither this room's journal nor its Sending is touched. Main keeps its own rule (`own` alone).
+     * reload paints it. `own`: the frame is this room's (`isMyThread`): the bubble is found by its room and id.
+     * Otherwise only a Project applies it, and only to the bubble the host showed as exactly that message
+     * (`foreignReceiptBubble`): no bubble is made, and this room's Sending is not touched. Main keeps its own rule
+     * (`own` alone).
      */
-    function applyRoutingAck(feed, frame, { own, journal }) {
+    function applyRoutingAck(feed, frame, { own }) {
         const messageId = String(frame?.client_message_id || '');
-        // A receipt the host placed on no row wears no bubble and keeps no echo journal entry: its client id is no placement.
+        // A receipt the host placed on no row wears no bubble: its client id is no placement.
         if (!messageId || statesNoRow(frame)) return false;
         if (!own) return isMain ? false : renderRoutingDecision(foreignReceiptBubble(feed, frame, chatId), frame);
-        const room = Number(frame.chat_id ?? 1);
-        const journalEntry = room === chatId && journal.get(messageId);
         const bubble = receiptBubble(feed, frame, chatId);
-        if (journalEntry && !frame.source_row_address) journalEntry.annotation = frame;
         const changed = renderRoutingDecision(bubble, frame);
         if (bubble && isMain) reconcilePortalNotes(feed, bubble);
         return changed;

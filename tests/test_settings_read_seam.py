@@ -391,12 +391,14 @@ def test_every_owner_endpoint_reaches_the_same_normalized_read(isolated_settings
         "_api_owner_runtime_mode_sync",
         "_api_owner_auto_grant_sync",
         "_api_owner_context_mode_sync",
-        "_api_settings_post_locked",  # a follow-up writes just the resolved repository slug
     }, readers
     # Generic Save reads the same effective/authored pair as GET, strictly before its conditional write.
     assert "_api_settings_post_locked" in _callers(settings_mod, "settings_read_view")
-    from ouroboros.gateway import safety_settings
+    from ouroboros.gateway import github_origin, safety_settings
     assert _callers(safety_settings, "_owner_update_settings") == {"_persist"}
+    # The code copy's own writer takes the same strict read and the same conditional write.
+    assert _callers(github_origin, "_owner_update_settings") == {"_save_choice"}
+    assert _callers(github_origin, "settings_read_view") == {"_read_choice"}
 
 
 def test_a_catalog_posted_through_the_generic_save_persists_the_roster(monkeypatch):

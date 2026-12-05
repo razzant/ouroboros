@@ -43,12 +43,14 @@ _SCHEMA = {"name": SCHEDULE_DOOR, "description": (
 
 def completion_schema(tools: Any, schemas: list | None = None) -> str:
     """Materialize the current permitted front door, including cold/Nano holds."""
+    from ouroboros.tools.tool_discovery import mark_text_schemas
+
     ctx = tools._ctx
     name = "finish_task"
     if getattr(ctx, "_late_report_ref", ""):
         from ouroboros.tool_policy import initial_tool_schemas
 
-        projected = initial_tool_schemas(tools)
+        projected = mark_text_schemas(tools, initial_tool_schemas(tools))
         if schemas is not None and schemas != projected:
             schemas[:] = projected
             _completion_schema_changed(ctx, name if projected else "")
@@ -68,7 +70,7 @@ def completion_schema(tools: Any, schemas: list | None = None) -> str:
     if schema is None:
         return "no currently permitted completion tool"
     if schemas is not None and not any(row.get("function", {}).get("name") == name for row in schemas):
-        schemas.append(schema)
+        schemas.extend(mark_text_schemas(tools, [schema]))
         _completion_schema_changed(ctx, name)
     return name
 

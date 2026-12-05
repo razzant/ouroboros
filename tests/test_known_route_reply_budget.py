@@ -8,6 +8,7 @@ import pytest
 from ouroboros import capability_evidence as ce, context_fit, usage_accounting as ua
 from ouroboros.llm import LLMClient
 from tests._first_contact import ANSWER, _episode, _run
+from tests._work_life import _unmarked
 from tests.system_e2e.harness import MOCK_SLUG, ScriptedStubModel, StubHttpError
 
 WINDOW = 80_000
@@ -418,7 +419,8 @@ def test_a_refused_raised_reply_is_resent_with_its_view_at_the_reserve(tmp_path,
                             lambda ctx, steps, *a, **kw: passes.append(steps) or apply(ctx, steps, *a, **kw))
         text, _usage, _ = _run(episode)
     assert ANSWER in str(text) and [post["reply"] for post in posts] == [131_072, 65_536]
-    assert posts[1]["messages"][:len(posts[0]["messages"]) - 1] == posts[0]["messages"][:-1]  # the same view, reported
+    refused, resent = (_unmarked(post["messages"]) for post in posts)
+    assert resent[:len(refused) - 1] == refused[:-1]  # the same view, reported; its cache mark follows the rows sent
     assert not passes  # memory paid nothing for the host's own raise
 
 

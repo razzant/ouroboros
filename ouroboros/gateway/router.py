@@ -229,6 +229,7 @@ def collect_routes(
         api_settings_post,
     )
     from ouroboros.gateway.settings_secrets import api_settings_secret
+    from ouroboros.gateway.github_origin import api_github_origin
     from ouroboros.gateway.places_api import places_routes
     from ouroboros.gateway.peer_letters_api import peer_letter_routes
     from ouroboros.gateway.ws import ws_endpoint
@@ -295,6 +296,7 @@ def collect_routes(
         Route("/api/settings", endpoint=settings_get, methods=["GET"]),
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
+        Route("/api/settings/github-origin", endpoint=api_github_origin, methods=["GET", "HEAD", "POST"]),
         *_ui_client_routes(),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_get, methods=["GET"]),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_post, methods=["POST"]),

@@ -26,6 +26,11 @@ const SOURCES = {
     screen: { icon: SCREEN, label: 'Screen', hint: 'A window or the whole screen', stop: 'Stop showing your screen', on: 'Screen on' },
     camera: { icon: CAMERA, label: 'Camera', hint: '', stop: 'Stop the camera', on: 'Camera on' },
 };
+// Whole sentences, so a translation finds each one as it is.
+const SLOW_UPLOAD = {
+    screen: { reduced: 'Screen reduced · slow upload', paused: 'Screen paused · slow upload' },
+    camera: { reduced: 'Camera reduced · slow upload', paused: 'Camera paused · slow upload' },
+};
 const TOGGLE = {
     keyboard: { icon: KEYBOARD, label: 'Type while talking' },
     voice: { icon: VOICE, label: 'Back to voice' },
@@ -87,12 +92,13 @@ const ENDINGS = {
     backpressure: { words: 'The call fell behind the voice stream', action: 'retry' },
     engine_refused: { words: 'The call could not start: {detail}', bare: 'The call could not start',
         action: 'settings', settings: MODEL },
-    // The room does not fit the engine's window: a fact. Only the start refusal (its closed state sends
-    // `action: 'settings'`) leaves the numbers in the room's System line; a serving call that could not renew does not.
+    // The room does not fit the engine's window: a fact. A refusal the host measured, at the start or at an open call's
+    // next connection, sends `action: 'settings'` and leaves the numbers in the room's System line; one without does not.
     context_capacity: { words: 'This room does not fit the selected voice engine; the room has the numbers', calm: true,
         action: 'settings', settings: MODEL },
     // Admission refusals the server words itself; the table adds only the next step.
     call_model_missing: { action: 'settings', settings: MODEL },
+    credential_source: { action: 'settings', settings: MODEL },  // Calls explains the key's source and both remedies
     permission_denied: { sheet: true, words: 'Allow the microphone for Ouroboros in System Settings → Privacy & Security → '
         + 'Microphone (or in the browser’s site settings), then press Talk again.' },
     no_microphone: { sheet: true, words: 'No microphone was found. Connect one, then press Talk again.' },
@@ -106,6 +112,8 @@ const ENDINGS = {
     slow_uplink: { words: 'The connection is too slow to send live audio', action: 'retry' },
     socket_silent: { words: 'The call service did not answer', action: 'retry' },
     socket_closed: { words: 'The call connection closed: “{detail}”', bare: 'The call ended unexpectedly', action: 'retry' },
+    // The call ended before its closing state reached this page (the door closed the socket): its row is in the room.
+    call_closed: { words: 'The call ended; the room has the details', calm: true },
     protocol_mismatch: { words: 'This page could not read the call; reload Ouroboros and try again' },
     call_failed: { words: 'The call could not start', action: 'retry' },
     old_app: { sheet: true, actions: ['open_browser', 'get_app'], words: 'This version of the Ouroboros app can’t use the '
@@ -133,6 +141,12 @@ function actionFor(kind, entry) {
     const action = { kind, label: ACTION_LABELS[kind] };
     if (kind === 'settings') Object.assign(action, entry?.settings || MODEL);
     return action;
+}
+
+/** The call's one line while a slow upload leaves the engine a reduced picture or none (the server's `video`
+ * message); nothing while the picture is whole. An unknown source reads as the screen. */
+export function slowUploadLine(video) {
+    return SLOW_UPLOAD[video?.kind === 'camera' ? 'camera' : 'screen'][video?.status] || '';
 }
 
 /** What the capsule shows for the session's facts and what the page heard (`live`). */
@@ -442,8 +456,10 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         }
         if ((button.hidden || button.disabled) && showMenu) showMenu.close();
         const explanation = !sheet && available.unsupported ? available.reason : '';
-        words.small.classList.toggle('call-vision-note', Boolean(explanation));
-        setWords(words.small, presented.small || explanation || '', !explanation);
+        // A slow upload's reduced or paused picture is a fact, not a problem: one quiet line, no step to take.
+        const slow = sheet ? '' : slowUploadLine(current.video);
+        words.small.classList.toggle('call-vision-note', Boolean(explanation || slow));
+        setWords(words.small, presented.small || explanation || slow, !explanation && !slow);
     }
 
     function typingPlaceholder(on) {

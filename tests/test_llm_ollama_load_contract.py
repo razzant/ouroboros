@@ -7,6 +7,7 @@ scenarios at the end are the exception by design: each owner Chat there is a new
 is counted the same whatever its load statement binds: the totals below are the server's own counts.
 """
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -523,6 +524,12 @@ def test_a_new_chat_is_sized_by_what_the_same_80k_load_refused(tmp_path, monkeyp
     [fact] = [fact for fact in stamped if fact is not None]
     assert (fact.nominal_window, fact.ollama_scope, fact.ollama_read_sequence) == (80_000, scope, read["sequence"])
     assert (fact.requested, fact.window, fact.token_window) == (*stated, limit)  # the runner's own words, the load apart
+    # Once there is an anchor, the load sizes recovery but cannot supply a number for the first memory floor.
+    from ouroboros.loop_model_call import _refusal_window
+    ctx = SimpleNamespace(context_fit_plan=plan, accumulated_usage={size_refusal.USAGE_KEY: fact.to_json()})
+    fit = SimpleNamespace(measurement=replace(chats.first_fit(), anchor_input_tokens=70_000, accepted_input_tokens=70_000))
+    assert _refusal_window(ctx, fit, own=True)[0] == (fact.window or None)
+    assert _refusal_window(ctx, fit)[0] == limit
     refusals = [row for row in chats.window()[scope]["observations"] if row.get("refused")]
     assert [(row["refused"], row["kind"]) for row in refusals] == [(limit, "total")]
     assert refusals[0]["sequence"] > read["sequence"]  # recorded while the statement it went out under is current
@@ -539,6 +546,22 @@ def test_a_new_chat_is_sized_by_what_the_same_80k_load_refused(tmp_path, monkeyp
     assert first.estimated_input_tokens + first.reply_allowance_tokens <= limit
     print("NEW_CHAT_AFTER_REFUSAL", {"limit": limit, "first_input": first.estimated_input_tokens,
                                      "reply": first.reply_allowance_tokens, "provider": sent["provider_counts"]})
+
+
+def test_native_limit_uses_the_kind_and_identity_of_its_own_load():
+    from ouroboros.size_refusal import SizeRefusal, USAGE_KEY, given_counts, refusal_measure
+
+    fact = SizeRefusal(window=90_000, meaning="input", nominal_window=80_000, requested=95_000,
+                       ollama_scope="runner", ollama_read_sequence=4)
+    usage = {USAGE_KEY: fact.to_json()}
+    assert fact.store_kind == "total" and given_counts(fact)["window"] == 90_000
+    assert refusal_measure(usage, 8_192, response_only=True) == (90_000, 0, 95_000)
+    assert refusal_measure(usage, 8_192, load_statement=("runner", 4)) == (80_000, 8_192, 95_000)
+    for other in (("runner", 5), ("other", 4), None):
+        assert refusal_measure(usage, 8_192, load_statement=other) == (None, 8_192, 0)
+    below = replace(fact, window=70_000)
+    assert below.store_kind == "input"
+    assert refusal_measure({USAGE_KEY: below.to_json()}, 8_192, load_statement=("runner", 4)) == (70_000, 0, 95_000)
 
 
 def test_an_80k_refusal_caps_neither_a_120k_reload_nor_a_new_80k_load(tmp_path, monkeypatch, install_http):

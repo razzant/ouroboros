@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ouroboros.deadline_utils import task_deadline
+from ouroboros.work_stop_view import PAUSE_DISPLAY_KEYS, refusal_view, stop_view
 
 log = logging.getLogger(__name__)
 
@@ -195,28 +196,27 @@ def current_stop(task: dict | None, fences: dict | None = None) -> dict:
 
 
 def _display_task(task: dict) -> dict:
-    """Join the display snapshot's locator with its current durable point."""
-    source = dict(task)
+    """Join the display snapshot's locator with its current durable point (public policy keys only)."""
     from ouroboros.budget_pause import saved_budget_pause
-    pause = saved_budget_pause(source)
+    source, pause = dict(task), saved_budget_pause(task)
     if pause.get("state") in {"pausing", "paused", "resume_granted"}:
-        source["_budget_pause"] = {"reason": "budget", **pause, **(source.get("_budget_pause") or {})}
+        slim = {key: pause[key] for key in PAUSE_DISPLAY_KEYS if key in pause}
+        source["_budget_pause"] = {"reason": "budget", **slim, **(source.get("_budget_pause") or {})}
     return source
 
 
 def stop_presentation(task: dict, fences: dict | None = None) -> dict:
-    """The same stop, reason, author and release rule for every surface. No storage probes."""
+    """The same closed stop, reason, author and release rule for every surface. No storage probes."""
     from ouroboros.control_actor import pause_author
 
     task = _display_task(task)
-    stop = task.get("stop") if isinstance(task.get("stop"), dict) else current_stop(task, fences)
-    refusal = task.get("refusal") or continuation_refusal(task)
+    raw_stop = task.get("stop") if isinstance(task.get("stop"), dict) else current_stop(task, fences)
+    raw_refusal = task.get("refusal") or continuation_refusal(task)
     point = pause_marker(task)
-    if not stop and not refusal and point.get("reason") and record_policy(point)["cause"] == "refusal":
-        refusal = {key: point[key] for key in ("reason", "refusal_basis") if key in point}
-    cause = stop.get("cause")
-    code = _CAUSE_CODES.get(cause, "held")
-    author = pause_author(stop)
+    if not raw_stop and not raw_refusal and point.get("reason") and record_policy(point)["cause"] == "refusal":
+        raw_refusal = {key: point[key] for key in ("reason", "refusal_basis") if key in point}
+    author, stop, refusal = pause_author(raw_stop), stop_view(raw_stop), refusal_view(raw_refusal)
+    cause, code = stop.get("cause"), _CAUSE_CODES.get(stop.get("cause"), "held")
     if cause == "pause":
         code = {"owner": "paused_by_owner", "ouroboros": "paused_by_mind"}.get(author["actor"], code)
     elif cause == "app_stop" and stop.get("door") == "owner_restart":

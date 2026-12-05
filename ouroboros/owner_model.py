@@ -13,6 +13,7 @@ import copy
 from typing import Any, Mapping
 
 from ouroboros import route_choice
+from ouroboros.model_slots import local_lane_label
 
 
 class ModelActRefused(ValueError):
@@ -301,7 +302,7 @@ def primary_action(ctx: Any, action: str) -> str:
     ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = primary_target(ctx)
     ctx.route_wait_on_primary = action == "wait"
     ctx.route_choice = route_choice.explicit("wait_card") if chosen else route_choice.opening_choice(ctx)
-    return (f"primary route {ctx.active_model_override}{' (local)' if ctx.active_use_local_override else ''}"
+    return (f"primary route {local_lane_label(ctx.active_model_override, ctx.active_use_local_override)}"
             f" (role {route['role']}; if it refuses: "
             f"{'wait for it; once its content filter stops a request, nothing is there to wait for, so this run ends as interrupted, without configured routes' if action == 'wait' else 'configured routes again'})")
 
@@ -424,7 +425,7 @@ def apply_current(ctx: Any) -> bool:
     pending = getattr(ctx, "_route_facts_pending", "") or ""
     tier_said = tier_words or (told if told and told in pending else "")  # a tier act told in an earlier drain
     ctx._route_facts_pending = " ".join(filter(None, [
-        f"[ROUTE FACTS] My human {words}: {model}{' (local)' if local else ''}.", tier_said]))
+        f"[ROUTE FACTS] My human {words}: {local_lane_label(model, local)}.", tier_said]))
     return True
 
 

@@ -811,7 +811,7 @@ def test_the_managed_supervisor_sends_its_own_account_and_decides_alone(install,
         first = h.calls[0]
         assert (first["light_model"], first["account"], first["processing"]) == ("claudexor::codex=org-model", "org", "")
     else:
-        assert allowed and len(h.calls) == 2 and "account" not in h.calls[0]
+        assert allowed and len(h.calls) == 2 and h.calls[0]["account"] == "" and "processing" not in h.calls[0]
 
 
 @pytest.mark.parametrize("managed", [True, False])
@@ -900,6 +900,62 @@ def test_a_fallback_answer_keeps_its_own_binding_through_the_repair(install, mon
                      (backup, "safety_supervisor", "", "", False),
                      (backup, "safety_supervisor_repair", "", "", False)]
     assert walk.calls[1]["wait_for_resources"] is False, "a route with another after it never waits in its call"
+
+
+@pytest.mark.parametrize("pin", ["payer-a", ""], ids=["pinned", "auto"])
+def test_the_owners_checker_keeps_the_account_it_started_with_through_the_repair(install, monkeypatch, walk, pin):
+    """Unmanaged: one check of the owner's subscription checker reads its account once, Auto included. A pin saved
+    while it runs never pays for that check's repair; the next check sends it."""
+    from ouroboros import safety
+
+    checker = "claudexor::codex=own-checker"
+    monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", checker)
+    monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"safety": pin} if pin else {}))
+    send = safety._safety_model_call  # the walk's physical send
+
+    def saved_meanwhile(**kwargs):
+        monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"safety": "payer-b"}))
+        return send(**kwargs)
+
+    monkeypatch.setattr(safety, "_safety_model_call", saved_meanwhile)
+    safe = {"status": "SAFE", "reason": "fine"}
+    walk.answers[checker] = ["not a verdict", safe, safe]
+    assert walk.check() == (True, "")
+    assert [(call["call_type"], call["account"]) for call in walk.calls] == [
+        ("safety_supervisor", pin), ("safety_supervisor_repair", pin)]
+    assert all("processing" not in call for call in walk.calls), "the owner's checker keeps its own tier"
+    reset_safety_stores()
+    assert walk.check() == (True, "") and walk.calls[-1]["account"] == "payer-b"
+
+
+@pytest.mark.parametrize("checker,pin", [("claudexor::codex=own-checker", "payer-a"), ("claudexor::codex=own-checker", ""),
+                                         ("openai::own-checker", "")], ids=["pinned", "auto", "paid-key"])
+def test_one_check_prepares_its_walk_from_one_reading_of_the_settings(install, monkeypatch, walk, checker, pin):
+    """Unmanaged: a save that lands while one check prepares its walk, after its checker is read and before the walk's
+    accounts are, never pairs the old checker with the new account. The check and its repair send the reading they
+    began with (a pin, empty Auto, or the owner's own paid key route); the next check sends the saved one."""
+    from ouroboros import safety
+
+    moved = "claudexor::codex=other-checker"
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-only")
+    monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", checker)
+    monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"safety": pin} if pin else {}))
+    resolve = safety._resolve_safety_routing  # read between the checker and the walk's accounts
+
+    def saved_meanwhile(selection):
+        monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", moved)
+        monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"safety": "payer-b"}))
+        return resolve(selection)
+
+    monkeypatch.setattr(safety, "_resolve_safety_routing", saved_meanwhile)
+    safe = {"status": "SAFE", "reason": "fine"}
+    walk.answers.update({checker: ["not a verdict", safe], moved: [safe]})
+    assert walk.check() == (True, "")
+    assert [(call["light_model"], call["call_type"], call["account"]) for call in walk.calls] == [
+        (checker, "safety_supervisor", pin), (checker, "safety_supervisor_repair", pin)]
+    monkeypatch.setattr(safety, "_resolve_safety_routing", resolve)
+    reset_safety_stores()
+    assert walk.check() == (True, "") and (walk.calls[-1]["light_model"], walk.calls[-1]["account"]) == (moved, "payer-b")
 
 
 def test_the_owner_question_after_an_unanswered_walk_keeps_the_first_routes_binding(install, monkeypatch, walk):

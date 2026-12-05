@@ -127,6 +127,10 @@ _START_TASK_DESCRIPTION = (
     "Give the separate work a short title and objective. project_name creates a named room; "
     "project_id selects an existing room. workspace_root selects its folder; "
     "workspace='none' opts out of the room's default folder. "
+    "A named model is this work's. With model_scope omitted or '' a room this start creates begins on it too, but not as "
+    "your human's choice, even when you cite them; 'work' keeps it to this work; 'new_room' says the words you cite are "
+    "about that room, which keeps it as their choice. An existing room keeps its own: switch_model(scope='room') "
+    "changes it. "
     "From a Presence conversation or work acting for a place, name where each new work belongs with destination; "
     "without one nothing starts. Elsewhere omit it. "
     "Set context_requires_development=true only when the task itself needs the whole development handbook in every "
@@ -140,10 +144,8 @@ _MESSAGE_DESTINATION_DESCRIPTION = (
     "'current' (default): this work's room; a wake or scheduled root already in Main omits destination or "
     "uses 'current', which reaches the owner there. 'main': also the "
     "owner's main chat while this work lives in an owner-visible Project "
-    "room, for an expected result, a decision or a substantial change to "
-    "what the owner relies on (such as lost promised verification or "
-    "unique data, risk to shared work, a correction of a reported "
-    "result), even when a workaround means they need not act. One "
+    "room. Correct a statement where you made it. If the owner relies on it beyond that room "
+    "and would miss the correction there, reach them promptly in Main. One "
     "message: the Project shows it too, and it is read once; it is not "
     "this task's answer. A Presence root reports privately, with host-bound "
     "source attribution, including from Silent places: Main keeps its "
@@ -362,7 +364,11 @@ def get_tools() -> List[ToolEntry]:
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side into the projects root; private auth failures are typed auth_required. Registers the folder with provenance + trusted_at as the Project/task workspace. Use for work on a supplied repo/folder.", "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "Model for this new work, with owner_words citing your human's words or their pressed choice. An uncited choice is your own only in Cyber Pro; an owner choice still binds.", "default": ""},
+                    "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
+                    "model_scope": {"type": "string", "default": "", "description": (
+                        "With model: '' (default), 'work' or 'new_room', as this tool's description says. Where you may not set a "
+                        "room's model, each keeps it to this work.")},
                     "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite similar catalog suggestions. The route is unverified; this confirms your choice, not availability."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
                     "owner_source": {"type": "string", "default": "", "description": (
@@ -455,14 +461,13 @@ def get_tools() -> List[ToolEntry]:
         }, _update_scratchpad),
         ToolEntry("send_user_message", {
             "name": "send_user_message",
-            "description": "Reach the owner while work continues: an opening that says what I will check and why, "
-                           "a substantial interim result they need now, a non-blocking question or an invitation to "
-                           "collaborate. Send the final answer here only if work goes on after it; the finish may then "
-                           "be silent. A needed owner decision uses escalate: its card shows options, stays listed "
-                           "as waiting and brings the answer here. This tool sends a normal reply in this work's room, "
-                           "calls the owner back and leaves work running; routine news goes on update_focus, later "
-                           "progress stays in the card. For Presence work that room is local, not the place conversation: "
-                           "a connector reaches that, and the final answer only where context names that route.",
+            "description": "Reach the owner for an expected opening, a welcome idea, a non-blocking question or invitation to collaborate, "
+                           "or news they need before your next contact. Progress goes on update_focus. For decisions use escalate: "
+                           "its card lists options, stays pending and brings the answer here. Default: this work's room. Use one final "
+                           "if it reaches the requested audience. Direct dialogue begun in a Project stays there. Main's completion card "
+                           "can carry eligible pooled or transferred roots' answers; its status text cannot. After a live message answers "
+                           "your human, the finish may be silent. For Presence the room is local. A connector reaches the place conversation; "
+                           "a final goes there only when context says so.",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string", "description": "Message text"},
                 "reason": {"type": "string", "description": "Why you're reaching out (logged, not sent)"},
@@ -534,7 +539,7 @@ def get_tools() -> List[ToolEntry]:
                 "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use the exact typed id despite similar catalog suggestions. It remains unverified; this grants no additional model authority."},
                 "owner_words": {"type": "string", "description": "Copy your human's words verbatim or the complete label they pressed. The host verifies the cited source."},
                 "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                          "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves the model new work starts on in Main, which new rooms copy; main changes Main itself, the role. Without a cite, work keeps the existing Main/Light acting switch; in Cyber Pro use the settings writer for your own room or Main changes."},
+                          "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves the model new work starts on in Main, which new rooms start on; main changes Main itself, the role. Without a cite, work keeps the existing Main/Light acting switch; in Cyber Pro use the settings writer for your own room or Main changes."},
                 "project_id": {"type": "string", "description": "For scope room: existing room id; omitted uses this work's room."},
                 "effort": {"type": "string", "enum": list(EFFORT_SCALE),
                            "description": "Reasoning effort for the next round, inside my human's effort range. Main keeps its level outside Cyber Pro (delegate deeper thinking: schedule_subagent(effort=…)); a child, an evolution task or a wake moves inside the range; a pinned or model-named focus keeps its level. Leave empty to keep current."},

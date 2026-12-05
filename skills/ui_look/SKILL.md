@@ -1,7 +1,7 @@
 ---
 name: ui_look
 description: "One read-only tool that looks at Ouroboros's own interface on the live data: the places a change touches, at the owner's window and a phone, in both themes; measurements first, frames as files on request."
-version: 0.1.0
+version: 0.1.2
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -39,9 +39,9 @@ test, check, release step or schedule looks at the product's screens with it.
   and at the other kind of window: a 390 px phone beside a desk, a desk beside a touch or
   narrow window. Both themes, with the owner's saved panel widths, which the page reads
   from the server itself. Engines: the pinned Chromium the browser tools use, with their
-  launch arguments, and Playwright WebKit only where it is already installed, labelled as
+  launch arguments, and Playwright WebKit only where the running SDK’s exact build is installed, labelled as
   WebKit emulation: neither is the owner's macOS window. Nothing is downloaded; with no
-  browser the tool says so and starts nothing.
+  browser the tool says why for each engine and does not start the stand.
 - **Before and after.** With a draft and frames, a second page shows the served interface
   on the same data: every screen it also has is a pair (served, then draft) whose frames
   name their version, a changed class is looked for on both (so a part the draft hides
@@ -55,7 +55,7 @@ test, check, release step or schedule looks at the product's screens with it.
   them. A look with frames of 20 screens writes about 5–20 MB; `frames: all` keeps up to
   eight frames a screen (twice that in pairs), so every place at the 1500 s maximum can
   leave about 1 GB until the age-out.
-- **Time.** Minutes: `budget_sec` (default 480) bounds the run, the work's deadline and
-  its execution window bound the budget, and Stop (or a Stop that cannot be read) ends the
-  child at once; what was measured before stays in the report. Every place on two engines
-  needs a `budget_sec` near its 1500 s maximum.
+- **Time.** Minutes: `budget_sec` (default 480) bounds the run with the WebKit lookup before
+  it, the work's deadline and its execution window bound the budget, and Stop (or a Stop
+  that cannot be read) ends the running child at once; what was measured before stays in
+  the report. Every place on two engines needs a `budget_sec` near its 1500 s maximum.

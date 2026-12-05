@@ -106,7 +106,9 @@ jobs:
           - {os: ubuntu-latest, leg: linux, interpreter: shipped, journal: WAL, gates: --lint --size}
           - {os: windows-latest, leg: windows, interpreter: setup-python, journal: PERSIST, gates: ''}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 165
+    # Inside GitHub's six-hour limit on one job of a hosted runner, with room for the test step below to run the whole
+    # default battery and for every later step's own limit.
+    timeout-minutes: 355
     defaults:
       run:
         shell: bash
@@ -190,16 +192,20 @@ jobs:
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
         run: python scripts/post_merge_check.py growth --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
-      # Red here is not the verdict: the retry below separates FAILED from FLAKY. One Windows runner
-      # cannot finish a full escalation (ci.yml runs it in eight shards): it runs the contract floor
-      # and what the changes that did not escalate select by themselves. Each first-parent commit of
-      # the window selects (--each-commit): a held window still runs a module a later commit reverted.
+      # Red here is not the verdict: the retry below separates FAILED from FLAKY. On Windows a full
+      # escalation is deferred to the release matrix (ci.yml runs it in eight shards): the leg runs the
+      # contract floor and what the changes that did not escalate select by themselves. Each first-parent
+      # commit of the window selects (--each-commit): a held window still runs a module a later commit
+      # reverted. The limit lets one runner finish the whole default battery (about four hours on
+      # Windows, the eight shards of ci.yml together): a window keeps its base until one attempt measured
+      # it on both systems, and every merge it holds only widens what it selects, so a step that cannot
+      # finish the widest selection would hold that base for every later check (#4863).
       - name: Run the affected tests (contract floor + affected modules and the complete Node lane)
         id: selected
         if: >-
           ${{ !cancelled() && steps.base.outcome == 'success' && steps.setup_node.outcome == 'success'
           && (runner.os != 'Windows' || steps.select_posix_tools.outcome == 'success') }}
-        timeout-minutes: 95
+        timeout-minutes: 280
         continue-on-error: true
         env:
           DEFER_FULL: ${{ runner.os == 'Windows' && '--defer-full' || '' }}

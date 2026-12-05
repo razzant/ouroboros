@@ -33,7 +33,7 @@ from supervisor.queue_schedules import (
     _schedule_next_run,
     _write_scheduled_tasks,
     load_schedule_store,
-    schedule_transaction,
+    schedule_table_transaction,
 )
 
 log = logging.getLogger(__name__)
@@ -320,7 +320,7 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
             raise ScheduleRefused("reason_required", "a reason is required to edit a schedule")
         if not isinstance(patch, dict) or set(patch) - _PATCH_FIELDS:
             raise ScheduleRefused("invalid_patch", "patch contains unsupported fields")
-        with schedule_transaction(root):
+        with schedule_table_transaction(root):
             data = load_schedule_store(root)
             before = next((r for r in data["tasks"] if str(r.get("id") or "") == wanted), None)
             if before is None:
@@ -406,7 +406,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     host-written authors stand (``tools.followup``).
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
-    with schedule_transaction(root):
+    with schedule_table_transaction(root):
         data = load_schedule_store(root)
         tasks = list(data.get("tasks") or [])
         from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
@@ -532,6 +532,24 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
     ``agent``: an agent tool's step, passed to the author rule (``stamp_schedule_writer``).
     """
     wanted, operation = str(schedule_id or "").strip(), str(action or "").strip().lower()
+    root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
+    outcome = _mutate_schedule_row(operation, wanted, reason=reason, actor=actor, task_id=task_id, root=root,
+                                   expected_hold_id=expected_hold_id, relation=relation, writer_kind=writer_kind,
+                                   writer_metadata=writer_metadata, owned_by=owned_by, agent=agent)
+    if "schedule" in outcome:
+        # An observation of existing work, not part of the future-dispatch decision.
+        from ouroboros.utils import in_worker_process
+
+        if in_worker_process():
+            outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
+        else:
+            with _store._queue()._queue_lock:
+                outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
+    return outcome
+
+
+def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, expected_hold_id, relation,
+                         writer_kind, writer_metadata, owned_by, agent):
     if operation not in SCHEDULE_ACTIONS:
         return {"ok": False, "changed": False, "status": "invalid_action",
                 "schedule_id": wanted, "allowed": sorted(SCHEDULE_ACTIONS), "audit": "not_written"}
@@ -540,7 +558,6 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
     if not str(reason or "").strip():
         return {"ok": False, "changed": False, "status": "reason_required",
                 "schedule_id": wanted, "audit": "not_written"}
-    root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
     from supervisor.followup_policy import origin_of, policy_view, resolve_relation, restore_followup, relation_kind
     resolved = None
     if operation == "restore" and relation:
@@ -552,7 +569,7 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
             return {"ok": False, "changed": False, "status": str(exc), "schedule_id": wanted,
                     "audit": "not_written"}
     try:
-        with schedule_transaction(root):
+        with schedule_table_transaction(root):
             try:
                 data = load_schedule_store(root)
             except ScheduleStoreUnreadable as exc:
@@ -588,7 +605,6 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                 return {"ok": False, "changed": False, "status": "audit_unavailable",
                         "schedule_id": wanted, "audit": "not_written",
                         "detail": "the schedule audit log could not be written; nothing was changed"}
-            running = _store._schedule_running_or_queued(wanted, root)
             detail = ""
             if operation == "disable":
                 current["enabled"] = False
@@ -630,7 +646,6 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                 "ok": bool(achieved and recorded), "changed": changed,
                 "status": ("changed_audit_incomplete" if (changed and not recorded) else status),
                 "schedule_id": wanted, "operation_id": operation_id,
-                "running_or_queued": running,
                 "audit": "recorded" if recorded else ("incomplete" if changed else "not_written"),
                 **({"detail": detail} if detail else {}),
                 "schedule": _audit_row(current), **_declared_fact(current),

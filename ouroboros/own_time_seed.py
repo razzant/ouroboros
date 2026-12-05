@@ -93,7 +93,7 @@ def settle(drive_root: Any) -> bool:
     unread state or journal, a failed write), which the clock retries before its next wake. Never raises: a failure is
     an event row and a log line, and the debt stays."""
     from ouroboros.installation_stop import installation_panic
-    from supervisor.state import CURRENT_QUALITIES, read_state, update_state
+    from supervisor.state import CURRENT_QUALITIES, read_state, update_state_for
 
     root = pathlib.Path(drive_root)
     try:
@@ -120,7 +120,7 @@ def settle(drive_root: Any) -> bool:
     if not outcome:
         return True
     try:
-        update_state(lambda st: st.update({STATE_KEY: outcome}) if st.get(STATE_KEY) == OWED else None)
+        update_state_for(root, lambda st: st.update({STATE_KEY: outcome}) if st.get(STATE_KEY) == OWED else None)
     except Exception:  # the journal holds the write; the next settle reads it there and records it
         log.warning("The seed note's outcome %s was not recorded in the state", outcome, exc_info=True)
         return True
@@ -200,10 +200,11 @@ def spend_offer(ctx: Any, capture: Any) -> None:
         return  # the plan only says where to look; delivery is the sent candidate's
     if not _sent(ctx, capture.candidate_manifest_ref):
         return
-    from supervisor.state import update_state
+    from supervisor.state import update_state_for
 
+    state_root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
     try:
-        update_state(lambda st: st.setdefault(STATE_KEY, OFFERED))
+        update_state_for(state_root, lambda st: st.setdefault(STATE_KEY, OFFERED))
     except Exception:  # the next direct Main turn carries it again
         log.warning("The seed note's one-time fact was answered but not recorded", exc_info=True)
         return

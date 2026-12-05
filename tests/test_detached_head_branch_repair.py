@@ -141,6 +141,36 @@ def test_detached_head_on_release_line_gets_branch_at_head(monkeypatch, tmp_path
     assert rows[0]["on_line"] == "refs/remotes/origin/ouroboros"
 
 
+@pytest.mark.parametrize("colab", ["idle_bound", "legacy", "foreign", "pending"])
+def test_colab_checkout_repair_follows_ownership(monkeypatch, tmp_path, colab):
+    """An idle Colab checkout of this folder is repaired like any source checkout; one whose record names
+    another folder, or one with an update in flight, stays detached. Local version tags keep their policy:
+    none on a checkout bound here, a pathless legacy record keeps its tag."""
+    repo, _first, _origin = _release_checkout(tmp_path)
+    (repo / "VERSION").write_text("1.2.3\n", encoding="utf-8")
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-qm", "release")
+    _git(repo, "push", "-q", "origin", "ouroboros")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "--detach", "HEAD")
+    _git(repo, "branch", "-q", "-D", "ouroboros")
+    _bind(monkeypatch, repo, tmp_path)
+    record = {"colab_source_mode": True}
+    if colab != "legacy":
+        record["managed_repo_dir"] = str(repo.resolve() if colab != "foreign" else tmp_path / "original")
+    (repo / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(json.dumps(record), encoding="utf-8")
+    if colab == "pending":
+        (repo / ".git" / git_ops.UPDATE_INTENT_MARKER_NAME).write_text("{}", encoding="utf-8")
+
+    git_ops.ensure_repo_present()
+
+    repaired = colab in {"idle_bound", "legacy"}
+    assert _rev_soft(repo, "symbolic-ref", "-q", "--short", "HEAD") == ("ouroboros" if repaired else "")
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert len([r for r in _repair_rows(tmp_path) if r.get("type") == "detached_head_branch_repaired"]) == int(repaired)
+    assert _git(repo, "tag", "-l") == ("v1.2.3" if colab == "legacy" else "")
+
+
 def test_detached_head_off_release_line_is_left_alone_with_the_command(monkeypatch, tmp_path, caplog):
     """A HEAD no remote release line contains is the owner's call to make: the
     tree is untouched and the log names the exact command."""

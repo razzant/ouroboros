@@ -1432,16 +1432,10 @@ def find_child_tasks(
 
 
 def _artifact_stat_marker(path: str) -> str:
-    """GROUND-TRUTH existence fact for a child's claimed artifact path. An ABSOLUTE path
-    that does not exist is flagged ⚠ MISSING (a child can report a deliverable it never
-    actually wrote — the cyber-racing failure); a relative pointer is not resolvable here
-    so it is marked unresolved rather than falsely missing."""
+    """Flag a missing registered absolute path; a relative path is unresolved from the parent."""
     try:
         p = pathlib.Path(path)
-        # A relative pointer is unresolved here REGARDLESS of whether it happens to exist
-        # under the current cwd (the absorbing parent's cwd is not the child's), so check
-        # absoluteness FIRST — never let a stray cwd match read as a confirmed deliverable.
-        if not p.is_absolute():
+        if not p.is_absolute():  # the parent's cwd is not necessarily the child's
             return "[? unresolved path]"
         if p.is_file():
             try:
@@ -1453,25 +1447,21 @@ def _artifact_stat_marker(path: str) -> str:
         return ""
 
 
-def _child_artifact_pointers(child: Dict[str, Any]) -> List[str]:
-    """Artifact name+path pointers for a child (IDENTIFIERS, not content dumps), each STAT'd
-    as a GROUND-TRUTH fact (✓ present / ⚠ MISSING) so the parent absorbs whether a claimed
-    deliverable actually exists: a structural fact for the agent to react to, never a status change
-    or review (I, v6.39). The stat reads the registered path exactly; ``path_for_prose`` only spells it for UTF-8 text."""
-    out: List[str] = []
+def _child_artifact_pointers(child: dict) -> list[str]:
+    """Render registered artifact addresses with local existence facts, not an artifact verdict."""
     bundle = child.get("artifact_bundle") if isinstance(child.get("artifact_bundle"), dict) else {}
-    arts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), list) else (
-        child.get("artifacts") if isinstance(child.get("artifacts"), list) else []
-    )
-    for art in arts or []:
-        if isinstance(art, dict):
-            name = str(art.get("name") or "")
-            path = str(art.get("abs_path") or art.get("path") or "")
-            if path:
-                label = f"{path_for_prose(name)} -> {path_for_prose(path)}" if name else path_for_prose(path)
-                out.append(f"{label} {marker}" if (marker := _artifact_stat_marker(path)) else label)
-            elif name:
-                out.append(path_for_prose(name))
+    arts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), list) else child.get("artifacts")
+    out = []
+    for art in arts if isinstance(arts, list) else ():
+        if not isinstance(art, dict):
+            continue
+        name = str(art.get("name") or "")
+        path = str(art.get("abs_path") or art.get("path") or "")
+        if path:
+            label = f"{path_for_prose(name)} -> {path_for_prose(path)}" if name else path_for_prose(path)
+            out.append(f"{label} {marker}" if (marker := _artifact_stat_marker(path)) else label)
+        elif name:
+            out.append(path_for_prose(name))
     return out[:20]
 
 
@@ -1480,6 +1470,7 @@ def format_subagent_absorption_message(
     *,
     parent_task_id: str,
     budget_chars: int = 160_000,
+    shown_whole: Optional[Dict[str, str]] = None,
 ) -> str:
     """Inject completed DIRECT children's FULL authored result before finalization so
     the parent absorbs their work (the cyber-racing parent finalized without ever
@@ -1489,9 +1480,11 @@ def format_subagent_absorption_message(
     result plus its separately labelled host notice is NEVER mid-truncated, and
     the full output is always durable + pullable (P1). Grandchildren roll up to
     their direct parent: the root sees their STATUS
-    only, not their raw output (avoids deep-tree context explosion)."""
+    only, not their raw output (avoids deep-tree context explosion). An exact
+    ``shown_whole`` pair names who saw it and keeps the decision obligation without the body."""
+    from ouroboros.child_result_handoff import ChildHandoff
     from ouroboros.tools.join_ledger import _child_result_sha256
-    from ouroboros.task_finalization import provider_terminal_body
+    from ouroboros.task_finalization import displaced_answer_note, provider_terminal_body, terminal_host_notice_text
 
     parent = str(parent_task_id or "").strip()
     direct = [c for c in children if str(c.get("parent_task_id") or "") == parent]
@@ -1505,15 +1498,15 @@ def format_subagent_absorption_message(
     ]
     spent = 0
     omitted = 0
+    complete = []
     from ouroboros.cost_projection import cost_display
-
-    from ouroboros.task_finalization import displaced_answer_note, terminal_host_notice_text
 
     for child in terminal:
         cid = str(child.get("task_id") or child.get("id") or "")
+        child_sha = _child_result_sha256(child)
         role = str(child.get("role") or "")
         result = provider_terminal_body(
-            str(child.get("result") or "").strip(),
+            str(child.get("result") or ""),
             terminal_host_notice_text(child),
         )
         terminal_status = str(child.get("child_status") or "")
@@ -1535,11 +1528,17 @@ def format_subagent_absorption_message(
             f"\n## child {cid} ({role}) — status={child.get('status')}{status_suffix}"
             f"{debt_suffix}, "
             # SSOT cost projection (C2): unknown says unknown, never $0.0000.
-            f"cost={cost_display(child, decimals=4)}, child_result_sha256={_child_result_sha256(child)}"
+            f"cost={cost_display(child, decimals=4)}, child_result_sha256={child_sha}"
         )
-        if result and spent + len(result) <= budget_chars:
+        if result and shown_whole and (reader := shown_whole.get(f"{cid}:{child_sha}")):
+            lines.append(f'[FULL RESULT ALREADY SHOWN WHOLE to {reader} earlier — decide on this child; '
+                         f'open the current result with get_task_result(task_id="{cid}")]')
+        elif result and spent + len(result) <= budget_chars:
             lines.append(result)
             spent += len(result)
+            raw = child.get("result")
+            if cid and isinstance(raw, str) and raw and raw in result:
+                complete.append(f"{cid}:{child_sha}")
         elif result:
             omitted += 1
             lines.append(
@@ -1597,4 +1596,4 @@ def format_subagent_absorption_message(
                 f"- ⚠️ OMISSION NOTE: {len(descendants) - 40} additional descendants omitted "
                 f"(full status via get_task_result on each root/child id)"
             )
-    return "\n".join(lines)
+    return ChildHandoff("\n".join(lines), complete)

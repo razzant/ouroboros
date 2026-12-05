@@ -39,9 +39,9 @@ def test_call_carries_target_waiting_facts_from_real_sources(host_world, package
     snapshot = mv.snapshot_from_json(host.plan.core.memory_view_json)
     expected = waiting_text(snapshot.waiting)
     assert snapshot.waiting['late_reviews']['count'] == snapshot.waiting['notes']['count'] == 1
-    assert snapshot.waiting['projects']['count'] > 0
+    assert 'projects' not in snapshot.waiting  # an open project awaits nothing by being open
     text_facts = memory_facts(host.plan, host.plan.initial_mode, host.messages)
-    assert expected and expected in text_facts  # the target's text producer still exposes all three classes
+    assert expected and expected in text_facts  # the target's text producer still exposes the captured classes
 
     if reader_fails:
         from ouroboros import artifacts

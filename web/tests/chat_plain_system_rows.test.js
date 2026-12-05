@@ -9,6 +9,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { createChatInstance } from '../modules/chat.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { applyPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { PREVIEW_SCOPE, TextStub, installDom as installHistoryDom } from './chat_dom_fixture.js';
 
@@ -280,14 +281,15 @@ const PLAIN_ROW = {
     ts: '2026-08-31T00:00:00Z',
 };
 
-// The stub DOM does not aggregate descendant text, so a reference is read by its own parts.
+// The stub DOM does not aggregate descendant text, so a reference is read by its own parts; the arrow is a glyph.
 const referenceShape = (node) => ({
     intent: node?.dataset?.intent,
     pill: Boolean(node?.classList?.contains('chat-quiz-project')),
     parts: (node?.children || []).map((child) => child.textContent),
+    arrow: node?.children?.[2]?.innerHTML === fluentIcon('arrow-up-right', 14, 'regular'),
     spoken: node?.getAttribute?.('aria-label'),
 });
-const LAUNCH_REFERENCE = { intent: 'open-project', pill: true, parts: ['', 'Launch', '↗'], spoken: 'Open project Launch' };
+const LAUNCH_REFERENCE = { intent: 'open-project', pill: true, parts: ['', 'Launch', ''], arrow: true, spoken: 'Open project Launch' };
 
 for (const systemType of ['project_handoff', 'project_started']) {
     for (const missing of ['task_id', 'project_id']) {
@@ -869,13 +871,19 @@ test('the legacy-memory notice reads in the install language; other plain system
         assert.match(render(PLAIN_ROW), /Launch › Ship · Done with warnings/);
         assert.doesNotMatch(render(PLAIN_ROW), /Запуск/);
         applyPayload({ language: 'ru', english: false, entries: {} });
-        assert.match(render(notice), /Memory: what Ouroboros remembered before this update/);
+        // A room drawn first with a plain row reports what its chrome reads (codes, fmt templates and labels such as
+        // the composer's effort button, the room's list and the row's time line), once for this revision, whichever
+        // chrome it draws; the notice is judged by what its own row adds.
         sent.length = 0;
+        render(PLAIN_ROW);
         await flushMisses();
-        // The bubble's own chrome (time, copy) reports its codes too, and the composer's effort
-        // button reports its fmt template at mount; the notice is one text key.
+        const room = new Set(sent.flatMap((payload) => payload.items).map((item) => item.key));
+        sent.length = 0;
+        assert.match(render(notice), /Memory: what Ouroboros remembered before this update/);
+        await flushMisses();
+        // The bubble's own chrome (time, copy) reports its codes too; the notice is one text key, as host text.
         const reported = sent.flatMap((payload) => payload.items)
-            .filter((item) => !item.key.startsWith('code:') && !/\{\w+\}/.test(item.key));
+            .filter((item) => !room.has(item.key) && !item.key.startsWith('code:') && !/\{\w+\}/.test(item.key));
         assert.deepEqual(reported.map((item) => item.key), [LEGACY_NOTICE]);
         assert.equal(reported[0].context.role, 'host-text');
     } finally {

@@ -141,7 +141,7 @@ def test_a_registered_route_reads_memory_through_the_plugin_api(tmp_path, monkey
     assert rooms["answer"]["chronicle"]["state"] == "present" and rooms["answer"]["entries"][0]["label"] == "Main"
     assert [(entry["id"], entry["kind"], entry.get("period"), entry.get("period_basis"))
             for entry in records["answer"]["entries"]] == [
-        (ids["page"], "page", "2026-10-20 10:00 → 2026-10-24 18:00", "rows"), (ids["fix"], "correction", None, None)]
+        (ids["page"], "page", "2026-10-20 10:00Z → 2026-10-24 18:00Z", "rows"), (ids["fix"], "correction", None, None)]
     assert revision == ids["fix"] and complete and text.startswith("Слова страницы") and text.endswith("Исправление.")
     assert later == 1 and changes["answer"]["since_known"] is False
     assert absent == {"refused": "not_found", "current_revision": None}

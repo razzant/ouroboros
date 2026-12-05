@@ -57,9 +57,12 @@ from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-expo
     UpdateDescriptionLatestResponse, UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan,
     UpdatePreflightRequest, UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
 )
+from ouroboros.gateway.local_model_contracts import (  # noqa: F401 -- public re-exports
+    LocalModelInstallRequest, LocalModelRuntimeMissingResponse, LocalModelStartRequest, LocalModelStartResponse,
+    LocalModelStatusResponse, LocalModelTestResponse,
+)
 from ouroboros.gateway.management_contracts import (  # noqa: F401 -- public re-exports
-    ClaudexorLoginJobProblem,
-    ExtensionsIndexResponse, LocalModelStatusResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
+    ClaudexorLoginJobProblem, ExtensionsIndexResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
     McpStatusResponse, ModelCatalogResponse, OpenAICompatibleModelsResponse, SkillLifecycleQueueResponse,
 )
 from ouroboros.gateway.schedule_contracts import (  # noqa: F401 -- public re-exports
@@ -625,7 +628,7 @@ class ProjectEntry(TypedDict, total=False):
     no_folder: Dict[str, str]  # {at, by}: the recorded choice to keep no folder, until one is chosen
     pinned: bool  # absent on legacy rows means unpinned; no routing/activity effect
     cognition: ProjectCognition
-    model_choice: ChatModelChoice  # the room's own model for new owner work; a new room copies the Main chat's
+    model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
     provenance: str
     clone_url: str
@@ -873,16 +876,6 @@ class AvailableSubagentsSettingsMeta(TypedDict, total=False):
     diagnostics: list[Dict[str, Any]]
     candidate: Optional[Dict[str, Any]]
     automatic: bool
-
-
-class SettingsPolicyAxis(TypedDict, total=False):
-    """Configured/effective owner policy values shown by Settings."""
-
-    configured: str
-    effective: str
-    restart_required: bool
-    pending: bool
-    applies: Literal["restart", "next_task"]
 
 
 class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta` of `GET /api/settings`.
@@ -1402,8 +1395,7 @@ class LogTailResponse(TypedDict, total=False):
 
 
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Open setup-settings payload plus subscription declarations, actor draft and starter choices. None is
-    authority: subscriptionsConnected requests a live account read; the server re-proves fresh install."""
+    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
 
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
@@ -1413,6 +1405,7 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
     assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
+    propose_models: List[str]  # roles still the wizard's proposal: preview offers only these (omitted: any, []: none, null: invalid); Start leaves such a Light/Fallbacks equal to the access's proposal unsaved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
     recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 
@@ -1482,7 +1475,7 @@ class OnboardingPresetFailureResponse(TypedDict):
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
     ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
-    SettingsPolicyState,
+    SettingsPolicyAxis, SettingsPolicyState,
 )
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
@@ -1557,7 +1550,7 @@ __all__ = [
     "SkillLifecycleQueueResponse",
     "MarketplaceSearchResponse",
     "MarketplaceInstalledResponse",
-    "LocalModelStatusResponse",
+    "LocalModelInstallRequest", "LocalModelStatusResponse",
     "McpStatusResponse",
     "ModelCatalogResponse", "OpenAICompatibleModelsResponse",
     "ProviderTestRequest", "ProviderTestResponse",

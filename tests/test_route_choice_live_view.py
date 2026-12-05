@@ -13,6 +13,7 @@ document the owner's settings writer recorded also names the saved API connectio
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 
@@ -387,3 +388,278 @@ def test_an_unreadable_view_pins_inside_the_scope_like_any_other(monkeypatch):
         assert route_choice.route_settings_view() is None  # still the pinned unreadable view
         assert read("OUROBOROS_MODEL_LIGHT") == before  # one reading, never the repaired document
     assert route_choice.route_settings_view() is not None  # outside the scope the repaired document answers
+
+
+def test_an_openai_plan_cannot_price_an_openrouter_route():
+    from types import SimpleNamespace
+
+    from ouroboros.loop_routes import request_fit_current
+    from ouroboros.response_limits import dispatch_target
+
+    save_owner(_document("old"))
+    model = "openai/gpt-test"  # Bare model ID at OpenRouter, not a direct OpenAI connection.
+    assert dispatch_target(model)["provider"] == "openrouter"
+    assert not request_fit_current(SimpleNamespace(provider="openai", route_api_surface="chat_completions"), model, False)
+
+
+@contextlib.contextmanager
+def _live_openai_round(monkeypatch, before, failure=None):
+    """A named OpenAI route (``openai@work``) priced by a real fit and sent by the SDK into a ``MockTransport`` peer.
+
+    Yields the round's parts with ``save`` (the owner's Settings save: the connection's API and key, or the
+    connection removed), ``edited`` (a later save happened, so a ``failure`` injection applies), ``before_send`` (saves
+    run one per ``call_llm_with_retry``, as the round's request prepares after every fit of it) and ``sent``: each
+    POST's path, authorization, body and the API of every fit measured until then."""
+    import queue
+    from types import SimpleNamespace
+
+    import httpx
+
+    from ouroboros import capability_evidence, context, context_fit, loop, net_transport, response_limits, usage_accounting
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.registry import ToolRegistry
+
+    model, effort = "openai@work::gpt-test", "high"
+    task_id = "live-openai-api-switch"
+    root = config.DATA_DIR  # set by the module's autouse isolated_runtime fixture
+    logs = root / "logs"
+    logs.mkdir(exist_ok=True)
+    measured, sent = [], []
+    native_fit, native_send = context_fit.measure_main_fit, loop.call_llm_with_retry
+    native_rebind = loop._rebind_context_fit_plan
+    live = SimpleNamespace(model=model, effort=effort, sent=sent, measured=measured, edited=False, before_send=[])
+
+    def save(surface, key="fixture-named", connected=True):
+        # Named route, not the built-in's (deliberately opposite) API or key.
+        other = "chat_completions" if surface == "responses" else "responses"
+        save_owner({"OUROBOROS_MODEL": model, "OPENAI_API_SURFACE": other, "OPENAI_API_KEY": "fixture-builtin",
+                    "OUROBOROS_MODEL_FALLBACKS": "", "OUROBOROS_CONTEXT_MODE": "max",
+                    "OUROBOROS_TASK_REVIEW_MODE": "off",
+                    "OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "api_key": key,
+                                               "api_surface": surface}] if connected else []})
+
+    def evidence(_root, route, *, task, **_options):
+        if live.edited and failure == "metadata":
+            raise RuntimeError("synthetic metadata read unavailable")
+        return capability_evidence.CapabilityEvidence(500_000, "confirmed", "metadata", "fixture-window")
+
+    def measure(plan, *args, **kwargs):
+        measured.append(plan.route_api_surface)
+        return native_fit(plan, *args, **kwargs)
+
+    def rebind(*args, **kwargs):
+        if live.edited and failure == "view":
+            raise RuntimeError("synthetic view rebuild unavailable")
+        return native_rebind(*args, **kwargs)
+
+    def send(*args, **kwargs):
+        if live.before_send:
+            live.before_send.pop(0)()  # the owner's save lands while this request prepares, every fit of it done
+        return native_send(*args, **kwargs)
+
+    def peer(request):
+        path = request.url.path
+        payload = json.loads(request.content)
+        sent.append((path, request.headers.get("authorization"), payload, tuple(measured)))
+        if path.endswith("/responses"):
+            item = {"id": "msg_fixture", "type": "message", "status": "completed", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done.", "annotations": []}]}
+            body = {"id": "resp_fixture", "object": "response", "model": "gpt-test", "status": "completed",
+                    "output": [item], "usage": {"input_tokens": 100, "output_tokens": 2, "total_tokens": 102}}
+            event = {"type": "response.completed", "sequence_number": 0, "response": body}
+            sse = f"event: response.completed\ndata: {json.dumps(event)}\n\n"
+        else:
+            delta = {"index": 0, "finish_reason": "stop", "delta": {"role": "assistant", "content": "Done."}}
+            body = {"id": "fixture", "object": "chat.completion", "model": "gpt-test", "created": 0,
+                    "choices": [{**delta, "message": delta["delta"]}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102}}
+            chunk = {**body, "object": "chat.completion.chunk", "choices": [delta]}
+            sse = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+        if payload.get("stream"):
+            return httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(peer))
+    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
+    monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True, raising=False)
+    monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
+    monkeypatch.setattr(capability_evidence, "canonical_evidence_root", lambda: root)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    monkeypatch.setattr(response_limits, "probe_context_route", evidence)
+    monkeypatch.setattr(context_fit, "measure_main_fit", measure)
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)
+    monkeypatch.setattr(loop, "call_llm_with_retry", send)
+    save(before)
+    live.save = save
+    slot_snapshot = subagent_runtime.apply_task_start_settings()
+    live.registry = registry = ToolRegistry(repo_dir=config.REPO_DIR, drive_root=root)
+    live.owner = owner = registry._ctx
+    owner.task_id, owner.task_metadata = task_id, {}
+    owner.active_model, owner.active_use_local, owner.active_effort = model, False, effort
+    live.schemas = schemas = [registry.get_schema_by_name("read_file")]
+    assert schemas[0] and schemas[0]["function"]["name"] == "read_file"
+    usage = {}
+    owner._accumulated_usage = usage
+    live.client = client = LLMClient()
+    live.common = dict(llm=client, tools=registry, active_model=model, active_use_local=False, active_effort=effort,
+                       max_retries=1, drive_logs=logs, task_id=task_id, round_idx=2, event_queue=queue.Queue(),
+                       accumulated_usage=usage, task_type="task", drive_root=root, tool_schemas=schemas)
+
+    with config.task_settings_scope(slot_snapshot), usage_accounting.usage_scope(
+            usage_accounting.UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
+        core = context_fit.ContextCore("SYSTEM", "BIBLE", "", "", "Identity", "Facts", '"Task."')
+        live.old = old = context_fit.build_context_fit_plan(None, core, {"model": model, "use_local_model": False},
+            preferred_mode="max", tool_schemas=schemas, reasoning_effort=effort,
+            route_resolver=context._context_fit_route)
+        assert old.route_api_surface == before
+        owner.context_fit_plan, owner.active_context_mode = old, old.initial_mode
+        live.messages = old.messages_for(old.initial_mode)
+        yield live
+
+
+@pytest.mark.parametrize("rail", ["ordinary", "forced"])
+@pytest.mark.parametrize("before,after,failure", [
+    ("chat_completions", "responses", None),
+    ("responses", "chat_completions", None),
+    ("responses", "chat_completions", "metadata"),
+    ("responses", "chat_completions", "view"),
+])
+def test_live_openai_api_surface_refits_next_send(monkeypatch, rail, before, after, failure):
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+    from ouroboros.loop_round_limits import _RoundLimitContext
+    from ouroboros.loop_routes import bind_round_route
+
+    with _live_openai_round(monkeypatch, before, failure) as live:
+        model, effort, old, messages, sent = live.model, live.effort, live.old, live.messages, live.sent
+        registry, owner, client, schemas, common = live.registry, live.owner, live.client, live.schemas, live.common
+        live.save(after)
+        live.edited = True
+        if rail == "ordinary":
+            if failure == "view":
+                with pytest.raises(RuntimeError, match="synthetic view rebuild unavailable"):
+                    bind_round_route(registry, messages, (model, False, effort), old,
+                                     old.initial_mode, "max", schemas, llm=client)
+                assert not sent  # do not dial a new API using the stale fit after an unbuildable view
+                return
+            bound, local, acting_effort, plan, mode = bind_round_route(registry, messages,
+                (model, False, effort), old, old.initial_mode, "max", schemas, llm=client)
+            assert (bound, local, acting_effort) == (model, False, effort)
+            result, _, _ = _call_round_model(_RoundModelCallContext(
+                messages=messages, context_fit_plan=plan, active_context_mode=mode, **common))
+            assert result["content"] == "Done."
+        else:
+            call = _RoundLimitContext(messages=messages, max_rounds=2, **common)
+            assert forced._bind_forced_route(call) == (failure != "view")
+            request, prepared = task_pacing.prepared_wrapup_candidate(
+                call, list(messages), allow_server_web_search=False)
+            if failure == "view":
+                assert owner.context_fit_plan is old and owner._forced_physical_context is None
+            assert forced._call_forced_model_once(call, initial_messages=prepared, admitted_request=request) == "Done."
+        assert len(sent) == 1
+        path, authorization, payload, shapes = sent[0]
+        assert path == ("/v1/responses" if after == "responses" else "/v1/chat/completions")
+        assert authorization == "Bearer fixture-named"
+        assert ("input" in payload, "messages" in payload) == (after == "responses", after != "responses")
+        if failure == "view":
+            assert not shapes  # forced rail's existing unmeasured path, not stale physical fit
+        else:
+            assert shapes and set(shapes) == {after}
+            assert owner.context_fit_plan.route_api_surface == after
+
+
+@pytest.mark.parametrize("before,after", [("chat_completions", "responses"), ("responses", "chat_completions")])
+@pytest.mark.parametrize("moment", ["after_bind", "after_fit", "after_fit_new_key", "after_fit_removed"])
+def test_an_api_saved_after_the_round_bound_its_route_prices_the_one_request_sent(monkeypatch, before, after, moment):
+    """Save during the checkpoint gap or after the final fit. The admitted POST must use the new API's
+    measurement and its authorized key; removal admits no POST."""
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+    from ouroboros.loop_routes import bind_round_route
+
+    key = "fixture-rotated" if moment == "after_fit_new_key" else "fixture-named"
+    with _live_openai_round(monkeypatch, before) as live:
+        bound, local, effort, plan, mode = bind_round_route(live.registry, live.messages, (live.model, False, live.effort),
+            live.old, live.old.initial_mode, "max", live.schemas, llm=live.client)
+        assert (bound, local, effort) == (live.model, False, live.effort) and plan.route_api_surface == before
+        def moved():
+            live.save(after, key=key, connected=moment != "after_fit_removed")
+
+        if moment == "after_bind":
+            moved()  # e.g. while ``working_checkpoint.save_ready`` runs, before the round call measures anything
+        else:
+            live.before_send = [moved]
+        call = _RoundModelCallContext(messages=live.messages, context_fit_plan=plan, active_context_mode=mode, **live.common)
+        result, _, _ = _call_round_model(call)
+        if moment == "after_fit_removed":
+            assert result is None and not live.sent  # the typed refusal at dispatch; no other key stands in
+            return
+        assert result["content"] == "Done."
+        assert len(live.sent) == 1
+        path, authorization, payload, shapes = live.sent[0]
+        assert path == ("/v1/responses" if after == "responses" else "/v1/chat/completions")
+        assert authorization == f"Bearer {key}"
+        assert ("input" in payload, "messages" in payload) == (after == "responses", after != "responses")
+        assert payload.get("tools") and shapes[-1] == after
+        if moment != "after_bind":  # that change was deliberately saved after the old fit
+            assert shapes[0] == before
+        assert live.owner.context_fit_plan.route_api_surface == after and call.context_fit_plan.route_api_surface == after
+
+
+@pytest.mark.parametrize("before,after", [("chat_completions", "responses"), ("responses", "chat_completions")])
+def test_the_task_finishes_after_two_openai_api_saves_before_its_next_post(monkeypatch, before, after):
+    """Two saves before dispatch must not end the task, drop prior work, or send either refused body."""
+    import queue
+
+    from ouroboros import loop
+    from ouroboros.outcomes import derive_loop_outcome
+
+    call_id = "call_prior_read"
+    result_text = "A file was already read: violet-31."
+    followup = "Use the prior read in the report."
+    with _live_openai_round(monkeypatch, before) as live:
+        live.messages.extend([
+            {"role": "assistant", "content": "I will read the source.", "tool_calls": [{"id": call_id,
+             "type": "function", "function": {"name": "read_file", "arguments": '{"path":"synthetic.txt"}'}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": result_text},
+            {"role": "user", "content": followup},
+        ])
+        fits_at_save = []
+
+        def save_after_fit(previous, surface, key):
+            assert not live.sent and live.measured[-1] == previous
+            fits_at_save.append(len(live.measured))
+            live.save(surface, key=key)
+
+        live.before_send = [lambda: save_after_fit(before, after, "fixture-named"),
+                            lambda: save_after_fit(after, before, "fixture-final")]
+        text, usage, trace = loop.run_llm_loop(
+            messages=live.messages, tools=live.registry, llm=live.client,
+            drive_logs=live.common["drive_logs"], emit_progress=lambda *_a, **_kw: None,
+            incoming_messages=queue.Queue(), task_type="task", task_id=live.common["task_id"],
+            event_queue=live.common["event_queue"], initial_effort=live.effort, drive_root=live.common["drive_root"])
+
+        assert text == "Done."
+        axes = derive_loop_outcome(text, usage, trace)["outcome_axes"]
+        assert axes["lifecycle"]["status"] == "completed" and axes["execution"]["status"] == "ok"
+        assert trace["tool_calls"] == []  # history was carried, not executed again
+        assert not live.before_send and len(fits_at_save) == 2
+        [(path, authorization, body, shapes)] = live.sent
+        assert len(shapes) > fits_at_save[-1] and shapes[-1] == before
+        assert authorization == "Bearer fixture-final" and body["model"] == "gpt-test"
+        if before == "responses":
+            assert path == "/v1/responses" and "messages" not in body
+            rows = body["input"]
+            assert any(row.get("type") == "function_call" and row.get("call_id") == call_id
+                       and row.get("name") == "read_file" for row in rows)
+            assert {"type": "function_call_output", "call_id": call_id, "output": result_text} in rows
+        else:
+            assert path == "/v1/chat/completions" and "input" not in body
+            rows = body["messages"]
+            assert any(call.get("id") == call_id and call.get(call.get("type"), {}).get("name") == "read_file"
+                       for row in rows if row["role"] == "assistant" for call in row.get("tool_calls", []))
+            assert any(row.get("role") == "tool" and row.get("tool_call_id") == call_id
+                       and row.get("content") == result_text for row in rows)
+        # Host facts may share an unsent user row. Require the follow-up in its visible text, on either API.
+        user_texts = [row["content"] for row in rows if row.get("role") == "user"]
+        assert any(followup in text for content in user_texts for text in (
+            [content] if isinstance(content, str) else [p["text"] for p in content if p.get("type") in {"text", "input_text"}]))

@@ -132,7 +132,6 @@ def test_browser_tools_launch_real_chromium(tmp_path, static_page_url, monkeypat
         raise RuntimeError("missing browser")
 
     with monkeypatch.context() as m:
-        m.setattr(browser_mod, "_playwright_ready", False)
         m.setattr(browser_mod, "_ensure_playwright_installed", fake_ensure_playwright_installed)
         with pytest.raises(RuntimeError, match="missing browser"):
             browser_mod._ensure_browser(subagent_ctx)

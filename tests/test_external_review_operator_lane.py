@@ -475,13 +475,15 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     the panel's first registry changes that environment, and the record says the green run of
     this very candidate does not cover it. An explicit owner path stays as given, and the
     binding stays strict: another worktree, index or browser path is not this candidate."""
+    from ouroboros import chromium_runtime
     from ouroboros.process_containment import ProcessContainer
     from ouroboros.test_environment import isolated_environment, retain_tree
 
-    site = tmp_path / "site"
-    bundle = site / "playwright" / "driver" / "package" / ".local-browsers" / "webkit-1"
+    site, pin = tmp_path / "site", chromium_runtime.host_pin()  # only the exact pinned build arms the default
+    bundle = site / "playwright" / "driver" / "package" / ".local-browsers" / pin.directory
     bundle.mkdir(parents=True)
-    (bundle / "pw_run.sh").write_text("", encoding="utf-8")
+    (bundle / pin.executable).write_text("", encoding="utf-8")
+    (bundle / chromium_runtime.RECEIPT_NAME).write_text(json.dumps(pin.receipt()), encoding="utf-8")
     (site / "playwright" / "__init__.py").write_text("", encoding="utf-8")
     env = isolated_environment(tmp_path / "env", REPO)
     env.pop("PLAYWRIGHT_BROWSERS_PATH", None)

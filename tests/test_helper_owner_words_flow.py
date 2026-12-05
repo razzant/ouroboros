@@ -21,58 +21,19 @@ import pytest
 
 from ouroboros import dialogue_store, owner_words as ow
 from ouroboros.chat_chain import format_address, row_address
-from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.dialogue_provenance import run_origin
 from ouroboros.loop_delivery import _effective_delivery_criteria
-from ouroboros.loop_messages import _initialize_owner_directives, _record_owner_directive
-from ouroboros.loop_round_limits import _drain_incoming_messages
+from ouroboros.loop_messages import _initialize_owner_directives
 from ouroboros.memory_view import _owner_words_block
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 from ouroboros.owner_relay import held_owner_messages, owner_quote, write_relay
 from ouroboros.subagent_work_order import DECLARED_WORDS_FACT
-from ouroboros.task_results import load_task_result
-from ouroboros.tools import control
-from ouroboros.tools.control_scheduling import _schedule_task
 from ouroboros.tools.registry import ToolContext
-from supervisor.task_dispatch import build_scheduled_task_payload
-from tests.test_available_subagents_runtime import _api_row, _settings
+from tests._helper_owner_words_shared import (  # noqa: F401  (autouse: the helper's actor)
+    ASKED, LATER, LATEST, ORIGIN_REF, _drain, _one_api_actor, _root, _schedule)
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-ASKED = "Build the quarterly report\nwith the regional split"
-LATER = "Add the charts too"
-LATEST = "Use last week's numbers"
-ORIGIN_REF = {"chat_id": 1, "ts": "2026-10-04T05:00:00+00:00", "client_message_id": "msg-1"}
 CARRIED = "[Owner words quoted verbatim; {ts}; Main; carried to this work by the host ({fact}); handle {address}]"
-
-
-@pytest.fixture(autouse=True)
-def _one_api_actor(monkeypatch):
-    monkeypatch.setattr(control, "load_settings", lambda: _settings(_api_row()))
-    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
-
-
-def _root(tmp_path, *, metadata=None, owner_said=True):
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, current_task_type="task")
-    ctx.task_id, ctx.event_queue = "root", queue.Queue()
-    ctx.task_metadata = {"root_task_id": "root", **(metadata if metadata is not None else
-                                                      {"origin_message_ref": dict(ORIGIN_REF)})}
-    ctx.task_contract = build_task_contract({"id": "root", "type": "task", "text": ASKED})
-    if owner_said:
-        _initialize_owner_directives(ctx, [{"role": "user", "content": ASKED}])
-        _record_owner_directive(ctx, source="owner_mailbox", content=LATER, msg_id="mail-1", origin={"mail_kind": "owner_text"})
-    return ctx
-
-
-def _schedule(ctx, objective="Collect the Q3 figures", subagent_id="api-builder", **extra):
-    """One real schedule: the tool's event, its requested record and the supervisor's payload."""
-    result = _schedule_task(ctx, subagent_id=subagent_id, objective=objective,
-                            expected_output="figures", memory_mode="empty", **extra)
-    assert not result.startswith("⚠️"), result
-    event = ctx.event_queue.get_nowait()
-    stored = load_task_result(ctx.budget_drive_root or ctx.drive_root, event["task_id"])
-    payload = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": ctx.task_id,
-                                            "text": event["objective"], "desc": event["objective"]})
-    return event, stored, payload
 
 
 def _child(tmp_path, payload):
@@ -91,15 +52,6 @@ def _late_row(tmp_path, text=LATEST, client_message_id="msg-2", ts="2026-10-04T0
     dialogue_store.append(tmp_path, "chat", row)
     write_owner_message(tmp_path, text, "root", msg_id=f"mail-{client_message_id}", client_message_id=client_message_id)
     return row, format_address(row_address(row))
-
-
-def _drain(ctx, messages=None):
-    """One mailbox drain of ``ctx`` as its loop runs it; ``(messages, controls)``."""
-    messages = [] if messages is None else messages
-    seen = getattr(ctx, "_loop_mailbox_seen_ids", None)
-    seen = seen if isinstance(seen, set) else set()
-    return messages, _drain_incoming_messages(messages, queue.Queue(), ctx.drive_root, ctx.task_id, None, seen,
-                                              owner_ctx=ctx)
 
 
 def _mail(ctx):

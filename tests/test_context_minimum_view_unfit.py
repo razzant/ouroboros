@@ -160,8 +160,9 @@ def test_a_work_room_only_shortfall_starts_with_the_existing_notice(tmp_path, mo
     assert 'Start room is smaller than requested' in shown.system_content_json
 
 
-def _drive_refused_child_start(tmp_path, monkeypatch, refusal):
-    """A pooled helper whose start is refused where its context is built: the result it stores. No model round may run."""
+def _drive_refused_start(tmp_path, monkeypatch, refusal, **turn):
+    """A pooled helper (or the ``turn`` fields' own start) refused where its context is built: its stored result and the
+    frames it emits. No model round may run."""
     from ouroboros import agent as agent_module
     from ouroboros.agent import Env, OuroborosAgent
     from ouroboros.subagent_runtime import select_subagent_snapshot
@@ -183,11 +184,159 @@ def _drive_refused_child_start(tmp_path, monkeypatch, refusal):
     monkeypatch.setattr(agent_module, "build_llm_messages", refused)
     monkeypatch.setattr(agent_module, "run_llm_loop", lambda **_kw: pytest.fail("no model round may run"))
     agent = OuroborosAgent(Env(repo_dir=repo, drive_root=drive))
-    agent._handle_task_scoped({"id": "helper", "type": "task", "chat_id": 1, "text": "Collect the figures",
-                               "delegation_role": "subagent", "configured_subagent": snapshot, "task_constraint": {},
-                               "parent_task_id": "root", "root_task_id": "root", "drive_root": str(drive),
-                               "budget_drive_root": str(drive)})
-    return load_task_result(drive, "helper")
+    helper = {"delegation_role": "subagent", "configured_subagent": snapshot, "task_constraint": {},
+              "parent_task_id": "root", "root_task_id": "root"}
+    events = agent._handle_task_scoped({"id": "helper", "type": "task", "chat_id": 1, "text": "Collect the figures",
+                                        "drive_root": str(drive), "budget_drive_root": str(drive), **(turn or helper)})
+    return load_task_result(drive, "helper"), events
+
+
+def _drive_refused_child_start(tmp_path, monkeypatch, refusal):
+    return _drive_refused_start(tmp_path, monkeypatch, refusal)[0]
+
+
+@pytest.mark.parametrize("executor", ["worker", "inline_degraded", ""])  # "": a row older than the carrier facts
+def test_a_text_turns_refused_start_is_the_same_named_outcome_on_every_carrier(tmp_path, monkeypatch, executor):
+    """#3206: a text turn a thread of the server carries (``inline_degraded``) ends as a worker's does. Its row says the
+    phrase with the next step, its Details the measured parts, the model and the window; its attempt is kept."""
+    with pytest.raises(fit.MinimumViewUnfit) as raised:
+        build_minimum_view(tmp_path / "fit", monkeypatch, "memory")
+    error = raised.value
+    result, events = _drive_refused_start(tmp_path, monkeypatch, error, _is_direct_chat=True, _attempt=3, metadata={
+        "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": executor}})
+    assert result["status"] == "failed" and result["reason_code"] == "context_capacity" and result["task_attempt"] == 3
+    [row] = [event for event in events if event["type"] == "send_message"]
+    notice = row["progress_meta"]["notice"]
+    # One line, never an error: the start's need against the window as its template says it, then a larger window.
+    assert row["text"] == notice["template"].format(**notice["values"]) and "\n" not in row["text"]
+    assert row["text"].startswith("This work's start needs about ") and notice["step"] == "larger_window"
+    assert notice["code"] == "context_capacity" and result["result"].endswith(notice["details"])
+    for fact in (f"{error.estimated_input_tokens:,}", "Model: synthetic. ", "own request was not sent", "92,000"):
+        assert fact in notice["details"], fact
+
+
+def test_a_call_on_the_agent_reports_its_own_refused_start(tmp_path, monkeypatch):
+    """The neighbour: a live call's refusal still leaves the agent, whose carrier closes the hub and words it."""
+    from unittest.mock import MagicMock
+    from ouroboros.agent import OuroborosAgent
+
+    with pytest.raises(fit.MinimumViewUnfit) as raised:
+        build_minimum_view(tmp_path / "fit", monkeypatch, "memory")
+    monkeypatch.setattr(OuroborosAgent, "_realtime_turn", MagicMock(), raising=False)
+    with pytest.raises(fit.MinimumViewUnfit):
+        _drive_refused_start(tmp_path, monkeypatch, raised.value, _is_direct_chat=True, metadata={
+            "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "inline_call"}})
+
+
+def test_an_input_limit_is_named_in_its_own_unit():
+    """#3276: the refused start's input against the input limit, never the frame's total (the limit plus the reserve)."""
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_view_facts import refusal_route
+    from ouroboros.context_window import WindowLimit, WindowRecord
+
+    def notice(kind, limit, reserve=24_576):
+        record = WindowRecord("r", **{kind: WindowLimit(limit, kind, "provider_metadata", "2026-11-29T00:00")}, reserve=reserve)
+        unfit = fit.MinimumViewUnfit("Core, assignment, resident control tools and work room cannot fit",
+                                     fixed_tokens=260_000, memory_tokens=40_000, reserve_tokens=reserve,
+                                     window_tokens=record.total_equivalent, ratio=1.0)
+        return _context_capacity_terminal(refusal_route(unfit, {"model": "m"}, record))[1]["host_notice_row"]
+
+    row = notice("input", 272_000)
+    capped = row["record"]
+    assert "needs about 300,000 tokens of input" in row["text"] and "input limit here is 272,000" in row["text"]
+    assert "296,576" not in capped and "324,576" not in capped
+    assert "needs about 300,000 tokens of input, and the model's input limit here is 272,000." in capped
+    assert "reserve for the reply and the work 24,576 · input limit 272,000" in capped and "window 272,000 input" in capped
+    total = notice("total", 272_000)["record"]
+    assert "needs about 325,000 tokens (its input plus" in total and "the model's limit here is 272,000." in total
+    assert "input limit" not in total
+    tiny = notice("total", 4096, reserve=8192)
+    assert "needs about 309,000 tokens" in tiny["text"] and "context window here is 4,096" in tiny["text"]
+    assert "the model's limit here is 4,096." in tiny["record"]
+    assert "reserve for the reply and the work 8,192 · limit 4,096" in tiny["notice"]["details"]
+
+
+@pytest.mark.parametrize("input_tokens,expected_kind,available,charged", [
+    (12_000, "input", 12_000, 0), (16_000, "total", 13_000, 1_000),
+])
+def test_cold_book_refusal_names_its_admitted_limit(input_tokens, expected_kind, available, charged):
+    from dataclasses import replace
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_view_facts import refusal_route
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.memory_floor import NO_VIEW
+
+    rec = WindowRecord("r", input=WindowLimit(input_tokens, "input", "user_setting", "2026-10-05"),
+                       total=WindowLimit(14_000, "total", "provider_metadata", "2026-11-01"),
+                       reserve=5_000, floor=1_000)
+
+    def fit_book(book, cold):
+        core = SimpleNamespace(required_book_tokens=lambda: book, opening_program_address="")
+        return fit._final_view(NO_VIEW, None, core, "low", None, fixed=100, ratio=1.0,
+            window=rec.total_equivalent, reserve=rec.reserve, output_reserve=8_000, window_record=rec,
+            start_room=False, require_admission=True, work=lambda: 0, optional_map=lambda: None, cold_return=cold)
+
+    fit_book(available, True)
+    with pytest.raises(fit.MinimumViewUnfit) as cold:
+        fit_book(available + 1, True)
+    with pytest.raises(fit.MinimumViewUnfit) as fresh:
+        fit_book(available + 1, False)
+    for error in (cold.value, fresh.value):
+        refusal_route(error, {"model": "m"}, replace(rec, reserve=error.response_reserve_tokens))
+    assert fresh.value.window["kind"] == "total" and fresh.value.book_bound is None
+    expected = rec.input if expected_kind == "input" else rec.total
+    assert cold.value.book_bound == (available, expected, charged)
+    window = cold.value.window
+    assert (window["tokens"], window["kind"], window["source"], window["observed_at"], window["basis"]) == (
+        expected.tokens, expected_kind, expected.source, expected.observed_at, expected.basis)
+    row = _context_capacity_terminal(cold.value)[1]["host_notice_row"]
+    assert row["notice"]["values"]["book"] == f"{available + 1:,}"
+    assert row["notice"]["values"]["room"] == f"{available:,}" and expected.observed_at in row["notice"]["details"]
+    assert ("input limit" if expected_kind == "input" else "14,000-token context window") in row["text"]
+    assert f"reserve charged {charged:,}" in row["notice"]["details"]
+
+
+def test_cold_book_without_a_sourced_limit_reports_only_available_input():
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_view_facts import refusal_route
+    from ouroboros.context_window import WindowRecord
+
+    unfit = fit.MinimumViewUnfit("book", fixed_tokens=130, memory_tokens=0, reserve_tokens=20,
+                                 window_tokens=120, ratio=1, required_book_tokens=130, book_bound=(100, None, 20))
+    refusal_route(unfit, {"model": "m"}, WindowRecord("r"))
+    row = _context_capacity_terminal(unfit)[1]["host_notice_row"]
+    assert unfit.window["tokens"] is None and unfit.window["source"] == unfit.window["kind"] == "unknown"
+    assert row["notice"]["values"] == {"book": "130", "room": "100"}
+    assert "100 tokens available for input" in row["text"] and "window unknown" in row["notice"]["details"]
+
+
+def test_the_owners_line_is_one_template_per_form_and_only_its_numbers_vary():
+    """The owner's row translates by its template (``host_notice.phrase``): "about" and "at least" are the template's
+    words and the numbers its only values; its step says what to do, and its Details hold what the line and the step
+    do not, never the line again (#3206)."""
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.host_notice import STEPS, notice_line
+
+    def row(fixed_tokens, memory_tokens=40_000, **kwargs):
+        unfit = fit.MinimumViewUnfit("Core, assignment, resident control tools and work room cannot fit",
+                                     fixed_tokens=fixed_tokens, memory_tokens=memory_tokens, reserve_tokens=24_576,
+                                     window_tokens=272_000, ratio=1.0, **kwargs)
+        return _context_capacity_terminal(unfit)[1]["host_notice_row"]
+
+    small, large = row(260_000), row(300_000)
+    bound, book = row(260_000, 0, memory_measured=False), row(260_000, required_book_tokens=30_000)
+    assert small["notice"]["template"] == large["notice"]["template"] and small["notice"]["values"] != large["notice"]["values"]
+    assert "about {need}" in small["notice"]["template"] and "at least {need}" in bound["notice"]["template"]
+    assert "with the development handbook it requires" in book["notice"]["template"]
+    assert [said["notice"]["step"] for said in (small, bound, book)] == ["larger_window", "larger_window", "required_book"]
+    for said in (small, large, bound, book):
+        notice = said["notice"]
+        assert said["text"] == notice["template"].format(**notice["values"])
+        assert all(value.replace(",", "").isdigit() for value in notice["values"].values()), notice["values"]
+        line = notice_line({"role": "system", "text": said["text"], "notice": notice}, "")
+        assert line == f"{said['text']} {STEPS[notice['step']]}"
+        assert "too small to start this work" not in notice["details"] and STEPS[notice["step"]] not in notice["details"]
+        assert notice["details"].count("Measured, in tokens: ") == 1 and said["record"].startswith("⚠️ This model's")
 
 
 def test_a_child_whose_start_cannot_fit_ends_as_context_capacity_and_its_parent_is_told(tmp_path, monkeypatch):

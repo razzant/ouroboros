@@ -679,10 +679,16 @@ def test_the_one_answer_refit_belongs_to_one_renewal(host_world, monkeypatch, en
             await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
             await late('E3-FIRST-RENEWAL-LATE-ANSWER')
             if ending == 'candidate-transport-closed':
+                lease = run.call.preparing.result()
                 await run.provider.connections[1].websocket.close(code=1012, reason='synthetic candidate loss')
+                # Lost while it waits, as this case says: its own reader has read the close before quiet is allowed
+                # (``stale()``). The provider's close handshake does not wait for that reader, which runs on the host's
+                # loop: a quiet commitment that comes first adopts it, meets ``prepared_stale`` and opens a third,
+                # sequential connection (Windows, run 47080687426), the other ordering this case does not pin.
+                await run.wait(lambda: lease.reader is not None and lease.reader.task.done(), 45)
             allow.set()
             await run.wait(lambda: run.call.preparing is None and not run.call.renewing, 45)  # the renewal ended unadopted
-            assert run.host.connection_number == 1, run.host.connection_number
+            assert run.host.connection_number == 1, (run.host.connection_number, run.host.timing.get('connections'))
             spent = run.host.state.get('answer_refit_spent')
             assert spent == (None if ending == 'candidate-transport-closed' else run.host._renewal_number), spent
             await run.quiet()

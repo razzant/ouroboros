@@ -26,7 +26,7 @@ export function ownerMessageBubble(feed, row, chatId) {
     }) || null;
     if (bubble && row.origin_projected && row.opening_input_kind) {
         const explanation = row.opening_input_kind === 'owner_press'
-            ? 'Button pressed without words. The label is the asking task’s text.'
+            ? 'Button pressed; no quotable text was recorded. The label is the asking task’s text.'
             : row.opening_input_kind === 'owner_card_input'
                 ? 'Card input received. Any button label is the asking task’s text, not the owner’s words.'
                 : 'Card answer. Any button label is the asking task’s text, not part of the answer.';

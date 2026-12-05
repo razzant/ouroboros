@@ -1462,7 +1462,46 @@ def test_text_surfaces_say_the_works_with_the_cards_words_and_an_unread_projecti
         {"name": "h", "activity": "waiting", "because": [ws.reason("helpers_running", count=1)]},
         {"name": "g", "activity": "paused", "because": [{"code": "paused_by_owner", "text": "Paused for the night"}]}]})
     assert [(w["reason"], w["reason_code"]) for w in counted] == [
-        ("2 subagents still working", ""), ("1 subagent still working", "helpers_running"), ("Paused for the night", "")]
+        ("2 subagents still working", ""), ("1 subagent still working", "helpers_running"),
+        ("You paused it", "paused_by_owner")]  # a reworded Pause may hold its author's words: they stay in the window
+    assert [w["reason_parts"] for w in counted] == [
+        {"text": "{count} subagents still working", "params": {"count": 2}},
+        {"text": "1 subagent still working", "code": "work.because.helpers_running"},
+        {"text": "You paused it", "code": "work.because.paused_by_owner"}]
+
+
+@pytest.mark.parametrize("change", [{"text": "Sleeping until something else"}, {"wake": [{"kind": "unheard-of"}]},
+                                    {"wake": [{"kind": "tasks"}]}, {"wake": ["task"]}, {"wake": {"kind": "task"}}])
+def test_a_sentence_its_facts_do_not_rebuild_is_said_whole_and_offers_nothing(change):
+    entry = ws.sleep_reason({"tasks": ["t"]}, {"t": "Atlas"})
+    assert ws._reason_parts(entry)["text"] == "Sleeping until {what}"
+    said, = ws.said_works({"works_complete": True, "works": [
+        {"name": "a", "activity": "waiting", "because": [{**entry, **change}]}]})
+    assert said["reason"] == {**entry, **change}["text"] and said["reason_parts"] == {}
+
+
+def test_a_technical_pause_is_said_in_the_hosts_words_only():
+    """Each of the seven sentences a pause for an unreadable record says is offered whole, under the window's own text
+    key; any other words recorded there may be someone's, so the short sentence stands for them."""
+    from ouroboros import pause_notices as notices
+
+    assert len(notices.AUTHORITY_WAIT_TEXTS) == 7
+    for text in notices.AUTHORITY_WAIT_TEXTS:
+        assert ws._reason_parts({"code": "technical_pause", "text": text}) == {"text": text}
+    said, = ws.said_works({"works_complete": True, "works": [
+        {"name": "a", "activity": "paused", "because": [{"code": "technical_pause", "text": "Stopped for the night"}]}]})
+    assert said["reason"] == "After a technical problem" and said["reason_code"] == "technical_pause"
+
+
+def test_a_project_holds_three_labels_are_told_apart_by_their_text(monkeypatch):
+    from ouroboros import project_admission as admission
+
+    labels = set()
+    for unscoped in (True, False):
+        monkeypatch.setattr(admission, "host_unscoped", lambda _task, value=unscoped: value)
+        labels |= {admission.project_hold_fact({"_project_admission_restore_hold": {"reason": cause}})["label"]
+                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed")}
+    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"])
 
 
 @pytest.mark.parametrize("kind,raw,marked", [("presence", {}, True), ("managed_task", {"_presence_turn": True}, True),

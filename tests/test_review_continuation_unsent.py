@@ -10,8 +10,8 @@ it within what remains, never on its stale bytes), and settling unsent and carry
 so two callers straddling the window end never leave an unsent seat with a sent run. An UNKNOWN send,
 whose row carried it, replays its exact key and bytes. An identical reissue of the round, the result delivery's collection and a
 commit's explicit collection reach the recorded choice before any cached roster, so none of
-them mints a competing wave. Only the engine and the API seat's model are scripted; time moves by
-patching ``deadline_utils.utc_now``.
+them mints a competing wave. The engine and the API seat's model are scripted. The original request
+can simulate preparation on its slot clock; continuation time moves via ``deadline_utils.utc_now``.
 """
 from __future__ import annotations
 
@@ -27,18 +27,18 @@ from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.observability import read_blob_ref
 from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
+from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
+from tests._review_session_route_shared import elapse_during_review_preparation
+from tests.test_receptive_commit_review import TASK, _git
 from tests.test_review_explicit_continuation import _call, _commit_call, _seat, _wave
 from tests.test_review_explicit_continuation import author as _author, fake_route as _fake_route
 from tests.test_review_explicit_continuation import stopped_wave as _stopped_wave
-from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
-from tests.test_receptive_commit_review import TASK, _git
 
 author, fake_route, stopped_wave = _author, _fake_route, _stopped_wave  # fixtures by name
 
 
 def _entered_at(monkeypatch):
-    """When the executor enters each session run, by operation id (``time.monotonic``): it read its window no later,
-    and a window only shrinks, so the time up to that instant bounds what a slow host can have taken from it."""
+    """When the executor receives each invocation, after its host timeout was computed."""
     from ouroboros import review_execution
 
     entered, run = {}, review_execution.run_delegated_review_session
@@ -48,12 +48,13 @@ def _entered_at(monkeypatch):
 
 
 def _timed_wave(a, monkeypatch):
-    """The wave whose session seat runs with a real window (its START carries ``maxSeconds``)."""
+    """The original session spends 5.25 s preparing its START in a 600 s window."""
     monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
-    entered, began = _entered_at(monkeypatch), time.monotonic()
-    first = _wave(a)
-    lost = math.ceil(max(entered.values()) - began)  # the START carries what remained of the 600 s, rounded up
-    assert 600 - lost <= a.engine.posts[0][0]["maxSeconds"] <= 600, a.engine.posts[0][0]
+    with monkeypatch.context() as first_clock:
+        elapse_during_review_preparation(first_clock, 5.25, slot_id="second")
+        first = _wave(a)
+    [(body, _key)] = a.engine.posts
+    assert body["maxSeconds"] == 595, body  # ceil(600 - 5.25)
     return first
 
 

@@ -910,3 +910,37 @@ def test_refresh_preserves_pressed_model_suggestion(touch_role_ui, gesture):
         finally:
             finger.close()
     assert not ui["posts"]
+
+
+# Another interface language, then a later dictionary of it, arriving while Settings shows an unlisted model ID
+# (i18n.js applyPayload, where the gateway's frames end): the help under the field and the same words in its open, empty
+# list are said again in place, as the words around them are; the typed ID, its caret and the open list stay. English
+# brings the English back (owner decision 27.11.2026, #4375 item 1: the help invites in the reader's language).
+MODEL_ID_HELP = "You can enter a model ID your source supports."
+APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
+HELP_WORDS = """(field) => { const owner = field.closest('.ui-model-chooser'), status = owner.querySelector('[data-model-custom]');
+    const list = document.getElementById(field.getAttribute('aria-controls'));
+    return {status: status.textContent, shown: !status.hidden, empty: list?.querySelector('.ui-model-empty')?.textContent ?? null,
+            open: field.getAttribute('aria-expanded'), value: field.value, caret: [field.selectionStart, field.selectionEnd],
+            focused: document.activeElement === field}; }"""
+
+
+def _language(revision, words):
+    return {"language": "art-x-test", "english": False, "revision": revision, "entries": {MODEL_ID_HELP: {"text": words}}}
+
+
+def test_the_typed_id_help_follows_the_interface_language_in_place(role_ui):
+    page, field = select_model_field(role_ui, 'Models')
+    field.fill('owner/new-unknown-id')
+    field.evaluate("e => e.setSelectionRange(3, 7)")
+    before = field.evaluate(HELP_WORDS)
+    assert before == {"status": MODEL_ID_HELP, "shown": True, "empty": MODEL_ID_HELP, "open": "true",
+                      "value": "owner/new-unknown-id", "caret": [3, 7], "focused": True}, before
+    for revision, words in ((1, "Ÿöü čåñ ëñţëř å ṁöðëł ÏÐ ÿöüř šöüřčë šüṗṗöřţš."),
+                            (2, "Ýóú ćáń éńtéŕ á ḿódél ÍD ýóúŕ śóúŕćé śúṕṕóŕtś.")):
+        page.evaluate(APPLY, _language(revision, words))
+        assert field.evaluate(HELP_WORDS) == {**before, "status": words, "empty": words}, revision
+    page.evaluate(APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+    assert field.evaluate(HELP_WORDS) == before
+    # Nothing is saved; the only writes are the overlay's report of the words its dictionary lacks.
+    assert [post for post in role_ui["posts"] if post[0] != "/api/ui/i18n/missing"] == []

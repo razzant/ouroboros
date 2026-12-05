@@ -195,5 +195,6 @@ def test_a_marked_row_round_trips_through_the_real_gateway(subscription_ui, sett
     expect(facts, "a custom endpoint has no known tariff; unknown is never zero").to_have_text("cost unknown")
     expect(settings_page(page, "agents/owner-row").locator("[data-subagent-delivery-cost]")).to_have_text("cost unknown")
     open_settings(page, "agents")
-    assert settings_page(page, "agents").locator('[data-agents-filter="reviewers"]').inner_text().strip() == "Reviewers 1"
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert " ".join(settings_page(page, "agents").locator('[data-agents-filter="reviewers"]').inner_text().split()) == "Reviewers 1"
     roles.capture(page, "reviewer-real-gateway-marked")

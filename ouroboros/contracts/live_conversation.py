@@ -12,11 +12,13 @@ dispatches tools, reserves money or silently drops input.
 Provider events (``LiveEvent.kind`` and its ``data``):
   ready            {input_rate, output_rate}: PCM16 mono rates the session takes and returns
   audio            {item_id, rate, pcm}
-  caption          {speaker: "owner"|"ouroboros", item_id, text, final, replace?, incomplete?}
+  caption          {speaker: "owner"|"ouroboros", item_id, text, final, replace?, incomplete?, audio_ms?}
+                   a final input caption may carry its recording's known end on this connection's audio clock
   speech_started   {}: someone spoke over the answer (only where interruptions are on)
-  input_started    {response_id?, item_id?} / input_done {}: native input boundaries
+  input_started    {response_id?, item_id?, audio_ms?} / input_done {audio_ms?}: native input boundaries
                    (VAD, transcription), the only evidence that the input side is quiet;
-                   a sent frame is not.
+                   a sent frame is not. audio_ms: where the boundary falls on the audio sent
+                   on this connection, when the engine reports it.
                    response_id: a response already begun for these words, its transcript lagging;
                    item_id: optional utterance id; when given, a final owner caption with that
                    item_id closes those words when recognition ends (empty text on failure,

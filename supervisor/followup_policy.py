@@ -23,6 +23,7 @@ import json
 import pathlib
 import uuid
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 
 from supervisor.cancel_publication import PEER_CANCEL_SOURCE
@@ -504,7 +505,6 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
             recorded = store._audit_schedule_mutation(phase="outcome", result=status, before=current, **audit)
             return {"ok": False, "changed": current != before, "status": status,
                     "schedule_id": current["id"], "schedule": store._audit_row(current),
-                    "running_or_queued": store._schedule_running_or_queued(current["id"], root),
                     "audit": "recorded" if recorded else "incomplete"}
         after = copy.deepcopy(current)
         if resolved:
@@ -525,9 +525,31 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
         return {"ok": recorded, "changed": True, **_declared_fact(current),
                 "status": "hold_released" if recorded else "changed_audit_incomplete",
                 "schedule_id": current["id"], "schedule": store._audit_row(current),
-                "running_or_queued": store._schedule_running_or_queued(current["id"], root),
                 "audit": "recorded" if recorded else "incomplete",
                 "detail": "Exact future hold released; enabled, fired task, money, deadline and other task holds preserved."}
+
+
+@contextmanager
+def restart_schedule_transaction(root):
+    """Acquire both locks in normal order; wait for an editor without Q."""
+    from supervisor import queue_schedules as store
+
+    deadline = time.monotonic() + store._SCHEDULE_LOCK_TIMEOUT_SEC
+    while True:
+        with ExitStack() as held:
+            try:
+                held.enter_context(store.schedule_transaction(root, timeout_sec=0.0))
+            except store.ScheduleLockTimeout as exc:
+                remaining = deadline - time.monotonic()
+                if exc.reason != "contention" or remaining <= 0:
+                    raise
+            else:
+                yield  # all restart state is read and committed under Q -> table
+                return
+        # Wait on only the table, then release it before trying Q again. An
+        # intervening editor can win, so the attempts share a single deadline.
+        with store.schedule_table_transaction(root, timeout_sec=remaining):
+            pass
 
 
 def record_restart(root, *, new=False):

@@ -9,7 +9,9 @@ inspection episode, a session row a delegated run.
 """
 
 import json
+import math
 import ntpath
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,7 +58,11 @@ from ouroboros.deep_self_review import (  # noqa: E402
 )
 from ouroboros.review_execution import ReviewAttemptResult, ReviewRouteKind, ReviewRouteUnavailable  # noqa: E402
 from ouroboros.reviewer_slot_config import ConfiguredReviewerSlot, reviewer_slot_last_executions  # noqa: E402
+from tests._review_session_route_shared import FakeLLM, _terminal_detail  # noqa: E402
+from tests._review_session_route_shared import fake_route as __fake_route  # noqa: E402
 from tests._review_substrate_shared import user_text as _user_text  # noqa: E402
+
+fake_route = __fake_route
 
 
 class _ScriptedLLM:
@@ -174,7 +180,8 @@ def test_native_row_runs_the_inspection_episode_over_repo_and_memory(review_repo
     # «Выполняется как» for the deep-review row, and the progress names the delivery.
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
     assert last["surface"] == "deep_self_review" and last["status"] == "responded"
-    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == "openai/fake-deep"
+    # The scripted replies name no model: what answered stays unknown, never the row's own label.
+    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == ""
     assert any("native_tool_rounds" in line for line in progress)
 
 
@@ -340,7 +347,9 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
     assert before < executor._logical_deadline_monotonic < before + 600
     assert executor.assignment.custody_root == review_drive and executor.assignment.call_type == "deep_self_review"
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
-    assert last["effective"] == {"route": "agent_session:codex", "model": "gpt-5.6-sol", "verdict_method": "report"}
+    # The engine accepted run-1, so the send was witnessed; the model is the one the session resolved.
+    assert last["effective"] == {"route": "agent_session:codex", "physical_dispatch_observed": True,
+                                 "model": "gpt-5.6-sol", "verdict_method": "report"}
     assert last["requested"]["session_target"] == "codex=gpt-5.6-sol" and last["requested"]["profile_id"] == "lagoon"
     # Without an owner deadline the window is the task's finite lifetime; with none either,
     # there is no window (retired pin: the 6 h operation fallback), never a socket timeout.
@@ -352,6 +361,42 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
         executor = _FakeSessionExecutor.instances[0]
         assert executor.assignment.slot.timeout_sec == expected
         assert (executor._logical_deadline_monotonic is None) == (expected is None)
+
+
+@pytest.mark.parametrize("opened,elapsed,window,expected", [
+    (124.00000000000013, 5.25, 900.0, 895),
+    (1024.0, 0.0, math.nextafter(900, math.inf), 901),
+    pytest.param(124.0, 30.0, 30.0, 1, id="elapsed-exactly-at-expiry"),
+    (124.0, 0.0, None, None),
+])
+def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
+    review_repo, review_drive, monkeypatch, fake_route, opened, elapsed, window, expected,
+):
+    from ouroboros import claudexor_daemon, review_execution
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: fake_route())
+    monkeypatch.setattr(review_execution, "session_route_for_review_slot", lambda _slot: review_execution.review_session_route())
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda _row: "")
+    monkeypatch.setattr("ouroboros.deadline_utils.review_operation_timeout_sec", lambda *_a, **_kw: window)
+    clock = [opened]
+    monkeypatch.setattr(deep_self_review, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    # The execution clock has a prior excluded quota wait; it is not the raw
+    # clock deep_self_review used when it opened this window.
+    monkeypatch.setattr(review_execution, "monotonic_now", lambda: clock[0] - 17.0)
+    original = review_execution.AgentSessionReviewExecutor._run_session
+
+    def run_session(executor):
+        clock[0] = opened + elapsed
+        return original(executor)
+
+    monkeypatch.setattr(review_execution.AgentSessionReviewExecutor, "_run_session", run_session)
+    fake_route.detail = _terminal_detail(_REPORT)
+    text, _usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
+                                       task_id="deep-wire", slot=_session_row())
+    assert text.endswith(_REPORT), text
+    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    assert ("maxSeconds" in body) is (expected is not None)
+    assert body.get("maxSeconds") == expected
 
 
 @pytest.mark.parametrize("gap", [False, True])
@@ -457,9 +502,9 @@ def test_memory_fact_precedes_every_runs_as_record_and_rides_the_returned_usage(
     recorded = []
     real_record = deep_self_review._record_execution
 
-    def spy(slot, usage, *, status, error=""):
+    def spy(slot, usage, *, status, **rest):  # a pass-through: the real record gets every argument (keep_on included)
         recorded.append((status, dict(usage)))
-        real_record(slot, usage, status=status, error=error)
+        real_record(slot, usage, status=status, **rest)
 
     monkeypatch.setattr(deep_self_review, "_record_execution", spy)
     monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")

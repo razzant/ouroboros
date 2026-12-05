@@ -145,7 +145,7 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
         task = {"model": binding["model"], "use_local_model": binding["use_local"], "model_role": "light",
                 "credential_profile_id": binding.get("model_account_override"), "model_route": None}
         route, evidence = resolve_context_fit_route(
-            task, allow_fetch=bool(binding["use_local"]) or provider_for_model(binding["model"]) == "claudexor")
+            task, allow_fetch=provider_for_model(binding["model"], use_local=bool(binding["use_local"])) in ("local", "claudexor"))
         density = _route_calibration_ratio(None, evidence.route_fp, route["model"])
         from ouroboros.response_limits import ResponseLimit
         reserve = ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(ANSWER_RESERVE_TOKENS)
@@ -464,15 +464,16 @@ def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, An
         cls = row_class(row, pos=pos, **lineage)
         author = {"label": f"{cls['author'].get('kind')}: {cls['author'].get('label')}"}
         if program_source(row) == "late_result":
-            items.append(_Row((address, row, pos), "", render_memory_row(address, row, author=author, model_reply=True),
+            items.append(_Row((address, row, pos), "", render_memory_row(address, row, author=author, model_reply=True, root=root),
                               "", address_only=True))
             continue
         task = str(row.get("task_id") or "")
         spoken = cls["lane"] == 1
-        line = render_memory_row(address, row, author=author, indent=INDENT, model_reply=True) if spoken or not task else ""
+        line = (render_memory_row(address, row, author=author, indent=INDENT, model_reply=True, root=root)
+                if spoken or not task else "")
         pointer = ""
         if spoken and cls["author"].get("kind") not in {"human", "agent"}:
-            chars = len(render_row_text(row, model_reply=True))
+            chars = len(render_row_text(row, model_reply=True, root=root))
             pointer = f"{memory_row_header(address, row, author=author)} (words, {chars} chars — read by address)"
         if cls["author"].get("kind") == "place_fact":
             pointer = f"{memory_row_header(address, row, author=author)} (reaction — read by address)"

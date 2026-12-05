@@ -82,21 +82,28 @@ def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
             f"that nothing ties to this task ({named}); whether {'it belongs' if one else 'they belong'} here is unknown.")
 
 
+_AUTHORITY_SUBJECTS = {
+    "dispatch_fence_unreadable": "which tasks are stopped for spending",
+    "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
+    "read_failed": "its spending record", "malformed_binding": "which spending account to use",
+    "start_custody_unreadable": "whether its delegated work started",
+    "owner_pause_authority_unreadable": "whether you paused its work",
+    "owner_launch_authority_unavailable": "whether it may start the next step",
+}
+
+
 def authority_subject(cause: str) -> str:
     """What the paused task could not read, in the reader's terms."""
-    return {
-        "dispatch_fence_unreadable": "which tasks are stopped for spending",
-        "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
-        "read_failed": "its spending record", "malformed_binding": "which spending account to use",
-        "start_custody_unreadable": "whether its delegated work started",
-        "owner_pause_authority_unreadable": "whether you paused its work",
-        "owner_launch_authority_unavailable": "whether it may start the next step",
-    }.get(str(cause or "").partition(":")[0], "")
+    return _AUTHORITY_SUBJECTS.get(str(cause or "").partition(":")[0], "")
 
 
 def authority_wait_text(cause: str) -> str:
     subject = authority_subject(cause)
     return f"The task will continue automatically when it can read {subject}." if subject else ""
+
+
+# Every sentence ``authority_wait_text`` can say: a technical pause in other words may quote someone.
+AUTHORITY_WAIT_TEXTS = frozenset(map(authority_wait_text, _AUTHORITY_SUBJECTS))
 
 
 # A Resume refused on money (``supervisor.budget_resume``). The answer's ``message`` is what every door shows

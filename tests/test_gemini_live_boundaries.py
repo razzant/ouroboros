@@ -99,6 +99,71 @@ def test_native_activity_and_late_transcript_hold_renewal(gemini):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("handle", ["", "previous"], ids=["fresh", "resumed"])
+def test_vad_offsets_follow_each_input(gemini, handle):
+    async def run():
+        session, wire = make_session(gemini, LiveOptions(resume_handle=handle))
+        try:
+            await session.open()
+            await session.receive()
+            await receive(session, wire, {"sessionResumptionUpdate": {"resumable": True, "newHandle": "next"}})
+            for start, end, start_ms, end_ms in (
+                ({}, {}, None, None),
+                ({"audioOffset": "0.446812500s"}, {"audioOffset": "0.665s"}, 446.8125, 665),
+                ({"audioOffset": "1.080s"}, {"audioOffset": "1.101s"}, 1080, 1101),
+                ({"audioOffset": "-1s"}, {}, None, None),
+            ):
+                await session.send(Audio(b"\x00\x00" * 6400, 16000))  # 400 ms of PCM per input
+                opened = await receive(session, wire, {"voiceActivity": {"type": "ACTIVITY_START", **start}})
+                assert [(e.kind, e.data) for e in opened] == [
+                    ("input_started", {"audio_ms": start_ms} if not handle and start_ms is not None else {})]
+                assert await receive(session, wire, {"voiceActivity": {"type": "ACTIVITY_END", **end}}) == []
+                await receive(session, wire, {"serverContent": {"inputTranscription": {"text": "Hello"}}})
+                closed = await receive(session, wire, {"serverContent": {"turnComplete": True}})
+                assert [e.kind for e in closed] == ["caption", "input_done"]
+                assert closed[0].data["final"]
+                assert closed[1].data == ({"audio_ms": end_ms} if not handle and end_ms is not None else {})
+                assert closed[0].data.get("audio_ms") == closed[1].data.get("audio_ms")
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", [
+    pytest.param({"serverContent": {"inputTranscription": {"finished": True}}}, id="finished"),
+    pytest.param({"serverContent": {"turnComplete": True}}, id="turn-complete"),
+    pytest.param({"voiceActivity": {"type": "ACTIVITY_START"}}, id="next-start"),
+    pytest.param(None, id="teardown"),
+])
+def test_final_input_caption_uses_the_reported_recording_end(gemini, ending):
+    from ouroboros import call_protocol as cp
+    from skills.live_conversation.driver import _Call
+    from tests._live_conversation_host import Host
+
+    async def run():
+        session, _ = make_session(gemini)
+        call = _Call(Host())
+        start, = await session.convert({"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "0s"}})
+        call.words_begun = 1
+        call.inputs.start(start.data.get("item_id"), start.data["audio_ms"])
+        pcm = b"\0\0" * 320  # 20 ms each. Only the first frame is inside the recording.
+        call.inputs.audio(cp.PeerAudio("meeting", cp.PEER_MEETING, pcm, frozenset({("Mira", 1)})), 16000)
+        call.inputs.audio(cp.PeerAudio("mic", cp.PEER_OWNER, pcm), 16000)
+        await session.convert({"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "0.020s"}})
+        part, = await session.convert({"serverContent": {"inputTranscription": {"text": "Blue."}}})
+        await call.caption(part.data)
+        events = session.final_captions() if ending is None else await session.convert(ending)
+        final, = [e for e in events if e.kind == "caption" and e.data["final"]]
+        assert final.data["audio_ms"] == 20
+        if ending is not None:
+            assert events.index(final) < [e.kind for e in events].index("input_done")
+        await call.caption(final.data)
+        assert call.rows.get_nowait() == dict(speaker="owner", item_id=part.data["item_id"], heard=True,
+            speaker_label="Mira", text="[Partial transcript] Blue." if ending is None else "Blue.")
+
+    asyncio.run(run())
+
+
 def test_partial_input_is_pending_without_vad_and_finishes_at_turn(gemini):
     async def run():
         session, wire = make_session(gemini)

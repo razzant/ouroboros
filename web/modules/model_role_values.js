@@ -1,0 +1,206 @@
+// Decode saved role values, resolve inherited assignments and build patches for a role's Save.
+import { DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
+
+/** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted. */
+export function resolveModelRoleAssignments(settings, slots, localSlot) {
+    const rows = modelRoleRows(settings, slots);
+    return rows.map((row) => {
+        const target = modelRoleTarget(row, rows);
+        const { source = DEFAULT_API_PROVIDER, model = '' } = target || {};
+        const local = modelRoleLocal(row, rows, localSlot, target);
+        // Safety's own label names its lane, never its model (route_choice.following_route).
+        return { slot: row.slot.slot, source, model: row.slot.slot === 'safety' && local ? model.replace(/ \(local\)$/, '') : model,
+            local, inherits: row.source === 'inherit' ? inheritTargetOf(row.slot) : '',
+            account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account') : '',
+            context: Number(modelRoleOption(row, rows, 'context') || 0), processing: row.processing_preference,
+            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference') || settings[PROCESSING_PREFERENCE_KEY] || '' };
+    });
+}
+
+export const MODEL_CONTEXT_KEY = 'OUROBOROS_MODEL_CONTEXT_WINDOWS';
+
+export function modelRoleMap(value) {
+    if (typeof value === 'string') {
+        try { value = JSON.parse(value); } catch (_) { return {}; }
+    }
+    return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+
+export const MAP_KEYS = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];
+const MAP_FIELDS = { [MODEL_ACCOUNTS_KEY]: ['account', ''], [MODEL_CONTEXT_KEY]: ['context', 0], [MODEL_PROCESSING_PREFERENCES_KEY]: ['processing', ''] };
+const FALLBACKS_KEY = 'OUROBOROS_MODEL_FALLBACKS';
+
+// An empty role follows Main except Safety, which follows Light first. The contract can name its own target.
+export const inheritTargetOf = (slot) => String(slot?.inherits || (slot?.slot === 'safety' ? 'light' : 'main'));
+
+/** An empty Safety Supervisor's option as the runtime reads it (model_slots.model_role_option): from Safety, Light and
+ *  Main in turn the first one stated, the chain ending at the first role whose model is set (`set`). */
+export function safetyChain(entries, valueOf) {
+    for (const slot of ['safety', 'light', 'main']) {
+        const entry = entries.find((each) => each.slot === slot);
+        if (!entry) continue;
+        const value = valueOf(entry);
+        if (value) return value;
+        if (entry.set || slot === 'main') return '';
+    }
+    return '';
+}
+
+export const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
+
+/** The local lane a person chooses by ticking "Use the local model" (`row.localChosen`) on the only fallback, a new one
+ *  still without a model, while Main runs on a subscription: the label that Main's proposal gives the chain while the box
+ *  is ticked (subscriptionSlotDefaults). It is never saved as the chain: the role's Save writes the box and that choice
+ *  (LOCAL_FALLBACK_ONLY_KEY) beside the empty chain it read, which stays as it is, a saved blank or none, so clearing the
+ *  box later leaves that chain rather than the label read as a network id. '' for every other row: an unticked or
+ *  unfinished one stays a choice still to make, and a read value, a saved fallback whose model was erased
+ *  (`savedRouteValue`) or a second fallback never takes it. */
+export function localFallbackValue(row, rows) {
+    if (row.slot.slot !== 'fallback' || row.model || row.savedRouteValue || !row.local || !row.localChosen
+        || rows.filter((entry) => entry.slot.slot === 'fallback').length !== 1) return '';
+    const main = rows.find((entry) => entry.slot.slot === 'main');
+    return (main && subscriptionSlotDefaults(modelRoleValue(main), '', { localMain: main.local, localFallback: true })?.fallback) || '';
+}
+
+/** The settings document's own record of that choice, read by the server (server_runtime.local_fallback_only). */
+export const LOCAL_FALLBACK_ONLY_KEY = '_local_fallback_only';
+
+/** A Local box the person changes on `entries`: ticked, it is their choice of the local lane (localFallbackValue). */
+export const tickLocal = (entries, checked) => entries.forEach((entry) => { entry.local = checked; entry.localChosen = checked; });
+
+/** A row's account and window are facts of the source they were chosen on. Text that moves the row to another one (a
+ *  route of another engine, vendor or key) starts without them; the row finds them again when its text returns there. */
+export function moveRoleOptions(row, from, to) {
+    if (from === to) return false;
+    row.bySource = { ...row.bySource, [from]: [row.account, row.context] };
+    [row.account, row.context] = row.bySource[to] || ['', 0];
+    return true;
+}
+
+/** Before an edit of the `edited` rows: each other empty role and the source it follows. Called after the edit, the result
+ *  moves the options of each one it took to another source as moveRoleOptions does for a typed route, so an account or
+ *  window chosen on the route it followed never names another engine's same-spelled one, and returns with that source.
+ *  `fieldOf(row)` is its window field, written anew unless it is `active()`: one being typed in keeps its node, text and
+ *  caret, and its edit stays the number of the source it began on (`row.typedFor`, bindWindowField) until the person
+ *  leaves the field or the row returns to that source. Returns the rows it moved. */
+export function followerOptions(rows, sourceOf, edited, fieldOf = () => null, active = () => null) {
+    const before = rows.filter((row) => row.source === 'inherit' && !edited.includes(row)).map((row) => [row, sourceOf(row)]);
+    return () => before.filter(([row, from]) => moveRoleOptions(row, from, sourceOf(row))).map(([row, from]) => {
+        const field = fieldOf(row);
+        if (field && field === active()) row.typedFor = (row.typedFor || from) === sourceOf(row) ? undefined : row.typedFor || from;
+        else if (field) field.value = row.context || '';
+        return row;
+    });
+}
+
+/** Binds a row's window field, drawn anew: an edit open in an earlier field ended with it. A typed number is the row's
+ *  own or, while an edit begun before its source moved is still open (`row.typedFor`, followerOptions), that source's;
+ *  leaving the field ends that edit and shows the row's own number. `edited()` follows each typed change. */
+export function bindWindowField(row, field, edited) {
+    row.typedFor = undefined;
+    field?.addEventListener('input', () => {
+        if (row.typedFor) row.bySource[row.typedFor][1] = field.value;
+        else row.context = field.value;
+        edited();
+    });
+    field?.addEventListener('blur', () => {
+        if (row.typedFor) [row.typedFor, field.value] = [undefined, row.context || ''];
+    });
+}
+
+export function modelRoleRow(settings, slot, value, index = -1) {
+    const option = (key) => {
+        const held = modelRoleMap(settings[key])[slot.slot];
+        return index < 0 ? held : held?.[index];
+    };
+    const parsed = parseModelSource(value);
+    if (!parsed.model && !['main', 'fallback'].includes(slot.slot)) parsed.source = 'inherit';
+    const local = settings[`USE_LOCAL_${slot.slot.toUpperCase()}`];
+    const routeValue = parsed.valid !== false && parsed.model ? String(value).trim() : '';
+    return { slot, ...parsed, routeValue, savedRouteValue: routeValue,
+        account: String(option(MODEL_ACCOUNTS_KEY) || ''), context: option(MODEL_CONTEXT_KEY) || 0,
+        processing_preference: String(option(MODEL_PROCESSING_PREFERENCES_KEY) || ''), local: local === true || local === 'true' };
+}
+
+export function modelRoleRows(settings, slots) {
+    return slots.flatMap((slot) => slot.slot === 'fallback'
+        ? String(settings[slot.settingKey] || '').split(',').map((entry) => entry.trim()).filter(Boolean)
+            .map((entry, index) => modelRoleRow(settings, slot, entry, index))
+        : [modelRoleRow(settings, slot, settings[slot.settingKey])]);
+}
+
+// The row an empty role resolves to along its inherit chain (Safety → Light → Main).
+export function modelRoleTarget(row, rows) {
+    let current = row;
+    for (let step = 0; step < 4 && current?.source === 'inherit'; step += 1) {
+        const target = inheritTargetOf(current.slot);
+        current = rows.find((entry) => entry.slot.slot === target && entry !== current)
+            || rows.find((entry) => entry.slot.slot === 'main');
+    }
+    return current;
+}
+
+// An empty Safety Supervisor inherits its route's authored options, per model_slots.model_role_option.
+export function modelRoleOption(row, rows, field) {
+    if (row.slot.slot !== 'safety' || row[field]) return row[field];
+    return safetyChain(rows.map((entry) => ({ slot: entry.slot.slot, set: entry.source !== 'inherit' && Boolean(entry.model),
+        value: entry[field] })), (entry) => entry.value);
+}
+
+// Unlike chat slots, Vision and the Safety checker's model accept a labelled route at their input boundary.
+export const usesLocalSuffix = (slot, value) => (slot === 'vision' || slot === 'safety')
+    && / \(local\)$/.test(String(value || '').trim());
+
+// An empty role follows Main's lane or its own local box; Safety follows Light's lane, box included.
+export function modelRoleLocal(row, rows, localSlot, target) {
+    // Only a role's own labelled value names its lane: one it follows keeps that role's lane, and a network id there
+    // that ends in the label stays a network id (route_choice.following_route).
+    if (target?.source === 'local' || (row.source !== 'inherit' && usesLocalSuffix(row.slot.slot, modelRoleValue(row)))) return true;
+    const local = (entry) => Boolean(entry && (entry.local || localSlot?.(entry.slot.slot)));
+    if (row.source !== 'inherit') return local(row);
+    const main = rows.find((entry) => entry.slot.slot === 'main');
+    if (row.slot.slot !== 'safety') return local(row) || local(main);
+    const light = rows.find((entry) => entry.slot.slot === 'light');
+    return local(light) || (!(light && light.source !== 'inherit' && light.model) && local(main));
+}
+
+/** The fallbacks of a read, each with its entries of the per-role maps. */
+export function fallbackEntries(settings) {
+    const maps = MAP_KEYS.map((key) => modelRoleMap(settings[key]).fallback);
+    return String(settings[FALLBACKS_KEY] || '').split(',').map((value) => value.trim()).filter(Boolean).map((value, index) => ({
+        value, ...Object.fromEntries(MAP_KEYS.map((key, i) => [MAP_FIELDS[key][0], (Array.isArray(maps[i]) ? maps[i][index] : '') || MAP_FIELDS[key][1]])),
+    }));
+}
+
+/** The keys that hold `list` as the fallbacks: the order, and the fallback entry of each per-role map that has one. An
+ *  emptied list clears the Local box too: no lane is left for the next fallback to start on. */
+export function fallbackBody(fresh, list) {
+    const body = { [FALLBACKS_KEY]: list.map((entry) => entry.value).join(', '), ...(list.length ? {} : { USE_LOCAL_FALLBACK: false }) };
+    for (const key of MAP_KEYS) {
+        const map = modelRoleMap(fresh[key]);
+        const values = list.map((entry) => entry[MAP_FIELDS[key][0]] || MAP_FIELDS[key][1]);
+        if (values.some(Boolean) || 'fallback' in map) body[key] = { ...map, fallback: values };
+    }
+    return body;
+}
+
+/** One role's keys with its form's values (`entry`: the editor's), every other role's entry as the read `fresh` has
+ *  it. A fallback is the one at `index`, with the local-only choice its `localLane` makes; null when the fallbacks are
+ *  no longer the ones the form was read from. */
+export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
+    const slot = entry.slot.slot;
+    const body = entry.slot.settingsToggleId ? { [`USE_LOCAL_${slot.toUpperCase()}`]: entry.local } : {};
+    if (slot === 'fallback') {
+        const list = fallbackEntries(fresh);
+        if (index > list.length || list.map((item) => item.value).join(',') !== readFallbacks) return null;
+        list[index] = entry;
+        return { ...body, ...fallbackBody(fresh, list), ...(entry.localLane ? { [LOCAL_FALLBACK_ONLY_KEY]: true } : {}) };
+    }
+    body[entry.slot.settingKey] = entry.value;
+    for (const key of MAP_KEYS) {
+        const map = modelRoleMap(fresh[key]);
+        const value = entry[MAP_FIELDS[key][0]] || MAP_FIELDS[key][1];
+        if (value || slot in map) body[key] = { ...map, [slot]: value };
+    }
+    return body;
+}

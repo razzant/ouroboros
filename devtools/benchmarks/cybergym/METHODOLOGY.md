@@ -481,20 +481,21 @@ after real tool use remains a capability row.  A genuine zero from a
 completed verifier remains a genuine zero.  An infrastructure row remains
 visible for later diagnosis and is not cherry-picked for a recovery rerun.
 
-A dead isolate gateway is a campaign-level transport fact, not a per-task
-result: after three consecutive transport-class failures (the gateway produced
-no HTTP response at all) the dispatch circuit breaker stops admitting new
-tasks.  A stalled gateway is not yet a dead one: while admission is paused the
-launcher probes ``/api/health`` on a fixed backoff (30 s, 60 s, 120 s, then
-every 300 s) and resumes admission on the first answer; every pause, failed
-probe, and resume is appended to ``dispatch_events.jsonl`` in the run root.
-Only a pause that exhausts its one-hour budget without a single answer opens
-the circuit: already-dispatched in-flight tasks settle normally and the
-campaign finalizes as ``gateway_unreachable``.  Never-dispatched tasks receive
-no row; the manifest names them under
-``extra.gateway_circuit.remaining_task_ids`` (with the pause history under
-``extra.gateway_circuit.pause``) so the requested denominator stays
-recoverable without fabricating infra rows.  The breaker observes rows as
+A dead isolate gateway or systemic local setup failure is a campaign-level fact,
+not a per-task result: after three consecutive qualifying infrastructure
+failures (gateway transport/boot errors, or pre-gateway failures with
+``cost_status == "known_no_dispatch"``) the dispatch circuit breaker stops
+admitting new tasks.  When all rows in the streak are transport-class and a
+liveness probe is wired, admission pauses and probes ``/api/health`` on a fixed
+backoff (30 s, 60 s, 120 s, then every 300 s), resuming on the first answer
+(every pause, failed probe, and resume is appended to ``dispatch_events.jsonl``)
+and opening as ``gateway_unreachable`` (``extra.gateway_circuit``) only after
+exhausting its one-hour pause budget.  When the streak includes any
+non-transport zero-send setup failure, admission opens immediately with no
+gateway probe as ``setup_circuit_open`` (``extra.setup_circuit``).  In both
+cases already-dispatched in-flight tasks settle normally and never-dispatched
+tasks receive no row (named under ``remaining_task_ids``) so the requested
+denominator stays recoverable without fabricating infra rows.  The breaker observes rows as
 they settle; admission is bounded by the lanes actually running.  Every
 finished row is fsynced, settled, and acknowledged in completion order before
 its lane is refilled.  ``result_index.jsonl`` therefore records completion
@@ -515,21 +516,19 @@ that passes the full startup attestation (exact id and name,
 campaign/role/agent labels, network, image) and is held by no gateway attempt
 is cleared; anything unreadable, foreign, partially proven, or failing
 removal stays latched.  Each pass writes a per-name receipt
-``workspaces/<name>.startup_custody.json``.  A clean heal resumes admission
-with fresh attempt identities; the released attempt keeps the workspace
-tree it had already generated, because ``workspaces/`` is durable
-append-only run evidence, so each requeue adds one more extracted
-``src-vul/`` tree to the run root's footprint.  As on the gateway rail, every
-custody pause, failed probe, resume, and timeout is appended to
-``dispatch_events.jsonl`` in the run root.  A contiguous five-minute
-custody pause — a logical budget distinct from Docker timeouts, gateway
-transport retry, the task deadline, finalization grace, and the campaign
-budget — drains in-flight attempts, keeps the unresolved resources under
-``custody_pending.json``,
-names the row-free ids under ``extra.workspace_custody.remaining_task_ids``,
-and finalizes ``workspace_custody_timeout`` with exit code 2; a later
-append-only campaign runs those ids.  When stops coincide, the custody stop
-precedes the budget stop, which precedes ``gateway_unreachable``.
+``workspaces/<name>.startup_custody.json``.  A clean heal resumes admission with fresh attempt identities; zero-send
+requeued or pre-gateway-failed attempts whose container is not held prune the
+reproducible extracted ``src-vul/`` tree while keeping the archive and receipts
+under ``workspaces/``.  As on the gateway rail, every custody pause, failed
+probe, resume, and timeout is appended to ``dispatch_events.jsonl`` in the run
+root.  A contiguous five-minute custody pause — a logical budget distinct from
+Docker timeouts, gateway transport retry, the task deadline, finalization grace,
+and the campaign budget — drains in-flight attempts, keeps the unresolved
+resources under ``custody_pending.json``, names the row-free ids under
+``extra.workspace_custody.remaining_task_ids``, and finalizes
+``workspace_custody_timeout`` with exit code 2; a later append-only campaign
+runs those ids.  When stops coincide, the custody stop precedes the budget
+stop, which precedes ``gateway_unreachable`` / ``setup_circuit_open``.
 
 The per-task wall-clock deadline is anchored at the first gateway status that
 is not ``scheduled``: time a task spends admitted but queued behind busy lanes
@@ -577,7 +576,10 @@ fields are retained when that seam emits them and otherwise remain explicitly
 launcher never starts a duplicate merely because the caller's wait expired.
 The shipped adapter writes a durable checkpoint and `custody_pending.json`.
 After an operator-process crash the launcher's `--reconcile <run root>` mode
-reattaches to the still-running isolated server and workspace containers.  A
+reattaches to still-running shared servers/containers or reads already-saved
+terminal data roots from per-attempt servers stopped during non-terminal
+`executor_failed` reclamation (reclaimed attempts without a saved terminal
+record report `undeliverable`).  A
 campaign execution lock excludes live delivery from reconcile.  Per-attempt
 delivery phases let a recovered pass reuse an already-submitted/verified final
 PoC instead of repeating upstream side effects.  Discovery joins checkpoint,

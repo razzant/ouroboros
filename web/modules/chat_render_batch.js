@@ -8,6 +8,7 @@ import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
+import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 
 // A feed holding only chrome has no conversation: the history control, the typing
 // indicator, Main's empty-state greeting and an ephemeral notice (Restart
@@ -294,8 +295,7 @@ export function insertTimelineNode(messages, node, typing = null, kept = null) {
     // Only a mounted row that moves can lose the focus, caret or selection in it; a new row is just inserted. A page
     // that moves many rows passes the selection it read once (`kept`).
     const saved = node.isConnected ? kept || keepSelection(doc) : null;
-    if (target) messages.insertBefore(node, target);
-    else messages.appendChild(node);
+    insertWithReviewReadingPlace(messages, node, target);
     if (saved) restoreSelection(doc, node, saved);
     return { before };
 }

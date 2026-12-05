@@ -12,7 +12,7 @@
 // finger holds, and when the menu opens it lifts over the dimmed feed, with a haptic (haptics.js), until the menu
 // closes (style.css: an addressed line inside a card takes a colour step instead, since the card clips a lift);
 // and a row that offers Reply can be swiped left to reply (chat_row_swipe.js), with the same Reply.
-import { REPLY_ICON } from './chat_reply.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { createRowSwipe } from './chat_row_swipe.js';
 import { createGestureTail } from './gesture_tail.js';
 import { haptic } from './haptics.js';
@@ -273,7 +273,7 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         ['scroll', onScroll]];
     for (const [type, handler] of listeners) feed.addEventListener(type, handler);
     const win = doc.defaultView || globalThis.window;
-    const disposeSwipe = createRowSwipe({ feed, rowOf, icon: REPLY_ICON, replyRef, reply: (ref) => replies.start(ref), win, doc,
+    const disposeSwipe = createRowSwipe({ feed, rowOf, icon: SHELL_ICONS.reply, replyRef, reply: (ref) => replies.start(ref), win, doc,
         isStack: () => isStackLayout(), isCoarse: () => Boolean(win?.matchMedia?.('(pointer: coarse)')?.matches),
         onLayout: (sync) => onLayoutChange(() => sync(), { w: win }) });
 

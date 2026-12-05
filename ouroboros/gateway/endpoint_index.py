@@ -24,6 +24,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/settings",
     "POST /api/settings",
     "POST /api/settings/secret",
+    "GET /api/settings/github-origin",
+    "POST /api/settings/github-origin",
     "GET /api/ui/preferences",
     "POST /api/ui/preferences",
     "POST /api/ui/holds",
@@ -299,7 +301,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
         "200:OnboardingSubagentsPreviewResponse 400,409,503:SettingsWriteRefusal", "OnboardingCompleteRequest",
-        note="read-only actor draft for the same payload completion would save"),
+        note="read-only draft with selected proposals applied; for matching completion send a nonblank Main, all shown models and the roster"),
     "POST /api/onboarding/model-catalog": Shape(
         "200:ModelCatalogResponse 400,409:SettingsWriteRefusal", "OnboardingCompleteRequest", query="provider_id",
         note="read-only; the model catalog of the access an unsaved setup draft names (its access fields alone)"),
@@ -316,10 +318,15 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:SettingsReadResponse", query="websearch_preview response_limit_preview model account local backend",
         note="masked secrets read back as placeholders; sending a placeholder keeps the stored value"),
     "POST /api/settings": Shape(
-        f"200:SettingsSaveResponse {_SETTINGS_REFUSAL} 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
+        "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
         note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first"),
     "POST /api/settings/secret": Shape("200:SettingsSecretResponse 400,404,409:ErrorResponse", "SettingsSecretRequest",
                                        note="reveals one stored secret, no-store; writes nothing"),
+    "GET /api/settings/github-origin": Shape("200:GitHubOriginStatus 409,503:SettingsWriteRefusal",
+                                             note="local Git and settings only; HEAD has the same status without a body; no provider request"),
+    "POST /api/settings/github-origin": Shape(
+        "200:GitHubOriginPreview|GitHubOriginSaved|GitHubOriginLocalOnly 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "GitHubOriginRequest",
+        note="POST alone interprets actions; omitting confirmation on a recognized connect/create previews; confirmation binds account, repository, visibility, current origin and local-only state; local_only stops further automatic pushes; does not push"),
     "GET /api/ui/preferences": Shape("200:UiPreferencesResponse"),
     "GET /api/ui/contributions": Shape("200:UiContributionsResponse", note="live contributions, offers and owner preferences; no-store"),
     "POST /api/ui/preferences": Shape("200:UiPreferencesResponse 400,503:ErrorResponse", "json"),
@@ -527,7 +534,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ProjectFolderResponse 400,404,409,500:ErrorResponse", "ProjectFolderRequest",
         note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder"),
     "GET /api/fs/dirs": Shape("200:FsDirsResponse 400,403,404,500:ErrorResponse", query="path"),
-    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path"),
+    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path filter"),
     "GET /api/files/read": Shape(f"200:FileBrowserReadResponse {_FILE_ERRORS}", query="path"),
     "GET /api/files/content": Shape(f"200:file {_FILE_ERRORS}", query="path"),
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",
@@ -559,7 +566,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/extensions/{skill}/settings_section": Shape("200:ExtensionSettingsSectionResponse 400:ErrorResponse"),
     "GET /api/extensions/{skill}/ui/{revision}/{path:path}": Shape("200:any 404:empty", note="captured live ui assets; stale revisions are unavailable"),
     "ANY /api/extensions/{skill}/{rest:path}": Shape(
-        "200:any 404,405,409,413,502:ErrorResponse", "any", note="the skill's own route, inside its own prefix"),
+        "200:any 404,405,409,413,502:ErrorResponse", "any", headers="X-Ouroboros-Extension-Generation",
+        note="the skill's own route, inside its own prefix; a named publication generation that is not the route's is 409"),
     "POST /api/skills/{skill}/toggle": Shape(f"200:SkillToggleResponse {_SKILL_REFUSAL}", "SkillToggleRequest",
                                              note=f"broadcasts extension_lifecycle when an extension changed; {_IN_LANE}"),
     "POST /api/skills/{skill}/delete": Shape("200:SkillDeleteResponse 400,403,404,409,500:SkillActionRefusal",
@@ -685,11 +693,14 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:LocalModelStartResponse 400,403,409:ErrorResponse 412:LocalModelRuntimeMissingResponse", "LocalModelStartRequest",
         note="not idempotent; the request stays open while the model downloads; then poll status; "
              "403 managed_by_deployment: the server a deployment checker answers from"),
-    "POST /api/local-model/stop": Shape("200:StatusResponse", note="status stopped; also aborts a runtime install"),
+    "POST /api/local-model/stop": Shape("200:StatusResponse 500:ErrorResponse",
+                                        note="status stopped; also aborts a runtime install; 500: the server or its "
+                                             "installer outlived its kill or its end is unconfirmed, Stop again"),
     "POST /api/local-model/test": Shape("200:LocalModelTestResponse 400:ErrorResponse",
                                         note="two real completions; a failed probe is 200"),
-    "POST /api/local-model/install-runtime": Shape("200:StatusResponse 403:ErrorResponse",
-                                                   note="installing or already_installing; poll status runtime_status"),
+    "POST /api/local-model/install-runtime": Shape(
+        "200:StatusResponse 400,403,409:ErrorResponse", "LocalModelInstallRequest|empty",
+        note="installing or already_installing; optional start_after_install starts once after verified success"),
     "GET /api/mcp/status": Shape("200:McpStatusResponse"),
     "POST /api/mcp/refresh": Shape("200:McpRefreshResponse 400:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
     "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",

@@ -81,6 +81,65 @@ def test_one_occurrence_one_receipt_with_the_room_address(q, monkeypatch):
     assert row["occurrence"]["phase"] == "admitted" and row["enabled"] is False and row["completed_at"]
 
 
+@pytest.mark.parametrize("write_snapshot", [True, False])
+def test_final_schedule_snapshot_has_its_own_q_phase(q, monkeypatch, write_snapshot):
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from supervisor import queue_publication
+    from supervisor.loop_load import MeasuredRLock
+
+    lock = MeasuredRLock()
+    monkeypatch.setattr(q.queue, "_queue_lock", lock)
+    # Ordinary marks are deferred; the real final barrier still writes synchronously.
+    monkeypatch.setattr(queue_publication, "_PUBLISHER", threading.current_thread())
+    _row(q, intent={"kind": "system_repo"})
+    lock.drain()
+    at_write, release_write = threading.Event(), threading.Event()
+    atomic_write = q.queue.atomic_write_text
+    writes = []
+
+    def write(path, text):
+        if path == q.queue.QUEUE_SNAPSHOT_PATH and json.loads(text).get("reason") == "scheduled_tasks":
+            writes.append(lock._is_owned())
+            at_write.set()
+            if not release_write.wait(10):
+                raise TimeoutError("the test did not release its snapshot writer")
+            if not write_snapshot:
+                return False
+        return atomic_write(path, text)
+
+    monkeypatch.setattr(q.queue, "atomic_write_text", write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tick = pool.submit(q.queue.check_scheduled_tasks)
+        try:
+            assert at_write.wait(10)
+            # A phase is published only with its ended outer hold. This diagnostic
+            # slice also proves that the old Q contention is still present.
+            overlap = lock.acquire(blocking=False)
+            if overlap:
+                lock.release()
+            assert not overlap
+            before = lock.drain().get("longest_schedule_hold", {}).get("phases", {})
+            assert "queue_snapshot_publish" not in before
+        finally:
+            release_write.set()
+        tick.result(timeout=10)
+
+    assert writes == [True]
+    phases = lock.drain()["longest_schedule_hold"]["phases"]
+    assert phases["table_write"]["count"] == 1  # in this admission hold, not the earlier claim pass
+    final = phases["queue_snapshot_publish"]
+    assert (final["count"], final["failed"]) == (1, int(not write_snapshot))
+    occurrence = _rows(q)["s1"]["occurrence"]
+    receipt = load_task_result(q.root, occurrence["task_id"])["schedule_admission"]
+    assert (occurrence["phase"], receipt["token"], receipt["dispatch"]) == (
+        "admitted", occurrence["token"], "none",
+    )
+    assert [task["id"] for task in q.pending] == ([occurrence["task_id"]] if write_snapshot else [])
+
+
 def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
     from ouroboros import consciousness_allowance
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
@@ -177,6 +236,57 @@ def test_resource_intent_is_resolved_at_admission(q, tmp_path, case):
     assert task["metadata"]["resource_intent"]["kind"] == {
         "room_current": "room_default", "room_folderless": "room_default", "explicit_gone": "explicit_resource",
         "explicit_kept": "explicit_resource", "explicit_none": "explicit_none"}[case]
+
+
+@pytest.mark.parametrize(("named", "project_id"), [("source", "ledger"), ("workspace_root", "ledger"), ("workspace_root", "")],
+                         ids=["source", "workspace_root", "workspace_root-in-main"])
+def test_a_start_that_names_a_folder_and_opts_its_task_out_records_no_folder_for_its_followup(
+        q, tmp_path, monkeypatch, named, project_id):
+    """``workspace='none'`` outranks a folder the same start names: the task runs without one, so the choice recorded
+    for it, and carried by its follow-up, is no folder. An explicit folder with no address could never come due."""
+    import queue as bus
+
+    from ouroboros.projects_registry import get_project
+    from ouroboros.tools.control_routing import _start_task
+    from ouroboros.tools.followup import _handle_schedule_followup
+    from ouroboros.tools.registry import ToolContext
+    from supervisor import workers
+    from supervisor.events import _handle_promote_chat_to_task
+
+    folder, events, prepared = tmp_path / "ledger-folder", [], bus.Queue()
+    folder.mkdir()
+    monkeypatch.setattr(workers, "DRIVE_ROOT", q.root)
+    monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: prepared)
+    host = SimpleNamespace(DRIVE_ROOT=q.root, REPO_DIR=workers.REPO_DIR, WORKERS=workers.WORKERS, PENDING=q.pending,
+                           bridge=None, append_jsonl=lambda *_a, **_kw: None, enqueue_task=q.queue.enqueue_task,
+                           persist_queue_snapshot=lambda **_kw: True, load_state=lambda: {"owner_chat_id": 1})
+    caller = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id="caller", current_chat_id=1,
+                         pending_events=events)
+    _start_task(caller, "Write the ledger report", title="Ledger report", project_id=project_id, workspace="none",
+                **{named: str(folder)})
+    [event] = events
+    outcome = _handle_promote_chat_to_task(event, host)
+    if named == "source":
+        assert outcome["status"] == "preparing", outcome
+        outcome = _handle_promote_chat_to_task(prepared.get(timeout=60), host)
+    assert outcome["status"] == "scheduled", outcome
+
+    [root] = q.pending
+    worker = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id=root["id"], current_chat_id=root["chat_id"],
+                         task_metadata=root["metadata"], project_id=root.get("project_id") or "")
+    reply = _handle_schedule_followup(worker, objective="Check the ledger again", run_at="2000-01-01T00:00:00+00:00",
+                                      relation="independent")
+    assert reply.startswith("FOLLOWUP_SCHEDULED"), reply
+    q.queue.check_scheduled_tasks()
+    [row] = _rows(q).values()
+    assert not row.get("hold"), row["hold"]
+    [_root, due] = q.pending
+    assert not root.get("workspace_root") and not due.get("workspace_root")
+    assert root["metadata"]["resource_intent"] == due["metadata"]["resource_intent"] == (
+        {"kind": "explicit_none", "project_id": project_id} if project_id else {"kind": "system_repo"})
+    if named == "source":  # the Project still gets the folder its source names
+        assert get_project(q.root, project_id)["working_dir"] == str(folder.resolve())
 
 
 @pytest.mark.parametrize("origin", ["external_workspace", "missing", "bound_to_project"])

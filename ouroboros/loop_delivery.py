@@ -126,6 +126,7 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
     if drive_root is None or not task_id:
         return ""
     try:
+        from ouroboros.child_result_handoff import claim_changed_reminder, shown_child_readers
         from ouroboros.task_status import format_subagent_absorption_message
 
         metadata = getattr(tools._ctx, "task_metadata", {}) if isinstance(getattr(tools._ctx, "task_metadata", {}), dict) else {}
@@ -147,21 +148,11 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
             child for child in children
             if _loop()._child_disposition_state(child) not in HANDLED_CHILD_DISPOSITIONS
         ]
-        from ouroboros.tools.join_ledger import _child_result_sha256
-
-        pairs = frozenset(
-            f"{child.get('task_id') or child.get('id')}:{_child_result_sha256(child)}"
-            for child in children
-        )
-        shown = frozenset(getattr(tools._ctx, "_subagent_handoff_shown", None) or ())  # a list across a continuation
-        # P5: shown again ONLY on a structured change — a child result (id:sha) this parent was not handed
-        # yet; a decision recorded for some children drops them from the set and re-attaches nothing. Never
-        # by parsing final PROSE; finalizing with unhandled children appends a loud orphan note (P1).
-        if pairs - shown:
-            tools._ctx._subagent_handoff_shown = sorted(shown | pairs)
+        if claim_changed_reminder(tools._ctx, children):
             _absorb_budget = 160_000 if str(get_context_mode()).lower() == "max" else 60_000
             return format_subagent_absorption_message(
                 children, parent_task_id=task_id, budget_chars=_absorb_budget,
+                shown_whole=shown_child_readers(tools._ctx),
             )
     except Exception:
         log.debug("Failed to build subagent handoff reminder", exc_info=True)
@@ -1290,10 +1281,12 @@ def _no_tool_final_answer(
             handoff_msg = _loop()._compute_subagent_handoff(tools, limit_ctx.drive_root, limit_ctx.task_id, content)
             if handoff_msg:  # the pre-delivery notice rides the same door: one door, one return
                 notice = _loop()._claim_pre_delivery_notice(tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace)
-                handoff_msg = f"{handoff_msg}\n\n{notice}" if notice else handoff_msg
                 if ready and content and content.strip():
                     messages.append({"role": "assistant", "content": content})
-                _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}")
+                from ouroboros.child_result_handoff import CHILD_HANDOFF_KIND, stage_whole_children
+                _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}"
+                                                      + (f"\n\n{notice}" if notice else ""), slot=tools._ctx, kind=CHILD_HANDOFF_KIND)
+                stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
                 emit_progress(note)

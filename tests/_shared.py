@@ -25,6 +25,32 @@ def answer_projects(route, rows):
     route.fulfill(json={"projects": [row for row in rows if not wanted or row["id"] == wanted[0]]})
 
 
+def press_native_clear(page, selector):
+    """A real press on the engine's own clear (×) of a filled search field, which Chromium and WebKit each draw at the
+    field's trailing end a little apart: presses step in from that end (one elsewhere only moves the caret). Returns how
+    far in the press that emptied the field landed, or None when none did (no clear is drawn)."""
+    field = page.locator(selector)
+    box = field.bounding_box()
+    for inset in range(2, 36, 2):
+        page.mouse.click(box["x"] + box["width"] - inset, box["y"] + box["height"] / 2)
+        if field.input_value() == "":
+            return inset
+    return None
+
+
+# A page's glyph that points to the line's end, read where it is drawn (Playwright `evaluate` on the glyph's element):
+# its computed `scale` left to right, then right to left as i18n.js turns an RTL language on, the document's own
+# direction put back. ["none", "-1 1"] is a glyph that its direction mirrors (DESIGN §10 "Icons").
+LINE_END_SCALES = """el => {
+    const root = document.documentElement, was = root.getAttribute('dir'), scale = () => getComputedStyle(el).scale;
+    const ltr = scale();
+    root.dir = 'rtl';
+    const rtl = scale();
+    if (was === null) root.removeAttribute('dir'); else root.setAttribute('dir', was);
+    return [ltr, rtl];
+}"""
+
+
 def producer_evidence_dir(fallback, name, *, env=()):
     """Where one test producer's published diagnostics (frames, DOM, JSON) go: one destination per invocation.
 
@@ -498,3 +524,14 @@ def run_absent_in(store_id):
     error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
     error.problem = {"error": "no such run", "context": {"storeId": store_id}}
     return error
+
+
+def _finish_reset(drive):
+    from supervisor import state_initialization as reset
+
+    reset_id = reset.request_runtime_reset(drive, launch_protection=lambda: "local")
+    assert reset.hand_off_runtime_reset(drive, []) == "reset_requested"
+    reset.accept_runtime_reset(drive, boot_protection=lambda: "local")
+    receipt = reset.reset_status(drive)
+    assert receipt["status"] == "complete" and receipt["reset_id"] == reset_id
+    return reset_id

@@ -211,19 +211,40 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     schemas = getattr(limit_ctx, "tool_schemas", None)
     density = usage.get("_context_measurement_density") or 1.0
     plan = getattr(tools._ctx, "context_fit_plan", None)
-    def estimate(rows, chars=False):  # the refused request's estimate (``chars``: unrounded, the cut's ``fine``)
-        return estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
-            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", ""),
-            chars=chars)
-    def measure(rows):
-        return math.ceil(estimate(rows) * density)
+    from ouroboros.context_anchor import main_input_anchor
+    from ouroboros.context_measurement import _ordinary_rows, measured_book_placement
+
     capacity = usage.get("_context_capacity_total_tokens")
     reserve = usage.get("_context_response_reserve_tokens") or 0
     book = int(usage.get("_context_required_book_tokens") or 0)
+    mode = usage.get("_context_fit_mode") or getattr(limit_ctx, "active_context_mode", None)
+    placement = measured_book_placement(plan, mode, messages) if book and mode else None
+    shape = dict(provider=getattr(plan, "provider", ""), reasoning_effort=getattr(limit_ctx, "active_effort", ""),
+                 base_url=getattr(plan, "route_base_url", ""), api_surface=getattr(plan, "route_api_surface", ""))
+    anchor = None
+    # Keep the round's pricing basis; handbook placement only decides how to remove the handbook.
+    if (usage.get("_context_measurement_basis") == "fresh_route_usage"
+            and usage.get("_context_anchor_input_tokens") is not None):
+        anchor, _ = main_input_anchor(usage, plan)
+    price = anchor.measure if anchor is not None else lambda raw: math.ceil(raw * density)
+    # renewal_seed and physical_window_cut retain this leading row in every trial.
+    ordinary_lead = _ordinary_rows(messages[:1], placement)[0] if placement is not None else None
+
+    def measure(rows):
+        return price(estimate_context_prompt_tokens(rows, schemas, **shape))
+
+    def ordinary_measure(rows):
+        if ordinary_lead is not None:
+            return measure([ordinary_lead, *rows[1:]])
+        return measure(rows) - book
+
+    def ordinary_fine(rows):  # the physical cut's ``fine``: those rows' characters, unrounded, of the same request shape
+        rows = [ordinary_lead, *rows[1:]] if ordinary_lead is not None else rows
+        return estimate_context_prompt_tokens(rows, schemas, chars=True, **shape)
     # A required handbook is kept, never paid for: only what a view without it could not hold renews or cuts,
     # and an excess nothing measures is not guessed onto my memory. A known window that holds that view is the
     # task's typed incompatibility (``context_capacity``); an unknown one proves none.
-    if book and (capacity is None or measure(messages) - book + reserve <= capacity):
+    if book and (capacity is None or ordinary_measure(messages) + reserve <= capacity):
         usage[REQUIRED_BOOK_UNFIT_KEY] = capacity is not None
         return _cannot_help(limit_ctx, plan)
     usable = capacity - reserve if capacity is not None else None
@@ -233,10 +254,10 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     seed, record = renewal_view(messages, observation=getattr(tools._ctx, "_last_context_observation", None),
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
                                 density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
-    if capacity is not None and measure(seed) - book + reserve > capacity:
+    if capacity is not None and ordinary_measure(seed) + reserve > capacity:
         view, cut = physical_window_cut(current_accounts(tools._ctx, seed), drive_root=root, task_id=limit_ctx.task_id,
-                                        measure=lambda rows: measure(rows) - book, usable=usable, density=density,
-                                        readers=actor_readers(tools._ctx), fine=lambda rows: estimate(rows, chars=True))
+                                        measure=ordinary_measure, usable=usable, density=density,
+                                        readers=actor_readers(tools._ctx), fine=ordinary_fine)
         if cut:
             seed, record = view, {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):
@@ -374,8 +395,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
     (when they fit known usable input alone) and restored reads, current review decisions and feedback, current host
-    state its producer would send again unchanged (the roster chain, skill snapshots and mark changes no later row
-    states anew: cutting them frees nothing; an earlier facts row or clock pays, the next request samples its own),
+    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes and a return's row no
+    later row states anew: cutting them frees nothing; an earlier facts row or clock pays, each request samples its own),
     earlier cut records (folded into the new one), the newest owner turn with the citation and return context beside
     it, the newest exchange (the span holding the mind's last reply or tool result, or the batch the host's bound
     record of an outward message closed) and every row after that act, a batch nobody answered yet even when the owner
@@ -396,6 +417,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
     from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, concluded_parts,
                                                 obsolete_review_index_positions)
+    from ouroboros.start_lease import RETURN_CHANGES_NAME
     first = next((i for i, row in enumerate(messages) if row.get('role') == 'user'), -1)
     newest = max((i for i, row in enumerate(messages) if i > first
                   and row.get(HOST_CONTEXT_KIND_KEY) == OWNER_WORDS_KIND), default=None)
@@ -440,7 +462,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     else:
         exchange = range(len(messages) - 1 if newest is None else newest + 1, len(messages))
     superseded = _obsolete_host_rows(messages)
-    restated = _restated_host_kinds() | {MARK_CHANGES_KIND}
+    restated = _restated_host_kinds() | {MARK_CHANGES_KIND, RETURN_CHANGES_NAME}
     protected = {i for i, row in enumerate(messages) if i <= first or i in turn or i in exchange or row.get('role') == 'system'
         or _is_note(row) or _restored_address(row)
         or row.get(HOST_CONTEXT_KIND_KEY) in {PREDECESSOR_NOTES_NAME, LATE_ANSWER_NOTES_NAME}

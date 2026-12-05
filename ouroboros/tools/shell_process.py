@@ -32,6 +32,7 @@ from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
+from ouroboros.process_containment import awaited_remains, consumed_on_a_fresh_sample, seconds_left, settled_remains
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -383,8 +384,8 @@ def _tracked_subprocess_run(cmd, **kwargs):
             _kill_process_group(proc)
             proc.wait(timeout=5)
         raise
-    finally:
-        retire_tracked(proc)
+    finally:  # after this wait's own group kill its members may still be exiting: retirement re-reads briefly
+        retire_tracked(proc, killed=isinstance(ended, (subprocess.TimeoutExpired, CommandStopped)) or None)
         if lease is not None:
             attach_memory_facts(ended, lease.finish(proc.pid), proc)  # after retire_tracked: the kernel's counts
         if proc.poll() is not None:
@@ -471,9 +472,9 @@ _GENUINE_POPEN = subprocess.Popen  # the stdlib class itself: a test's patched n
 class _RetainedPopen(subprocess.Popen):
     """Return the root's status without relinquishing its POSIX group identity.
 
-    waitid(WNOWAIT) leaves the exited leader waitable: its PID cannot be
-    recycled while this owner retains it. The same Popen waits/communicates
-    and returns the same status; only whole-tree retirement consumes it.
+    waitid(WNOWAIT) leaves the exited leader waitable: its PID cannot be recycled while this owner retains it. The
+    same Popen waits/communicates and returns the same status. Whole-tree retirement consumes it, after measuring
+    the tree empty; so does the finalizer of a handle nobody holds, which measures nothing and proves nothing.
     """
 
     def __init__(self, *args, **kwargs):
@@ -528,7 +529,7 @@ class _RetainedPopen(subprocess.Popen):
             return
         super().__del__()
         if getattr(self, "returncode", None) is not None and self._ouroboros_group_held:
-            retained_child_group(self, release=True)
+            retained_child_group(self, release=True)  # unmeasured: it leaves no proof that the tree ended
 
 
 class _ContainedPopen(subprocess.Popen):
@@ -586,18 +587,21 @@ def _record_group(proc) -> None:
 
 def _kill_process_group(proc):
     """Kill a subprocess tree through the tree owner (a tracked Windows child: its own Job)."""
+    _held(proc)["_ouroboros_kill_requested"] = True  # this owner's own kill: its retirement may settle (retire_tracked)
     kill_process_tree(proc)
 
 
-def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Optional[bool]:
+def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None, wait: float = 0.0) -> Optional[bool]:
     """After its root's exit: whether what its containment holds still runs (its recorded group, or its Job's
     members). None when nothing measured holds it, so an exited root never stands for its tree."""
     held = _held(proc)
     if held.get("_ouroboros_tree_settled"):
         return False
     if held.get("_ouroboros_pgid"):
-        if "_ouroboros_group_held" not in held or not retained_child_group(proc):
-            return None  # an unknown/reaped/recycled leader cannot vouch for this number
+        if "_ouroboros_group_held" not in held or not retained_child_group(proc, wait=wait):
+            # No witness: an unknown/reaped/recycled leader, or a lock another owner held past ``wait`` (the ordinary
+            # stop's own), cannot vouch for this number. One that a measured retirement consumed (None) proved it empty.
+            return False if held.get("_ouroboros_group_held", 0) is None else None
         from ouroboros.process_containment import process_group_has_live_members
         if live_groups is not None:
             return live_groups.get(held["_ouroboros_pgid"])
@@ -607,7 +611,8 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Opt
     return job_has_running_member(held["_ouroboros_job"])
 
 
-def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bool:
+def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None,
+                   deadline: Optional[float] = None) -> bool:
     """Release only an exited root AND a measured empty tree; otherwise retain it.
 
     A task-group record is discovery, not transfer of this live OS witness.
@@ -615,18 +620,22 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bo
     keep this registry alive; stop/idle probes and Linux spawn retries retire
     naturally ended trees. Spawn retries wait for the owner's first attempt,
     so publication bookkeeping can still read the retained leader's identity.
+    ``deadline`` is the ordinary stop's: only inside it does retirement wait for the handle's other owner.
     """
     held = _held(proc)
     if live_groups is None:
         held["_ouroboros_retirement_pending"] = True
     if proc.poll() is None:
         return False
-    remains = _tree_remains(proc) if live_groups is None else _tree_remains(proc, live_groups=live_groups)
-    if remains is not False:
-        return False
+    own = held.get("_ouroboros_kill_requested") or proc.poll() == -9  # this registry's kill, or a root dead of SIGKILL
+    def sample():  # the batch's snapshot, or this moment's read inside what the ordinary stop's deadline still allows
+        return (_tree_remains(proc, live_groups=live_groups) if live_groups is not None else settled_remains(
+            lambda: _tree_remains(proc, wait=seconds_left(deadline)), held, bool(own if killed is None else killed)))
+    if not consumed_on_a_fresh_sample(
+            sample, lambda busy: retained_child_group(proc, release=True, measured=True, busy=busy),
+            lambda left: retained_child_group(proc, wait=left), held, deadline):
+        return False  # not measured empty, its other owner still there, or its release refused: kept, unsettled
     held["_ouroboros_tree_settled"] = True
-    if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
-        return False
     _active_subprocesses.discard(proc)
     return True
 
@@ -644,16 +653,16 @@ def _end_tree(proc) -> None:
 
 
 def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
-    """Request owned kills without locks (Panic), or stop the tracked children (ordinary cleanup).
+    """Request owned kills without waiting for a lock (Panic), or stop the tracked children (ordinary cleanup).
 
-    The ordinary stop kills its snapshot through the tree owner (``_end_tree``). With the generation
-    stop's ``deadline`` (admission is already closed) it also waits, until then, for starts still in
-    flight, stops what they published and confirms each exit; without one it adds no wait. An exit is
-    the root's and, measured, its contained tree's (``_tree_remains``): a dead root whose descendants
-    may still hold its pipes has not exited. Only handles whose exit it observed leave the registry: a
-    concurrent publication or an unconfirmed kill keeps its name. Returns ``None`` when every child it
-    addressed exited, else the live ``pids`` and the ``unpublished`` starts it could not see, which no
-    durable record names."""
+    The ordinary stop kills its snapshot through the tree owner (``_end_tree``). With the generation stop's
+    ``deadline`` (admission is already closed) it also waits, until then, for starts still in flight and for a
+    handle's lock its child's own starter is on (``awaited_remains``, ``retire_tracked``), stops what they published,
+    and confirms and retires each exit; without one it adds no wait. An exit is the root's and, measured, its
+    contained tree's (``_tree_remains``): a dead root whose descendants may still hold its pipes has not exited. Only
+    handles it retired, or found retired, leave the registry: a concurrent publication, an unconfirmed kill or an
+    unknown tree keeps its name. Returns ``None`` when every child it addressed exited and was retired, else the
+    ``pids`` it could not confirm or retire and the ``unpublished`` starts it could not see, which no record names."""
     global _panic_requested
     if request_only:
         _panic_requested = True
@@ -668,10 +677,8 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
         for proc in late:  # its starter already handed it to the tree kill; this stop confirms the exit
             _end_tree(proc)
         procs += late
-    alive = [proc for proc in procs if not _exit_observed(proc, deadline)]
-    for proc in procs:
-        if proc not in alive:
-            retire_tracked(proc)
+    alive = [proc for proc in procs if not (  # killed=False: the stop's deadline is its only wait, no settle window
+        _exit_observed(proc, deadline) and retire_tracked(proc, killed=False, deadline=deadline))]
     with _start_settled:
         unpublished = _spawning_subprocesses
     if alive or unpublished:
@@ -682,21 +689,37 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
 def _exit_observed(proc, deadline) -> bool:
     try:
         if deadline is not None:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        if proc.poll() is None:
-            return False
+            proc.wait(timeout=seconds_left(deadline))
     except subprocess.TimeoutExpired:
         return False
-    while (remains := _tree_remains(proc)) is True and deadline is not None and time.monotonic() < deadline:
-        time.sleep(0.05)  # its killed members' exits, until the stop's own deadline
-    return remains is False
+    return proc.poll() is not None and awaited_remains(lambda wait: _tree_remains(proc, wait=wait), deadline) is False
 
 
 def unsettled_tracked_children() -> Optional[dict]:
     """What a joined stop must still disclose, without a wait: tracked children whose root or contained
     tree may still run, and starts still in flight (a publication after the stop ran is stopped by its
-    starter, not confirmed)."""
-    alive = sorted(proc.pid for proc in _active_subprocesses.copy() if not retire_tracked(proc))
+    starter, not confirmed). Linux batches exited held groups into one census; macOS/Windows keep per-handle paths."""
+    from ouroboros.process_containment import process_groups_have_live_members
+
+    procs = list(_active_subprocesses.copy())
+    batched = [proc for proc in procs
+               if _held(proc).get("_ouroboros_pgid") and _held(proc).get("_ouroboros_group_held")
+               and not _held(proc).get("_ouroboros_tree_settled") and proc.poll() is not None]
+    census = (process_groups_have_live_members({int(_held(p)["_ouroboros_pgid"]) for p in batched})
+              if batched else None)
+    if census is None and batched and not IS_WINDOWS and os.path.isdir("/proc"):
+        census = {}  # unreadable Linux /proc stays unknown in one batch instead of N scalar retries
+    batched_ids = {id(proc) for proc in batched} if census is not None else set()
+    alive = []
+    for proc in procs:
+        if id(proc) in batched_ids:
+            _held(proc)["_ouroboros_retirement_pending"] = True
+            retired = retire_tracked(proc, live_groups=census)
+        else:
+            retired = retire_tracked(proc, killed=False)  # this probe adds no wait
+        if not retired:
+            alive.append(proc.pid)
+    alive.sort()
     with _start_settled:
         unpublished = _spawning_subprocesses
     return {"state": "unconfirmed", "pids": alive, "unpublished": unpublished} if alive or unpublished else None
@@ -910,8 +933,8 @@ def _format_process_output(stdout: str, stderr: str) -> str:
 
 
 def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
-    """Whether the command goes to the executor; an unmapped cwd runs on the host only without a managed
-    executor, whose dispatch then refuses it (``workspace_executor_paths.ManagedPathRefused``)."""
+    """Whether the command goes to the executor; an unmapped cwd runs on the host only when host fallback is
+    permitted (never for managed or docker_exec, whose dispatch refuses via ``ExecutorPathRefused``)."""
     executor_ref = executor_ref_from_ctx(ctx)
     if executor_ref is None:
         return False
@@ -919,13 +942,11 @@ def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
         executor_map_host_path(executor_ref, pathlib.Path(work_dir).resolve(strict=False))
         return True
     except Exception:
-        return executor_ref.managed
+        return executor_ref.forbids_host_fallback
 
 def _publish_finished_process_facts(ctx, res, started_ts) -> int:
     """Typed process facts (R5) for a returned child, measured structurally —
     never re-derived from prose. Returns the child's lifetime in ms."""
-    import time
-
     from ouroboros.tools.process_facts import (
         active_resolved_runtime,
         publish_process_facts,

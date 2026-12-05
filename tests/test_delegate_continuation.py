@@ -35,6 +35,7 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
+from tests._delegate_start_shared import _settle, _start
 from tests._store_shared import seed_result
 
 ROUTE = "some-route"
@@ -293,63 +294,6 @@ def test_prompt_states_tree_facts_and_advice_and_no_session_claim():
 
 
 # --------------------------------------------------------------------------- delegate_start wiring
-
-def _start(tmp_path, monkeypatch, *, acting, run_id, prompt="finish the remaining work", start_kwargs=None,
-           capabilities=("continueFrom",), engine_version="3.22.0", start_error=None, task_id=None, access=None,
-           harness_row=None, prepare=None):
-    """Run _delegate_start against a stub engine; returns (last request, payload, ctx, calls).
-    ``harness_row`` adds fields to the route's catalog row (a negotiated access-control grant);
-    ``prepare`` shapes the starter's context before the start (what it holds of my human's words)."""
-    import ouroboros.tools.delegate as delegate
-    from ouroboros.gateways import claudexor as gw
-
-    calls = []
-
-    class _Stub:
-        def handshake(self, **_kw): return {}
-        def agent_capabilities(self, **_kw):
-            return {"runControlKeys": list(capabilities), "harnesses": [{
-                "id": "some-route", "enabled": True, "status": "ok",
-                "accessProfilesSupported": ["readonly", "workspace_write"], **(harness_row or {})}]}
-        def quota_snapshots(self): return []
-        def find_project_id(self, root): return "prj-existing"
-        def register_project(self, root): return "prj-new"
-        def remove_project(self, project_id): return {}
-        def start_run(self, request, *, idempotency_key=""):
-            calls.append(request)
-            if start_error is not None:
-                raise start_error
-            return {"runId": run_id, "runDir": f"/tmp/{run_id}"}
-        def close(self): pass
-
-    _Stub.engine_version = engine_version
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snap_root"))
-    monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _Stub())
-    delegate._CUSTODY.clear()
-    ctx = _delegating_ctx(tmp_path, acting=acting, task_id=task_id or f"t-nanny-{'write' if acting else 'read'}")
-    if prepare is not None:
-        prepare(ctx)
-    if access is None:
-        result = delegate._delegate_start(ctx, prompt, **(start_kwargs or {}))
-    else:
-        from ouroboros import subagent_runtime, subagents
-        from tests._delegated_transport_shared import _transport_snapshot
-
-        monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
-        result = subagent_runtime.exact_start(ctx, prompt, {
-            "snapshot": _transport_snapshot(subagents.get_subagent_harness()),
-            "access": access, **(start_kwargs or {})})
-    payload = json.loads(result.text)
-    delegate._CUSTODY.clear()
-    return (calls[-1] if calls else None), payload, ctx, calls
-
-
-def _settle(tmp_path, run_id, task_id, *, state="failed", reason=LIMIT):
-    assert custody.emit(tmp_path, custody.SETTLED, {"run_id": run_id, "task_id": task_id, "route": ROUTE,
-                                                    "state": state, "outcome_reason": reason})
-    custody._CUSTODY.clear()
-
 
 def test_continue_from_puts_the_engine_key_in_the_body_and_the_facts_in_the_prompt(tmp_path, monkeypatch):
     # A READ-ONLY reading child continues in a fresh workspace: technical access alone
@@ -693,14 +637,14 @@ def test_a_configured_session_continues_with_its_note_never_the_canonical_work_o
     assert "the coordination note" not in request["instructions"]
 
 
-def test_a_continuation_carries_the_rows_no_start_of_its_line_held_under_its_own_heading(tmp_path, monkeypatch):
+def test_every_continuation_carries_all_the_rows_under_its_own_heading(tmp_path, monkeypatch):
     """The continuation tail, both directions. A first start's references carry the rows its body does not hold
-    (the start tail); a continuation carries exactly the rows absent from the START bodies of its ``continue_from``
-    line, never the canonical order (the witness above stays), a relayed row dated before the run's start included,
-    under its own heading after the binding and before the caller's note, a row's attachment named; a second
-    continuation carries only the row that arrived after the first; a row a frame delivered live rides the next
-    continuation once, under ``packet`` too, and not the one after; a continuation carries no start-tail row; an
-    unreadable START body carries every row."""
+    (the start tail). Every continuation, under ``packet`` or ``auto``, prints all the starter's rows once in its prompt,
+    under its own heading after the binding and before the caller's note, never the canonical order (the witness above
+    stays): the engine may take up the line in a fresh session, which reads only cut earlier prompts and none of their
+    instructions. A relayed row dated before the run's start rides, a row's attachment is named, a row a frame delivered
+    live rides too, and a later continuation carries them all again; a continuation carries no start tail; an unreadable
+    START body changes nothing."""
     from ouroboros import delegate_message_store as frames, owner_words as ow
     from ouroboros.subagent_work_order import CONTINUATION_TAIL_FACT, START_TAIL_FACT
 
@@ -726,13 +670,20 @@ def test_a_continuation_carries_the_rows_no_start_of_its_line_held_under_its_own
         assert text.count(heading) == 1 and text.count(fact) == 1, text
         return text.split(heading, 1)[1].split(fact, 1)[0]
 
+    def carries_all(request, held):
+        tail = section(request["prompt"], CONTINUATION_TAIL_FACT)
+        for index in held:
+            assert tail.count(f"\n{rows[index]['text']}\n") == 1, tail
+            assert f"{request['prompt']}\n{request['instructions']}".count(rows[index]["text"]) == 1
+        assert START_TAIL_FACT not in request["instructions"] and heading not in request["instructions"]  # no start tail
+        return tail
+
     _select_transport_access(monkeypatch, "readonly")
     first, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-prev", prepare=holding(0))
     assert payload["status"] == "started"
     tail = section(first["instructions"], START_TAIL_FACT)  # the start tail: the body held no stamp of row a
     assert "\nBuild it\n" in tail and "msg-a]" in tail and heading not in first["prompt"]
     _settle(tmp_path, "run-prev", "t-nanny-read")
-    # A frame delivered live into run-prev: its row is not in any START body, so it rides the next continuation.
     entry = custody.replay(tmp_path)["run-prev"]
     live = frames.prepare(_ctx, entry, "starter", "Delivered live", "", None,
                           owner_words={"address": "row:1@2026-10-04T06:30:00+00:00#abc", "chat_id": 1,
@@ -743,40 +694,29 @@ def test_a_continuation_carries_the_rows_no_start_of_its_line_held_under_its_own
         tmp_path, monkeypatch, acting=False, run_id="run-next", prompt="the coordination note",
         start_kwargs={"continue_from": "run-prev", "continue_carrier": "packet"}, prepare=holding(0, 1, 2, 3))
     assert payload["status"] == "started" and request["continueFrom"] == "run-prev"
-    prompt = request["prompt"]
-    tail = section(prompt, CONTINUATION_TAIL_FACT)
-    assert "Build it" not in tail  # held by run-prev's START body
-    assert "\nBefore the run started\n" in tail and "msg-b]" in tail  # dated before the run, absent from it: rides
+    tail = carries_all(request, (0, 1, 2, 3))
+    assert "msg-b]" in tail  # dated before the run, absent from it: rides
     assert "\nSee the file\n[Host-retained attachments: quota.png (image/png, 1234 bytes)]\n" in tail
-    assert "\nDelivered live\n" in tail  # the live frame's row rides once: the host cannot know what the engine resumes
-    binding, _words = prompt.split("\n\n" + heading, 1)
-    assert "THIS RUN'S ACCESS AND WORKSPACE" in binding and prompt.endswith(CONTINUATION_TAIL_FACT + "\n\nthe coordination note")
-    assert START_TAIL_FACT not in request["instructions"] and heading not in request["instructions"]  # no start tail
+    binding, _words = request["prompt"].split("\n\n" + heading, 1)
+    assert "THIS RUN'S ACCESS AND WORKSPACE" in binding
+    assert request["prompt"].endswith(CONTINUATION_TAIL_FACT + "\n\nthe coordination note")
     _settle(tmp_path, "run-next", "t-nanny-read")
-    # The second continuation carries only the row that arrived after the first; the delivered row does not ride again.
-    request, payload, _ctx, _calls = _start(
-        tmp_path, monkeypatch, acting=False, run_id="run-third", prompt="go on",
-        start_kwargs={"continue_from": "run-next"}, prepare=holding(0, 1, 2, 3, 4))
-    assert payload["status"] == "started"
-    tail = section(request["prompt"], CONTINUATION_TAIL_FACT)
-    assert "\nAfter the first continuation\n" in tail and "msg-e]" in tail
-    for held in ("Build it", "Before the run started", "See the file", "Delivered live"):
-        assert held not in tail
-    assert START_TAIL_FACT not in request["instructions"]
-    _settle(tmp_path, "run-third", "t-nanny-read")
-    # The other side: every row held by the line's START bodies, no tail at all; an unreadable body, every row.
-    request, payload, _ctx, _calls = _start(
-        tmp_path, monkeypatch, acting=False, run_id="run-fourth", prompt="and on",
-        start_kwargs={"continue_from": "run-third"}, prepare=holding(0, 1, 2, 3, 4))
-    assert payload["status"] == "started" and heading not in request["prompt"] and request["prompt"].endswith("and on")
-    assert continuation.line_start_bodies(tmp_path, "run-third") is not None
-    assert len(continuation.line_start_bodies(tmp_path, "run-third")) == 3  # run-third, run-next, run-prev
+    # auto, then auto again: the engine chooses its carrier after this request, so each carries every row once more.
+    for run_id, previous, note in (("run-third", "run-next", "go on"), ("run-fourth", "run-third", "and on")):
+        request, payload, _ctx, _calls = _start(
+            tmp_path, monkeypatch, acting=False, run_id=run_id, prompt=note,
+            start_kwargs={"continue_from": previous}, prepare=holding(0, 1, 2, 3, 4))
+        assert payload["status"] == "started" and request["prompt"].endswith(note)
+        assert "msg-e]" in carries_all(request, (0, 1, 2, 3, 4))
+        _settle(tmp_path, run_id, "t-nanny-read")
     import ouroboros.delegate_invocation as invocation
 
+    own = continuation.run_start_evidence(tmp_path, "run-third")  # its own START alone, never run-next's or run-prev's
+    assert own is not None and all(own[:2]) and own != continuation.run_start_evidence(tmp_path, "run-prev")
     monkeypatch.setattr(invocation, "invocation_record", lambda *_a, **_k: (_ for _ in ()).throw(OSError("locked")))
-    assert continuation.line_start_bodies(tmp_path, "run-third") is None
+    assert continuation.run_start_evidence(tmp_path, "run-third") is None
     holding(0, 1, 2, 3, 4)(_ctx)
-    every = continuation.continuation_words(_ctx, tmp_path, "run-third")
+    every = continuation.continuation_words(_ctx)
     for row in rows:
         assert f"\n{row['text']}\n" in every + "\n"
     assert every.endswith(CONTINUATION_TAIL_FACT) and every.startswith(heading)

@@ -922,19 +922,31 @@ def create_project(
     working_dir: str = "",
     origin: str = "owner",
     admission_basis: Optional[dict] = None,
+    initial_choice: Optional[dict] = None,
+    settings: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Register an active room with deterministic chat id and an optional folder; a NEW row never
     names a host-managed temporary copy (``TemporaryCopyRefused``), a replay returns its row as it is.
-    The unpersisted ``created`` flag distinguishes this registration from replay. The new row copies the
-    Main chat's saved model and tier once (``composer_cognition.new_room_choice``), from the same settings read."""
+    The unpersisted ``created`` flag distinguishes this registration from replay. The new row starts with a model
+    of its own and the Main chat's tier (``composer_cognition.new_room_choice``), from the same settings read;
+    ``initial_choice``: the model its start was allowed to name for it, which no existing row takes. A settings
+    document that is there but cannot be read refuses only a NEW row (``SettingsDocumentUnknown``): its values are
+    unknown, so no default is written in their place; a replay needs none. ``settings``: that one strict read when
+    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it."""
     pid = sanitize_project_id(project_id)
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
     from ouroboros import config
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
 
-    settings = config.load_settings()  # one read, before the registry lock: Main's cognition and the Main chat's choice
-    cognition = main_cognition(settings)
-    ensure_project_cognition(drive_root, baseline=cognition)
+    unknown = None
+    try:  # one read, before the registry lock: Main's cognition and the room's first model
+        settings = config.load_settings(strict=True) if settings is None else settings
+    except SettingsDocumentUnknown as exc:
+        unknown = exc
+    else:
+        cognition, choice = main_cognition(settings), new_room_choice(settings, initial_choice)
+        ensure_project_cognition(drive_root, baseline=cognition)
     path = _registry_path(drive_root)
     with _file_write_lock(path), ExitStack() as admission:
         if not path.exists():
@@ -957,6 +969,8 @@ def create_project(
                         f"{existing.get('lifecycle')} project"
                     )
                 return {**existing, "created": False}
+        if unknown is not None:
+            raise unknown
         require_durable_folder(working_dir, drive_root=drive_root)  # a new row only, before _save
         chat_id = project_chat_id(pid)
         if any(_routing_row(row, identity_only=True)["chat_id"] == chat_id for row in data["projects"]):
@@ -967,7 +981,7 @@ def create_project(
             "chat_id": chat_id,
             "working_dir": str(working_dir or "").strip(),
             "cognition": new_room_cognition(cognition),
-            **new_room_choice(settings),
+            **choice,
             "origin": str(origin or "owner"),
             "created_at": utc_now_iso(),
             "last_active_at": utc_now_iso(),

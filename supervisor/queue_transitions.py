@@ -461,10 +461,12 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     census ties to no tree.
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
+    from ouroboros.delegate_resume import names_start
     from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
+    from supervisor.park_confirmation import confirmed_during_resume_observation
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -497,11 +499,9 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         tree = resume_terminal_tree(task_id, gaps=gaps)
         if tree is not None:
             return tree
-    if located is None and not selected_by:
         # An answered root's Pause: its deferred late review resumes, or nothing is left.
         from supervisor.budget_resume import resume_late_phase
 
-        from ouroboros.delegate_resume import names_start
         if names_start():
             return {"ok": False, "error": "selection_authority_changed"}
         late = resume_late_phase(task_id, gaps=gaps)
@@ -568,7 +568,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return refusal
         pause = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else None
         if pause and pause.get("exact_continuation"):
-            if task is not located or task != located_state:
+            if task is not located or (task != located_state and not confirmed_during_resume_observation(
+                    result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
             return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
                                              panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
@@ -597,7 +598,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if (not selected_by and (task_id == candidate_root or "owner_pause_blockers" in (observation or {}))
                 and isinstance(candidate_fence, dict) and candidate_fence.get("cause") == "owner_pause"):
             return _resume_unstarted_owner_paused_root(q, task, candidate_fence, observation)
-        from ouroboros.delegate_resume import names_start
         hold = selection_record(task)
         if names_start() and not hold:
             return {"ok": False, "error": "selection_authority_changed"}

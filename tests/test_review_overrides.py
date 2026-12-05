@@ -581,8 +581,10 @@ def test_the_agent_restart_notice_carries_the_line_from_the_running_baseline(tmp
 @pytest.mark.parametrize("outcome,said", [("adopted", "Now running"), ("unconfirmed", "Committed"), ("not_applied", None)])
 def test_a_settled_adoption_names_its_landed_commits_running_only_when_adopted(tmp_path, monkeypatch, outcome, said):
     from ouroboros import body_adoption
+    from tests.body_candidate_support import bind_boot_checkout
 
     ctx = _make_ctx(tmp_path)
+    bind_boot_checkout(monkeypatch, ctx.repo_dir, ctx.drive_root)
     previous = _commit(ctx.repo_dir, "previous")
     candidate = _commit(ctx.repo_dir, "candidate")
     _landed(ctx, (candidate, "critical_findings", "rejected", WHY))

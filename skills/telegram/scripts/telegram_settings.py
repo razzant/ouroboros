@@ -231,7 +231,28 @@ def miniapp_enabled(state_dir: Path) -> bool:
     return raw in _TRUE
 
 
-def merge_settings(state_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
+def merge_settings(state_dir: Path, patch: dict[str, Any], api: Any = None) -> dict[str, Any]:
+    return merge_settings_if(state_dir, lambda _current: patch, api)[1]
+
+
+def _commit(api: Any, write: Any) -> None:
+    """``write`` (the rename) bound to ``api``'s publication: the host refuses it once a reinstall or unload retired it
+    (``commit_while_published``), so this publication's handler never writes into its successor's settings."""
+    if api is None:  # the companion's direct execution: no publication of its own
+        write()
+        return
+    from ouroboros.extension_plugin_api import StalePublicationError, commit_while_published
+
+    try:
+        commit_while_published(api, write)
+    except StalePublicationError as exc:
+        raise TelegramSettingsError("This Telegram skill was reinstalled meanwhile; nothing was saved.") from exc
+
+
+def merge_settings_if(state_dir: Path, decide: Any, api: Any = None) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
+    """One conditional write under the settings lock: ``decide(current)`` reads the settings as they stand inside the
+    lock and returns the patch to apply, or None to write nothing. Returns (the applied patch or None, the settings).
+    With the writer's ``api`` the write lands only while that publication is still the live one (``_commit``)."""
     path = _settings_path(state_dir)
     lock_path = path.with_name(_LOCK_NAME)
     if path_is_link_or_reparse(lock_path):
@@ -243,6 +264,9 @@ def merge_settings(state_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
         current = load_settings(path.parent)
+        patch = decide(dict(current))
+        if patch is None:
+            return None, current
         current.update(patch)
         encoded = json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True)
         tmp.write_text(encoded, encoding="utf-8")
@@ -250,8 +274,8 @@ def merge_settings(state_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
             tmp.chmod(0o600)
         except OSError:
             pass
-        os.replace(tmp, path)
-        return current
+        _commit(api, lambda: os.replace(tmp, path))
+        return patch, current
     except OSError as exc:
         raise TelegramSettingsError("Could not persist Telegram settings.") from exc
     finally:
@@ -285,19 +309,33 @@ _SETTINGS_FORM_KEYS = (
 # The setup wizard's one-time link (lib/telegram_pairing.py): its code arrives once, from this server's own post of the
 # owner's consent, and is kept only as a digest; the form never shows or sends it. Same form as the wizard mints.
 _PAIRING_CODE_FIELD, _PAIRING_DIGEST_KEY = "TELEGRAM_PAIRING_CODE", "TELEGRAM_PAIRING_DIGEST"
+_PAIRING_SPENT_KEY = "TELEGRAM_PAIRING_SPENT"  # lib/telegram_pairing.SPENT_KEY
 _PAIRING_CODE = re.compile(r"[A-Za-z0-9_-]{22,64}")
 
 
 def _pairing_digest(code: Any, stored: dict) -> str | None:
-    """The digest a posted code arms, or None: no code, or an owner chat already bound (the link was scanned before
-    this post, or the owner wrote first where no link waited), so nothing waits any more."""
+    """The digest a posted code arms, or None: no code, an owner chat already bound (the link was scanned before
+    this post, or the owner wrote first where no link waited), or that very link already spent by a binding."""
     code = str(code or "").strip()
     if not _PAIRING_CODE.fullmatch(code) or str(stored.get("TELEGRAM_CHAT_ID") or "").strip():
         return None
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+    armed = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    return None if armed == str(stored.get(_PAIRING_SPENT_KEY) or "").strip() else armed  # a binding spent it
 
 
-def make_settings_save(api):
+def _waiting_setup_link(api) -> Optional[str]:
+    """The digest of the wizard's link still waiting for this skill (``lib/telegram_pairing.awaited_setup_link``)."""
+    try:
+        from ..lib.telegram_pairing import awaited_setup_link
+    except ImportError:  # direct execution from scripts/companion.py: it never names the owner chat
+        return None
+    return awaited_setup_link(api)
+
+
+def make_settings_save(api, setup_link: Any = None):
+    """``setup_link`` reads the wizard's waiting link (default: from the core's record through the skill's lib)."""
+    setup_link = setup_link or (lambda: _waiting_setup_link(api))
+
     async def _settings_save(request):
         if str(getattr(request, "method", "POST") or "POST").upper() == "GET":
             # Hydration read for the Settings form: only the form's own keys
@@ -369,6 +407,16 @@ def make_settings_save(api):
             owner_ignored |= not request_may_change_owner(request)
             if armed:
                 payload[_PAIRING_DIGEST_KEY] = armed
+        if request_may_change_owner(request) and str(payload.get("TELEGRAM_CHAT_ID") or "").strip():
+            # The owner names the owner chat: like a binding, it spends the posted code and the wizard's waiting link,
+            # so neither becomes a second way in after a later unbind.
+            payload[_PAIRING_DIGEST_KEY] = ""
+            try:
+                spent = setup_link()
+            except Exception:  # noqa: BLE001 — an unreadable record names no link to spend
+                spent = None
+            if spent:
+                payload[_PAIRING_SPENT_KEY] = spent
         if not request_may_change_owner(request):
             if "TELEGRAM_CHAT_ID" in payload:
                 payload.pop("TELEGRAM_CHAT_ID", None)
@@ -380,7 +428,7 @@ def make_settings_save(api):
             if "TELEGRAM_API_FILES_DIR" in payload:
                 server_ignored |= payload.pop("TELEGRAM_API_FILES_DIR") != saved_files_dir
         try:
-            merge_settings(Path(api.get_state_dir()), payload)
+            merge_settings(Path(api.get_state_dir()), payload, api)
         except TelegramSettingsError as exc:
             return JSONResponse(
                 {"ok": False, "message": str(exc)},
@@ -437,6 +485,7 @@ __all__ = [
     "TelegramSettingsObserver",
     "load_settings",
     "merge_settings",
+    "merge_settings_if",
     "make_settings_save",
     "miniapp_enabled",
     "owner_chat_id",

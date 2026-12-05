@@ -139,7 +139,7 @@ def _service(tmp_path, monkeypatch):
     record = executor._ExecutorService(
         service_id="task:svc", task_id="task", name="svc", executor=executor.executor_ref_from_ctx(ctx),
         cmd=["sleep", "30"], host_cwd=tmp_path, backend_cwd="/workspace", cwd_root="active_workspace",
-        outputs=[], before_outputs={}, backend_pid="42", ready=True)
+        outputs=[], before_outputs={}, backend_pid="42", ready_observed_at="first-observation")
     record.durable_record_path = executor._register_service_process(ctx.drive_root, record)
     monkeypatch.setattr(executor, "_SERVICES", {record.service_id: record})
     monkeypatch.setattr(executor, "_docker_proc_observer_function",

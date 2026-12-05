@@ -751,7 +751,7 @@ async def _list_tools_async(cfg: MCPServerConfig, *, timeout_sec: int) -> List[D
             return tools_raw
 
     # Server listings and draft probes name no task; no task's Pause gates them.
-    with carrying_server_stderr():
+    with carrying_server_stderr(), mcp_catalog.carrying_http_rejection():
         return await asyncio.wait_for(submit_async_preparation(_do_with_session), timeout=timeout_sec)
 
 
@@ -798,7 +798,7 @@ async def _call_tool_async(
         return returned
 
     # Launch admission precedes transport entry: a stdio server starts there.
-    with carrying_server_stderr():
+    with carrying_server_stderr(), mcp_catalog.carrying_http_rejection():
         try:
             pending = submit_async_preparation(_do)
         except (OwnerPauseRefused, ModelWaitInterrupted, PhysicalDispatchInterrupted, UsageAccountingError, StoreError) as exc:

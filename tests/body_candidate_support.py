@@ -123,6 +123,16 @@ def isolate(monkeypatch, root: pathlib.Path) -> pathlib.Path:
     return data
 
 
+def bind_boot_checkout(monkeypatch, repo, data):
+    """Bind the launch and the Git writer to one pair, as the server does at boot (#4696)."""
+    from supervisor import git_ops
+
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data)
+
+
 def make_ctx(serving: pathlib.Path, data: pathlib.Path, task_id: str, **overrides):
     from ouroboros.tools.registry import ToolContext
 

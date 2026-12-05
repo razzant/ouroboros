@@ -31,9 +31,10 @@ def _errors(root):
 
 
 def _produce(root, text, parts, *, cost=None):
-    class Answer:
+    class Answer:  # a normalized reply: the target it is priced under and the model the reply named
         def chat(self, **_kwargs):
-            return {"content": text}, {"provider": "openai", "resolved_model": "observed/model", "cost": cost}
+            return {"content": text}, {"provider": "openai", "resolved_model": "observed/model",
+                                       "reported_model": "observed/model", "cost": cost}
 
     ctx = SimpleNamespace(drive_root=root, task_id="truth", task_metadata={}, event_queue=queue.Queue(), pending_events=[])
     request = ReviewRequest(surface="multi_model_review", task_id="truth", goal="review", policy={"parts": parts})

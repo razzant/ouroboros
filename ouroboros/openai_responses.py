@@ -122,13 +122,14 @@ def _assistant_items(message: Mapping[str, Any]) -> List[Dict[str, Any]]:
     text = _assistant_text(message.get("content"))
     if text:
         items.append({"role": "assistant", "content": text})
+    from ouroboros.llm_messages import normalize_tool_call_arguments_json
+
     for call in message.get("tool_calls") or ():
         function = call.get("function") if isinstance(call, Mapping) else None
         if not isinstance(function, Mapping):
             raise ResponsesProjectionError("a canonical tool call carries no function")
-        arguments = function.get("arguments")
         items.append({"type": "function_call", "call_id": _call_id(call.get("id")), "name": str(function.get("name") or ""),
-                      "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {})})
+                      "arguments": normalize_tool_call_arguments_json(function.get("arguments"))})
     return items
 
 

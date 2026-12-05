@@ -90,7 +90,7 @@ test('a row a deployment bounds offers only what is allowed and says whose limit
         assert.equal(managed[id].meta, 'Set by your organization: + Commands');
         // The chosen option's line is what the row shows: it carries the organization's sentence too.
         assert.equal(managed[id].control.options[0].note,
-            'Shell commands and scripts are read first too. File edits are not. Set by your organization: + Commands.');
+            'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits. Set by your organization: + Commands.');
     }
     const floor = policyRows({ deployment: { min_coverage: 'light' } });
     assert.deepEqual(offered(floor.OUROBOROS_SAFETY_MODE), ['light', 'full']);
@@ -102,6 +102,16 @@ test('a row a deployment bounds offers only what is allowed and says whose limit
     }
     // The page's copies change; the descriptors never do.
     assert.equal(rowById('OUROBOROS_SAFETY_MODE').control.options.length, 3);
+});
+
+test('Permissions names both levels for new work and their independent sources', () => {
+    const policy = { supervisor: { current_process: 'full', next_task: 'light', source: 'environment' },
+        consciousness_supervisor: { current_process: 'light', next_task: 'full', source: 'saved' } };
+    const rows = policyRows(policy);
+    const words = (id, value) => rows[id].control.options.find((option) => option.value === value).note;
+    assert.match(words('OUROBOROS_SAFETY_MODE', 'light'), / From the launch environment\.$/);
+    assert.match(words('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'full'), / Saved in Settings\.$/);
+    assert.doesNotMatch(words('OUROBOROS_SAFETY_MODE', 'full'), /From the launch environment/);
 });
 
 test('a managed Supervisor slot is shown, never collected: the raw choice stays the server’s to keep', () => {

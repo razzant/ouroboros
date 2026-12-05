@@ -182,7 +182,8 @@ def export_for_older_body(drive_root: Any) -> Dict[str, Any]:
     from ouroboros.consciousness import OBSERVATION_STATE_KEY
     from supervisor import state as runtime_state
 
-    root, accepted = pathlib.Path(drive_root), runtime_state.load_state().get(OBSERVATION_STATE_KEY)
+    root = pathlib.Path(drive_root)
+    accepted = runtime_state.load_state_for(root).get(OBSERVATION_STATE_KEY)
     if not isinstance(accepted, dict) or "transition_chain" not in accepted:
         return {"status": "nothing_to_export"}
     chain = read_chain(root, accepted["transition_chain"])
@@ -203,5 +204,5 @@ def export_for_older_body(drive_root: Any) -> Dict[str, Any]:
             raise ValueError("the accepted wake boundary changed during the export")
         state[OBSERVATION_STATE_KEY] = older
 
-    runtime_state.update_state(point)
+    runtime_state.update_state_for(root, point)
     return {"status": "exported", "link": chain.link, "tasks": len(chain.state["inventory"]), "source": source["path"]}

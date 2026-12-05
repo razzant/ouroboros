@@ -434,8 +434,10 @@ assert CARD_THEME_LISTENERS != WIDGET_THEME_LISTENERS
 def test_living_card_chart_series_follow_the_theme_and_a_new_revision(subscription_ui):
     """A living card's bar chart through the real chat feed (chat_cards.js, card_components.js):
     born in the painted theme with its fifth series in the first colour, repainted in place when
-    the OS switches while it is on screen, drawn again for a new revision with another series
-    count, and the replaced mount's chart and theme listener released (#474)."""
+    the OS switches while it is on screen, and a new revision with another series count drawn into
+    the same mount (#4697: a components card reconciles a new declaration in place, so live drafts
+    survive it), its series in the painted theme of either switch, one theme listener throughout; a
+    revision of another chart shape built anew and the old chart destroyed; the card gone, its mount lets go of its chart and theme listener (#474)."""
     ui = subscription_ui
     page = ui['page']
     sockets, shown = [], {'revision': 1}
@@ -446,7 +448,8 @@ def test_living_card_chart_series_follow_the_theme_and_a_new_revision(subscripti
         return {'card_id': 'card-plan', 'kind': 'components', 'title': 'Training plan', 'chat_id': 1,
                 'fallback_text': 'Training plan by week', 'revision': revision, 'pinned': False,
                 'submissions_summary': [],
-                'components': [{'type': 'chart', 'id': 'plan', 'label': 'Training plan', 'chart_type': 'bar',
+                'components': [{'type': 'chart', 'id': 'plan', 'label': 'Training plan',
+                                'chart_type': 'line' if revision == 3 else 'bar',
                                 'unit': 'min', 'path': 'plan'}],
                 'data': {'plan': {'labels': ['Week 1', 'Week 2', 'Week 3', 'Week 4'], 'datasets': [
                     {'label': sport, 'data': [30 + 10 * index + revision, 40, 35 + index, 20]}
@@ -477,18 +480,50 @@ def test_living_card_chart_series_follow_the_theme_and_a_new_revision(subscripti
     assert page.evaluate(f"globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')) === window.cardChart"), \
         'a theme switch must repaint the card chart, not rebuild it'
     capture(page, 'theme-light-card-chart')
-    # A new revision: the feed draws the card again, three series now, and the old mount lets go.
+    # A new revision: the same mount reconciles it (#4697), three series of revision 2's data now, painted in the
+    # current theme, and nothing it held before is left behind: one chart on the canvas, one theme listener.
     shown['revision'] = 2
     sockets[-1].send(json.dumps({'type': 'card_state', 'card': {**card, 'revision': 2}, 'submissions_summary': [],
                                  'submissions_dropped': 0, 'ts': '2026-10-27T10:01:00Z'}))
     page.wait_for_function(f"() => {{ const c = globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')); "
-                           "return Boolean(c) && c !== window.cardChart && c.data.datasets.length === 3; }")
-    assert page.evaluate('window.cardChart.canvas === null'), 'the replaced mount must destroy its chart'
+                           "return Boolean(c) && c.data.datasets.length === 3 && c.data.datasets[0].data[0] === 32; }")
+    assert page.evaluate(f"globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')) === window.cardChart"), \
+        'a new revision of the same chart updates it in place'
+    assert page.evaluate(f"document.querySelectorAll('{CARD_CANVAS}').length") == 1
     assert len(assert_series(page, CARD_CANVAS)['want']) == 3
     assert page.evaluate('widgetThemeListeners()') == 1
     page.emulate_media(color_scheme='dark')
     page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
-    assert_series(page, CARD_CANVAS)
+    assert len(assert_series(page, CARD_CANVAS)['want']) == 3
+    assert page.evaluate('widgetThemeListeners()') == 1
+    # A revision that changes the chart's shape (bar -> line): the same mount builds a new chart on the canvas and
+    # destroys the old one (widget_render.js syncWidgetCharts), still one theme listener.
+    shown['revision'] = 3
+    page.evaluate(f"window.cardCanvas = document.querySelector('{CARD_CANVAS}')")
+    sockets[-1].send(json.dumps({'type': 'card_state', 'card': {**card, 'revision': 3}, 'submissions_summary': [],
+                                 'submissions_dropped': 0, 'ts': '2026-10-27T10:01:30Z'}))
+    page.wait_for_function(f"() => {{ const c = globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')); "
+                           "return Boolean(c) && c !== window.cardChart && c.config.type === 'line'; }")
+    assert page.evaluate('window.cardChart.canvas === null'), 'the chart a new shape replaced must be destroyed'
+    assert page.evaluate(f"globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')).data.datasets.length") == 3
+    assert page.evaluate(f"document.querySelectorAll('{CARD_CANVAS}').length") == 1
+    assert page.evaluate(f"""() => {{ const c = globalThis.Chart.getChart(window.cardCanvas);
+        return Boolean(c) && c.canvas === window.cardCanvas && window.cardCanvas.isConnected
+            && document.querySelector('{CARD_CANVAS}') === window.cardCanvas; }}"""), \
+        'the new chart owns the same canvas element, attached, the only one'
+    assert page.evaluate('widgetThemeListeners()') == 1
+    page.evaluate(f"window.cardChart = globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}'))")
+    # The card gone: its mount is disposed, its chart destroyed and its theme listener released.
+    shown['revision'] = 4
+    page.unroute('**/api/cards/card-plan')
+    page.route('**/api/cards/card-plan', lambda r: r.fulfill(status=404, content_type='application/json',
+                                                             body=json.dumps({'error': 'card not found'})))
+    sockets[-1].send(json.dumps({'type': 'card_state', 'card': {**card, 'revision': 4}, 'submissions_summary': [],
+                                 'submissions_dropped': 0, 'ts': '2026-10-27T10:02:00Z'}))
+    page.wait_for_function("() => document.body.textContent.includes('This card is no longer available.')")
+    assert page.evaluate('window.cardChart.canvas === null'), 'the disposed mount must destroy its chart'
+    assert page.evaluate(f"document.querySelectorAll('{CARD_CANVAS}').length") == 0
+    assert page.evaluate('widgetThemeListeners()') == 0, 'the disposed mount must release its theme listener'
 
 
 def test_module_widget_theme_retains_state_when_hidden_and_releases_on_stop(subscription_ui):

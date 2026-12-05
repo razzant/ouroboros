@@ -40,7 +40,6 @@ import pathlib
 from typing import Any, Dict, List, Optional
 
 from ouroboros.context_budget import bound_host_row
-from ouroboros.control_actor import pause_author
 from ouroboros.dialogue_provenance import is_presence_task, presence_caller_binding
 from ouroboros.focus import compact_focus, focus_fingerprint
 from ouroboros.live_works import HEAD_INTRO, head_base, head_works
@@ -182,12 +181,7 @@ def _owner_wait_fact(wait: Dict[str, Any]) -> Dict[str, Any]:
     return fact
 
 
-def _pause_by(fence: Any) -> str:
-    """Who declared the tree's Pause, in words, read as the owner's card reads it (``control_actor.pause_author``):
-    ``owner`` or ``Ouroboros``, then the words the press recorded, whoever declared it; ``""`` when it declared nobody."""
-    author = pause_author(fence)
-    head = "Ouroboros" if author["actor"] == "ouroboros" else author["actor"]
-    return f"{head}: {author['text']}" if head and author["text"] else head
+from ouroboros.work_stop_view import pause_by_text as _pause_by
 
 
 def _pause_fact(pause: Dict[str, Any], fence: Any) -> Dict[str, Any]:
@@ -251,17 +245,17 @@ def _waiting_facts(stored: Dict[str, Any], attempt: Any) -> List[Dict[str, Any]]
     return facts
 
 
-def _queue_hold_facts(task: Dict[str, Any], stored: Dict[str, Any], waiting: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _queue_hold_facts(task: Dict[str, Any], stored: Dict[str, Any], waiting: List[Dict[str, Any]],
+                      view: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The owner's current stop and words, including tree precedence and release authority."""
-    from ouroboros.work_stop import stop_presentation
-
-    view = stop_presentation({**stored, **task}, {"owner": stored.get("owner_pause") or {}})
+    if view is None:
+        from ouroboros.work_stop import stop_presentation
+        view = stop_presentation({**stored, **task}, {"owner": stored.get("owner_pause") or {}})
     stop, entry = view["stop"], view["reason"]
     if not stop and not view["refusal"] and entry["code"] != "earlier_work_unconfirmed":
         return []
     kind = {"pause": "owner_pause", "money": "budget", "authority": "authority"}.get(stop.get("cause"), "hold")
     prior = next((fact for fact in waiting if fact.get("kind") == kind), {})
-    # The exact marker's wait fact is replaced by this one current decision.
     waiting[:] = [fact for fact in waiting if fact.get("kind") not in {"owner_pause", "budget", "authority", "hold", "unknown"}]
     fact = {**prior, "kind": kind, "reason": entry["code"], "text": entry["text"],
             "release": view["release"], "since": (_iso_text(entry.get("since")) or iso_from_epoch(entry.get("since"))
@@ -484,11 +478,11 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
     if "unavailable" in present:
         row.setdefault("unavailable", {}).update(present.pop("unavailable"))
     row.update(present)
-    waiting = [] if settled else _waiting_facts(stored, queue_row.get("attempt") or task.get("_attempt"))
-    if not settled:
-        waiting += _queue_hold_facts(task, stored, waiting)
     from ouroboros.work_stop import stop_presentation
     view = stop_presentation({**stored, **task}, {"owner": stored.get("owner_pause") or {}})
+    waiting = [] if settled else _waiting_facts(stored, queue_row.get("attempt") or task.get("_attempt"))
+    if not settled:
+        waiting += _queue_hold_facts(task, stored, waiting, view=view)
     # Who keeps its lane, as the queue published it beside the row (the chooser's own gates decided it is the cause).
     if not settled and isinstance(queue_row.get("lane_wait"), dict):
         row["lane_wait"] = dict(queue_row["lane_wait"])
@@ -623,7 +617,7 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, 
         rows.append({"work_id": root_id, "title": str(stored.get("suggested_name") or stored.get("title") or ""),
                      "room": {"chat_id": binding.get("project_chat_id") or stored.get("chat_id"),
                               "project_id": str(binding.get("project_id") or stored.get("project_id") or "")},
-                     **({"waiting": waiting} if (waiting := _queue_hold_facts({"id": root_id}, stored, [])) else {}),
+                     **({"waiting": waiting} if (waiting := _queue_hold_facts({"id": root_id}, stored, [], view=view)) else {}),
                      **({"stop": view["stop"], "release": view["release"], "refusal": view["refusal"]}
                         if view["stop"] or view["refusal"] else {}),
                      "root_status": str(stored.get("status") or "unknown"), "helpers_running": len(tree["running"]),
@@ -689,7 +683,7 @@ def _facts_fingerprint(row: Dict[str, Any]) -> str:
     values, so a heartbeat never churns them while a gap that moves to another row does."""
     facts = {key: row[key] for key in ("suggested_name", "started_at", "origin", "waiting", "tails", "open_questions",
                                      "project_admission_hold", "lane_wait", "recorded_status", "project_name",
-                                     "unavailable")
+                                     "unavailable", "stop", "release", "refusal")
              if row.get(key)}
     return json.dumps(facts, ensure_ascii=False, sort_keys=True, separators=(",", ":")) if facts else ""
 

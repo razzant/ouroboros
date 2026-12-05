@@ -24,7 +24,7 @@ def test_settings_reads_stored_window_and_matches_main(tmp_path, monkeypatch, re
     route = dict(provider="openai-compatible", model="openai-compatible::fixture", base_url="https://fixture.invalid/v1")
     settings = dict(OUROBOROS_MODEL=route["model"], OPENAI_COMPATIBLE_BASE_URL=route["base_url"],
                     OPENAI_COMPATIBLE_API_KEY="fixture", OUROBOROS_MODEL_CONTEXT_WINDOWS={"main": typed})
-    monkeypatch.setattr(gateway, "settings_read_view", lambda: (settings, {}))
+    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (settings, {}))
     monkeypatch.setattr(gateway, "_owner_audit", lambda *a: None)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(ce, "_provider_metadata_window", lambda *a, **k: pytest.fail("Settings fetched metadata"))
@@ -162,7 +162,7 @@ def test_window_disagreement_names_the_observation_source(tmp_path, monkeypatch,
         return window_projection(resolve_window(evidence, 4096, root=tmp_path))
 
     projection = projected(3600)
-    assert (f"{label} says 400,000 total (2026-10-23 01:00)" in projection["text"]) is disagrees
+    assert (f"{label} says 400,000 total (2026-10-23 01:00Z)" in projection["text"]) is disagrees
     assert f"{other} says" not in projection["text"]
     assert bool(projection["contradiction"]) is disagrees
     assert bool(projected(86400)["contradiction"]) is disagrees
@@ -188,7 +188,7 @@ def test_settings_serving_window_preview_leaves_store_unchanged(tmp_path, monkey
     route = dict(provider='openai-compatible', model='openai-compatible::fixture', base_url='https://fixture.invalid/v1')
     settings = dict(OUROBOROS_MODEL=route['model'], OPENAI_COMPATIBLE_BASE_URL=route['base_url'],
                     OPENAI_COMPATIBLE_API_KEY='fixture', OUROBOROS_MODEL_CONTEXT_WINDOWS={})
-    monkeypatch.setattr(gateway, 'settings_read_view', lambda: (settings, {}))
+    monkeypatch.setattr(gateway, 'settings_read_view', lambda **_: (settings, {}))
     monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
     fp = ce.route_fingerprint(**route)
     ce._store_evidence(tmp_path, 'probes', fp, ce.CapabilityEvidence(80000, 'confirmed',

@@ -80,9 +80,9 @@ def test_retellings_come_first_then_pages_of_all_rooms_in_publication_order(tmp_
     assert headers[0] == WHOLE
     assert [header.rsplit(" ", 1)[1] for header in headers[1:]] == [late, early, middle]
     assert headers[1].startswith(f"### Project Beta [chat_id={beta}] · ")
-    assert headers[2].startswith("### Main · 2026-09-03 00:00 → 2026-09-03 00:02 · page ")
-    whole = "#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05 — Main — 4 rows retold in 10 chars\n  Main talk."
-    later = ("#### legacy-b01-r1 — 2026-09-02 00:00 → 2026-09-02 00:03 (block period) — Main — no row of this room in "
+    assert headers[2].startswith("### Main · 2026-09-03 00:00Z → 2026-09-03 00:02Z · page ")
+    whole = "#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z — Main — 4 rows retold in 10 chars\n  Main talk."
+    later = ("#### legacy-b01-r1 — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — Main — no row of this room in "
              "that period; retold in 15 chars\n  Main was quiet.")
     assert whole in text and text.index(whole) < text.index(later) < text.index(headers[1])
     assert "memory_read(node_id='legacy-" not in text  # whole: no pointer line repeats a record
@@ -106,28 +106,28 @@ def test_a_pointers_period_is_its_rooms_own_rows_and_without_rows_the_marked_blo
     text = _story(tmp_path, KID)
     assert text == _story(tmp_path)
     # The transport's one row of block zero is at 00:04, Alpha's rows of block one end at 00:01.
-    assert ("#### legacy-b00-r777 — 2026-09-01 00:04 → 2026-09-01 00:04 — Transport — 1 row retold in 17 chars\n"
+    assert ("#### legacy-b00-r777 — 2026-09-01 00:04Z → 2026-09-01 00:04Z — Transport — 1 row retold in 17 chars\n"
             "  A transport line.") in text
-    assert (f"#### legacy-b01-r{alpha} — 2026-09-02 00:00 → 2026-09-02 00:01 — Alpha — 2 rows retold in 13 chars\n"
+    assert (f"#### legacy-b01-r{alpha} — 2026-09-02 00:00Z → 2026-09-02 00:01Z — Alpha — 2 rows retold in 13 chars\n"
             "  Alpha worked.") in text
     # Main's rows span the whole first block: the same minutes, and no mark.
-    assert "#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05 — Main — 4 rows retold in 10 chars\n  Main talk." in text
+    assert "#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z — Main — 4 rows retold in 10 chars\n  Main talk." in text
     # Main has no row in the second block: that block's period, marked, and what its address holds.
-    quiet = "2026-09-02 00:00 → 2026-09-02 00:03 (block period)"
+    quiet = "2026-09-02 00:00Z → 2026-09-02 00:03Z (block period)"
     assert f"#### legacy-b01-r1 — {quiet} — Main — no row of this room in that period; retold in 15 chars\n  Main was quiet." in text
     assert "0 rows retold" not in text and text.count("(block period)") == 1
     # The floor's one line per room names the same facts: the pointer form of each record.
     snapshot = _snapshot(tmp_path)
     lines = mv.render_story(snapshot, mv.FloorLevel((("F3", ("1", "777", str(alpha))),))).split("\n")
-    assert ("- Main; 2026-09-01 00:00 → 2026-09-01 00:05; 2026-09-02 00:00 → 2026-09-02 00:03 (block period); 2 retold "
+    assert ("- Main; 2026-09-01 00:00Z → 2026-09-01 00:05Z; 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period); 2 retold "
             "records in 25 chars: legacy-b00-r1, legacy-b01-r1; memory_read(node_id=<id>) reads each") in lines
-    assert "- Transport; 2026-09-01 00:04 → 2026-09-01 00:04; 1 retold record in 17 chars: legacy-b00-r777; memory_read(node_id=<id>) reads each" in lines
+    assert "- Transport; 2026-09-01 00:04Z → 2026-09-01 00:04Z; 1 retold record in 17 chars: legacy-b00-r777; memory_read(node_id=<id>) reads each" in lines
     # A nanny carries no story: its room page shows its room's retold records whole, under the same periods.
     nanny = {"id": "nan00001", "chat_id": 1, "delegation_role": "subagent",
              "configured_subagent": {"route": {"kind": "agent_session"}}}
     room = mv.render_room(_snapshot(tmp_path, nanny))
     assert f"#### legacy-b01-r1 — {quiet}\n  Main was quiet." in room
-    assert "#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05\n  Main talk." in room
+    assert "#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z\n  Main talk." in room
     # A focus with a story never repeats on its room page what the story shows whole.
     for task in (MAIN, KID):
         assert "legacy-b0" not in mv.render_room(_snapshot(tmp_path, task)), task["id"]
@@ -148,13 +148,13 @@ def test_a_room_less_pointer_names_the_old_writers_count_and_length_never_zero_r
     snapshot = _snapshot(tmp_path)
     lines = mv.render_story(snapshot).split("\n")
     era = [line for line in lines if "legacy-b01-rlegacy" in line]
-    assert era == ["#### legacy-b01-rlegacy — 2026-09-02 00:00 → 2026-09-02 00:03 (block period) — Unknown provenance "
+    assert era == ["#### legacy-b01-rlegacy — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — Unknown provenance "
                    "[legacy mixed record] — 4 messages retold (the old writer's count) in 29 chars"]
     assert lines[lines.index(era[0]) + 1] == "  A mixed era of four messages."
     short = mv.render_story(snapshot, mv.FloorLevel((("F3", ("legacy",)),))).split("\n")
-    assert ("- Unknown provenance [legacy mixed record]; 2026-09-02 00:00 → 2026-09-02 00:03 (block period); 1 retold "
+    assert ("- Unknown provenance [legacy mixed record]; 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period); 1 retold "
             "record in 29 chars: legacy-b01-rlegacy; memory_read(node_id=<id>) reads each") in short
-    assert ("#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05 — Main — 4 rows retold in 10 chars"
+    assert ("#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z — Main — 4 rows retold in 10 chars"
             ) in lines  # rows of its room: the rows, not the old count
     assert f"legacy-b01-r{rooms['alpha']}" not in "\n".join(lines)
 
@@ -284,7 +284,7 @@ def test_a_helper_refusal_receipt_is_one_line_after_the_status_and_absent_withou
     assert ChronicleStore(tmp_path).publish([], scan_state={"fallback_refusals": {unit: receipt}}).ok
     lines = _story(tmp_path).split("\n")
     refusal = [line for line in lines if line.startswith("A helper could not fold")]
-    assert refusal == ["A helper could not fold: Beta; 2026-09-02 00:02 → 2026-09-02 00:03; context_overflow; "
+    assert refusal == ["A helper could not fold: Beta; 2026-09-02 00:02Z → 2026-09-02 00:03Z; context_overflow; "
                        f"its answer: read_file(root='runtime_data', path='{path}')"]
     assert lines.index(refusal[0]) == next(i for i, line in enumerate(lines) if line.startswith("Story status:")) + 1
     def mapped(snapshot):
@@ -307,7 +307,7 @@ def test_a_helper_refusal_receipt_is_one_line_after_the_status_and_absent_withou
     bare = {**receipt, "response_ref": {}}
     assert ChronicleStore(tmp_path).publish([], scan_state={"fallback_refusals": {unit: bare}}).ok
     refusal = [line for line in _story(tmp_path).split("\n") if line.startswith("A helper could not fold")]
-    assert refusal == ["A helper could not fold: Beta; 2026-09-02 00:02 → 2026-09-02 00:03; context_overflow; "
+    assert refusal == ["A helper could not fold: Beta; 2026-09-02 00:02Z → 2026-09-02 00:03Z; context_overflow; "
                        "its answer was not retained"]
     answer = mapped(_snapshot(tmp_path))["answer"]
     assert answer.get("read_gap") and "read" not in answer
@@ -392,9 +392,9 @@ def test_every_story_reads_every_unfolded_retold_record_whole_and_no_block_is_pr
     account turns a retold record into an address."""
     rooms = shared.world(tmp_path)
     alpha = rooms["alpha"]
-    first = (f"#### legacy-b00-r{alpha} — 2026-09-01 00:02 → 2026-09-01 00:05 — Alpha — 3 rows retold in 12 chars\n"
+    first = (f"#### legacy-b00-r{alpha} — 2026-09-01 00:02Z → 2026-09-01 00:05Z — Alpha — 3 rows retold in 12 chars\n"
              "  Alpha began.")
-    later = (f"#### legacy-b01-r{alpha} — 2026-09-02 00:00 → 2026-09-02 00:01 — Alpha — 2 rows retold in 13 chars\n"
+    later = (f"#### legacy-b01-r{alpha} — 2026-09-02 00:00Z → 2026-09-02 00:01Z — Alpha — 2 rows retold in 13 chars\n"
              "  Alpha worked.")
     root = {"id": "rootA001", "chat_id": alpha}
     for task in (MAIN, root, {"id": "wake0001", "chat_id": 1, "metadata": {"usage_category": "consciousness"}},
@@ -415,7 +415,7 @@ def test_every_story_reads_every_unfolded_retold_record_whole_and_no_block_is_pr
     short = _story(tmp_path).replace(first, "").replace(later, "")
     taken = mv.render_story(_snapshot(tmp_path), level)
     assert "Alpha began." not in taken and "Alpha worked." not in taken and "  Main talk." in taken
-    assert (f"- Alpha; 2026-09-01 00:02 → 2026-09-02 00:01; 2 retold records in 25 chars: legacy-b00-r{alpha}, "
+    assert (f"- Alpha; 2026-09-01 00:02Z → 2026-09-02 00:01Z; 2 retold records in 25 chars: legacy-b00-r{alpha}, "
             f"legacy-b01-r{alpha}; memory_read(node_id=<id>) reads each") in taken.split("\n")
     assert short != taken  # the room's line stands where its records stood
 

@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests import _readiness_growing_log_shared as growing_log
 from tests import test_declared_output_early_answer as output_fixtures
 from tests._workspace_executor_shared import _init_repo, fake_docker_cli
 
@@ -728,16 +730,128 @@ def test_executor_readiness_scans_before_large_log_suffix(tmp_path, monkeypatch)
         executor=SimpleNamespace(kind="local"),
         backend_log_path=str(log_path),
         local_proc=SimpleNamespace(poll=lambda: None),
-        ready=False,
+        readiness={"log_contains": "READY", "timeout_sec": 1},
+        ready_observed_at="",
+        readiness_lock=threading.RLock(),
     )
-    monkeypatch.setattr(workspace_executor.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(workspace_executor.time, "sleep", lambda _: pytest.fail("marker already present"))
 
-    workspace_executor._wait_readiness(
-        record,
-        {"log_contains": "READY", "timeout_sec": 0.05},
+    workspace_executor._wait_readiness(record)
+
+    assert record.ready_observed_at
+
+
+@pytest.mark.parametrize(("option", "expected"), [({}, 5.0), ({"timeout_sec": 0}, 0.0)])
+def test_executor_start_uses_the_validated_readiness_timeout(tmp_path, monkeypatch, option, expected):
+    """The real tool forwarder supplies the same default as a native start; 0 still skips the wait."""
+    from ouroboros import workspace_executor
+    from ouroboros.tools import services
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **kw: (True, ""))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    ctx = ToolContext(repo_dir=tmp_path / "system", drive_root=tmp_path / "data", task_id="fake-start",
+                      workspace_root=workspace, workspace_mode="external")
+    ctx.executor_ref = {"type": "local", "workspace_host_path": str(workspace),
+                        "workspace_backend_path": "/workspace"}
+    log = tmp_path / "service.log"
+    log.touch()
+    ticks = [0.0]
+
+    def poll_again(delay):
+        ticks[0] += delay
+        log.write_text("READY\n", encoding="utf-8")
+
+    monkeypatch.setattr(workspace_executor, "time", SimpleNamespace(monotonic=lambda: ticks[0], sleep=poll_again))
+
+    def synthetic_start(_ctx, *, readiness, **_kwargs):
+        assert readiness == {"log_contains": "READY", "timeout_sec": expected}
+        record = SimpleNamespace(executor=SimpleNamespace(kind="local"), backend_log_path=str(log),
+            local_proc=SimpleNamespace(poll=lambda: None), readiness=readiness, ready_observed_at="",
+            readiness_log_offset=0, readiness_log_carry=b"", readiness_log_identity=None,
+            readiness_lock=threading.RLock())
+        monkeypatch.setattr(workspace_executor, "_safe_service_state", lambda _: "running")
+        workspace_executor._wait_readiness(record)
+        return {"state": "running", "marker_seen": bool(record.ready_observed_at)}
+
+    monkeypatch.setattr(services, "executor_start_service", synthetic_start)
+    seen = json.loads(services._start_service(ctx, cmd=[sys.executable], name="fake",
+                      cwd=str(workspace), readiness={"log_contains": "READY", **option}))
+    assert seen["marker_seen"] is bool(expected)
+
+
+def test_executor_local_readiness_scan_stops_at_the_bytes_present_at_entry(tmp_path, monkeypatch):
+    """A local log that grows while it is read must not extend one readiness scan.
+
+    The scan covers the bytes the log had when it entered, so the readiness
+    lock is released instead of being held while the file's end keeps
+    moving.  The cursor and the marker-boundary carry survive, so the
+    marker split across that boundary is found by the next scan, exactly once.
+    """
+    import ouroboros.workspace_executor as workspace_executor
+
+    log_path = growing_log.write_split_marker_log(tmp_path / "growing.log")
+    record = SimpleNamespace(
+        executor=SimpleNamespace(kind="local"),
+        backend_log_path=str(log_path),
+        readiness={"log_contains": "READY", "timeout_sec": 1},
+        ready_observed_at="",
+        readiness_log_offset=0,
+        readiness_log_carry=b"",
+        readiness_log_identity=None,
+        readiness_lock=threading.RLock(),
     )
 
-    assert record.ready is True
+    growing_log.install_growing_log(monkeypatch, log_path)
+
+    # the first scan sees only the bytes present when it entered
+    assert workspace_executor._read_local_service_marker(record, log_path, "READY") is False
+    assert record.readiness_log_offset == 128
+    assert record.readiness_log_carry == b"xxRE"
+
+    # the next scan resumes at that byte and the split marker is found once
+    assert workspace_executor._read_local_service_marker(record, log_path, "READY") is True
+    assert record.readiness_log_offset == 132
+
+
+@pytest.mark.parametrize("observer", ["status", "logs"])
+def test_executor_starter_accepts_another_readers_first_marker(tmp_path, monkeypatch, observer):
+    from ouroboros import workspace_executor as executor
+
+    log = tmp_path / "demo.log"
+    log.write_bytes(b"boot\n")
+    record = executor._ExecutorService(
+        service_id="task:demo", task_id="task", name="demo",
+        executor=SimpleNamespace(executor_id="local", kind="local", network="host"),
+        cmd=["demo"], host_cwd=tmp_path, backend_cwd="/workspace", cwd_root="active_workspace",
+        outputs=[], before_outputs={}, backend_log_path=str(log), local_proc=SimpleNamespace(poll=lambda: None),
+        readiness={"log_contains": "READY", "timeout_sec": 20},
+    )
+    ctx = SimpleNamespace(task_id="task")
+    monkeypatch.setitem(executor._SERVICES, record.service_id, record)
+    seen = []
+
+    def between_polls(_seconds):
+        assert not seen, "starter waited again after the other observer consumed READY"
+        assert record.readiness_log_offset == len(b"boot\n")
+        with log.open("ab") as out:
+            out.write(b"READY\n")
+        payload = (executor.service_status(ctx, "demo") if observer == "status"
+                   else executor.service_logs(ctx, "demo", 128))
+        assert payload["state"] == "running" and payload["ready"]
+        seen.append(payload["ready_observed_at"])
+        monkeypatch.setattr(executor, "_read_local_service_marker",
+                            lambda *args: pytest.fail("rescanned an already observed marker"))
+
+    monkeypatch.setattr(executor.time, "sleep", between_polls)
+    executor._wait_readiness(record)
+    payload = executor._service_payload(record)
+    assert seen == [payload["ready_observed_at"]] and seen[0]
+    assert payload["state"] == "running" and payload["ready"]
+    record.local_proc.poll = lambda: 0
+    final = executor.service_status(ctx, "demo")
+    assert (final["state"], final["ready"], final["ready_observed_at"]) == ("exited", False, seen[0])
 
 
 def test_executor_terminal_payload_clears_readiness(tmp_path):
@@ -764,14 +878,14 @@ def test_executor_terminal_payload_clears_readiness(tmp_path):
         keep_alive=False,
         backend_log_path=str(tmp_path / "service.log"),
         started_at=workspace_executor.time.time(),
-        ready=True,
+        ready_observed_at="first-observation",
     )
 
     payload = workspace_executor._service_payload(record, state="exited")
 
     assert payload["state"] == "exited"
     assert payload["ready"] is False
-    assert record.ready is False
+    assert payload["ready_observed_at"] == "first-observation"
 
 
 @pytest.mark.parametrize("unknown_from", ["service", "custody"])

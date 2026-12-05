@@ -267,6 +267,8 @@ class AttemptRequest:
     processing_basis: Optional[Dict[str, Any]] = None
     # Digest without the Main clock line, when present. Never a row field.
     candidate_clock_free_sha256: Optional[str] = None
+    # A local route: the other turn order's exact digest (``send_clock.alternating_form``, ``llm_ollama``).
+    alternate_clock_free_sha256: Optional[str] = None
     effort: Optional[Dict[str, Any]] = None
     allow_live_fetch: bool = True
     provider_receipt_binding: Optional[Dict[str, str]] = None
@@ -283,7 +285,7 @@ class AttemptRequest:
     opencode_go: bool = False  # the exact dispatched route, not a response-supplied billing claim
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
-    local_notice: Optional[Dict[str, Any]] = None  # the local projection's insertion fact (``wire_layout``)
+    sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
 
     def settlement_policy(self) -> dict:
         return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}

@@ -88,7 +88,7 @@ test('a Telegram file never received is one inert card with its known size and r
         assert.match(block.innerHTML, /disabled aria-disabled="true"/);
         assert.match(block.innerHTML, /11534336 B · File exceeds the download limit \(10485760 B\)/);
         assert.match(block.innerHTML, /File could not be downloaded/);
-        assert.doesNotMatch(block.innerHTML, /•••|download\?upload|<video/);
+        assert.doesNotMatch(block.innerHTML, /chat-file-more|download\?upload|<video/, 'an unavailable file offers no More and no fetch');
         assert.equal(attachmentCaption('(attachment unavailable)', raw, { placeholder: true }), '');
     } finally { fx.restore(); }
 });

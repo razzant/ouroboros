@@ -800,6 +800,40 @@ process.stdout.write(JSON.stringify(seen));
 """
 
 
+def test_a_deferred_boot_is_this_serving_generations_status_fact_until_it_stops_or_admits_an_attempt(
+        isolated_progress, monkeypatch):
+    """#4742 follow-up: a Colab boot that left Update alone tells a reader that missed its cue, through the passive
+    status read itself. Not a conclusion of the attempt or the transaction; nothing is invented where it did not
+    happen: a fresh generation, a stopping one and one that admitted the next attempt report nothing."""
+    import ouroboros.update_letter as update_letter
+    from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
+    from supervisor import git_ops
+
+    monkeypatch.setattr(progress, "_boot_deferred", [])
+    monkeypatch.setattr(progress, "notify_changed", lambda: None)
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {"managed": True, "available": False})
+    monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
+    monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)
+
+    def status():
+        payload = control._managed_update_payload(fetch=False, include_tags=False)
+        assert validate_ingress(payload, contract_typed_dict("UpdateStatusResponse")) == []
+        return payload
+
+    assert "boot_deferred" not in status()
+    stopping = threading.Event()
+    progress.defer_boot(stopping.is_set)
+    payload = status()
+    assert payload["boot_deferred"] is True and not payload["update_progress"].get("outcome")  # no attempt concluded
+    stopping.set()
+    assert "boot_deferred" not in status()
+    stopping.clear()
+    progress.begin(base_sha="a" * 40, target_sha="b" * 40)
+    assert "boot_deferred" not in status()
+    progress.defer_boot(lambda: (_ for _ in ()).throw(RuntimeError("unreadable")))
+    assert "boot_deferred" not in status()
+
+
 @pytest.fixture
 def real_marker(isolated_progress, tmp_path, monkeypatch):
     """The transaction carrier as the lanes write it and the status reads it: the real marker writer, strict reader

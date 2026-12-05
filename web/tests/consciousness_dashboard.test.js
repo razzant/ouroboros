@@ -738,11 +738,13 @@ test('a held own wake is its own block under the headline, its controls those of
         assert.match(summary, /consciousness-headline">Also on its own and in places.*data-hue="owner"/);
         const labels = () => block.querySelector('.cx-held-actions').children
             .map((node) => (node.classList.contains('cx-held-door') ? 'door' : node.textContent));
-        assert.deepEqual(labels(), ['Costs ›', 'Resume', 'Stop now', 'door']);
+        assert.deepEqual(labels(), ['Costs', 'Resume', 'Stop now', 'door']);
+        assert.equal(block.querySelector('.cx-held-costs .ui-door-sign')?.hasAttribute('data-out'), false,
+            'on Dashboard, Costs is a page beside this one: its sign is the chevron, drawn after its word');
         // The page's snapshot changes (its Resume or Stop pressed elsewhere): the block follows it, no read of its own.
         latest = { works: [work([])] };
         watchers.forEach((watcher) => watcher());
-        assert.deepEqual(labels(), ['Costs ›', 'door']);
+        assert.deepEqual(labels(), ['Costs', 'door']);
         block.querySelector('.cx-held-actions').children[0].click();
         assert.deepEqual(tabs, [['costs', 'TOTAL_BUDGET']], 'Costs at the total budget\'s row');
         // No held wake: no block, and the head says the state again.
@@ -788,16 +790,16 @@ test('the Dashboard block keeps the last confirmed controls, disabled, across a 
         const block = holder.querySelector('.cx-held');
         const controls = () => block.querySelector('.cx-held-actions').children
             .filter((node) => !node.classList.contains('cx-held-door')).map((node) => `${node.textContent}${node.disabled ? ' (disabled)' : ''}`);
-        assert.deepEqual(controls(), ['Resume', 'Stop now', 'Costs ›']);
+        assert.deepEqual(controls(), ['Resume', 'Stop now', 'Costs']);
         assert.equal(gates, 1, 'a block for a new task first asks the page for one fresh state read');
         // A retired or failed read empties the page's snapshot: the last controls stay, disabled, never vanish.
         latest = null;
         tell();
-        assert.deepEqual(controls(), ['Resume (disabled)', 'Stop now (disabled)', 'Costs ›']);
+        assert.deepEqual(controls(), ['Resume (disabled)', 'Stop now (disabled)', 'Costs']);
         // A newer body that no longer offers Resume removes it.
         latest = body(held, [STOP]);
         tell();
-        assert.deepEqual(controls(), ['Stop now', 'Costs ›']);
+        assert.deepEqual(controls(), ['Stop now', 'Costs']);
         assert.equal(gates, 1, 'the same task asks for no second read');
         // The same wake resumed elsewhere: the newest state says it runs, its Stop still offered. The block's old reason
         // never stands beside the running work's Stop; the tab reads its own facts again.

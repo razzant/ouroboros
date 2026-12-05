@@ -128,7 +128,11 @@ def test_isolated_key_probes_are_attempts_of_the_runs_own_ledger(tmp_path):
     assert sent == [*((f"Bearer probe-key-{n}", _ONE) for n in range(1, 6)), ("Bearer probe-key-5", _TWO)]
     for send in first["sends"]:  # the exact one-token payload on the exact route
         model = send["payload"]["model"]
-        assert send["payload"] == {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
+        assert send["payload"] == {
+            "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
+            "plugins": [{"id": "context-compression", "enabled": False}],
+        }
+        assert send["payload"]["plugins"][0]["enabled"] is False
         assert (send["url"], send["timeout"]) == (_URL, 60)
         assert {key: send["headers"][key] for key in OPENROUTER_APP_HEADERS} == OPENROUTER_APP_HEADERS
     for detail in ("model_probe_http_403", "model_probe_unreadable", "model_probe_error:ReadTimeout",

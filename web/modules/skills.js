@@ -29,7 +29,9 @@ import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLab
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import {
     blockingGrantItems, boundedText, emitSkillLifecycle, escapeHtmlAttr as escapeHtml, grantBlocks, renderSkillRepairPrompt,
     reviewTone, reviewReady,
@@ -56,7 +58,7 @@ export const SKILLS_ACTIONS = '<button id="skills-update-all" class="btn btn-def
 export function skillsViewsTemplate() {
     return `
             <div class="skills-search-chrome" data-chrome-pane="installed">
-                <input type="search" class="ui-control skills-search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off">
+                <label class="ui-search skills-search">${SHELL_ICONS.search}<input type="search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off"></label>
                 <div class="skills-filter-strip scroll-fade-x" id="skills-installed-filters" role="group" aria-label="Show" data-scroll-x></div>
             </div>
             <div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome" hidden></div>
@@ -588,7 +590,7 @@ export function initSkills(ctx = {}) {
         filtersEl.innerHTML = INSTALLED_FILTERS.map(([key, label]) => {
             const count = counts ? counts[key] : null;
             const hide = key !== 'all' && count === 0 && filter !== key;
-            return hide ? '' : `<button type="button" class="filter-chip skills-category${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="skills-category-count">${count}</span>`}</button>`;
+            return hide ? '' : `<button type="button" class="filter-chip${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="filter-count">${count}</span>`}</button>`;
         }).join('');
     }
 
@@ -757,7 +759,7 @@ export function initSkills(ctx = {}) {
             if (snapshot === next) paintInstalled();
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
-        // Skills' service sign-ins (the card's meta line and tray); an unread status shows none and keeps the last one.
+        // Skills' service sign-ins; unread statuses keep the last known values.
         void reloadSignIn({ signal: controller.signal }).catch(() => {});
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
@@ -1188,7 +1190,7 @@ export function initSkills(ctx = {}) {
         }
         if (action === 'open_secrets') {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
-            // returns to the pressed control, or for a menu's item to that menu's ⋮ (WebKit focuses no pressed button).
+            // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
             void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim(), opener });
             return false;
@@ -1339,6 +1341,10 @@ export function initSkills(ctx = {}) {
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
         const target = event.target;
+        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, {
+            onSaved: (res) => { applyStandingSnapshot(snapshot, res); paintInstalled(); },
+            onConflict: () => void readInstalled(), showToast,
+        });
         if (!target?.classList?.contains('skills-toggle')) return;
         const name = target.dataset.skill;
         if (!name) return;

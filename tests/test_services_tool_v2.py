@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import stat
 import subprocess
@@ -14,6 +15,7 @@ import pytest
 
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.services import archive_task_service_logs, prune_service_logs
+from tests import _readiness_growing_log_shared as growing_log
 
 
 def _wait_for_service_log(drive, task_id, name, predicate, timeout_sec=15.0):
@@ -403,12 +405,12 @@ def test_executor_local_status_refreshes_late_readiness_after_timeout(tmp_path):
         backend_log_path=str(log_path),
         readiness={"log_contains": "READY"},
         started_at=time.time(),
-        ready=False,
         ready_observed_at="",
         local_proc=SimpleNamespace(poll=lambda: None),
         readiness_log_offset=0,
         readiness_log_carry=b"",
         readiness_log_identity=None,
+        readiness_lock=threading.RLock(),
     )
     assert workspace_executor._service_payload(record)["ready"] is False
     log_path.write_bytes(b"boot\nREADY\n")
@@ -448,12 +450,12 @@ def test_executor_payload_repolls_local_terminal_after_readiness_refresh(tmp_pat
         backend_log_path=str(log_path),
         readiness={"log_contains": "READY"},
         started_at=time.time(),
-        ready=False,
         ready_observed_at="",
         local_proc=RacingProcess(),
         readiness_log_offset=0,
         readiness_log_carry=b"",
         readiness_log_identity=None,
+        readiness_lock=threading.RLock(),
     )
 
     payload = workspace_executor._service_payload(record)
@@ -484,11 +486,11 @@ def test_executor_payload_repolls_docker_terminal_after_readiness_refresh(monkey
         backend_log_path="/tmp/service.log",
         readiness={"log_contains": "READY"},
         started_at=time.time(),
-        ready=False,
         ready_observed_at="",
         readiness_log_offset=0,
         readiness_log_carry=b"",
         readiness_log_identity=(7, 42),
+        readiness_lock=threading.RLock(),
     )
     state_calls = 0
 
@@ -518,6 +520,7 @@ def test_executor_docker_readiness_uses_incremental_cursor_and_carry(monkeypatch
         readiness_log_offset=0,
         readiness_log_carry=b"",
         readiness_log_identity=(7, 42),
+        readiness_lock=threading.RLock(),
     )
     calls = []
     remote = [b"7:42:3\nabc", b"7:42:10\ndefREADY\n"]
@@ -528,8 +531,8 @@ def test_executor_docker_readiness_uses_incremental_cursor_and_carry(monkeypatch
         return subprocess.CompletedProcess(cmd, 0, stdout=item, stderr=b"")
 
     monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
-    assert workspace_executor._executor_readiness_marker_observed(record, "READY") is False
-    assert workspace_executor._executor_readiness_marker_observed(record, "READY") is True
+    assert workspace_executor._read_docker_service_marker(record, "READY") is False
+    assert workspace_executor._read_docker_service_marker(record, "READY") is True
     assert all("grep" not in shell for shell in calls)
     assert "tail -c +1" in calls[0]
     assert "tail -c +4" in calls[1]
@@ -544,6 +547,7 @@ def test_executor_docker_readiness_bounds_each_remote_chunk_and_keeps_cursor(mon
         readiness_log_offset=0,
         readiness_log_carry=b"",
         readiness_log_identity=(7, 42),
+        readiness_lock=threading.RLock(),
     )
     calls = []
     remote = [b"7:42:100000\n" + (b"x" * 65536), b"7:42:100000\n"]
@@ -553,9 +557,9 @@ def test_executor_docker_readiness_bounds_each_remote_chunk_and_keeps_cursor(mon
         return subprocess.CompletedProcess(cmd, 0, stdout=remote.pop(0), stderr=b"")
 
     monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
-    assert workspace_executor._executor_readiness_marker_observed(record, "READY") is False
+    assert workspace_executor._read_docker_service_marker(record, "READY") is False
     assert record.readiness_log_offset == 65536
-    assert workspace_executor._executor_readiness_marker_observed(record, "READY") is False
+    assert workspace_executor._read_docker_service_marker(record, "READY") is False
     assert record.readiness_log_offset == 65536
     assert "head -c 65536" in calls[0]
     assert "tail -c +65537" in calls[1]
@@ -1566,3 +1570,225 @@ def test_byte_named_declared_output_keeps_a_readable_version(tmp_path, monkeypat
     assert service["service_stop"] == facts
     if stop_kind == "teardown":  # The full teardown row also carries the original audit text.
         assert service["artifact_outputs"] == stopped["artifact_outputs"]
+
+def _executor_service_record(tmp_path, name, log_path, *, kind="local"):
+    """One executor-managed service record for the user-facing status path."""
+    import ouroboros.workspace_executor as workspace_executor
+
+    if kind == "docker_exec":
+        executor = SimpleNamespace(executor_id=kind, kind=kind, network="none",
+                                   container_name="svc-container")
+    else:
+        executor = SimpleNamespace(executor_id=kind, kind=kind, network="host")
+    return workspace_executor._ExecutorService(
+        service_id=f"task:{name}",
+        task_id="task",
+        name=name,
+        executor=executor,
+        cmd=[name],
+        host_cwd=tmp_path,
+        backend_cwd="/workspace",
+        cwd_root="active_workspace",
+        outputs=[],
+        before_outputs={},
+        backend_log_path=str(log_path),
+        readiness={"log_contains": "READY"},
+        local_proc=SimpleNamespace(poll=lambda: None),
+    )
+
+
+def _parallel_status_calls(ctx, name, count=2):
+    """Run the user-facing service_status tool from parallel threads."""
+    import ouroboros.tools.services as services
+
+    answers = []
+
+    def call():
+        answers.append(json.loads(services._service_status(ctx, name)))
+
+    threads = [threading.Thread(target=call, daemon=True) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert all(not thread.is_alive() for thread in threads)
+    return answers
+
+
+def test_two_parallel_service_status_calls_share_one_readiness_cursor(tmp_path, monkeypatch):
+    """#4004 through the user-facing service_status tool.
+
+    The readiness cursor and the marker-boundary carry live on the service
+    record, so two observers of one service read the log once between them:
+    the second scan resumes at the byte the first stopped at, and a marker
+    split across that boundary is found exactly once.  The witness is the
+    byte ranges themselves, so no barrier and no timeout orders the scans.
+    """
+    import ouroboros.tools.services as services
+    import ouroboros.workspace_executor as workspace_executor
+
+    log_path = growing_log.write_split_marker_log(tmp_path / "demo.log")
+    reads = growing_log.install_growing_log(monkeypatch, log_path)
+
+    ctx = SimpleNamespace(task_id="task", executor_ref={"type": "local", "network": "host",
+                            "workspace_host_path": str(tmp_path),
+                            "workspace_backend_path": "/workspace"})
+    record = _executor_service_record(tmp_path, "demo", log_path)
+    workspace_executor._SERVICES[record.service_id] = record
+    try:
+        answers = _parallel_status_calls(ctx, "demo")
+        assert len(answers) == 2
+        # one cursor: the log was read once, in two contiguous pieces
+        assert sorted(reads) == [(0, 128), (128, 4)]
+        assert record.readiness_log_offset == 132
+        assert record.ready_observed_at               # the split marker was found
+        assert record.readiness_log_carry == b"ADY\n"
+
+        # found exactly once: a later observer neither rescans nor relatches
+        seen_at = record.ready_observed_at
+        scanned = len(reads)
+        payload = json.loads(services._service_status(ctx, "demo"))
+        assert payload["ready"] is True
+        assert payload["ready_observed_at"] == seen_at
+        assert len(reads) == scanned
+    finally:
+        workspace_executor._SERVICES.pop(record.service_id, None)
+
+
+def test_two_parallel_service_status_calls_share_one_docker_readiness_cursor(tmp_path, monkeypatch):
+    """#4004 for a Docker-managed service, through the same user-facing tool.
+
+    Same contract as the local backend: the two observers read the log once
+    between them, and a marker split across that boundary is found exactly
+    once. The first scan waits only for the second observer to reach the
+    lock, before it acquires it. The byte ranges witness the handoff.
+    """
+    import ouroboros.tools.services as services
+    import ouroboros.workspace_executor as workspace_executor
+
+    content = bytearray(b"x" * 126 + b"RE")       # the marker straddles the boundary
+    ranges = []
+    entered, second_at_lock = [], threading.Event()
+
+    class ObservedLock:
+        lock = threading.RLock()
+
+        def __enter__(self):
+            entered.append(threading.get_ident())
+            if len(entered) == 2:
+                second_at_lock.set()
+            self.lock.acquire()
+
+        def __exit__(self, *_exc):
+            self.lock.release()
+
+    def fake_run(cmd, **kwargs):
+        shell = cmd[-1]
+        offset = max(int(re.search(r"tail -c \+(\d+)", shell).group(1)) - 1, 0)
+        if offset == 0:
+            assert second_at_lock.wait(3), "the second status call never reached the readiness lock"
+        chunk = bytes(content[offset:offset + 65536])
+        ranges.append((offset, len(chunk)))
+        if len(ranges) == 1:
+            content.extend(b"ADY\n")              # the marker's second half lands after the first read
+        header = f"7:42:{len(content)}\n".encode()
+        return subprocess.CompletedProcess(cmd, 0, stdout=header + chunk, stderr=b"")
+
+    monkeypatch.setattr(workspace_executor.subprocess, "run", fake_run)
+    monkeypatch.setattr(workspace_executor, "_safe_service_state", lambda record: "running")
+
+    ctx = SimpleNamespace(task_id="task", executor_ref={"type": "local", "network": "host",
+                            "workspace_host_path": str(tmp_path),
+                            "workspace_backend_path": "/workspace"})
+    record = _executor_service_record(tmp_path, "demo", tmp_path / "demo.log", kind="docker_exec")
+    record.readiness_lock = ObservedLock()
+    record.readiness_log_identity = (7, 42)        # the stream's identity is already known
+    workspace_executor._SERVICES[record.service_id] = record
+    try:
+        answers = _parallel_status_calls(ctx, "demo")
+        assert len(answers) == 2
+        assert len(set(entered)) == 2
+        assert sorted(ranges) == [(0, 128), (128, 4)]
+        assert record.readiness_log_offset == 132
+        assert record.ready_observed_at
+        assert record.readiness_log_carry == b"ADY\n"
+
+        seen_at = record.ready_observed_at
+        scanned = len(ranges)
+        payload = json.loads(services._service_status(ctx, "demo"))
+        assert payload["ready"] is True
+        assert payload["ready_observed_at"] == seen_at
+        assert len(ranges) == scanned
+    finally:
+        workspace_executor._SERVICES.pop(record.service_id, None)
+
+
+def test_one_services_readiness_scan_does_not_hold_another_service(tmp_path, monkeypatch):
+    """#4004: the serialization belongs to one service, not to every service."""
+    import ouroboros.tools.services as services
+    import ouroboros.workspace_executor as workspace_executor
+
+    first_log = tmp_path / "first.log"
+    first_log.write_bytes(b"x" * 128)
+    second_log = tmp_path / "second.log"
+    second_log.write_bytes(b"READY\n")
+    inside = threading.Event()
+    release = threading.Event()
+
+    class GateFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._handle.__exit__(*args)
+
+        def seek(self, offset):
+            return self._handle.seek(offset)
+
+        def read(self, size=-1):
+            inside.set()
+            release.wait()
+            return self._handle.read(size)
+
+    original_open = pathlib.Path.open
+
+    def gated_open(self, *args, **kwargs):
+        handle = original_open(self, *args, **kwargs)
+        if self == first_log and args and args[0] == "rb":
+            return GateFile(handle)
+        return handle
+
+    monkeypatch.setattr(pathlib.Path, "open", gated_open)
+
+    ctx = SimpleNamespace(task_id="task", executor_ref={"type": "local", "network": "host",
+                            "workspace_host_path": str(tmp_path),
+                            "workspace_backend_path": "/workspace"})
+    first = _executor_service_record(tmp_path, "first", first_log)
+    second = _executor_service_record(tmp_path, "second", second_log)
+    workspace_executor._SERVICES[first.service_id] = first
+    workspace_executor._SERVICES[second.service_id] = second
+    try:
+        assert first.readiness_lock is not second.readiness_lock
+        worker = threading.Thread(
+            target=lambda: json.loads(services._service_status(ctx, "first")), daemon=True)
+        worker.start()
+        assert inside.wait(timeout=10), "the first service never reached its log"
+        answers = []
+        other = threading.Thread(
+            target=lambda: answers.append(json.loads(services._service_status(ctx, "second"))),
+            daemon=True)
+        other.start()
+        other.join(timeout=10)
+        assert not other.is_alive(), "another service waited on the first service's scan"
+        assert answers and answers[0]["ready"] is True
+        release.set()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+    finally:
+        release.set()
+        workspace_executor._SERVICES.pop(first.service_id, None)
+        workspace_executor._SERVICES.pop(second.service_id, None)

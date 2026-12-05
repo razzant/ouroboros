@@ -504,22 +504,28 @@ def _retain_sources(custody: Any, task_id: str, choices: List[_Choice]) -> None:
 
 def _reopen(seat: Dict[str, Any], entry: Dict[str, Any]) -> None:
     """Supersede the stopped operation in place: its facts, sources and money stay in the seat's history."""
-    from ouroboros.review_ledger import ANSWER_NOT_ASKED, _blank_answer, _merge_evidence, answer_keys
+    from ouroboros.review_ledger import ANSWER_NOT_ASKED, UNKNOWN, _blank_answer, _merge_evidence, answer_keys
+    from ouroboros.reviewer_slot_config import review_cost_facts
 
+    operation_facts = (*_CLEARED_SEAT_KEYS, "effective", "observed_model", "reported_model", "physical_dispatch_observed",
+                       "capability_delta", "coverage", "receipts", "raw_text", "cost_usd", "cost_kind", "owner_pause_preparing")
     sources = [ref for ref in seat.get("source_refs") or [] if isinstance(ref, dict)]
     seat["prior_operations"] = [*(seat.get("prior_operations") or []), {
         "operation_id": seat.get("operation_id"), "status": seat.get("status"), "usd": seat.get("usd"),
         "operation_state": seat.get("operation_state"), "run_id": entry.get("predecessor_run", ""),
-        **{key: seat[key] for key in _CLEARED_SEAT_KEYS if seat.get(key) not in (None, "", {}, [])}}]
+        **{key: seat.pop(key) for key in operation_facts if key in seat}}]
     seat["superseded_operation_ids"] = [*(seat.get("superseded_operation_ids") or []), entry["supersedes"]]
     seat["continuations"] = [*(seat.get("continuations") or []), entry]
     seat["historical_source_refs"] = _merge_evidence(seat.get("historical_source_refs") or [],
                                                      [ref for ref in sources if ref.get("role") != "prompt"])
     seat["source_refs"] = [ref for ref in sources if ref.get("role") == "prompt"]
-    for key in _CLEARED_SEAT_KEYS:
-        seat.pop(key, None)
+    requested = seat.get("requested") or {}
+    seat["effective"] = {**{key: requested.get(key, "") for key in ("route", "model", "effort", "profile", "delivery")},
+                         "verdict_method": "", "source": "requested"}
+    seat.update(review_cost_facts(None, route=requested.get("route", ""), model=requested.get("model", "")))
     parts = list(seat.get("parts") or [])
     seat.update(operation_id=entry["operation_id"], status="pending", operation_state="in_flight", usd=None,
+                observed_model=UNKNOWN, capability_delta=[], coverage="not_asked", raw_text="",
                 critical_count=0, parts_answered=[], answers={
                     part: _blank_answer(part, "pending" if part in parts else ANSWER_NOT_ASKED) for part in answer_keys(parts)})
 

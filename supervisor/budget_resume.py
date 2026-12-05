@@ -881,7 +881,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     from ouroboros.model_wait import execution_elapsed_seconds
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
     from supervisor.events_budget import (
-        BUDGET_HOLD_KEY, _root_resume_state, _root_resume_grants, hold_root_resume_descendants,
+        _root_resume_state, _root_resume_grants,
     )
     from supervisor import queue as q
     from supervisor.state import budget_remaining
@@ -891,6 +891,10 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     pause_id = str(checkpoint.get("pause_id") or "")
     if not pause_id.strip():
         return {"ok": False, "error": "malformed_pause_identity"}
+    previous = task.get("_budget_pause_resume")
+    if previous and task.get("_budget_pause") is pause and (
+            not isinstance(previous, dict) or not previous.get("pause_id") or previous["pause_id"] == pause_id):
+        return {"ok": False, "error": "selection_authority_changed"}  # a staged wake still owns this point
     result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
     if refusal := release_refusal(observed_control_stop(
             result_root, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
@@ -923,7 +927,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     if (not row or row.get("pause_id") != pause_id or row.get("state") not in LIVE_PAUSE_STATES
             or not row.get("source_ref")):
         return {"ok": False, "error": "pause_record_missing", "action": "cancel_or_new_run"}
-    from ouroboros.owner_pause import fence_closed, recovered_start_over_latch
+    from ouroboros.owner_pause import fence_closed
 
     owner_fence_id = ""
     root_task_id = str(task.get("root_task_id") or task_id)
@@ -1004,6 +1008,9 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
             return refusal
     risks = decisions_in_use(task_id)
     external = {k: v for k, v in external.items() if k not in _OBSERVATION_ONLY}
+    prior_record = row
+    from supervisor.park_confirmation import settle_rolled_back_notice, unconfirmed_park_grants
+    settle_rolled_back_notice(task, pause, prior_record)
     row = {**row, "external_runs": external,
            **({"settlement": "start_outcome_unknown" if risks else "settled"} if row.get("settlement") else {})}
     technical = sleep_wake and row.get("reason") == "authority"
@@ -1012,7 +1019,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     direct = row.get("reason") == "authority" and not sleep_wake and not selected_by
     generation = int(row.get("resume_generation") or 0) + 1
     pause_generation = int(row.get("pause_generation") or 0)
-    from ouroboros.presence_carrier import lift_allowance, lifted_record, owner_allowance_lift
+    from ouroboros.presence_carrier import lifted_record, owner_allowance_lift
     lift = {} if selected_by or sleep_wake else owner_allowance_lift(task, result_root)  # decided once (#2566)
     grant = {
         "by": author, **({"selection_door": "direct"} if direct else {}),
@@ -1062,98 +1069,65 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
             if technical and (refusal := _root_money_refusal(result_root, task, root_task_id)):
                 return refusal
         set_budget_pause(result_root, task_id,
-                         {**row, "state": STATE_RESUME_GRANTED, "grant": grant,
-                          "resume_generation": generation},
-                         expected_pause_id=pause_id, expected_state=str(row.get("state") or ""),
+                         {**row, "state": STATE_RESUME_GRANTED, "grant": grant, "resume_generation": generation,
+                          **unconfirmed_park_grants(task, row, grant["grant_id"])},
+                         expected_pause_id=pause_id, expected_state=row["state"],
                          expected_grant_id=str((row.get("grant") or {}).get("grant_id") or ""),
                          row_update=(lambda current: lifted_record(current, lift)) if lift else None)
 
-    held_siblings, rebound_holds, released_hold = [], {}, None
-    def granted():
-        try:
-            from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor.exact_resume_publication import project_resume
 
-            write_task_result(
-                result_root, task_id, STATUS_SCHEDULED, reason_code="",
-                resource_limit={**handoff["pause"], "status": "resume_granted", "resumed_at": grant["granted_at"],
-                                "grant_id": grant["grant_id"], "auto_resume": sleep_wake},
+    held_siblings, rebound_holds, released_hold = [], {}, None
+    prior_owner = task.get("_execution_owner")
+
+    def granted():
+        project_resume(result_root, task, prior_owner, handoff, grant, sleep_wake)
+        with q._queue_lock:
+            eligible = [str(r.get("id") or "") for r in q.PENDING
+                        if isinstance(r.get("_budget_pause"), dict) and r["_budget_pause"].get("exact_continuation")
+                        and str(r.get("root_task_id") or "") == root_task_id and str(r.get("id") or "") != task_id] if actor else []
+        try:
+            q.append_jsonl(
+                q.DRIVE_ROOT / "logs" / "events.jsonl",
+                {"ts": utc_now_iso(), "type": "budget_task_woken" if sleep_wake else "budget_task_explicitly_resumed", "task_id": task_id,
+                 "root_task_id": root_task_id, "same_generation": True, "exact_continuation": True,
+                 "grant_id": grant["grant_id"], "grant_generation": generation,
+                 "selected_by": grant["selected_by"], "by": grant["by"],
+                 "paused_duration_sec": grant["paused_duration_sec"],
+                 "eligible_descendants": eligible,
+                 "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
+                 "released_hold": str((released_hold or {}).get("reason") or ""),
+                 "cleared_refusal": str(hold.get("reason") or "")},
             )
         except Exception:
-            log.debug("Failed to project exact budget resume for %s", task_id, exc_info=True)
-        eligible = [str(r.get("id") or "") for r in q.PENDING
-                    if isinstance(r.get("_budget_pause"), dict) and r["_budget_pause"].get("exact_continuation")
-                    and str(r.get("root_task_id") or "") == root_task_id and str(r.get("id") or "") != task_id]
-        q.append_jsonl(
-            q.DRIVE_ROOT / "logs" / "events.jsonl",
-            {"ts": utc_now_iso(), "type": "budget_task_woken" if sleep_wake else "budget_task_explicitly_resumed", "task_id": task_id,
-             "root_task_id": root_task_id, "same_generation": True, "exact_continuation": True,
-             "grant_id": grant["grant_id"], "grant_generation": generation,
-             "selected_by": grant["selected_by"], "by": grant["by"],
-             "paused_duration_sec": grant["paused_duration_sec"],
-             "eligible_descendants": eligible if actor else [],
-             "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
-             "released_hold": str((released_hold or {}).get("reason") or ""),
-             "cleared_refusal": str(hold.get("reason") or "")},
-        )
+            log.warning("Could not journal installed Resume for %s", task_id, exc_info=True)
         return {"ok": True, "task_id": task_id, "root_task_id": root_task_id, "exact_continuation": True,
                 "grant_id": grant["grant_id"], "grant_generation": generation,
                 "paused_duration_sec": round(grant["paused_duration_sec"], 1),
                 **({"consciousness_resume": {key: renewed[RESUMED_ALLOWANCE_KEY][key] for key in (
                     "additional_usd", "available_now_usd") if key in renewed[RESUMED_ALLOWANCE_KEY]}} if renewed else {}),
-                "eligible_descendants": eligible if actor else [],
+                "eligible_descendants": eligible,
                 "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
                 **({"released_hold": str(released_hold.get("reason") or "")} if released_hold else {})}
 
     if sleep_wake:
         from supervisor.sleep_wake import publish_wake_grant
-        return publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch)
+        return publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch, park_row=prior_record)
+    from supervisor.exact_resume_publication import apply_handoff
+
     try:
-        record_grant()
+        if (task.get("_budget_pause") is pause and task.get("_park_confirmation")
+                and owner_door_bound() and not (panic_only or selected_by or names_start())):
+            from supervisor.park_confirmation import record_resume_after_confirmation
+            record_resume_after_confirmation(result_root, task_id, prior_record, row, record_grant)
+        else:
+            record_grant()
     except Exception as exc:
         return {"ok": False, "error": "grant_not_recorded", "detail": str(exc)[:200]}
-    task.pop("_budget_pause", None)
-    task["_budget_pause_resume"] = handoff
-    task["budget_resumed_at"] = grant["granted_at"]
-    lifted_from = lift_allowance(task, lift)  # stands with the snapshot below, or is rolled back with the grant
-    # The exact handoff owns selection until consumption; old stops survive only
-    # in these local rollback copies, never in the new grant or selection.
-    released_hold = task.pop(BUDGET_HOLD_KEY, None)
-    prior_selection = task.pop(SELECTION_KEY, None)
-    fence = q.BUDGET_ROOT_FENCES.get(root_task_id)
-    fence_released = False
-    released_markers: Dict[str, Dict[str, Any]] = {}
-    if actor and isinstance(fence, dict) and (
-            str(fence.get("fence_id") or "") == str(owner_fence_id or prior_pause.get("fence_id") or fence.get("fence_id"))
-            or recovered_start_over_latch(observed_fence, fence)):
-        # The root's own Resume lifts its admission latch: exact descendants keep
-        # their OWN `_budget_pause` rows and are only ELIGIBLE; the model selects each (Q9).
-        q.BUDGET_ROOT_FENCES.pop(root_task_id, None)
-        fence_released = True
-        held_siblings, released_markers, rebound_holds = hold_root_resume_descendants(
-            q, root_task_id, fence, grant, actor_id=task_id)
-    elif actor and owner_fence_id and fence is None:
-        # The owner Pause's latch was never projected (``latch_pending``, or a park that could not
-        # read its fence): this Resume's fresh read of the closed current fence stands in for it,
-        # so its descendants wait for explicit selection exactly as when a latch lifts (Q9).
-        held_siblings, released_markers, rebound_holds = hold_root_resume_descendants(
-            q, root_task_id, {"fence_id": owner_fence_id, "cause": "owner_pause"}, grant, actor_id=task_id)
+    held_siblings, rebound_holds, released_hold, undo = apply_handoff(  # a confirmed park's receipt rides the grant
+        q, task, handoff, grant, pause, lift, actor=actor, observed_fence=observed_fence, park_rows=(prior_record, row))
     if not q.publish_queue_snapshot(reason="budget_exact_resume_granted"):  # durable before the grant stands
-        task.pop("_budget_pause_resume", None)
-        task.update(lifted_from, _budget_pause=prior_pause)  # the allowance a lift moved returns with the pause
-        if released_hold is not None:
-            task[BUDGET_HOLD_KEY] = released_hold
-        if prior_selection is not None:
-            task[SELECTION_KEY] = prior_selection
-        if fence_released:
-            q.BUDGET_ROOT_FENCES[root_task_id] = fence
-        for member in q.PENDING:
-            member_id = str(member.get("id") or "")
-            if member_id in set(held_siblings):
-                member.pop(BUDGET_HOLD_KEY, None)
-                if member_id in released_markers:
-                    member["_budget_pause"] = released_markers[member_id]
-            elif member_id in rebound_holds:
-                member[BUDGET_HOLD_KEY] = rebound_holds[member_id]
+        undo()
         return _rollback_exact_resume_record(task, result_root, task_id, root_task_id, row, grant, lift)
     return granted()
 
@@ -1302,7 +1276,8 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str) -> bool:
     current_pause_id = str(row.get("pause_id") or "")
     row_state = str(row.get("state") or "")
     grant = dict(row["grant"]) if isinstance(row.get("grant"), dict) else {}
-    if (row_state == STATE_PAUSED and current_pause_id == expected_pause_id and task.get("_budget_pause")
+    if (row_state == STATE_PAUSED and current_pause_id == expected_pause_id
+            and ((task.get("_budget_pause") or {}).get("checkpoint") or {}).get("pause_id") == expected_pause_id
             and handoff.get("authority") in {"sleep_readiness", "authority_readable"}):
         task.pop("_budget_pause_resume", None)  # saved proposal, never confirmed
         return True

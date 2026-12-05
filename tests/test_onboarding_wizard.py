@@ -37,6 +37,15 @@ def _base_payload() -> dict:
     }
 
 
+def test_setup_local_launch_uses_the_port_kept_by_completion():
+    saved = {"LOCAL_MODEL_SOURCE": "/models/A.gguf", "LOCAL_MODEL_PORT": 9000}
+    initial = build_setup_bootstrap(saved, "desktop")["initialState"]
+    payload = {**_base_payload(), "LOCAL_MODEL_SOURCE": initial["localSource"], "LOCAL_ROUTING_MODE": "all"}
+    prepared, error = prepare_onboarding_settings(payload, saved)
+    assert error is None
+    assert initial["localPort"] == prepared["LOCAL_MODEL_PORT"] == 9000
+
+
 def test_prepare_onboarding_settings_requires_runnable_config():
     prepared, error = prepare_onboarding_settings(_base_payload(), {})
 

@@ -2,6 +2,7 @@ import { fmt, tr } from './i18n.js';
 import { MAX_QUIZ_OPTIONS, MAX_DECISION_COMMENT } from './api_types.js';
 import { bindEnterSubmit } from './ui_interactions.js';
 import { secretRequestOf } from './secret_hitl.js';
+import { fluentIcon } from './page_icons.js';
 
 export const WAIT_FIELDS = ['wait_for_answer', 'wait_ended_at', 'owner_wait_state', 'owner_wait_resume_reason'];
 
@@ -392,7 +393,7 @@ export function renderOwnerAnswer(card, comment, files = []) {
     return changed;
 }
 
-const CLOSE_GLYPH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+const CLOSE_GLYPH = fluentIcon('dismiss', 14, 'regular');
 
 // The same answer and explicit no-answer closure controls serve Main and Project. Closing is one
 // quiet × at the end of the card's head (a tall card's foot can be screens away), one tap with no

@@ -729,19 +729,33 @@ def test_cited_owner_basis_accepts_only_my_humans_bytes_that_reached_this_run():
     assert ow.PLACE_CONFIRMED not in ow.OWNER_SOURCES and "place_owner" in ow.OWNER_SOURCES
 
 
-def test_form_citations_join_only_the_same_submission_and_one_recorded_field():
-    target = {"card_id": "card_0123456789abcdef", "submitted_values": {"from": "elm grove", "to": "reed bed"}}
-    original = {"source": "owner_mailbox", "msg_id": "elm-submission", "source_task_id": "elm-desk",
-                "content": "elm grove\nreed bed", "reply_to": target}
-    cite = {**original, "basis": "cited", "cited": "grove"}
-    for conflict in ({"cited": "grove\nreed"}, {"source": "initial_user"}, {"source_task_id": "reed-desk"},
-                     {"content": "elm grove"}, {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
-                     {"reply_to": {**target, "submitted_values": {"single": original["content"]}}}):
-        assert ow.merged_corpus([original], [{**cite, **conflict}]) == [original]
-    assert ow.merged_corpus([original], [cite]) == [cite]
-    other = {**cite, "msg_id": "second-elm-submission"}
+def test_a_legacy_form_keeps_its_identity_and_data_without_offering_a_citation():
+    from ouroboros.answer_facts import unrecorded_entry_text
+
+    card_id = "card_0123456789abcdef"
+    values = {"from": "elm grove", "to": "reed bed"}
+    target = {"card_id": card_id, "address": f"card {card_id} of task elm-desk",
+              "pressed_label": "Save", "submitted_values": values}
+    original = {"source": "owner_card_input", "msg_id": "elm-submission", "source_task_id": "elm-desk",
+                "content": unrecorded_entry_text("Save"), "reply_to": target}
+    for alternative in ({}, {"source_task_id": "reed-desk"}, {"content": "elm grove"},
+                        {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
+                        {"reply_to": {**target, "submitted_values": {"single": "elm grove\nreed bed"}}}):
+        assert ow.merged_corpus([original], [{**original, **alternative}]) == [original]
+    other = {**original, "msg_id": "second-elm-submission"}
     assert ow.merged_corpus([original], [other]) == [original, other]
     addressed = {**original, "client_message_id": "elm-inbox", "chat_id": "7"}
-    assert ow.merged_corpus([addressed], [{**addressed, **other}]) == [addressed]
+    same_client = {**addressed, "msg_id": other["msg_id"]}
+    assert ow.merged_corpus([addressed], [same_client]) == [addressed]
+    another_room = {**same_client, "chat_id": "8"}
+    assert ow.merged_corpus([addressed], [another_room]) == [addressed, another_room]
     anonymous = {**original, "msg_id": ""}
-    assert ow.merged_corpus([anonymous], [{**cite, "msg_id": ""}]) == [anonymous]
+    assert ow.merged_corpus([anonymous], [dict(anonymous)]) == [anonymous]
+
+    rows = ow.merged_corpus([addressed], [same_client])
+    [row] = rows
+    assert row["reply_to"]["submitted_values"] == values and row["reply_to"]["address"] == target["address"]
+    assert "entered_fields" not in row["reply_to"] and "basis" not in row and "cited" not in row
+    ctx = SimpleNamespace(task_id="elm-reader", task_metadata={}, _owner_directives=rows)
+    for text in ("grove", "reed bed", "grove\nreed", "Save"):
+        assert not ow.owner_words_contain(ctx, text) and ow.cited_owner_basis(ctx, text)[0] is None

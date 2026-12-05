@@ -109,6 +109,7 @@ class UpdateDescriptionLatestResponse(TypedDict):
     checked_key: Optional[Dict[str, Any]]  # the range this check found on offer
     task_id: NotRequired[str]
     key: NotRequired[Dict[str, Any]]
+    replaces_revision: NotRequired[int]  # an unsaved writer admitted to replace this exact earlier text
 
 
 class UpdateDescriptionErrorResponse(TypedDict):

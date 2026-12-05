@@ -32,6 +32,14 @@ class RealtimeSetupError(ValueError):
         super().__init__(f"{code}: {detail}")
 
 
+class RealtimeControl(RealtimeSetupError):
+    """A host control that ended the call, including while a call tool was running."""
+
+    @property
+    def control_reason(self) -> str:
+        return self.code
+
+
 USAGE_AXES = (
     "text_input_tokens", "audio_input_tokens", "image_input_tokens", "video_input_tokens",
     "cached_input_tokens", "text_output_tokens", "audio_output_tokens", "thinking_tokens",

@@ -22,7 +22,8 @@ import os
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from supervisor.event_taxonomy import disposition_for
 
@@ -55,15 +56,18 @@ class _LockWindow:
     """Outermost holds of one lock that ended in the window: their waits, holds, longest site, and
     per site (the function that took the lock, whatever the line) the count, total and longest hold."""
 
-    __slots__ = ("count", "wait_total", "wait_max", "hold_total", "hold_max", "hold_max_site", "sites")
+    __slots__ = ("count", "wait_total", "wait_max", "hold_total", "hold_max", "hold_max_site",
+                 "sites", "schedule_sample")
 
     def __init__(self) -> None:
         self.count = 0
         self.wait_total = self.wait_max = self.hold_total = self.hold_max = 0.0
         self.hold_max_site: Optional[Tuple[str, int, str]] = None
         self.sites: Dict[Optional[Tuple[str, str]], list] = {}  # (file, function) -> [count, hold_total, hold_max, wait_total]
+        self.schedule_sample: tuple[float, Optional[Tuple[str, int, str]], dict[str, list]] | None = None
 
-    def note(self, waited: float, held: float, site: Optional[Tuple[str, int, str]]) -> None:
+    def note(self, waited: float, held: float, site: Optional[Tuple[str, int, str]],
+             schedule_phases: dict[str, list] | None) -> None:
         self.count += 1
         self.wait_total += waited
         self.hold_total += held
@@ -80,10 +84,12 @@ class _LockWindow:
         row[3] += waited
         if held > row[2]:
             row[2] = held
+        if schedule_phases is not None and (self.schedule_sample is None or held >= self.schedule_sample[0]):
+            self.schedule_sample = held, site, schedule_phases
 
     def facts(self) -> Dict[str, Any]:
         by_site = sorted(self.sites.items(), key=lambda item: -item[1][1])  # the heaviest total first
-        return {
+        facts = {
             "count": self.count,
             "wait_total_sec": round(self.wait_total, 3), "wait_max_sec": round(self.wait_max, 3),
             "hold_total_sec": round(self.hold_total, 3), "hold_max_sec": round(self.hold_max, 3),
@@ -93,6 +99,14 @@ class _LockWindow:
                 "wait_total_sec": round(waited, 3)}
                 for key, (count, total, longest, waited) in by_site},
         }
+        if self.schedule_sample is not None:
+            held, site, phases = self.schedule_sample
+            facts["longest_schedule_hold"] = {
+                "site": code_site(site), "hold_sec": round(held, 3),
+                "phases": {phase: {"count": count, "failed": failed, "total_sec": round(seconds, 3)}
+                           for phase, (count, failed, seconds) in phases.items()},
+            }
+        return facts
 
 
 class MeasuredRLock:
@@ -116,6 +130,7 @@ class MeasuredRLock:
         self._site: Optional[Tuple[str, int, str]] = None
         self._stats = threading.Lock()
         self._window = _LockWindow()
+        self._schedule_phases: dict[str, list] | None = None
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         return self._acquire(blocking, timeout)
@@ -145,14 +160,37 @@ class MeasuredRLock:
             frame = None  # never keep a caller's frame alive
         return True
 
+    @contextmanager
+    def measure_schedule_phase(self, phase: str, *, failed_return: Optional[Callable[[], bool]] = None):
+        """Time a schedule seam under Q; optionally classify its returned outcome."""
+        if not self._lock._is_owned():
+            yield
+            return
+        started = time.perf_counter()
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            seconds = time.perf_counter() - started
+            if self._schedule_phases is None:
+                self._schedule_phases = {}
+            stat = self._schedule_phases.setdefault(phase, [0, 0, 0.0])
+            stat[0] += 1
+            stat[1] += int(failed or (failed_return is not None and failed_return()))
+            stat[2] += seconds
+
     def release(self) -> None:
         try:
             if self._lock._is_owned():
                 self._depth -= 1
                 if not self._depth:
                     held = time.perf_counter() - self._granted
+                    phases, self._schedule_phases = self._schedule_phases, None
                     with self._stats:
-                        self._window.note(self._waited, held, self._site)
+                        self._window.note(self._waited, held, self._site, phases)
                     self._site = None
         finally:
             self._lock.release()  # a thread that does not hold Q gets the RLock's own error

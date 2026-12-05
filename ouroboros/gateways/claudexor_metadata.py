@@ -109,6 +109,20 @@ def model_gateway(factory):
     return gateway
 
 
+def known_operations(gateway):
+    """The catalog a read already fetched for THIS gateway's descriptor generation, else ``None`` (none read, one
+    still in flight, or one that failed): no request is made and none is awaited."""
+    key = endpoint_generation(getattr(gateway, "_endpoint", None))
+    with _lock:
+        entry = _current(key)
+        pending = entry[2] if entry is not None else None
+    if pending is None or not pending.done() or pending.exception() is not None:
+        return None
+    body = pending.result()
+    ops = body.get("operations") if isinstance(body, dict) else None
+    return [copy.deepcopy(row) for row in (ops or []) if isinstance(row, dict)]
+
+
 def operations(gateway, fetch, *, timeout_sec=None):
     """Coalesce concurrent catalog reads; never hold the cache lock during I/O."""
     key = endpoint_generation(gateway._endpoint)

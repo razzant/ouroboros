@@ -48,6 +48,14 @@ def helper_answer(stdout: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def display_capture_receipt(result: dict[str, Any], recording: str | None) -> dict[str, Any]:
+    """Local macOS display permission evidence: an image alone does not prove the grant."""
+    if recording == "granted":
+        return proved(result, "screen_recording")
+    return {**result, "screen_recording": "unknown",
+            "note": "Screen Recording permission could not be checked; the image may show only the desktop wallpaper."}
+
+
 class CaptureMixin:
     """Which pixels a screenshot takes: a display (``_capture_display``) or one window (``_window_screenshot``)."""
 
@@ -59,17 +67,18 @@ class CaptureMixin:
         display list, an app not resolved (refused, or no answer naming its ``target``) is an ``error``, uncaptured;
         without one the app is not looked up (``app_display_unread``): the default capture stays capture-only."""
         res = self._native("displays", timeout=10)
-        if res.get("screen_recording") == "denied":  # screencapture would exit 0 with the wallpaper alone
+        recording = res.get("screen_recording")
+        if recording == "denied":  # screencapture would exit 0 with the wallpaper alone
             return {"reason": "permission_denied", **permission_refusal("screen_recording"), "note": "nothing was captured",
                     "error": "this process may not record the screen (the Screen Recording grant); only the owner can grant it"}
         displays = res.get("displays") if res.get("ok") else None
         query = str(app or "").strip()
         if not displays:
             reason = res.get("error") or "no display list"
-            return {"display_unread": reason, **({"app_display_unread": reason} if query else {})}
+            return {"display_unread": reason, "screen_recording": recording, **({"app_display_unread": reason} if query else {})}
         # The grant as the display list read it travels with the display: only "granted" proves it.
         chosen = {**next((d for d in displays if d.get("main")), displays[0]), "selected_by": "default",
-                  "screen_recording": res.get("screen_recording")}
+                  "screen_recording": recording}
         if query:
             tree = self._native("observe", json.dumps({"app": query, "max_nodes": 1, "timeout_ms": 1500}), timeout=15)
             target = tree.get("target")
@@ -80,7 +89,7 @@ class CaptureMixin:
                 cx, cy = node["x"] + node["w"] // 2, node["y"] + node["h"] // 2
                 for d in displays:
                     if d["x"] <= cx < d["x"] + d["width"] and d["y"] <= cy < d["y"] + d["height"]:
-                        return {**d, "selected_by": "app", "app": target, "screen_recording": res.get("screen_recording")}
+                        return {**d, "selected_by": "app", "app": target, "screen_recording": recording}
                 chosen["app_window_unread"] = f"the window's centre ({cx},{cy}) lies on no active display"
             else:
                 chosen["app_window_unread"] = str(tree.get("error") or tree.get("reason") or "the window's bounds could not be read")

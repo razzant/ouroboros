@@ -25,7 +25,8 @@ def test_manifest_redacts_full_result_before_url_or_assignment_boundary(tmp_path
               "tool_error": "", "timeout": tool_timeout_text("probe", 5, "\0").partition("\0")[0]}[writer]
     injected = "x" * (300 - len(prefix) - len(before) - len(canary)) + before + canary + after + "z" * 800
     tools = SimpleNamespace(CODE_TOOLS=set(), _ctx=SimpleNamespace(task_metadata={}),
-        execute_result=lambda *_a: ToolResult(status="error", code="EXECUTOR_ERROR", text=injected))
+        execute_result=lambda *_a: ToolResult(status="error", code="EXECUTOR_ERROR", text=injected),
+        get_schema_by_name=lambda _name: None, policy_hidden_reason=lambda _name: None)  # no catalog schema
     logs = tmp_path / "logs"
     logs.mkdir()
     if writer == "timeout":

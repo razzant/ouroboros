@@ -107,8 +107,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
-        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION",
-        "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
+        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
+        "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text",
+        "persist_queue_snapshot",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "FINALIZATION_GRACE_SEC", "HEARTBEAT_STALE_SEC", "PENDING",
@@ -223,8 +224,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
-        "_git_network_bounded", "_has_remote", "configure_remote",
-        "ensure_official_update_remote", "git_capture",
+        "_git_network_bounded", "_has_remote", "_managed_remote_name", "configure_remote",
+        "ensure_official_update_remote", "git_capture", "managed_update_remote_url",
     })),
     "supervisor/git_ops_rescue.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "DRIVE_ROOT", "REPO_DIR", "_atomic_write_bytes",
@@ -243,22 +244,23 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_clear_bootstrap_pin_marker", "_clear_update_intent",
         "_collect_repo_sync_state", "_compute_ref_ahead_count",
         "_create_rescue_snapshot", "_git_dir", "_guard_live_repo_destructive_git",
-        "_bootstrap_git_markers", "_has_remote", "_import_failure", "_is_launcher_managed_repo",
+        "_bootstrap_git_markers", "_has_remote", "_import_failure", "_recovery_point_checkout",
         "_maybe_repair_git_index", "_restart_keeps_checkout", "_pin_to_bundle_sha_on_bootstrap",
         "_preserve_branch_for_official_reset", "_read_managed_repo_meta",
         "_read_update_intent", "_ref_points_at_ref", "_rescue_untracked_incomplete",
-        "_run_git_resilient", "_update_source", "append_jsonl", "git_capture",
+        "_run_git_resilient", "_update_checkout", "_update_source", "append_jsonl", "git_capture",
         "checkout_and_reset", "current_drive_root", "current_repo_dir", "import_test",
         "preserve_local_ref_branch", "rescue_git_capture", "update_state",
         "sync_runtime_dependencies", "utc_now_iso",
     })),
     "supervisor/git_ops_updates.py": ("supervisor/git_ops.py", "_go", frozenset({
-        "BRANCH_DEV", "OFFICIAL_UPDATE_REMOTE_URL", "_collect_repo_sync_state",
+        "BRANCH_DEV", "MANAGED_REPO_META_NAME", "OFFICIAL_UPDATE_REMOTE_URL", "UPDATE_INTENT_MARKER_NAME",
+        "_collect_repo_sync_state",
         "_compute_ref_ahead_count", "_create_rescue_snapshot", "_git_network_bounded",
         "_has_remote", "_list_remotes", "_managed_remote_name",
         "_managed_update_target", "_read_managed_repo_meta",
         "_rescue_untracked_incomplete", "_resolve_managed_update_target",
-        "_write_update_intent", "append_jsonl", "current_drive_root",
+        "_write_update_intent", "advance_recovery_point", "append_jsonl", "current_drive_root", "current_repo_dir",
         "ensure_official_update_remote", "git_capture", "git_fetch_bounded", "load_state",
         "managed_branch_defaults", "managed_update_remote_url",
         "preserve_local_ref_branch", "utc_now_iso",
@@ -389,6 +391,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_measure_round_main_fit",
         # #1748/#1129: the round's one tree observation and its round limit.
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_loop_tree_accounting", "_resolve_loop_max_rounds",
+        # A size-refused round's retry is marked once its rows are final, beside the facts row it must stand before.
+        "seal_task_transcript",
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",

@@ -397,7 +397,8 @@ def _effective_scope_note(ctx: ToolContext, project_id: str) -> str:
 
 
 def _requested_scope_label(display_name: str, project_id: str) -> str:
-    """What the caller ASKED for, named only where the outcome is unknown."""
+    """What the caller ASKED for (``project_id`` is the room it named, or the one its source names), named only where
+    the outcome is unknown."""
     if display_name:
         return f"new project '{display_name}'"
     return f"project '{project_id}'" if project_id else "the main chat"
@@ -514,6 +515,41 @@ def _focus_start_note(metadata, private, owner_basis) -> str:
     return ""
 
 
+def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
+                 private: bool) -> tuple[str, str, str]:
+    """``(the event's project id, the room the work will live in, refusal)`` of a start, before any authority reads it."""
+    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
+
+    if str(project_id or "").strip():
+        if not explicit_project_id_ok(project_id):
+            return "", "", (
+                f"⚠️ TOOL_ARG_ERROR (start_task): project_id {project_id!r} is not "
+                "filesystem-clean; use lowercase alphanumeric/_/-/. (<=64 chars)"
+            )
+        pid = sanitize_project_id(project_id)
+    elif display_name:
+        # LLM-first "create a NAMED project and work there": derive a filesystem
+        # id from the display name. A non-ASCII name (e.g. a Cyrillic "динозавры")
+        # falls back to a deterministic hash id so the project is still created —
+        # the human-readable name rides project_name on the registry.
+        pid = project_id_from_display_name(display_name)
+    elif private:
+        # A private owner start must not silently inherit the Presence project's room.
+        # Without an explicit owner project, ordinary owner work starts in Main;
+        # a selected project is still honored above.
+        pid = ""
+    else:
+        # The caller's own room supplies the default, never a sibling's origin.
+        pid = sanitize_project_id(_inherited_project_scope(ctx))
+    target, wanted = pid, str(source or "").strip()
+    if not pid and wanted:  # the source names the room its admission will register (``resolve_promote_source``)
+        from ouroboros.project_sources import valid_git_url
+        from ouroboros.promotion_source import _source_project_id
+
+        target = _source_project_id(wanted, valid_git_url(wanted))
+    return pid, target, ""
+
+
 def _start_task(
     ctx: ToolContext,
     objective: str,
@@ -527,6 +563,7 @@ def _start_task(
     context_requires_self_body_docs: bool = False,
     reasoning_effort: Any = None,
     model: str = "",
+    model_scope: str = "",
     model_as_typed: bool = False,
     context_requires_development: Optional[bool] = None,
     destination: str = "",
@@ -569,6 +606,8 @@ def _start_task(
     chosen: Dict[str, Any] = {"destination": destination} if presence_carrier else {}
     if private:
         chosen["owner_quote"] = owner_quote
+    chosen.update({key: value for key, value in (  # the selectors ride the durable intent: an explicit retry names them again
+        ("model", model), ("model_scope", model_scope), ("model_as_typed", model_as_typed), ("owner_words", owner_words)) if value})
     selected = owner_source.strip() if isinstance(owner_source, str) else owner_source
     source_row: Dict[str, Any] = {}
     if selected not in (None, ""):
@@ -577,36 +616,15 @@ def _start_task(
         if source_error:
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 f"⚠️ TOOL_ARG_ERROR (start_task): {source_error} Nothing was scheduled.")))
-        chosen["owner_source"] = selected  # the selector rides the durable intent: an explicit retry names it again
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
-
+        chosen["owner_source"] = selected
     display_name = str(project_name or "").strip()
-    pid = ""
-    if str(project_id or "").strip():
-        if not explicit_project_id_ok(project_id):
-            return (
-                f"⚠️ TOOL_ARG_ERROR (start_task): project_id {project_id!r} is not "
-                "filesystem-clean; use lowercase alphanumeric/_/-/. (<=64 chars)"
-            )
-        pid = sanitize_project_id(project_id)
-    elif display_name:
-        # LLM-first "create a NAMED project and work there": derive a filesystem
-        # id from the display name. A non-ASCII name (e.g. a Cyrillic "динозавры")
-        # falls back to a deterministic hash id so the project is still created —
-        # the human-readable name rides project_name on the registry.
-        pid = project_id_from_display_name(display_name)
-    else:
-        # The caller's own room supplies the default, never a sibling's origin.
-        pid = sanitize_project_id(_inherited_project_scope(ctx))
-    if private and not str(project_id or "").strip() and not display_name:
-        # A private owner start must not silently inherit the Presence project's room.
-        # Without an explicit owner project, ordinary owner work starts in Main;
-        # a selected project is still honored above.
-        pid = ""
+    pid, room_id, id_error = _start_rooms(ctx, project_id, display_name, source, private=bool(private))
+    if id_error:
+        return id_error
     from ouroboros.tools.control_models import start_choice, refuse
 
     try:
-        model_metadata, model_note = start_choice(ctx, model, model_basis, pid, model_as_typed=model_as_typed, private=bool(private), mine=bool(mine), owner_basis=owner_basis, presence_carrier=bool(presence_carrier))
+        model_metadata, model_note = start_choice(ctx, model, model_basis, room_id, model_as_typed=model_as_typed, model_scope=model_scope, private=bool(private), mine=bool(mine), owner_basis=owner_basis, presence_carrier=bool(presence_carrier))
     except ValueError as exc:
         return refuse(ctx, str(exc))
     try:
@@ -806,7 +824,7 @@ def _start_task(
                     + admission_observation(root, observed_at=utc_now_iso()))
     response = (
         f"Not confirmed yet: separate task {tid} is waiting to start. Its complete intent is durable; "
-        f"admission to {_requested_scope_label(display_name, pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''}{source_note}{_files_note(ctx, evt, confirmation, files)} "
+        f"admission to {_requested_scope_label(display_name, room_id if evt['source'] else pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''}{source_note}{_files_note(ctx, evt, confirmation, files)} "
         "A [ROUTING_RECEIPTS] row reports its recorded outcome. "
         f"Use get_task_result({tid}) to reconcile it before an explicit retry."
     )

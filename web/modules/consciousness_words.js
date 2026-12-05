@@ -35,7 +35,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
 export const SAFETY_LEVELS = Object.freeze([
     { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-    { value: 'full', label: '+ Commands', note: 'Shell commands and scripts are read first too. File edits are not.' },
+    { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' },
 ]);
 
 /** The typed facts of `places.WAKE_FACTS`: wake choices and observations about one message. */

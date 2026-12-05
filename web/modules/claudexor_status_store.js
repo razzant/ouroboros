@@ -257,6 +257,11 @@ const WIRE_READ_STATES = new Set([READ_OK, READ_NOT_READ, READ_FAILED]);
 export const DAEMON_STATES_STOPPED = ['stale', 'not_provisioned', 'foreign_daemon'];
 const STOPPED = new Set(DAEMON_STATES_STOPPED);
 
+// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
+// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
+const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
+export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
+
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
     // A request that never arrived outranks whatever the last payload said: the

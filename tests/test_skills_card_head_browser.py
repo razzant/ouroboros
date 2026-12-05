@@ -382,15 +382,15 @@ def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_li
             skills.close(browser)
 
 
-# A door name and its "›" as the installed card draws them, read as rendered line boxes: each rectangle of the name's
-# words and of the ›, grouped by the line it stands on (a name of mixed scripts gives one line several rectangles).
-# `natural` is the one line the name and its › ask for, read unwrapped; with `fit` the name's column is set to just
+# A door name and its sign (the shared drawn chevron) as the installed card draws them, read as rendered line boxes:
+# each rectangle of the name's words and of the sign, grouped by the line it stands on (a name of mixed scripts gives one
+# line several rectangles). `natural` is the one line the name and its sign ask for, read unwrapped; with `fit` the name's column is set to just
 # that and three quarters of a pixel (an engine rounds a width down to its layout unit), the tightest a name that fits
 # can be given and still be judged with the half pixel the judgement leaves for rounding.
 DOOR_LINES = """([skill, dir, fit]) => {
     document.documentElement.dir = dir;
     const button = document.querySelector(`.skills-card[data-skill="${skill}"] button.skills-card-name`), column = button.parentElement;
-    const sign = button.querySelector('.skills-card-name-more');
+    const sign = button.querySelector('.ui-door-sign');
     const rects = (node) => { const range = document.createRange(); range.selectNodeContents(node);
         return [...range.getClientRects()].filter(r => r.width > 0).map(r => ({left: r.left, right: r.right, top: r.top, bottom: r.bottom})); };
     const words = () => [...button.querySelectorAll('[data-i18n-authored]')].flatMap(rects);
@@ -437,13 +437,13 @@ def test_a_wrapped_name_starts_on_its_reading_side_with_its_arrow_after_it(skill
                     facts = page.evaluate(DOOR_LINES, [f"door-{index}", direction, fit])
                     seen = max(seen, facts["lines"])
                     # A name that fits on its column keeps one line; the walk and the fitted names meet names with less
-                    # room to spare than a › and its gap take.
+                    # room to spare than a sign and its gap take.
                     if facts["natural"] + 0.5 <= facts["column"]:
                         assert facts["lines"] == 1, ("a name that fits keeps one line", direction, title, fit, facts)
                         tight += facts["column"] - facts["natural"] < facts["room"]
-                    # Each line starts at the name's reading start; the › stands on the last one, a gap after the words.
+                    # Each line starts at the name's reading start; the sign stands on the last one, a gap after the words.
                     assert facts["signOnLastLine"] and facts["wordsBeside"] and facts["gap"] >= 2 and facts["start"] <= 1, \
-                        ("the › follows the last word on its line", direction, title, fit, facts)
+                        ("the sign follows the last word on its line", direction, title, fit, facts)
             assert seen >= 3 and tight, ("the walk meets three lines and names that just fit", direction, seen, tight)
     finally:
         if skills:

@@ -38,7 +38,7 @@ def accounts_ui(subscription_ui):
         TEAM_HOOK="synthetic-mask...", OUROBOROS_CONNECTIONS=[{"kind": "openrouter", "name": "research",
         "label": "Research", "api_key": "synthetic-mask..."}])
     ui["settings"]["_meta"].update(custom_secret_keys=["TEAM_HOOK"], effects={"OUROBOROS_CONNECTIONS": "next_call",
-        "GITHUB_TOKEN": "next_task", "GITHUB_REPO": "now"}, tokens={"OUROBOROS_CONNECTIONS": "list-1", "GITHUB_REPO": "repo-1"})
+        "GITHUB_TOKEN": "now", "GITHUB_REPO": "now"}, tokens={"OUROBOROS_CONNECTIONS": "list-1", "GITHUB_REPO": "repo-1"})
     facts = {"stale": False, "revision": 1, "program_reads": [], "probes": [], "reveals": [], "actions": []}
     program = _inventory_row("codex")
     program.update(newest={"status": "available", "version": "3.0.0", "source": "https://vendor.invalid/latest"},

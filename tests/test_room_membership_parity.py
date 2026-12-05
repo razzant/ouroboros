@@ -98,6 +98,17 @@ def test_room_sets_equal_the_canonical_room_reader(tmp_path):
         assert canonical and [pos for found, pos in stream if room in found] == canonical, room
 
 
+def test_room_holds_answers_each_stored_row_as_the_canonical_room_reader(tmp_path):
+    from ouroboros import dialogue_store as ds
+
+    rooms = shared.world(tmp_path, activate=False)
+    stored = list(ds.iter_rows(tmp_path, "chat"))
+    for room in ("1", str(rooms["alpha"]), str(rooms["beta"]), "777", "0"):
+        holds = chat_chain.room_holds(tmp_path, room)
+        canonical = [entry.seq for entry in chat_chain.room_rows(tmp_path, room)]
+        assert canonical and [entry.seq for entry in holds(stored)] == canonical, room
+
+
 def test_bound_owner_messages_are_the_project_source_refs(tmp_path):
     from ouroboros.project_dialogue import _source_ref_identity, source_refs_for_project
 
@@ -109,3 +120,30 @@ def test_bound_owner_messages_are_the_project_source_refs(tmp_path):
         inventory = {key for key, chats in facts.projects_by_source_key.items() if chat in chats}
         assert inventory == canonical
     assert any(facts.projects_by_source_key.values())
+
+
+def test_a_binding_naming_its_project_by_a_numeric_string_is_read_alike_by_every_reader(tmp_path):
+    """A binding naming its Project by a numeric string (a legacy spelling the store keeps; its writers now store an
+    integer): the ordinary read, the room's last position and a task page's selection take the opening it names alike
+    (``project_dialogue.lens_bindings``)."""
+    from ouroboros import chronicle_task_coverage, dialogue_store
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import create_project
+    from tests import _dialogue
+    from tests._bindings import save_bindings
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "numeric-string")
+    room = int(project["chat_id"])
+    dialogue_store.append(tmp_path, "chat", shared.msg("2026-09-05T00:00:00+00:00", "the work", chat_id=room,
+                                                       direction="out", task_id="t-late"))
+    opening = shared.msg("2026-09-05T00:01:00+00:00", "Open it again later", client_message_id="late-opening")
+    dialogue_store.append(tmp_path, "chat", opening)
+    ref, _words = owner_row_source(opening)
+    save_bindings(tmp_path, {"bindings": {"t-late": {"task_id": "t-late", "project_id": project["id"],
+                                                     "project_chat_id": str(room), "source_ref": ref}}})
+    whole = list(chat_chain.iter_room_rows(tmp_path, str(room)))
+    assert [row["text"] for _a, row, _p in whole] == ["the work", "Open it again later"]
+    assert chat_chain.last_room_position(tmp_path, str(room)) == whole[-1][2]
+    found = chronicle_task_coverage.task_rows(tmp_path, str(room), ["t-late"])
+    assert [(a["row_sha256"], p) for a, _r, p in found] == [(a["row_sha256"], p) for a, _r, p in whole]

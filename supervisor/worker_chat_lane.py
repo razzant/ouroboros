@@ -826,19 +826,27 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             text = hold_text()
             record_held_task(agent.env.drive_root, task, text, **origin)
         elif stopped or exhausted:
+            from ouroboros.consciousness_authority import is_own_clock_wake
             from ouroboros.outcomes import infra_failed_axes
+            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
-            notice = {} if stopped else _budget_spent_notice()
-            text = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
+            owner_stopped = stopped
+            own_stop = exhausted and is_own_clock_wake(metadata)
+            stopped = owner_stopped or own_stop
+            notice = {} if owner_stopped else _budget_spent_notice()
+            text = "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped else notice["text"]
+            axes = infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
+                                     review_trigger="before_task_start")
+            if own_stop:
+                axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
             write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
                 _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
                                                             else incoming),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
-                outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
-                                               review_trigger="before_task_start"),
+                outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:
@@ -889,13 +897,15 @@ class TurnPhaseFrames:
     task's own frames, and each phase it newly passes leaves as a ``direct_turn_phase`` frame naming its attempt and
     execution, and the worker slot carrying it, which ``conversation_lane.handle_direct_turn_phase`` lands on the
     RUNNING row that slot holds. A conversation turn's carrier (``CarrierTurn``) and a pooled task's endpoint
-    (``pooled_turn_phases``) both publish through it."""
+    (``pooled_turn_phases``) both publish through it. On macOS its first frame from ``requested`` on (a Main call or a
+    review lease) carries this process's size, measured after that phase (``conversation_lane.loaded_rss``)."""
 
     def __init__(self, task_id: str, attempt: int, execution: Any, out_q: Any, worker_id: Any = None,
                  phase_generation: str = "") -> None:
         self.task_id, self.attempt, self.execution, self._out_q = task_id, attempt, execution, out_q
         self.worker_id = worker_id
         self.phase_generation = str(phase_generation or "")
+        self.sized = False  # whether this execution's loaded size (``publish``) was sent
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
         before = self.execution.phase
@@ -911,6 +921,10 @@ class TurnPhaseFrames:
             frame["worker_id"] = self.worker_id
         if self.phase_generation:
             frame["phase_generation"] = self.phase_generation
+        from supervisor.conversation_lane import loaded_rss
+
+        if not self.sized and (sample := loaded_rss(self.execution.phase)):  # once, at its first phase that qualifies
+            self.sized, frame["_carrier_rss"] = True, sample
         try:
             self._out_q.put(frame)
         except Exception:
@@ -1215,9 +1229,8 @@ def auto_resume_after_restart() -> None:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
                 log.error("Owner restart holds are not durable; its door is kept.")
                 return
-            from supervisor.queue_schedules import schedule_transaction
-            from supervisor.followup_policy import record_restart
-            with schedule_transaction(root):
+            from supervisor.followup_policy import record_restart, restart_schedule_transaction
+            with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
         identity = panic_input(root)

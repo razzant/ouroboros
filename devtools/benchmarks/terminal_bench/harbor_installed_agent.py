@@ -508,6 +508,14 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
                 "PYTHONUNBUFFERED": "1",
             }
         )
+        grace_override = (
+            agent_env.get("OUROBOROS_FINALIZATION_GRACE_SEC")
+            if "OUROBOROS_FINALIZATION_GRACE_SEC" in agent_env
+            else os.environ.get("OUROBOROS_FINALIZATION_GRACE_SEC")
+        )
+        env["OUROBOROS_FINALIZATION_GRACE_SEC"] = str(
+            grace_override if grace_override not in (None, "") else self._FINALIZATION_GRACE_SEC
+        )
         if self.websearch_backend:
             env["OUROBOROS_WEBSEARCH_BACKEND"] = self.websearch_backend
         if self.starter_skills is not None:
@@ -965,13 +973,12 @@ PY
                 return value
         return None
 
-    # Buffer between the agent's own deadline and Harbor's hard external kill, so the
-    # loop's graceful self-finalize (which itself fires get_finalization_grace_sec before
-    # the deadline) completes and the partial artifact is written before Harbor terminates.
-    # v6.55.0: 30s let gpt2-codegolf overrun the deadline by 26.5s (a 351s
-    # provider-recovery gap + a final round); 105s covers the measured
-    # finalization overhead with margin (owner decision #15, range 90-120).
-    _DEADLINE_SAFETY_SEC = 105
+    # Buffer between the agent's own deadline and Harbor's hard external kill (owner decision,
+    # 2026-12-03): 15s adapter safety + 15s in-container finalization grace avoids the prior
+    # 105s+120s double subtraction on 900s tasks while keeping post-cancel telemetry via
+    # _SETTLE_AFTER_CANCEL_SEC = 180.
+    _DEADLINE_SAFETY_SEC = 15
+    _FINALIZATION_GRACE_SEC = 15
     # Slack past Harbor's own kill: the runner exec's timeout and the runner's poll give-up both wait this long
     # beyond it, so Harbor's agent timeout, which still grades the trial, always lands first.
     _PAST_HARBOR_KILL_SEC = 60

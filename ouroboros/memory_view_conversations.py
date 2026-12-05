@@ -234,17 +234,21 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         again = _repeats(sorted((*sealed.get(room, ()), *held), key=lambda entry: entry[2]))
         folded_rows: Dict[int, List[Entry]] = {}  # by the fold that first counted them: each keeps its sentence
         visible = [(entry, cls) for entry, cls in spoken if entry[0]["row_sha256"] not in here  # once, in this room
-                   and room != str(spec.room_id) and (engaged or (cls["author"]["kind"] == "place_fact"
-                                                                  and entry[1].get("direction") == "out"))]
+                   and room != str(spec.room_id) and (engaged or cls["author"]["kind"] == "host"
+                                                      or (cls["author"]["kind"] == "place_fact"
+                                                          and entry[1].get("direction") == "out"))]
         # My human's words stay whole, and so does a relay row, which may carry them quoted (``relay_quotes``):
         # a fold of what a finish read stands for its room's other words only. One walk of the folds per room.
         foldable = [n for n, (entry, cls) in enumerate(visible) if not owner_speech(entry[1], cls["author"])
-                    and entry[1].get("type") != "relay_entry"] if folding else []
+                    and cls["author"]["kind"] != "host" and entry[1].get("type") != "relay_entry"] if folding else []
         claims = folding.claims([visible[n][0] for n in foldable]) if foldable else {}
         claimed = {foldable[k]: act for k, act in claims.items()}
         for n, (entry, cls) in enumerate(visible):
             if n in claimed:
                 folded_rows.setdefault(claimed[n], []).append(entry)
+                continue
+            if cls["author"]["kind"] == "host":
+                shown.append((item, entry, {**cls["author"], "rank": 1, "counted": False}, None))
                 continue
             told = telling.considers(entry)
             # The rank keeps every act, an act from before the rule too; ``counted`` (what awaits a page) takes in an
@@ -278,7 +282,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     texts = timed("memory_view.conversations.read_rows", mv._row_texts, root,
                   [entry for _item, entry, _author, earlier in shown if earlier is None]
                   + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
-    _write_lines(shown, event_rooms, texts)
+    _write_lines(shown, event_rooms, texts, root)
     ordered = [groups[key] for key in sorted(groups)]
     if event_rooms or any(room["overheard"] or len(group["rooms"]) > 1 for group in ordered for room in group["rooms"]):
         events.locate_catalogue(ordered)  # event, unread and several-room headers read their place in it
@@ -292,21 +296,26 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
 
 @timed_section("memory_view.conversations.render_rows")
-def _write_lines(shown, event_rooms, texts):
+def _write_lines(shown, event_rooms, texts, root):
     """Render words and their exact reader references after selecting and reading their source rows."""
     from ouroboros import memory_view as mv
+    from ouroboros.host_notice import coalesce_room_host_items
 
     for room in event_rooms:
         events.finish_capture(room["events"], texts)
+    by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
     for item, entry, author, earlier in shown:
-        word = mv._spoken(entry, author, texts)
+        word = mv._spoken(entry, author, texts, root)
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
             first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
             word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
                         f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        item["words"].append({**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
-                              "counted": author.get("counted", False)})
+        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
+                 "counted": author.get("counted", False)}
+        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
+    for item, pairs in by_room.values():
+        item["words"].extend(coalesce_room_host_items(pairs, texts))
 
 
 def _once(shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]],

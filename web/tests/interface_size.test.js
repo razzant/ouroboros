@@ -293,6 +293,31 @@ test('where the page cannot set the size the slider is hidden and the note says 
     assert.match(ui.note.textContent, /Telegram/);
 });
 
+test('the Size row keeps no empty end column without a slider, and takes it back when a late window answers', async () => {
+    // The slider sits in the Size row (settings_ui.js), the note after the row's one line: the controller says which
+    // routes leave the row nothing to press, on every paint, so a bridge that answers after the page drew still counts.
+    const ui = fakeBlock();
+    const sizeRow = { marked: null, toggleAttribute(name, on) { if (name === 'data-no-actions') this.marked = on; } };
+    ui.row.closest = (selector) => (selector === '.ui-row' ? sizeRow : null);
+    const browser = createInterfaceSize({ win: fakeWindow({ viewport: { state: 'unavailable' } }), doc: fakeDocument() });
+    const dispose = mountInterfaceSize(ui.root, browser, { win: fakeWindow() });
+    assert.deepEqual([ui.row.hidden, sizeRow.marked], [true, true], 'a browser keeps its zoom: no slider, no end column');
+    assert.match(ui.note.textContent, /^This browser sets the size of the page/);
+    dispose();
+    const win = fakeWindow();
+    win.pywebview = { api: {} };  // the desktop app before pywebview injects its bridge
+    const app = createInterfaceSize({ win, doc: fakeDocument() });
+    await tick();
+    mountInterfaceSize(ui.root, app, { win });
+    assert.deepEqual([ui.row.hidden, sizeRow.marked, ui.note.textContent], [true, true, ''], 'nothing is claimed yet');
+    Object.assign(win.pywebview.api, desktopBridge({ percent: 110 }));
+    win.fire('pywebviewready');
+    await tick();
+    assert.deepEqual([ui.row.hidden, sizeRow.marked], [false, false], 'the slider comes, and its column with it');
+    assert.match(ui.note.textContent, /^For this window/);
+    app.dispose();
+});
+
 /** The desktop window as launcher_page_zoom.PageZoom answers it (`info`, `request` past its argument checks), with a
  *  plan for its next calls: `sets`/`reads` take 'answer' (the default), 'fail' (the call rejects before the window
  *  sees it) or 'hold' (the window answers when called, as it does; the answer waits in `held` until delivered). */

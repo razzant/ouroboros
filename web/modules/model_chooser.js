@@ -7,6 +7,11 @@ import { bindModelProgramFooter } from './model_program.js';
 
 const choosers = new WeakMap();
 
+/** The one help a typed model id has, under an unlisted id here and under the Model sheet's field (model_sheet.js):
+ *  typing is welcome, and nothing promises that the source serves the id. Plain words the page's overlay says in the
+ *  interface language wherever they stand, again whenever the language or its dictionary changes. */
+export const MODEL_ID_HELP = 'You can enter a model ID your source supports.';
+
 /** `meta` is a fact beside the name (a catalog price): shown apart, never part of the label or the search. */
 export function modelOptions(items = []) {
     const seen = new Set();
@@ -42,7 +47,7 @@ export function modelChooserHtml(attrs, value, listId, items = [], { placeholder
         data-model-chooser data-model-programs="${escapeHtml(JSON.stringify(programs))}" role="combobox" aria-autocomplete="list" aria-expanded="false"
         aria-controls="${escapeHtml(listId)}" value="${escapeHtml(value)}"
         placeholder="${escapeHtml(placeholder)}" autocomplete="off" spellcheck="false">
-        ${popup}${labelUnlisted ? '<span class="ui-field-help" data-model-custom role="status" hidden>Custom ID · Not in this list</span>' : ''}</span>`;
+        ${popup}${labelUnlisted ? `<span class="ui-field-help" data-model-custom role="status" hidden>${MODEL_ID_HELP}</span>` : ''}</span>`;
 }
 
 // The name is the name element's text alone: the price beside it never joins the label, the search or a repaint.
@@ -143,7 +148,7 @@ export function bindModelChooser(input) {
         if (!visible.length && !list.querySelector('.ui-model-empty')) {
             const empty = doc.createElement('div');
             empty.className = 'ui-model-empty';
-            empty.textContent = owner.querySelector('[data-model-custom]') ? 'Custom ID · Not in this list'
+            empty.textContent = owner.querySelector('[data-model-custom]') ? MODEL_ID_HELP
                 : 'No matching suggestions. You can keep this model ID.';
             list.appendChild(empty);
         }

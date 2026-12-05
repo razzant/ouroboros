@@ -434,7 +434,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                 expect(shade.locator(".cx-held-note")).to_contain_text("No spending estimate is available for Resume.")
                 costs = shade.locator(".cx-held-costs")
                 expect(costs).to_be_visible()
-                expect(shade.locator(".cx-door", has_text="Costs ›")).to_be_hidden()
+                expect(shade.locator(".cx-door", has_text="Costs")).to_be_hidden()
                 page.wait_for_function("""() => [...document.querySelectorAll('#page-chat .cx-shade')].every((shade) =>
                     shade.getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running'))""")
                 page.wait_for_timeout(250)  # the material's own fade-in, whatever drives it, settles before the frame

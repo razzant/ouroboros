@@ -13,6 +13,7 @@
  * Open Settings. The hint stands above the open capsule, so nothing in the composer moves.
  */
 import { haptic } from './haptics.js';
+import { fluentIcon } from './page_icons.js';
 
 export const SUBAGENT_MODES = Object.freeze(['off', 'auto', 'swarm']);
 const WORDS = Object.freeze({ off: 'Off', auto: 'Auto', swarm: 'Swarm' });
@@ -38,9 +39,8 @@ const helperLink = (d) => `<path class="chat-subagents-link" d="${d}" fill="none
 export const SUBAGENTS_MARK = helperLink('M144 120 L122 40') + helperLink('M122 40 L42 46')
     + helperMark(1, 144, 120, 19) + helperMark(2, 122, 40, 17) + helperMark(3, 42, 46, 15)
     + '<circle class="chat-subagents-core" cx="66" cy="110" r="28" fill="currentColor"></circle>';
-const LOCK = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" '
-    + 'stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2.5"></rect>'
-    + '<path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>';
+// Off and locked is a state, so its lock is the set's Filled one; the network above stays the product's own mark.
+const LOCK = fluentIcon('lock-closed', 12);
 
 /** What the capsule says for a room's stored mode and the catalog's availability. */
 export function subagentsView(mode, availability = 'available') {

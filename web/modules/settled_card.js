@@ -299,9 +299,10 @@ export function selectCardAttempt(record, attempt) {
     if (record.causeHeld || record.collapsedActivity === record.wakeSummary) record.collapsedActivity = '';
     // Keep observed invocations, not the previous attempt's scalar estimates, as the running count.
     if (record.toolFold) record.toolFold.host = null;
-    const journal = record.toolFold && toolEvidenceView(record.toolFold);
+    const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
+    const journal = observed ? toolEvidenceView(record.toolFold) : null;
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
-        toolCalls: record.portalActivity?.tool_calls ?? (journal?.calls || null), toolErrors: journal?.calls ? journal.errors : null,
+        toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
         quietEffective: false, causeHeld: false, wakeSummary: '', collapsedActivityLead: '' });
 }
 
@@ -358,7 +359,7 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     const summary = facts.journal || (owned && (calls > 0 || errors > 0))
         ? noteToolHostMetrics(record, owned ? facts : { evidence: facts.evidence }) : null;
     if (summary) {
-        if (summary.calls > 0 || record.toolCalls != null) record.toolCalls = summary.calls;
+        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size) record.toolCalls = summary.calls;
         record.toolErrors = summary.errors;
     }
     return { owned, summary };

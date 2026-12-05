@@ -236,12 +236,19 @@ def test_model_mcp_and_control_routes_answer_their_published_shapes(client, monk
     from ouroboros import local_model
 
     manager = local_model.get_manager()
-    monkeypatch.setattr(manager, "check_runtime", lambda: False)
+    monkeypatch.setattr(manager, "check_runtime", lambda **kwargs: False)
     local = client.get("/api/local-model/status")
     assert assert_bound("GET /api/local-model/status", local) == "LocalModelStatusResponse"
     not_running = client.post("/api/local-model/test")
     assert not_running.status_code == 400 and assert_bound("POST /api/local-model/test", not_running)
-    assert client.post("/api/local-model/start", json={}).status_code == 400
+    for bad_start in ({}, [], {"source": 7}, {"source": "example", "n_ctx": "many"}):
+        assert client.post("/api/local-model/start", json=bad_start).status_code == 400
+    # Stop answers 500 with the error while the server or its installer outlived its kill (docs/CLIENT_CONTRACT.md).
+    outlived_kill = "The local runtime installer did not stop when it was killed"
+    for outlived, status, shape in ((outlived_kill, 500, "ErrorResponse"), (None, 200, "StatusResponse")):
+        monkeypatch.setattr(manager, "stop_server", lambda outlived=outlived: outlived)
+        stopped = client.post("/api/local-model/stop")
+        assert stopped.status_code == status and assert_bound("POST /api/local-model/stop", stopped) == shape
     assert assert_bound("GET /api/mcp/status", client.get("/api/mcp/status")) == "McpStatusResponse"
     assert assert_bound("POST /api/mcp/refresh", client.post("/api/mcp/refresh", json={})) == "McpRefreshResponse"
     models = client.post("/api/openai-compatible/models", json={})

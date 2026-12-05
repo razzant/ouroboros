@@ -173,27 +173,77 @@ def terminal_notice_text(result: Dict[str, Any], *, include_empty: bool = False)
     ) if part)
 
 
-_SERVER_NOTICE_CODES = {"server_is_overloaded": "provider_overloaded", "server_error": "provider_server_error",
-                        "server_timeout": "provider_server_timeout"}
+#: One stamped terminal cause, one incident (#3547/#4284): its code and short phrase for the card's provider line and the
+#: secondary incident; an unstamped ending keeps the outage default. A server refusal's line is its notice's first line
+#: (``terminal_incident_view``); an install's own limit gives the card no provider line.
+_PROVIDER_INCIDENTS = {
+    "local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
+    "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
+    "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
+    "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
+    "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout"),
+    "provider_outcome_unknown": ("provider_outcome_unknown", "The request has no confirmed provider outcome."),
+    "request_not_sent": ("model_request_not_sent", "The model request did not start generation"),
+    "bad_request": ("provider_request_refused", "The request was rejected as invalid for this route"),
+    "resource_unavailable": ("provider_resource_unavailable", "The provider reported that a requested resource was unavailable."),
+    "request_too_large": ("provider_request_too_large", "The provider rejected the request as too large"),
+    "quota_exhausted": ("provider_quota_refused", "The provider rejected the request for quota or billing reasons"),
+    "rate_limit": ("provider_rate_limited", "The model provider limited the request rate"),
+    "auth_error": ("provider_auth_refused", "Authentication or authorization was refused by the provider"),
+}
+#: A stream 403's incidents say the stream reader's own words (``llm_stream.STREAM_403_WORDS``), read when told so that
+#: a reader of finished work (the recall door) loads no model module.
+_STREAM_403_CAUSES = {"content_filter": "provider_content_refusal", "access_refused": "provider_access_refused",
+                      "unattributed_403": "provider_outcome_unknown"}
+_SERVER_CAUSES = ("server_is_overloaded", "server_error", "server_timeout")
+_OUTAGE = ("provider_outage", "A model-provider outage stopped this task")
+_DIAGNOSTIC_INCIDENTS = {
+    "server_overloaded": "server_is_overloaded", "server_error": "server_error", "request_timeout": "server_timeout",
+    "insufficient_quota": "quota_exhausted", "quota_exceeded": "quota_exhausted", "usage_limit_reached": "quota_exhausted",
+    "rate_limit_error": "rate_limit", "rate_limit_exceeded": "rate_limit",
+    "invalid_token": "auth_error", "context_length_exceeded": "request_too_large", "resource_unavailable": "resource_unavailable",
+}
 
 
-def server_incident_view(cause: str, notice: str) -> tuple[str, dict]:
-    """Only a typed server refusal splits the host explanation from its diagnostics."""
+def _provider_incident(cause: str) -> tuple[str, str]:
+    if cause in _STREAM_403_CAUSES:
+        from ouroboros.llm_stream import STREAM_403_WORDS
+        return _STREAM_403_CAUSES[cause], STREAM_403_WORDS[cause]
+    if cause.startswith("diagnostic:"):
+        from ouroboros.loop_transport import reported_failure_words
+        if words := reported_failure_words(cause):
+            kind = _DIAGNOSTIC_INCIDENTS.get(cause.removeprefix("diagnostic:"), "bad_request")
+            return _PROVIDER_INCIDENTS[kind][0], words
+    return _PROVIDER_INCIDENTS.get(cause, _OUTAGE)
+
+
+_BOOK_REFUSALS = {"required_book", "required_book_unsent"}
+
+
+def terminal_incident_view(cause: str, notice: str) -> tuple[str, dict]:
+    """A typed refusal supplies the owner's phrase and the host record behind Details."""
     from ouroboros.host_notice import fields
 
-    if not notice or not (code := _SERVER_NOTICE_CODES.get(cause)):
+    if notice and cause in _BOOK_REFUSALS:
+        from ouroboros.context_view_facts import required_book_row
+
+        row = required_book_row(notice, cause)
+        return row["text"], {"notice": row["notice"]}
+    if not notice or cause not in _SERVER_CAUSES:
         return "", {}
     phrase, _, details = notice.partition("\n")
     phrase = phrase.removeprefix("⚠️ ")
-    return phrase, fields(code, details=details)  # the whole exact displayed phrase localizes, including a salvage pointer
+    # The whole exact displayed phrase localizes, including a salvage pointer.
+    return phrase, fields(_PROVIDER_INCIDENTS[cause][0], details=details)
 
 
 def provider_incident_line(record: Dict[str, Any]) -> str:
     """The short terminal cause, never the provider's diagnostic details."""
     cause = str(record.get("terminal_provider_cause") or "")
-    if cause == "content_filter":
-        return "The provider's content filter stopped this request"
-    return server_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+    if cause in _SERVER_CAUSES or cause in _BOOK_REFUSALS:
+        return terminal_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+    code, words = _provider_incident(cause)
+    return words if code not in {"provider_outage", "local_model_capacity", "local_engine_silent"} else ""
 
 
 def send_provider_death_notice(
@@ -214,15 +264,8 @@ def send_provider_death_notice(
     # details. The task's result keeps its own text.
     cause = str(final_result.get("terminal_provider_cause") or "")
     notice = str(final_result.get("terminal_provider_notice") or "")
-    code, said = {"local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
-                  "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
-                  "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
-                  "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
-                  "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout")}.get(
-        cause, ("provider_outage", "A model-provider outage stopped this task"))
+    code, said = _provider_incident(cause)
     phrase = provider_incident_line(final_result)
-    if cause == "content_filter":
-        code = "provider_content_refusal"
     details = "\n\n".join(part for part in (f"task {task_id}", notice, plan_note) if part)
     ctx.send_with_budget(
         chat_id, phrase or f"{said}; its partial work and workspace files are kept.",
@@ -878,6 +921,10 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
         package["internal_terminal_text"] = str(row.get("result") or final_text or "")
         if notice := terminal_notice_text(row):
             package["terminal_host_notice"] = notice
+    elif (row.get("terminal_origin") == TERMINAL_ORIGIN_HOST_SALVAGE and row.get("terminal_provider_cause") in _BOOK_REFUSALS
+          and row.get("wake_silent") is not True):
+        package.update(final_result_text="", intermediate_result_text=str(row.get("result") or final_text or ""),
+                       terminal_host_notice=terminal_notice_text(row))
     return package
 
 
@@ -922,6 +969,10 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
         if raw := str(sealed_final.get("internal_terminal_text") or ""):
             internal_text = "Internal run result (retained, never sent to the owner):\n" + truncate_review_artifact(
                 raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+    if partial := sealed_final.get("intermediate_result_text"):
+        introduction = "The work stopped before it submitted a final answer. The host retained its intermediate output.\n"
+        heading, final_text = "Final result text:\n", "(none submitted)"
+        internal_text = "Retained intermediate output:\n" + truncate_review_artifact(partial, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
     if isinstance(presence, dict):
         introduction = (
             "The recorded automatic-reply body was prepared for the Presence adapter;\n"

@@ -150,6 +150,7 @@ class HarborCommandConfig:
     force_build: bool | None = None
     job_config_path: pathlib.Path | None = None
     job_name: str = ""
+    reasoning_effort: str = ""
 
 
 def _host_roster_raw(settings: Mapping[str, Any] | None) -> Any:
@@ -577,7 +578,7 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         kwargs["context_mode"] = config.context_mode
     if config.websearch_backend:
         kwargs["websearch_backend"] = config.websearch_backend
-    effort = os.environ.get("OUROBOROS_EFFORT_TASK", "").strip().lower()
+    effort = (config.reasoning_effort or os.environ.get("OUROBOROS_EFFORT_TASK", "")).strip().lower()
     if effort:
         kwargs["reasoning_effort"] = effort
     job_config: dict[str, object] = {
@@ -1287,6 +1288,11 @@ def main(argv: list[str] | None = None) -> int:
             force_build=args.force_build,
             job_config_path=run_root / f"agent_job_config.{invocation}.json",
             job_name=invocation,
+            reasoning_effort=(
+                next((str(e).split("=", 1)[1].strip() for e in reversed(args.agent_env or ()) if str(e).startswith("OUROBOROS_EFFORT_TASK=")), "")
+                or os.environ.get("OUROBOROS_EFFORT_TASK", "").strip()
+                or ("max" if fh else "")
+            ),
         )
         augment_manifest(manifest, harbor_config)
         try:

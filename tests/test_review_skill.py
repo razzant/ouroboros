@@ -655,6 +655,64 @@ def test_an_author_finish_after_an_edit_binds_the_new_bytes(harness):
     assert gate["executable_review"] is True and gate["blocking_reason"] == "author_accepted_advisory"
 
 
+def test_author_finish_reads_legacy_reviewer_identity_without_rewriting_the_evidence(harness):
+    from ouroboros.skill_loader import compute_content_hash, skill_state_dir
+    from ouroboros.skill_review_output import render_skill_review_block
+    from ouroboros.tool_access_types import ResolvedResourceBinding
+    from ouroboros.tools import skill_exec
+
+    h = harness
+    reviewed_hash = compute_content_hash(h.skill_dir)
+    api_label, session_model = "provider/api-assignment", "engine-observed-model"
+    record_id = "old-skill-review"
+    finding = {"seat_id": "api", "item": "error_handling", "verdict": "FAIL", "severity": "advisory",
+               "reason": "the handler skips errors", "model": api_label}
+    # The pre-upgrade skill projection duplicated the roster label in every API field, including a
+    # synthetic `usage.resolved_model`; the matching ledger does not have an API reply name.
+    raw = [{"slot_id": sid, "model_id": name, "status": "responded", "additional": False,
+            "parsed_items": [finding] if sid == "api" else [], "operation_state": "settled",
+            "late_result_pending": False, "usage": {"resolved_model": name, **route},
+            "cost_usd": cost, "cost_kind": "reported" if cost is not None else "subscription"}
+           for sid, name, route, cost in [("api", api_label, {}, 0.25),
+                                           ("session", session_model, {"delegated_route": "codex"}, None)]]
+    review_path = skill_state_dir(h.drive, "weather") / "review.json"
+    legacy = {"record_id": record_id, "status": "warnings", "content_hash": reviewed_hash,
+              "reviewer_models": [f"{api_label} [api]", f"{session_model} [session]"],
+              "raw_actor_records": raw, "findings": [finding], "cost_usd": 0.25}
+    review_path.write_text(json.dumps(legacy), encoding="utf-8")
+    record = {"record_id": record_id, "surface": "skill", "state": "settled",
+              "subject": {"skill": "weather", "tree_sha": reviewed_hash}, "verdict": {"aggregate": "PASS"},
+              "rows": [{"seat_id": sid, "status": "responded", "observed_model": model,
+                        "requested": {"route": route, "model": target},
+                        "effective": {"source": "reviewer_slot_last_execution", "route": ran, "model": model}}
+                       for sid, route, target, ran, model in [("api", "api_chat", api_label, "api_chat", api_label),
+                                                               ("session", "agent_session", "session-target", "agent_session:codex", session_model)]]}
+    record_path = review_ledger.record_path(h.drive, record_id)
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    ledger_bytes = record_path.read_bytes()
+    (h.skill_dir / "scripts" / "hello.py").write_text("print('handled')\n", encoding="utf-8")
+    binding = ResolvedResourceBinding(profile="self_modification", root="skill_payload", operation="review",
+                                      base_path=h.skill_dir, target_path=h.skill_dir, source="test",
+                                      skill_name="weather", state_drive_root=h.drive)
+
+    finished = skill_exec._author_finish_existing_skill_review(
+        h.ctx, binding, "weather", disposition="accepted", rationale="The handler now reports errors.")
+    text = render_skill_review_block(finished, attempt_idx=2)
+
+    assert f"Reviewers: model not reported (requested {api_label}) [api], " in text
+    assert f"{session_model} (requested session-target) [session]" in text
+    assert f"### Reviewer: model not reported (requested {api_label}) [api]" in text
+    assert "[FAIL advisory] error_handling: the handler skips errors" in text
+    assert f"model={api_label}" not in text and not h.sends
+    assert finished["content_hash"] != reviewed_hash and finished["reviewed_content_hash"] == reviewed_hash
+    assert finished["review_gate"]["blocking_reason"] == "author_accepted_advisory"
+    assert record_path.read_bytes() == ledger_bytes
+    saved = json.loads(review_path.read_bytes())
+    for key in ("raw_actor_records", "reviewer_models", "findings", "cost_usd", "record_id"):
+        assert saved[key] == legacy[key]  # Author disposition may write, never a historical identity repair.
+
+
 def test_a_wave_without_a_verdict_keeps_the_owner_skip_and_a_substantive_wave_replaces_it(harness):
     """The owner's Skip admits these exact bytes; a later wave that forms no verdict (quorum failed) leaves it
     standing and names the pending record, a PASS/FAIL wave replaces it (opus R1-1, both directions)."""

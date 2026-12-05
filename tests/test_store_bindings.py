@@ -331,13 +331,13 @@ def test_a_continue_opening_names_an_unreadable_binding_as_a_gap(root):
 
 
 def test_a_sealed_page_never_silently_omits_a_founding_message_while_the_bindings_cannot_be_read(root):
-    from ouroboros.tools import chronicle
+    from ouroboros.chronicle_task_coverage import task_rows
     from tests._bindings import break_bindings, heal_bindings
 
     _bind(root, _row("t1", origin_absent="system"))
 
     def call():
-        return chronicle._task_rows(root, "101", ["t1"])
+        return task_rows(root, "101", ["t1"])
 
     call()  # readable: the covered task's rows are read
     break_bindings(root)

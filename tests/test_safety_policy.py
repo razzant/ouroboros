@@ -391,6 +391,29 @@ def test_llm_unparseable_response_retries_once(monkeypatch):
     assert "previous Safety Supervisor response was not parseable" in stub.calls[1]["messages"][1]["content"]
 
 
+def test_repair_prompt_asks_for_the_whole_safety_contract_including_owner(monkeypatch):
+    """#4171: the one repair retry asks for the same fields as prompts/SAFETY.md, "owner" with its meaning
+    included, so a reply that needed repair can still carry the owner mark. The repair fills nothing in:
+    a benign repaired SAFE answer without "owner" stays a plain SAFE."""
+    import re
+
+    from ouroboros.safety import _parse_safety_response, check_safety
+
+    def keys(text):  # the field names of the first {"status"...} shape in the text, in any order
+        return re.findall(r'"(\w+)":', text[text.index('{"status"'):].split("}", 1)[0])
+
+    stub = _StubLLMClient(["not json", '{"reason":"repaired","quote":"","status":"SAFE"}'])
+    _patch_llm_client(monkeypatch, stub)
+
+    assert check_safety("github_write", {"method": "create_issue", "title": "x"}) == (True, "")
+    repair = stub.calls[1]["messages"][1]["content"]
+    contract = (pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
+    assert set(keys(repair)) == set(keys(contract)) == {"status", "reason", "quote", "owner"}
+    meaning, = (line.strip() for line in contract.splitlines() if line.lstrip().startswith('"owner"'))
+    assert meaning in repair
+    assert _parse_safety_response('{"owner":true,"quote":"","reason":"r","status":"DANGEROUS"}')["owner"] is True
+
+
 _REPAIRED = '{"status":"SAFE","reason":"repaired"}'
 
 

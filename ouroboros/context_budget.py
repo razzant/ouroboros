@@ -46,9 +46,10 @@ RETURN_FACTS_KIND = "return_facts"
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
+START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``start_lease.KeptStart``).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY})
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
@@ -100,17 +101,23 @@ MAIN_REPLY_CEILING_TOKENS = 131_072
 # The owner's return-after-fold slack (L33 2=A): a recovery pass after a size refusal
 # sheds the measured excess plus ceil(boundary / RECLAIM_LOW_WATER_DIVISOR), so the
 # next round's ordinary growth does not meet the same wall at once
-# (loop_model_call._refusal_target, context_fit.reclaim_low_water_margin). Structural
+# (context_anchor._refusal_target, context_fit.reclaim_low_water_margin). Structural
 # constant, not a setting: 8 (12.5 % of the boundary) is a disclosed design choice,
 # not a measured optimum; change it here and only here
 # (tests/test_context_budget_ssot.py pins it).
 RECLAIM_LOW_WATER_DIVISOR = 8
+# The room a size-refused round's retry must leave in its window for a long cached tail to be worth its price: one
+# ordinary next round. An hour's write costs twice plain input and pays only if the next request still extends those
+# bytes, while a view left at its ceiling is rewritten by the next refusal (``loop_messages.seal_refused_retry``).
+# Structural, not a setting: half the reply reserve is a disclosed design choice, not a measured optimum.
+REFUSED_RETRY_ROOM_TOKENS = 32_768
 #: An unknown reclaim target: the step takes everything its category can give (the refusal passes).
 WHOLE_CATEGORY = 2**31 - 1
 # The owner's order (7A, 09.10.2026), sized step by step: superseded host rows, then bodies already shown, oldest
 # first, for the measured excess only, then memory for the rest and slack (tellings, useful maps, then the remainder
 # at a measured Max wall, BIBLE P1). Any books still held and unseen bodies yield after a further refusal,
-# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``).
+# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``). Where the refusal
+# gave no number of its own, the first pass's floor stops at my tellings in the frame shown, the Map whole (owner 29.11.2026, #4321).
 REFUSAL_PASSES = (("host_copies", "bodies", "floor"), ("books", "unseen_bodies"))
 # After them a directly required handbook's excess on the refused view takes one yield per further refusal: optional
 # maps, then the book's own map, then ARCHITECTURE's (owner 23.11.2026, 1), each offered on the view the provider or the
@@ -195,6 +202,17 @@ def reply_allowance_tokens(
     if owner_nano:
         return min(ceiling, max(floor, OWNER_NANO_TARGET_TOKENS - int(input_tokens)))
     return ceiling
+
+
+def wire_frame_room(raw: int, complete: int, *, mode: str, preferred: str, reserve: int, window: int, record: Any,
+                    admitted: bool, output_reserve: int, ratio: float) -> int:
+    """What a wire frame leaves once its reply is priced (``reply_allowance_tokens``), for comparing frames: a walk's
+    ``raw`` estimate prices the reply, the ``complete`` request is charged; an input-only limit does not pay for it."""
+    reply = reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano", owner_nano=preferred == "nano",
+                                   input_tokens=math.ceil(raw * ratio), raw_input_tokens=raw, window_tokens=window,
+                                   window_record=record)
+    room = record.input_room(reply, under_way=admitted) if record else None
+    return (window - max(reserve, reply) if room is None else room) - math.ceil(complete * ratio)
 
 
 def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> int:
@@ -328,15 +346,17 @@ _CTX_LIMIT_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
 ))
 
 
+def _ctx_limit_match(text: str):
+    return next((match for pattern in _CTX_LIMIT_PATTERNS if (match := pattern.search(text))), None)
+
+
 def _parse_ctx_limit_number(text: str, *, server_forms: bool = True) -> int:
     """Extract a stated context-token limit, or 0 when its units are unknown.
 
     The patterns above first, unchanged; then the server forms of ``size_refusal.FORMS`` (llama.cpp, vLLM's decoder,
     LM Studio), whose window counts only when it is stated in tokens."""
-    for pattern in _CTX_LIMIT_PATTERNS:
-        match = pattern.search(str(text or ""))
-        if match:
-            return int(match.group(1).replace(",", ""))
+    if match := _ctx_limit_match(str(text or "")):
+        return int(match.group(1).replace(",", ""))
     if not server_forms:
         return 0  # keep legacy classification separate from broader fact extraction
     from ouroboros.size_refusal import form_numbers
