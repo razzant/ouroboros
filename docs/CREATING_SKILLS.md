@@ -446,9 +446,17 @@ flowchart LR
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
-  in `data/state/skills/<name>/deps.json`. Its Python venv names the app's interpreter: after
-  the app moves or brings another Python minor, Enable or the next startup re-points or rebuilds
-  it; until then the skill's Python is refused, never swapped for another interpreter.
+  in `data/state/skills/<name>/deps.json`. On the app's host Python specs install with the app's own pip, at least
+  26.2.2; an older one (a failed dependency sync) is not run, and the Python install fails until an Update or restart
+  syncs it. A venv the installer makes starts with that pip, which the skill may change; an existing venv keeps
+  whatever pip it has. A bare `python`/`python3` step runs the venv's interpreter; before the venv exists (a `download`
+  listed first) both come from PATH, else the app's interpreter, and `pip` only from PATH. A work container's image
+  makes and fills its venv with its own `python3` and pip ([DEPLOYMENT](DEPLOYMENT.md)). A recent pip refuses some
+  old packages whose version or metadata breaks today's standards; such a package needs a newer release. The venv
+  names that interpreter: after the app moves or brings another Python minor, Enable or the next startup re-points or
+  rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
+  host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
+  if interrupted after creation or pip seeding.
   In-process extension scopes are non-reentrant: no-dependency handlers of
   DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
   run one at a time (your callbacks stay sequential, as under the old
