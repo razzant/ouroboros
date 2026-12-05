@@ -17,9 +17,11 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import uuid
+import zipfile
 from typing import Any, Dict, List
 
 from ouroboros import work_domain
@@ -300,21 +302,96 @@ def _run(cmd: List[str], *, cwd: pathlib.Path, env: Dict[str, str], timeout_sec:
     return result
 
 
+# pyproject.toml's pip floor (a test holds the two equal): the first pip whose CA bundle no longer has emSign ECC Root CA - G3.
+_PIP_FLOOR = "26.2.2"
+# A folder beside a venv this installer makes, from before ``venv`` runs until the service's pip is in it: a making or
+# seed cut short resumes, any other venv keeps whatever pip it has (its command can be gone while ``python -m pip``
+# works). Made with ``mkdir``, it never writes through a name already there; a link there is no mark.
+_PIP_SEED_MARK = "python.pip_seed"
+
+
+def _pip(env_root: pathlib.Path) -> List[str]:
+    """pip for an environment's Python: a work container's own, else exactly the service's pip, the release its lock
+    holds, which pip's own runner starts on another interpreter (``pip --python``). A service whose dependency sync
+    failed can still have an older pip: it is not run, and the Python install fails until a sync brings the floor."""
+    if work_domain.is_work(env_root):
+        return ["-m", "pip"]
+    from packaging.version import Version
+
+    pip = importlib.metadata.distribution("pip")
+    if Version(pip.version) < Version(_PIP_FLOOR):
+        raise RuntimeError(f"Ouroboros's own pip is {pip.version}, older than {_PIP_FLOOR}, so it downloaded no Python "
+                           "package; retry after an Update or a restart syncs Ouroboros's dependencies")
+    return [str(pip.locate_file("pip/__pip-runner__.py"))]
+
+
+def _seed_pip(bin_dir: pathlib.Path, env_root: pathlib.Path, timeout_sec: int) -> None:
+    """``ensurepip`` for an environment this installer makes, with the service's pip, not the interpreter's own
+    older copy. Nothing is downloaded: the installed files of that pip become its wheel again, and an ordinary install
+    writes its metadata and commands and touches no other package. Below 3.12 an environment that has no setuptools
+    gets the interpreter's too, as from ``ensurepip``."""
+    from ouroboros.extension_isolated_deps import _isolated_python_site_dirs
+
+    runner = _pip(env_root)  # the floor, before any of its files is read
+    pip, site = importlib.metadata.distribution("pip"), [str(path) for path in _isolated_python_site_dirs(env_root.parent)]
+    here = {name: next(iter(importlib.metadata.distributions(name=name, path=site)), None) for name in ("pip", "setuptools")}
+    info = f"pip-{pip.version}.dist-info"
+    marks = {f"{info}/{name}" for name in ("INSTALLER", "REQUESTED", "direct_url.json")}  # of the service's own install
+    files = [file for file in pip.files or () if file.parts[0] in {"pip", info} and file.hash and str(file) not in marks]
+    if not files:
+        raise RuntimeError("the service's pip has no record of its files, so the python environment gets no pip")
+    with tempfile.TemporaryDirectory(prefix="ouroboros-pip-") as wheels:
+        with zipfile.ZipFile(os.path.join(wheels, f"pip-{pip.version}-py3-none-any.whl"), "w") as wheel:
+            for file in files:
+                wheel.writestr(str(file), file.read_binary())
+            rows = [f"{file},{file.hash.mode}={file.hash.value},{file.size}\n" for file in files]
+            wheel.writestr(f"{info}/RECORD", "".join([*rows, f"{info}/RECORD,,\n"]))
+        # A pip that an interrupted seed left without its RECORD cannot be uninstalled, only written over.
+        seed = ["--force-reinstall" if here["pip"] and here["pip"].read_text("RECORD") else "--ignore-installed",
+                "--find-links", wheels, f"pip=={pip.version}"]
+        if sys.version_info < (3, 12) and not here["setuptools"]:
+            bundled = os.path.join(sysconfig.get_path("stdlib"), "ensurepip", "_bundled")
+            seed += ["--find-links", sysconfig.get_config_var("WHEEL_PKG_DIR") or bundled, "setuptools"]
+        python_bin = bin_dir / ("python.exe" if os.name == "nt" else "python")
+        result = _run([str(python_bin), *runner, "install", "--no-index", *seed], cwd=env_root,
+                      env=_installer_env(env_root, ecosystem="python"), timeout_sec=timeout_sec)
+    if result["returncode"] != 0:
+        detail = result.get("stderr_tail") or ""
+        raise RuntimeError("pip for the python environment failed" + (f": {detail}" if detail else ""))
+
+
 def _ensure_python_env(env_root: pathlib.Path, timeout_sec: int) -> pathlib.Path:
     venv_dir = env_root / "python"
+    own = not work_domain.is_work(env_root)  # a work container's Python and pip are its image's
+    mark = env_root / _PIP_SEED_MARK
+    begun = own and mark.is_dir() and not mark.is_symlink()  # this installer's own making, cut short
     binding = python_env_binding(env_root.parent)
-    if binding == "unreadable":  # a failed read is no other Python: its packages stay
+    if binding == "unreadable" and not begun:  # a failed read is no other Python: its packages stay
         raise RuntimeError(f"python environment {venv_dir} has no readable pyvenv.cfg; remove it to rebuild")
     if binding == "moved":
         rebind_python_env(env_root.parent, timeout_sec)
-    elif binding == "other_python":  # its packages cannot load here; the reviewed specs reinstall below
+    rebuild = binding == "other_python"  # its packages cannot load here; the reviewed specs reinstall below
+    create = rebuild or binding == "unreadable" or not work_domain.exists(venv_dir)
+    if own and (create or begun):
+        # Invalidate the sibling fingerprint before changing the venv: a new pyvenv.cfg and seeded pip
+        # can both exist before the installer publishes the new package receipt. Keep deps.json as evidence.
+        (env_root / FINGERPRINT_FILENAME).unlink(missing_ok=True)
+    if rebuild:
         work_domain.remove_tree(venv_dir)
-    if not work_domain.exists(venv_dir):
-        result = _run([_interpreter(env_root), "-m", "venv", str(venv_dir)], cwd=env_root, env=_installer_env(env_root, ecosystem="python"), timeout_sec=timeout_sec)
+    if create:
+        if own and not begun:
+            mark.mkdir(parents=True)
+            begun = True
+        result = _run([_interpreter(env_root), "-m", "venv", *(["--without-pip"] if own else []), str(venv_dir)],
+                      cwd=env_root, env=_installer_env(env_root, ecosystem="python"), timeout_sec=timeout_sec)
         if result["returncode"] != 0:
             detail = result.get("stderr_tail") or ""
             raise RuntimeError("python venv creation failed" + (f": {detail}" if detail else ""))
-    return venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    if begun:  # made just now, or its making was cut short
+        _seed_pip(bin_dir, env_root, timeout_sec)
+        mark.rmdir()
+    return bin_dir
 
 
 def _install_python_packages(packages: List[str], env_root: pathlib.Path, timeout_sec: int, *,
@@ -326,7 +403,7 @@ def _install_python_packages(packages: List[str], env_root: pathlib.Path, timeou
     if review_check is not None:
         review_check()
     flags = [] if allow_source_build else ["--only-binary=:all:"]
-    result = _run([str(python_bin), "-m", "pip", "install", *flags, *packages], cwd=env_root,
+    result = _run([str(python_bin), *_pip(env_root), "install", *flags, *packages], cwd=env_root,
                   env=_installer_env(env_root, ecosystem="python", cache_root=cache_root), timeout_sec=timeout_sec)
     if result["returncode"] != 0:
         detail = result.get("stderr_tail") or ""
@@ -526,9 +603,15 @@ def _run_install_step(step: Dict[str, Any], env_root: pathlib.Path, env: Dict[st
     # Resolve through the dependency PATH on Windows as well as POSIX. All
     # remaining arguments stay literal; no shell expansion or build language.
     if not pathlib.Path(cmd[0]).is_absolute():
-        selected = str((cwd / cmd[0]).resolve()) if "/" in cmd[0] or "\\" in cmd[0] else shutil.which(cmd[0], path=env.get("PATH", ""))
-        if not selected and cmd[0] in {"python", "python3"}:
-            selected = sys.executable  # Same embedded-Python fallback as skill_exec.
+        venv_python = python_runtime_binary(env_root.parent) if cmd[0] in {"python", "python3"} else None
+        if venv_python is not None:  # the environment's own; a Windows venv has python.exe, seldom python3.exe
+            selected = str(venv_python)
+        elif "/" in cmd[0] or "\\" in cmd[0]:
+            selected = str((cwd / cmd[0]).resolve())
+        else:
+            selected = shutil.which(cmd[0], path=env.get("PATH", ""))
+            if not selected and cmd[0] in {"python", "python3"}:
+                selected = sys.executable  # Same embedded-Python fallback as skill_exec; a bare pip has none.
         if cmd[0] == "npm":  # a bare npm step runs on the pin's Node, as the installer's npm does
             cmd = [*_npm_command(selected or "npm", env_root), *cmd[1:]]
         elif selected:
