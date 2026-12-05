@@ -693,11 +693,11 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     for index, path in enumerate(paths):  # each file's bytes are its own: a body under another's heading is seen
         (subject / path).parent.mkdir(parents=True, exist_ok=True)
         (subject / path).write_text("".join(f"// many{index:02d} ln {k:05d}: " + "x" * 60 + "\n" for k in range(300)),
-                                    encoding="utf-8")
+                                    encoding="utf-8", newline="\n")  # LF on every system: Windows would write CRLF
     _git(subject, "add", "-A")
     _git(subject, "commit", "-qm", "base")
     for path in paths:
-        with (subject / path).open("a", encoding="utf-8") as stream:
+        with (subject / path).open("a", encoding="utf-8", newline="\n") as stream:
             stream.write("// Review one trailing comment.\n")
     _git(subject, "add", "-A")
     ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
