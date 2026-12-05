@@ -1015,3 +1015,28 @@ def test_exact_local_measurement_rides_the_capture(tmp_path, monkeypatch):
                                          upstream="prompt is too long: 123 tokens > 456 maximum"))
     assert row["host"]["input"] == 123 and row["host"]["window"] == 456
     assert row["provider_counts"]["input"] == 123 and row["provider_counts"]["window"] == 456
+
+
+@pytest.mark.parametrize("message,refused_at,keeps", [
+    ("", 60_000, False),  # no number: the route's wider window proves no room
+    ("This model's maximum context length is 200000 tokens. However, you requested about 210000 tokens.", 115_000, False),
+    ("This model's maximum context length is 200000 tokens. However, you requested about 210000 tokens.", 60_000, True),
+], ids=["numberless", "total_only_overflowing", "total_only_with_room"])
+def test_a_retrys_room_is_what_its_refusal_states(message, refused_at, keeps):
+    """Review r4: a size-refused round's retry keeps its rolling mark only with room for another round under what the
+    refusal states. A refusal that names no limit (a bare 413, a refusal below a size the route once took) proves none,
+    whatever wider window the route's record keeps; one that states only the total it was asked counts the input that
+    total implies (less the reply reserved) per token of the host's estimate, as one that states the input does."""
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY, remember_size_refusal
+    from ouroboros.loop_messages import _refused_retry_room
+
+    usage = json.loads(json.dumps({**_ROUND_FACTS, "_last_llm_provider_message": message}))
+    remember_size_refusal(SimpleNamespace(accumulated_usage=usage, context_fit_plan=None, round_idx=3, active_model="m"),
+                          _attempt(3, sent=120_000), measured=True)
+    retry = SimpleNamespace(window_record=SimpleNamespace(usable=967_232), raw_input_tokens=refused_at,
+                            estimated_input_tokens=refused_at)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={})), task_type="task")
+    room = _refused_retry_room(ctx, retry, usage[SIZE_REFUSAL_KEY])
+    assert (room is not None and room >= REFUSED_RETRY_ROOM_TOKENS) is keeps, (room, usage[SIZE_REFUSAL_KEY])
+    assert ("density" in usage[SIZE_REFUSAL_KEY]) is bool(message)

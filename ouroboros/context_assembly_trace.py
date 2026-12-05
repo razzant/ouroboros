@@ -257,18 +257,29 @@ def _in_own_role(row, notice, spans, index):
     return isinstance(span, (list, tuple)) and len(span) == 3 and span[2] is not None and span[2] == row.get('role')
 
 
-def _layout_carriers(candidate, row, notice=None, spans=None):
+def _sent_blocks(content, index, path, parts):
+    """System block ``index`` in a list of blocks: at its own index, or only where the send says it put it (``parts``,
+    ``wire_layout["system_parts"]``): one block, or its head and its rest, cut with nothing between them."""
+    places = (index,) if parts is None else parts[index] if isinstance(parts, (list, tuple)) and index < len(parts) else ()
+    places = places if isinstance(places, (list, tuple)) and all(type(place) is int for place in places) else ()
+    found = [held for place in places for held in _text_block(content, place, path)]
+    if len(found) == len(places) and len(found) in (1, 2):
+        (at, text), rest = found[0], None if len(found) == 1 else (*found[1], 0, len(found[1][1]), '')
+        yield at, text, 0, len(text), rest
+
+
+def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
-    ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
-    head and rest were sent apart. ``spans``: each block's ``[start, end]`` and role in a leading system message its
-    sender sent as one string (``wire_layout["system_spans"]``), the only place a block of that string is looked for,
-    the first block too (an earlier view's first block can hash the whole string), and only in its own role."""
+    ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end, join)``) when a
+    block's head and rest were sent apart. ``spans``: each block's ``[start, end]`` and role in a leading system
+    message its sender sent as one string (``wire_layout["system_spans"]``), the only place a block of that string is
+    looked for, the first block too (an earlier view's first block can hash the whole string), and only in its own
+    role. ``parts``: the blocks a send that cuts or moves some put each one in (``_sent_blocks``)."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
     for key in ('system', 'instructions'):
-        for path, text in _text_block(candidate.get(key), index, f'$.{key}'):
-            yield path, text, 0, len(text), None
+        yield from _sent_blocks(candidate.get(key), index, f'$.{key}', parts)
     for key in ('messages', 'input'):
         messages = candidate.get(key)
         if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
@@ -282,11 +293,10 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
                         and (span := _span(spans, index, content)) is not None):
                     yield (f'$.{key}[0].content', content, *span, None)
             else:
-                for path, text in _text_block(content, index, f'$.{key}[0].content'):
-                    yield path, text, 0, len(text), None
+                yield from _sent_blocks(content, index, f'$.{key}[0].content', parts)
             yield from _local_carriers(messages, key, row, notice, spans)
-        # A joined string's blocks lie in it and in the notice its fact declares, never in a later item
-        if spans is not None or not index or index >= len(messages):
+        # A recorded layout's blocks lie where it and the notice its fact declares say, never in a later item
+        if spans is not None or parts is not None or not index or index >= len(messages):
             continue
         current = messages[index]
         if not all(isinstance(m, dict) and m.get('role') in role for m in messages[:index]):
@@ -336,19 +346,21 @@ def _local_carriers(messages, key, row, notice, spans=None):
         if joined:
             head = _span(spans, stable, content) if _in_own_role(row, notice, spans, stable) else None
             if head is not None and head[1] == len(content) and 0 < head_chars == head[1] - head[0]:
-                yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end)
+                yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end, _HEAD_JOIN)
             continue
         last = len(content) - 1 if isinstance(content, list) else 0
         for path, text in _text_block(content, last, f'$.{key}[0].content'):
             if 0 < head_chars <= len(text):
-                yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
+                yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end, _HEAD_JOIN)
 
 
-def verified_layout(candidate, witnesses, *, notice=None, spans=None):
+def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None):
     """Report every selected logical block, including an ambiguous/changed layout. ``notice``: the send's local
     insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in.
     ``spans``: where a sender that sent the leading system message as one string put each block, and in what role
-    (``llm_openai_compatible.project_route_system``); a range without a recorded role locates nothing. A located block
+    (``llm_openai_compatible.project_route_system``); a range without a recorded role locates nothing. ``parts``: the
+    sent blocks holding each one, where a send cached by breakpoints cut or moved some
+    (``llm_messages._cache_declared_system_context``). A located block
     binds its range of a carrier, so the blocks of that one string each bind their own; no two blocks share a
     character."""
     blocks, bound, measured = [], set(), {}
@@ -356,8 +368,8 @@ def verified_layout(candidate, witnesses, *, notice=None, spans=None):
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, start, end, rest in _layout_carriers(candidate, row, notice, spans):
-            tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:rest[3]]
+        for path, text, start, end, rest in _layout_carriers(candidate, row, notice, spans, parts):
+            tail = '' if rest is None else rest[4] + rest[1][rest[2]:rest[3]]
             if end - start + len(tail) != row['carrier_chars']:
                 continue
             key = id(text), start, end, None if rest is None else (id(rest[1]), rest[2], rest[3])
@@ -372,7 +384,7 @@ def verified_layout(candidate, witnesses, *, notice=None, spans=None):
         if ranges and not any(p == q and a < f and e < b for p, a, b in ranges for q, e, f in bound):
             bound.update(ranges)
             block.update(status='located', prepared_text={'path': path, 'start_char': start, 'end_char': end})
-            if rest is not None:  # C's rest, inside the local notice
+            if rest is not None:  # C's rest inside the local notice, or a cut block's second part
                 block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
         else:
             block['status'] = 'position_unverified'
@@ -734,7 +746,7 @@ def verified_contributions(candidate, captured, *, notice=None, joined=None):
     """A logical producer observation and a verified prepared location are independent. ``notice``: as
     ``verified_layout`` takes it; the task's own part after the notice in the item it names locates only the row the
     host opened, the one at that index, and only when no other item carries it. ``joined``: the places a strict
-    template's copy made (``AttemptRequest.joined_turns``), where no row is located even when the bytes match."""
+    template's copy made (``AttemptRequest.sealed_layout["joined_turns"]``), where no row is located even when the bytes match."""
     from collections import Counter
 
     rows, tools, total, notes, origins, image_forms = captured

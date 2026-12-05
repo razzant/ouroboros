@@ -285,9 +285,7 @@ class AttemptRequest:
     opencode_go: bool = False  # the exact dispatched route, not a response-supplied billing claim
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
-    local_notice: Optional[Dict[str, Any]] = None  # the local projection's insertion fact (``wire_layout``)
-    system_spans: Optional[list] = None  # each block's range in a system message sent as one string (``wire_layout``)
-    joined_turns: Optional[list] = None  # rows a strict template's copy joined or bridged (``local_role_order``)
+    sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
 
     def settlement_policy(self) -> dict:
         return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}

@@ -384,8 +384,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
     (when they fit known usable input alone) and restored reads, current review decisions and feedback, current host
-    state its producer would send again unchanged (the roster chain, skill snapshots and mark changes no later row
-    states anew: cutting them frees nothing; an earlier facts row or clock pays, the next request samples its own),
+    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes and a return's row no
+    later row states anew: cutting them frees nothing; an earlier facts row or clock pays, each request samples its own),
     earlier cut records (folded into the new one), the newest owner turn with the citation and return context beside
     it, the newest exchange (the span holding the mind's last reply or tool result, or the batch the host's bound
     record of an outward message closed) and every row after that act, a batch nobody answered yet even when the owner
@@ -402,6 +402,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     from ouroboros.openai_responses_custody import responses_tool_unit_active
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
     from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
+    from ouroboros.start_lease import RETURN_CHANGES_NAME
     first = next((i for i, row in enumerate(messages) if row.get('role') == 'user'), -1)
     newest = max((i for i, row in enumerate(messages) if i > first
                   and row.get(HOST_CONTEXT_KIND_KEY) == OWNER_WORDS_KIND), default=None)
@@ -444,7 +445,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     else:
         exchange = range(len(messages) - 1 if newest is None else newest + 1, len(messages))
     superseded = _obsolete_host_rows(messages)
-    restated = _restated_host_kinds() | {MARK_CHANGES_KIND}
+    restated = _restated_host_kinds() | {MARK_CHANGES_KIND, RETURN_CHANGES_NAME}
     protected = {i for i, row in enumerate(messages) if i <= first or i in turn or i in exchange or row.get('role') == 'system'
         or _is_note(row) or _restored_address(row)
         or row.get(HOST_CONTEXT_KIND_KEY) in {PREDECESSOR_NOTES_NAME, LATE_ANSWER_NOTES_NAME}

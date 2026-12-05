@@ -6,7 +6,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 from __future__ import annotations
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
-from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY
+from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
 import copy
@@ -1238,8 +1238,9 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
     if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None:  # a due quota part is sent
         return refused_added
-    if pending is not None:
-        del ctx.messages[pending]  # before the measure and the superseded count this line states
+    if pending is not None:  # before the measure and the superseded count this line states
+        if "cache_control" in ctx.messages.pop(pending):  # a recovery sealed it: the mark goes to a row that is sent
+            _loop().seal_task_transcript(ctx.messages)
     measured = False
     if plan is not None:
         try:
@@ -1269,3 +1270,57 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     usage["_context_facts_key"] = key
     usage["_context_facts_line"] = line
     return True
+
+
+def seal_refused_retry(ctx: Any, disposition: Any) -> None:
+    """Where a size-refused round's retry marks its transcript, decided once its rows are final; any other request
+    keeps the mark its seal placed.
+
+    Its long tail is worth cache entries with the room of one more round left in the window
+    (``REFUSED_RETRY_ROOM_TOKENS``, ``_refused_retry_room``), and on a fallback's route until it refuses by size itself
+    (the round's latest size refusal names its route): the mark then stands before this round's facts row, as an ordinary
+    seal's does, and where a refused candidate already carried that row, it stays where the round's seal placed it, never
+    on the row's clock and money. Without that room the next request is most likely cut again, and an hour's write, twice
+    the price of plain input, is never read; an unknown window proves no room. The retry then marks no row and buys no
+    entry of its own (the builder leaves the end of the system part unmarked too): reading one its route's last request
+    wrote would take proof of the account, options, bytes and tier it was written under, for a rare and small saving.
+    Its rows keep the form its marked requests gave them (``bare_retry`` in its attempt's prefix fact).
+    """
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
+
+    usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
+    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx:
+        return
+    end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
+    own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)
+    room = _refused_retry_room(ctx, measurement, refusal if own or not refusal.get("route_fp") else {})
+    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS):
+        end = 0
+        if isinstance(fact := usage.get(ATTEMPT_PREFIX_KEY), dict):
+            fact["bare_retry"] = True
+    elif end is None:  # its facts row went out already: the mark the round's seal placed stays
+        return
+    for row in ctx.messages:
+        row.pop("cache_control", None)
+    _loop().seal_task_transcript(ctx.messages[:end])
+
+
+def _refused_retry_room(ctx: Any, measurement: Any, refusal: Dict[str, Any]) -> Optional[int]:
+    """The input a size-refused round's retry leaves before its route would refuse again, None for an unknown window.
+
+    What the route's own refusal just said (``remember_size_refusal``) outranks a wider record: the endpoint serving this
+    round may take less than another one took, and may count more tokens in the same bytes than the route's density says.
+    A provider's refusal that names no limit leaves the window unknown: it may refuse below a size it once took."""
+    import math
+
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    usable = getattr(getattr(measurement, "window_record", None), "usable", None)
+    if usable is None or refusal and refusal.get("basis") not in {"known_window_prediction", "exact_local_count"} and (
+            "input_limit" not in refusal):
+        return None
+    counted = math.ceil(int(getattr(measurement, "raw_input_tokens", 0) or 0) * float(refusal.get("density") or 0))
+    return min(usable, refusal.get("input_limit", usable)) - max(measurement.estimated_input_tokens, counted) - (
+        pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=ctx.task_type))  # added after it

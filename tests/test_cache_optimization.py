@@ -1,11 +1,13 @@
 """Tests for prompt cache layout and determinism."""
 
+import dataclasses
 import pathlib
 import tempfile
 
 import pytest
 
-from tests._work_life import CX, MARKED_LOOKBACK, OPUS, OPUS_NAMED, WHOLE_REQUESTS, Life, Place, breaches, run_life
+from tests._work_life import (CX, MARKED_LOOKBACK, OPUS, OPUS_NAMED, REPLY_ALLOWANCE, WHOLE_REQUESTS, Life, Place, breaches,
+                              run_life)
 from tests.test_llm_claudexor import setup as gateway_fixture
 from tests.test_model_wait import live_wait as wait_fixture
 from tests.test_subscription_main_wait import main_call as main_fixture
@@ -810,10 +812,10 @@ def test_a_works_life_writes_its_start_only_at_its_entries(name, main_call, monk
         assert [(entry["round"], entry["place"]) for entry in refused] == [(4, primary), (4, primary)], (name, refused)
         assert sum(row.get("kind") == "total" for row in record["windows"]) == 1
         assert {entry["place"] for entry in log if entry["kind"] == "answered"} == {primary}, (name, log)
-    if life.second:  # both stories narrowed, each its own way: the tool array, A' and B's head are what they share
+    if life.second:  # both stories narrowed, each its own way: the tool array, A', B's head and C's opening are shared
         second = record["second"]
         assert all(second["narrowed"]), f"{name}: the row needs two narrowed stories, got {second['narrowed']}"
-        assert second["common"] == 3, (f"{name}: the second work read {second['read']} of {second['tokens']} tokens "
+        assert second["common"] == 4, (f"{name}: the second work read {second['read']} of {second['tokens']} tokens "
                                        f"({second['common']} of {second['elements']} elements) from the first work's start")
 
 
@@ -844,3 +846,68 @@ def test_consecutive_full_folds_and_a_restore_read_what_their_cache_rule_holds(r
                   and k in before["marks"] and restore["digests"][:k + 1] == before["digests"][:k + 1]), default=0)
     assert restore["read"] == (restore["start_tokens"] if rule == WHOLE_REQUESTS else stable) > 0, (restore, stable)
     assert all(entry["clock"] for entry in [*after, restore])  # the clock row production sends is counted
+
+
+_PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAIBAQAY3Y2wAAAAAElFTkSuQmCC"
+
+
+@pytest.mark.parametrize("change", [None, "another_account", "a_caption_at_last", "an_hour_now"])
+def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call, monkeypatch, tmp_path):
+    """A round whose raised reply no longer fits beside its input is refused with the total's number and sent again at
+    the reply reserve: the same view, with no room for another round. It keeps the shared start's marks, whose entries
+    other works read, and marks neither its rows nor the end of its system part: an hour's entry would be written for
+    one request, and reading the one its route's last request wrote would need proof of the account, the bytes after
+    the wire's own retries and the tier it was written under (reviews r3, r4) — a key changed since, an image whose
+    caption succeeds only now, five minutes then and an hour now."""
+    from ouroboros import context_measurement, llm_helper_window
+    from ouroboros.llm import LLMClient
+
+    raised = []  # the reply a route whose maximum is proven may ask past the reserve (#4392)
+    monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
+                        property(lambda _fit: raised[-1] if raised else 0))
+    monkeypatch.setattr(llm_helper_window, "main_wire_ceiling", lambda asked, *_proof: asked)
+    if change == "a_caption_at_last":
+        monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", "google/gemini-3.5-flash")
+
+        def caption(*_args, **_kwargs):
+            if not raised:
+                raise RuntimeError("the caption's provider is busy")
+            return "a grey pixel", {"cost": 0.0}
+        monkeypatch.setattr(LLMClient, "vision_query", caption)
+
+    def tighten(world):  # inside the third answered request: the next one is refused
+        raised.append(150_000)
+        places = world.provider.places
+        places["opus"] = dataclasses.replace(places["opus"], bound=world.provider.log[-1]["tokens"] + REPLY_ALLOWANCE + 8_000)
+        if change == "another_account":
+            monkeypatch.setenv("OPENROUTER_API_KEY", "another-test-key")
+        if change == "an_hour_now":
+            monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "1h")
+
+    if change == "an_hour_now":
+        monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "5m")
+    image = (("image_base64", _PIXEL), ("image_mime", "image/png")) if change == "a_caption_at_last" else ()
+    record = run_life(Life(places=(Place("opus", OPUS, window=600_000, density=1.4, marked=True, kind="total"),),
+                           primary="opus", reads=(4_000,) * 4, during=((3, tighten),), task=image),
+                      main_call, monkeypatch, tmp_path)
+    paid, refused, retry = record["log"][2:5]
+    assert [entry["kind"] for entry in (paid, refused, retry)] == ["answered", "refused", "answered"], record["log"]
+    start = paid["start_elements"]  # what the answered request before it marked: one row and the end of its system part
+    assert len([mark for mark in paid["marks"] if mark >= start]) == 1 and start - 1 in paid["marks"]
+    assert [mark for mark in retry["marks"] if mark >= start - 1] == [] and [mark for mark in retry["marks"] if mark < start - 1]
+
+
+def test_a_refused_retrys_room_is_what_its_endpoint_just_said_not_only_its_routes_window(main_call, monkeypatch, tmp_path):
+    """One endpoint of a route refuses an input smaller than one the route took before, so the route's window stands; yet
+    what serves this round takes no more than it said (review r3). A retry sized to that limit has no room for another
+    round there and buys no entry for its transcript: the next request is refused again and rewrites it."""
+    def narrow(world):  # inside the fourth answered request, whose own input is above the limit the next one names
+        world.provider.places["opus"] = dataclasses.replace(world.provider.places["opus"], bound=250_000)
+
+    record = run_life(Life(places=(Place("opus", OPUS, window=400_000, density=1.4, marked=True),), primary="opus",
+                           reads=(60_000,) * 4 + (100_000,), during=((4, narrow),)), main_call, monkeypatch, tmp_path)
+    taken, refused, retry, later = record["log"][3:7]
+    assert [entry["kind"] for entry in (taken, refused, retry, later)] == ["answered", "refused", "answered", "refused"]
+    assert taken["tokens"] > 250_000 > retry["tokens"]
+    assert not [mark for mark in retry["marks"] if mark >= retry["start_elements"] - 1], retry["marks"]

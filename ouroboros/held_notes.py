@@ -135,10 +135,15 @@ def can_replay_frame(core: Any, saved: list, current: list, receipts: Mapping) -
 
 def restored_capture(state: Mapping) -> dict:
     """The continuation's held-note capture, with the book maps its Low projection or last accepted Low view held as
-    Body Map parts list (``book_maps``: receipts ``memory_floor.replay_book_maps`` keeps at the current full Map)."""
+    Body Map parts list (``book_maps``: receipts ``memory_floor.replay_book_maps`` keeps at the current full Map) and
+    whether its saved view declared the common opening a cached send may move (``section_floor._system_blocks``)."""
+    from ouroboros.llm_messages import COMMON_HEAD_KEY
     from ouroboros.memory_floor import BOOK_MAPS
 
     capture = dict(state.get(CAPTURE_KEY) or {"entries": state.get("held_note_sections", [])})
+    shown = ((state.get("messages") or [{}])[0] or {}).get("content")
+    capture["common_head"] = isinstance(shown, list) and any(
+        isinstance(block, dict) and COMMON_HEAD_KEY in block for block in shown)
     if "book_maps" not in capture:
         observed = (state.get("context_observations") or {}).get("_last_context_observation") or {}
         if observed.get("memory_mode") == "low":

@@ -1,15 +1,22 @@
-"""Reconcile cold-resume residency only after its frozen prefix was re-rendered.
+"""Reconcile a cold resume's saved tool list with today's permitted catalog.
 
-The answered-send observer owns baseline identity; the route owns its physical
-schema limit. This owner stages current contracts, checks history against the
-fitted candidate; only the final context frame adopts its list and notes.
-History calls take precedence at the ceiling. A missing history contract keeps the frozen array when mode and
-cap permit. Roomier returns reconsider actor-selected names, including choices older checkpoints saved without
-an omission list; entering Nano does not turn unselected full-mode extras into choices.
+Every cold resume selects its list anew, whatever became of its system row: one kept because that row stayed the same
+would carry a withdrawn tool, or an old contract under a current name. The standing selector owns what stands by itself
+(its seed, the install's pins, pinned servers); the work adds what it loaded and what its history calls, each under its
+current definition. A name an earlier request merely carried is not a choice. One body selects the same list in the same
+order and bytes in every process, so an unchanged catalog repeats the start a provider cached, without a saved copy of
+it (a checkpoint's copy, sorted JSON, is replaced by those bytes); a difference is adopted at once and named. A tool the
+history calls and the catalog offers no more leaves only its own definition, which a route may need to read that
+history: the return that finds it withdrawn says so, the checkpoint keeps the name, and the return that finds it offered
+again says that. The same set in another order is the same start only where its sender sorts it (``sender_identity``).
+The route owns its physical schema limit. This owner stages that list and fits it, history calls first at the ceiling;
+only the final context frame adopts it and its notes. Roomier returns reconsider names the work loaded, including choices
+older checkpoints saved without an omission list; entering Nano does not turn unselected full-mode extras into choices.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,22 +25,34 @@ from ouroboros.tool_policy import (
     adopt_route_omissions,
     format_capability_omissions,
     initial_tool_schemas,
-    omitted_purpose_rows,
     route_omitted_names,
     route_omitted_purposes,
-    route_tool_omission_purposes,
     routine_capability_omissions,
 )
 from ouroboros.window_learning import RouteSchemas, fit_route_schemas
+
+
+HISTORY_ONLY_ATTR = "_history_only_tool_names"  # the names a return said only the history declares
 
 
 def _by_name(schemas: list) -> dict:
     return {schema["function"]["name"]: schema for schema in schemas}
 
 
+def _contracts(schemas: list) -> dict:
+    """What a call to each tool is held to, whatever order its definition's members stand in."""
+    return {name: json.dumps(schema, sort_keys=True) for name, schema in _by_name(schemas).items()}
+
+
+def _told(state: dict) -> set:
+    return {name for name in state.get("history_only_tool_names") or () if isinstance(name, str)}
+
+
 def capture_schema_choices(ctx: Any) -> dict:
     fields = ({"actor_loaded_tool_names": sorted(ctx._actor_loaded_tool_names)}
               if hasattr(ctx, "_actor_loaded_tool_names") else {})
+    if told := getattr(ctx, HISTORY_ONLY_ATTR, None):  # declared for the history alone, as a return told the work
+        fields["history_only_tool_names"] = sorted(told)
     if omitted := route_omitted_names(ctx):
         fields["route_left_out_tool_names"] = sorted(omitted)
         if shown := route_omitted_purposes(ctx):
@@ -45,6 +64,7 @@ def restore_schema_choices(ctx: Any, state: dict) -> None:
     # Keep the set enable_tools closes over. A saved purpose records what was shown, never authority.
     if (loaded := getattr(ctx, "_actor_loaded_tool_names", None)) is not None:
         loaded.update(state.get("actor_loaded_tool_names") or ())
+    setattr(ctx, HISTORY_ONLY_ATTR, _told(state))
     if isinstance(omitted := state.get("route_left_out_tool_names"), list):
         shown = state.get("route_left_out_tool_purposes")  # absent in names-only checkpoints
         adopt_route_omissions(ctx, (name for name in omitted if isinstance(name, str) and name),
@@ -78,48 +98,12 @@ def restore_omissions(tools):
             if omissions else [])
 
 
-def frozen_tool_frame(tools, frozen):
-    """Keep the wire list; price updated guidance from today's visible catalog, not from the checkpoint."""
-    omitted = route_omitted_names(tools._ctx)
-    missing = sorted(omitted - _by_name(frozen).keys())
-    if missing:
-        visible = initial_tool_schemas(tools, context_mode="nano", schema_names=missing, standing=False)
-        current = route_tool_omission_purposes(missing, visible)
-        shown = route_omitted_purposes(tools._ctx)
-        changed = {name: text for name, text in current.items() if shown.get(name) != text}
-        if changed:  # An old checkpoint did not record what was shown; refresh it once, too.
-            text = "[SYSTEM NOTICE]\nCurrent purposes of tools still outside the saved list:\n" + "\n".join(
-                omitted_purpose_rows(sorted(changed), changed))
-            return RouteSchemas(frozen, [{"role": "user", "content": text}], tuple(sorted(omitted)), changed)
-    return RouteSchemas(frozen, [])
-
-
-def frozen_tools_intact(tools, frozen, messages, mode, limit):
-    previous, before_tools = transcript_prefix._baseline(tools._ctx)
-    # Older checkpoints saved the actor's choices, but not the route's omissions.
-    # Re-resolve a choice that's missing from the saved list if it might fit now.
-    missing_choices = set(getattr(tools._ctx, "_actor_loaded_tool_names", ())) - _by_name(frozen).keys()
-    room_for_omissions = (limit is None or len(frozen) < limit) and (
-        missing_choices or route_omitted_names(tools._ctx))
-    return (isinstance(previous, list) and bool(previous) and bool(messages)
-            and not room_for_omissions
-            and (limit is None or len(frozen) <= limit)
-            and previous[0] == transcript_prefix.message_digest(messages[0])
-            and before_tools == transcript_prefix.tools_digest(frozen) and not _gateway_due(tools, frozen, mode))
-
-
-def _gateway_due(tools: Any, frozen: list, mode: str) -> bool:
-    """A list saved before ``call_tool`` existed lacks it while a fresh start in ``mode`` carries it: adopting
-    the current standing list once (with its notice) avoids dragging legacy full-catalog tool lists."""
-    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME as gateway
-
-    return gateway not in _by_name(frozen) and gateway in _by_name(initial_tool_schemas(tools, context_mode=mode))
-
-
 @dataclass
 class RestoredTools:
     fitted: RouteSchemas
     change: dict | None = None
+    same: bool = False  # today's contracts are the ones last sent (the order is ``sender_identity``'s)
+    history_only: frozenset = frozenset()  # what the checkpoint keeps as told (``HISTORY_ONLY_ATTR``)
 
     def price(self):
         return self.fitted.price()
@@ -128,6 +112,7 @@ class RestoredTools:
         """Publish this frame's own rows, plus its unchanged or reconciled catalog."""
         ctx = tools._ctx
         self.fitted.adopt(ctx, frozen, messages, by="continuation_restored")
+        setattr(ctx, HISTORY_ONLY_ATTR, set(self.history_only))
         loaded = getattr(ctx, "_actor_loaded_tool_names", set())
         loaded.intersection_update(name for name in loaded if tools.get_schema_by_name(name) is not None)
         if not self.change:
@@ -143,46 +128,38 @@ class RestoredTools:
         return True
 
 
-def reconcile_restored_tools(tools: Any, state: dict, messages: list, mode: str, *, saved_mode, model, limit, held) -> RestoredTools:
+def reconcile_restored_tools(tools: Any, state: dict, messages: list, mode: str, *, saved_mode, model, limit) -> RestoredTools:
     """Price one permitted catalog and its exact notices without adopting either."""
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
-    ctx, frozen = tools._ctx, state["tool_schemas"]
+    frozen = state["tool_schemas"]
     old, history = _by_name(frozen), history_tool_names(messages)
-    loaded = getattr(ctx, "_actor_loaded_tool_names", set())
-    migrating_to_door = (TOOL_GATEWAY_NAME not in old
-                         and TOOL_GATEWAY_NAME in _by_name(initial_tool_schemas(tools, context_mode=mode)))
-    retained = set() if migrating_to_door else (set(old) if mode != "nano" or saved_mode == "nano" else set())
-    if mode != "nano" and not migrating_to_door:
-        retained |= route_omitted_names(ctx)
-    candidate = initial_tool_schemas(tools, context_mode=mode, schema_names=sorted(loaded | history | retained))
-    # Retain only exact historical wire rows whose name is now alias-hidden (e.g. legacy ``call_mcp_tool``)
-    # so migration adopts the new standing list + ``call_tool`` without dragging the entire pre-upgrade catalog
-    # and while keeping the existing transcript representable on custom Chat routes.
-    present_names = _by_name(candidate)
-    for hist_name in sorted((history & old.keys()) - present_names.keys()):
-        if migrating_to_door or hist_name == "call_mcp_tool":
-            candidate.append(old[hist_name])
-    legacy = (set() if migrating_to_door
-              else set(old) if mode == saved_mode and "actor_loaded_tool_names" not in state else set())
-    fitted = fit_route_schemas(tools, messages, candidate, model, limit, loaded=loaded | legacy, history=history,
-                               refreshed_full=mode != "nano")
-    current = _by_name(fitted.schemas)
+    chosen = set(getattr(tools._ctx, "_actor_loaded_tool_names", ()))
+    if "actor_loaded_tool_names" not in state and (mode != "nano" or saved_mode == "nano") and (
+            TOOL_GATEWAY_NAME in old or TOOL_GATEWAY_NAME not in _by_name(initial_tool_schemas(tools, context_mode=mode))):
+        chosen |= old.keys()  # an older body recorded no choices: its names stay, except where its list moves to the door
+    offered = initial_tool_schemas(tools, context_mode=mode, schema_names=sorted(chosen | history))
+    ended = sorted((history & old.keys()) - _by_name(offered).keys())
+    fitted = fit_route_schemas(tools, messages, [*offered, *(old[name] for name in ended)], model, limit, loaded=chosen,
+                               history=history, refreshed_full=mode != "nano")
+    was, now, said, fact = _contracts(frozen), _contracts(fitted.schemas), [], None
     before, after = (transcript_prefix.tools_digest(schemas) for schemas in (frozen, fitted.schemas))
-    missing = (history & old.keys()) - current.keys()
-    if missing and mode == saved_mode and (limit is None or len(frozen) <= limit):
-        why = {"role": "user", "content": ("[SYSTEM NOTICE]\nThe saved tool set was kept: the current tool set after route fitting "
-                "cannot represent tools in this task's history: " + ", ".join(sorted(missing)) + ".")}
-        return RestoredTools(RouteSchemas(frozen, [why, *held.notice], held.left_out, held.purposes_shown))
-    if after == before:
-        return RestoredTools(fitted)
-    added, removed = sorted(current.keys() - old.keys()), sorted(old.keys() - current.keys())
-    changed = sorted(name for name in current.keys() & old.keys()
-                     if transcript_prefix.tools_digest([current[name]]) != transcript_prefix.tools_digest([old[name]]))
-    fitted.notice.insert(0, {"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThe tool set changed since this task's last request: "
-        f"+added {', '.join(added) or 'none'}; −removed {', '.join(removed) or 'none'}; "
-        f"~changed {', '.join(changed) or 'none'}.")})
-    fact = {"checkpoint_kind": "continuation_tools_changed", "from_tools_digest": before,
-            "to_tools_digest": after, "added": added, "removed": removed, "changed": changed}
-    return RestoredTools(fitted, fact)
+    if now != was:  # names and contracts; another order of the same ones is today's order and changes nothing to say
+        added, removed = sorted(now.keys() - was.keys()), sorted(was.keys() - now.keys())
+        changed = sorted(name for name in now.keys() & was.keys() if now[name] != was[name])
+        said.append("The tool set changed since this task's last request: "
+                    f"+added {', '.join(added) or 'none'}; −removed {', '.join(removed) or 'none'}; "
+                    f"~changed {', '.join(changed) or 'none'}.")
+        fact = {"checkpoint_kind": "continuation_tools_changed", "from_tools_digest": before,
+                "to_tools_digest": after, "added": added, "removed": removed, "changed": changed}
+    # An old spelling the catalog only hides still runs; every other name it lacks is gone for this work. Each change
+    # of that is said once, against what the checkpoint keeps as told, by the catalog this return read.
+    gone, told = [name for name in ended if not tools.is_builtin(name) or tools.policy_hidden_reason(name)], _told(state)
+    if withdrawn := [name for name in gone if name not in told]:
+        said.append("Still declared only because this task's history calls them, not offered now: "
+                    + ", ".join(withdrawn) + ".")
+    if back := sorted(told & _by_name(offered).keys()):
+        said.append("Offered again: " + ", ".join(back) + ".")
+    if said:
+        fitted.notice.insert(0, {"role": "user", "content": "[SYSTEM NOTICE]\n" + "\n".join(said)})
+    return RestoredTools(fitted, fact, same=after == before, history_only=frozenset(gone))

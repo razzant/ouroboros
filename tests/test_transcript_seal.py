@@ -2,6 +2,8 @@
 
 import copy
 
+import pytest
+
 from ouroboros.loop import seal_task_transcript
 from ouroboros.loop_messages import _extract_plain_text_from_content
 
@@ -355,3 +357,183 @@ def test_a_caller_declared_marker_on_a_later_row_is_left_in_place():
 
     assert msgs[2]["content"] == declared
     assert _marked(msgs) == [4]
+
+
+# ─────────────────────────────────────────────────────────────
+# seal_refused_retry — what the retry of a size-refused round pays to keep
+# ─────────────────────────────────────────────────────────────
+
+_USABLE = 900_000  # the input a window of one million admits beside its reply
+
+
+def _answered_by(usage, model=None):
+    """What ``loop_llm_call`` notes where the route's response arrives (``note_prefix_answer``)."""
+    from ouroboros.transcript_prefix import note_prefix_answer
+    from tests.test_prefix_attempt_fact import OPUS
+
+    note_prefix_answer(usage, {"prompt_tokens": 1_000}, model or OPUS, False)
+
+
+def _refused_round(*, input_tokens, usable=_USABLE, change="tail", sent_ago=600.0, refused=True, fallback=False,
+                   refused_by="primary", facts_sent=False):
+    """A round whose route answered one request and then refused this one by size: its passes folded one result
+    (``change``: ``none``, the newest ``tail``, the ``first`` one, the ``task``'s own message, or they narrowed the
+    ``system`` view or the ``tools``), the round's seal and its facts row are in place, and the retry is about to go
+    out. The refusal stated the input its route takes. ``fallback``: the retry goes out on a fallback's route, and the
+    round's latest size refusal was ``refused_by`` the ``primary`` or that ``fallback``. ``facts_sent``: a refused
+    candidate already carried the facts row, which the retry repeats unchanged."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
+    from ouroboros.context_view_facts import FRESH_FACTS_KEY, SIZE_REFUSAL_KEY
+    from ouroboros.loop_messages import CONTEXT_FACTS_NAME, seal_refused_retry
+    from ouroboros.transcript_prefix import attempt_prefix_fact, observe_send, remember_attempt_prefix
+    from tests.test_prefix_attempt_fact import OPUS, TOOLS, system
+
+    slot, read, usage = SimpleNamespace(), "a result read in full, line after line " * 400, {}
+    sent = [system(), _user_msg("the task"), _assistant_msg("one"), _tool_msg(read + "1", "t1"),
+            _assistant_msg("two"), _tool_msg(read + "2", "t2")]
+    seal_task_transcript(sent)  # the answered request's own mark: its newest result
+    attempt_prefix_fact(slot, sent, TOOLS, OPUS, now=time.time() - sent_ago, usage=usage)
+    _answered_by(usage)
+    observe_send(slot, sent, round_idx=1, tools=TOOLS, usage=usage)
+    rows, tools = copy.deepcopy(sent), list(TOOLS)
+    if change == "system":
+        rows[0] = system(memory="a narrower memory")
+    elif change == "tools":
+        tools = []
+    elif change != "none":
+        rows[{"tail": 5, "first": 3, "task": 1}[change]]["content"] = "[folded; its source is kept]"
+    seal_task_transcript(rows)
+    facts = bound_host_row(CONTEXT_FACTS_NAME, "[CONTEXT_FACTS] this round")
+    rows.append(facts)
+    usage.update({"_context_facts_round": 2, "_context_facts_line": facts["content"],
+                  **({} if facts_sent else {FRESH_FACTS_KEY: facts[HOST_TEXT_SHA_KEY]}),
+                  **({CONTEXT_REFUSAL_ROUND_KEY: 2, SIZE_REFUSAL_KEY: {"round": 2, "route_fp": f"fp-{refused_by}",
+                                                                 "basis": "provider_stated", "input_limit": _USABLE}}
+                     if refused else {})})
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=slot), accumulated_usage=usage, tool_schemas=tools, messages=rows,
+                          active_model=OPUS, active_use_local=False, round_idx=2, task_type="task",
+                          fallback_source=object() if fallback else None)
+    remember_attempt_prefix(ctx)
+    before = copy.deepcopy(rows)
+    record = None if usable is None else SimpleNamespace(usable=usable)
+    seal_refused_retry(ctx, SimpleNamespace(measurement=SimpleNamespace(
+        estimated_input_tokens=input_tokens, window_record=record, route_fp="fp-fallback" if fallback else "fp-primary")))
+    assert _unmarked(rows) == _unmarked(before), "only the mark moves"
+    return _marked(rows)
+
+
+def test_a_refused_rounds_retry_buys_a_long_tail_only_with_the_next_rounds_room():
+    """With room the mark is an ordinary one: the newest row that is history from now on, never this round's own facts.
+    At the ceiling the next request is most likely cut again, so the retry marks no row, not even the one its route's
+    last request marked with every row up to it the same: reading that entry would take proof of the account, bytes
+    and tier it was written under (review r4)."""
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    clock = pending_clock_row_tokens(None, task_type="task")  # the row the send itself adds takes its part of the room
+    fits = _USABLE - REFUSED_RETRY_ROOM_TOKENS - clock
+    assert clock > 0
+    assert _refused_round(input_tokens=fits) == [5]
+    assert _refused_round(input_tokens=fits + 1) == []
+    assert _refused_round(input_tokens=fits + 1, change="none") == [], "not the row its route's last request marked"
+    assert _refused_round(input_tokens=fits + 1, change="first") == []
+    assert _refused_round(input_tokens=fits + 1, change="task") == [], "a rewritten task message is not what was paid for"
+    assert _refused_round(input_tokens=fits, change="task") == [5], "with room the rewritten view is worth its entries"
+    assert _refused_round(input_tokens=10, usable=None) == [], "an unknown window proves no room"
+
+
+def test_a_refused_rounds_retry_at_the_ceiling_marks_no_row_behind_a_changed_start():
+    """Tools and the system row come before every message: with either changed, or long after the last request, the
+    retry at the ceiling marks no row either, and with room the view is worth its entries. The system's own stable parts
+    keep their marks (``_cache_declared_system_context``)."""
+    from ouroboros.transcript_prefix import ENTRIES_KEPT_SEC
+
+    for gone in ({"change": "system"}, {"change": "tools"}, {"sent_ago": ENTRIES_KEPT_SEC + 1}):
+        assert _refused_round(input_tokens=_USABLE, **gone) == [], gone
+        assert _refused_round(input_tokens=1, **gone) == [5], f"{gone}: a view with room is worth its entries"
+
+
+def test_only_the_route_that_refused_moves_its_mark():
+    """A fallback's first request refused nothing, and any other round keeps the mark its own seal placed. A fallback
+    whose own request the provider refused by size (the round's latest refusal, ``SIZE_REFUSAL_KEY``) retries as the
+    primary would: without the room of another round it buys no long tail (review r1, C7)."""
+    assert _refused_round(input_tokens=_USABLE, fallback=True) == [5]
+    assert _refused_round(input_tokens=_USABLE, refused=False) == [5]
+    assert _refused_round(input_tokens=_USABLE, fallback=True, refused_by="fallback") == []
+    assert _refused_round(input_tokens=1, fallback=True, refused_by="fallback") == [5], "with room its mark is ordinary"
+
+
+def test_a_retry_whose_facts_row_went_out_keeps_its_rounds_mark():
+    """A retry with room whose facts row a refused candidate already carried (the row is reused unchanged, so
+    ``FRESH_FACTS_KEY`` is not set again) keeps the mark its round's seal placed: the facts row, with its clock, counters
+    and money, never becomes the boundary (review r1, X4). Without room the retry marks none."""
+    assert _refused_round(input_tokens=1, facts_sent=True) == [5]
+    assert _refused_round(input_tokens=_USABLE, facts_sent=True) == []
+
+
+def _retry_on_base(tmp_path, *, marked, processed=False):
+    """A route (Opus through OpenRouter) read a request whose rows ``marked`` carried the mark a minute since and
+    answered it; ``processed``: the reply was empty, so the loop never accepted it, and that request narrowed the system
+    view of the one answered before it. The next round is refused by size and its retry has no room for another round.
+    Returns the rows the retry marks, the round's usage and the retry's prefix fact as it left the seal."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import transcript_prefix as prefix
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
+    from ouroboros.context_view_facts import FRESH_FACTS_KEY
+    from ouroboros.loop_messages import CONTEXT_FACTS_NAME, seal_refused_retry
+    from tests.test_prefix_attempt_fact import OPUS, TOOLS, system
+
+    slot, usage, read = SimpleNamespace(drive_root=tmp_path, task_id="t-retry"), {}, "a result read in full, line after line " * 400
+    sent = [system(), _user_msg("the task"), _assistant_msg("one"), _tool_msg(read + "1", "t1"),
+            _assistant_msg("two"), _tool_msg(read + "2", "t2")]
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=slot), accumulated_usage=usage, tool_schemas=list(TOOLS),
+                          messages=sent, active_model=OPUS, active_use_local=False, round_idx=1, task_type="task",
+                          fallback_source=None)
+    if processed:  # the request answered before it, with the wider view
+        wider = [system(memory="the wider memory"), sent[1]]
+        prefix.attempt_prefix_fact(slot, wider, TOOLS, OPUS, now=time.time() - 120, usage=usage)
+        _answered_by(usage)
+        prefix.observe_send(slot, wider, round_idx=1, tools=TOOLS, usage=usage)
+    for index in marked:
+        sent[index]["cache_control"] = {"type": "ephemeral"}
+    prefix.attempt_prefix_fact(slot, sent, TOOLS, OPUS, now=time.time() - 60, usage=usage)
+    _answered_by(usage)
+    if processed:
+        prefix.count_processed_send(ctx)  # read and charged, never accepted
+    else:
+        prefix.observe_send(slot, sent, round_idx=1, tools=TOOLS, usage=usage)
+    rows = [*copy.deepcopy(sent), _assistant_msg("three"), _tool_msg(read + "3", "t3")]
+    seal_task_transcript(rows)
+    facts = bound_host_row(CONTEXT_FACTS_NAME, "[CONTEXT_FACTS] this round")
+    rows.append(facts)
+    usage.update({"_context_facts_round": 2, "_context_facts_line": facts["content"],
+                  FRESH_FACTS_KEY: facts[HOST_TEXT_SHA_KEY], CONTEXT_REFUSAL_ROUND_KEY: 2})
+    ctx.messages, ctx.round_idx = rows, 2
+    prefix.remember_attempt_prefix(ctx)
+    seal_refused_retry(ctx, SimpleNamespace(measurement=SimpleNamespace(
+        estimated_input_tokens=_USABLE, window_record=SimpleNamespace(usable=_USABLE))))
+    fact = dict(usage.get(prefix.ATTEMPT_PREFIX_KEY) or {})
+    if processed:  # the retry is answered and accepted: it only extends the request read before it
+        _answered_by(usage)
+        prefix.count_accepted_send(slot, rows, TOOLS, round_idx=2, usage=usage)
+    return _marked(rows), usage, fact
+
+
+@pytest.mark.parametrize(("marked", "processed"), [([5], False), ([3], False), ([], False), ([], True)],
+                         ids=["its_newest_row", "an_earlier_row", "no_row", "an_unaccepted_reply_to_a_retry"])
+def test_a_tight_retry_marks_no_row_whatever_its_base_marked(tmp_path, marked, processed):
+    """A tight retry buys no entry and reads none by a mark of its own: it marks no row whatever its route's last
+    request marked, and its attempt says so (``bare_retry``), so its sender keeps the rows in the form marked requests
+    gave them. A request read without a usable reply moves the base as an accepted one does, and its change is counted
+    once."""
+    marks, usage, fact = _retry_on_base(tmp_path, marked=marked, processed=processed)
+    assert (marks, fact.get("bare_retry")) == ([], True)
+    if processed:
+        assert usage.get("prompt_prefix_breaks") == 1, "the narrowed view is counted once, with the request that carried it"

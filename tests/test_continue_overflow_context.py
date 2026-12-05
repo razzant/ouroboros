@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._work_life import _unmarked
 from tests._worlds import clone, world
 from tests.test_continue_successor_context import FIELD, _mutation_evidence
 from tests.test_doc_context import _make_env_and_memory, foreign_tree
@@ -151,9 +152,9 @@ def test_continue_brief_survives_overflow_relocation(tmp_path, monkeypatch, fore
     assert "owner pressed" not in task["text"].lower() and "already in your context" in task["text"]
     assert len({request["model"] for request in inputs}) == 1
     assert inputs[1]["reasoning_effort"] == inputs[2]["reasoning_effort"]
-    refused_read = next(m for m in inputs[1]["messages"] if m.get("tool_call_id") == "read-evidence")
-    # Memory (Max) or retained host sections (Low) pay before the just-chosen read.
-    assert refused_read in inputs[2]["messages"]
+    refused_read = next(m for m in _unmarked(inputs[1]["messages"]) if m.get("tool_call_id") == "read-evidence")
+    # Memory (Max) or retained host sections (Low) pay before the just-chosen read; its cache mark follows the rows sent.
+    assert refused_read in _unmarked(inputs[2]["messages"])
     assert not [m for m in registry._ctx.messages if _capsule_metadata(m)[1]]
     if mode == "low":
         receipts = registry._ctx.context_fit_plan.low_projection.memory_facts["host_sections_addressed"]

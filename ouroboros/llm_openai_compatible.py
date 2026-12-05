@@ -581,8 +581,9 @@ class _OpenAICompatibleLaneMixin:
                                                     if param not in supported and param in kwargs])
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
-        if allow_message_cache and cache_model.startswith("anthropic/"):
-            self._cache_declared_system_context(messages, kwargs)
+        if (allow_message_cache and cache_model.startswith("anthropic/")
+                and (layout := self._cache_declared_system_context(messages, kwargs))):
+            target["wire_layout"] = layout
         return kwargs
 
     def _responses_kwargs(self, target: Dict[str, Any], messages: List[Dict[str, Any]], max_tokens: int,
