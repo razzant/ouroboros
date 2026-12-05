@@ -28,6 +28,7 @@ import { apiConnections } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
 import { bindSettingRows, doorSign, settingsRow } from './settings_controls.js';
+import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { readSkills } from './settings_extension_forms.js';
 import { registerSettingsPage } from './settings_pages.js';
@@ -422,7 +423,8 @@ function mountList(container, { ctx = {} }) {
             if (!mounted) {
                 const node = otherEl.ownerDocument.createElement('div');
                 node.className = 'settings-rows';
-                node.innerHTML = row.control.kind === 'secret' ? secretRowHtml(row) : settingsRow(row);
+                node.innerHTML = row.control.kind === 'secret' ? secretRowHtml(row)
+                    : settingsRow(row, { doorValue: () => '<span class="settings-row-value" data-code-copy></span>' });
                 otherEl.insertBefore(node, otherEl.children[index] || null);
                 mounted = { node, row, handle: bindSettingRows(node, { rows: [row], ask: ctx.ask }),
                     secrets: bindSecretRows(node, { rowOf: () => row, ask: ctx.ask }) };
@@ -434,10 +436,17 @@ function mountList(container, { ctx = {} }) {
             }
             mounted.secrets.paint(settings);
         });
+        // The saved choice; which address Git uses now is read on the copy's own page.
+        const copy = otherEl.querySelector('[data-code-copy]'), repo = String(settings.GITHUB_REPO || '');
+        if (copy && copy.dataset.codeCopy !== (repo || '-')) {
+            copy.dataset.codeCopy = repo || '-';
+            copy.toggleAttribute('data-i18n-authored', Boolean(repo));
+            copy.textContent = repo || 'Not chosen';
+        }
         if (focused >= 0 && !keep.has(before[focused].row.id)) {
             const neighbour = [...before.slice(focused + 1), ...before.slice(0, focused).reverse()]
                 .find(({ row }) => keep.has(row.id));
-            const control = neighbour?.node.querySelector('[data-secret-open]:not([hidden]), [data-setting-control]')
+            const control = neighbour?.node.querySelector('[data-secret-open]:not([hidden]), [data-setting-control], [data-setting-door]')
                 || find(`[data-open-path="${CUSTOM_KEY_PATH}"]`);
             revealNewRow(neighbour?.node, control);
         }
@@ -473,6 +482,7 @@ function mountList(container, { ctx = {} }) {
 
     const onClick = (event) => {
         const hit = (selector) => event.target?.closest?.(selector);
+        if (hit('[data-setting-row="GITHUB_REPO"]')) { ctx.openSettings?.(GITHUB_CODE_PATH); return; }
         if (hit('[data-accounts-check]')) { void store.refresh(); void readPrograms({ fresh: true }); paintProviders(); return; }
         if (hit('[data-program-action="find"]')) { void findPrograms(); return; }
         const install = hit('[data-program-install]');
@@ -587,6 +597,7 @@ const backToList = (ctx, other = false) => (note, added = '', warning = '') => {
 
 function mount(container, { path, row, ctx = {} }) {
     if (path === 'accounts') return mountList(container, { ctx, row });
+    if (path === GITHUB_CODE_PATH) return mountGitHubOrigin(container, ctx);
     if (path === CUSTOM_KEY_PATH) return mountCustomKeyPage(container, { ctx, left: backToList(ctx, true) });
     if (path.startsWith('accounts/key/') || path === 'accounts/key') {
         if (parseKeyPath(path)) {
@@ -601,6 +612,7 @@ function mount(container, { path, row, ctx = {} }) {
 
 function title(path) {
     if (path === 'accounts') return 'Accounts and keys';
+    if (path === GITHUB_CODE_PATH) return 'GitHub code copy';
     if (path === CUSTOM_KEY_PATH) return 'New key';
     if (path.startsWith('accounts/key')) return keyTitle(path);
     return familyLabel(decodeURIComponent(path.split('/')[1] || ''), claudexorStatus.snapshot, { catalogKnown: claudexorStatus.catalogKnown });

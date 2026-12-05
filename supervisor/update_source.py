@@ -51,6 +51,7 @@ def _git_network_bounded(
     *,
     timeout: Optional[float] = None,
     cwd: os.PathLike[str] | str | None = None,
+    config: tuple[str, ...] | list[str] = (),
 ) -> Tuple[int, str, str]:
     """Run one non-interactive git network command under the shared ceiling.
 
@@ -71,7 +72,8 @@ def _git_network_bounded(
     limit = float(timeout or get_managed_update_fetch_timeout_sec())
     env = {**os.environ, "LC_ALL": "C", "LANG": "C", "GIT_TERMINAL_PROMPT": "0"}
     rc, out, err = _g._run_git_process_bounded(
-        ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30", *args],
+        ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30",
+         *(arg for setting in config for arg in ("-c", setting)), *args],
         timeout=limit,
         cwd=repo_dir,
         env=env,

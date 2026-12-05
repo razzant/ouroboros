@@ -504,6 +504,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/schedules.py" = "D11"
 "ouroboros/gateway/secret_rows.py" = "D11"
 "ouroboros/gateway/settings.py" = "D11"
+"ouroboros/gateway/github_origin.py" = "D11"
 "ouroboros/gateway/safety_settings.py" = "D11"
 "ouroboros/gateway/settings_secrets.py" = "D11"
 "ouroboros/gateway/skill_my_skills.py" = "D11"

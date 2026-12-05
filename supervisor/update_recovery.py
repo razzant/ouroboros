@@ -91,8 +91,11 @@ def promote_branch_exact(
     ``repo_dir`` scopes the ref operations to the caller's repository (the
     events handler passes its ctx.REPO_DIR); by default the supervisor's own
     checkout is used. The remote push always targets the supervisor checkout's
-    remotes, so it is honestly skipped for a non-default ``repo_dir``."""
+    remotes, so it is honestly skipped for a non-default ``repo_dir``, and only a
+    personal code copy receives it (``publication_refusal``); the local promotion
+    stands either way."""
     from supervisor import git_ops as _g
+    from supervisor.git_ops_remotes import publication_choice, push_approved
 
     cwd = str(repo_dir) if repo_dir else str(_g.REPO_DIR)
 
@@ -100,6 +103,11 @@ def promote_branch_exact(
         env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+    scoped_elsewhere = bool(repo_dir) and os.path.realpath(cwd) != os.path.realpath(str(_g.REPO_DIR))
+    publish = push_remote and not scoped_elsewhere and _g._has_remote(remote_name)
+    if publish:
+        target, refusal = publication_choice(remote_name)
 
     rc, source_sha, error = _capture(
         ["git", "rev-parse", "--verify", f"{source_branch}^{{commit}}"]
@@ -123,10 +131,12 @@ def promote_branch_exact(
         "stable_branch": stable_branch,
         "remote_pushed": False,
     }
-    scoped_elsewhere = bool(repo_dir) and os.path.realpath(cwd) != os.path.realpath(str(_g.REPO_DIR))
-    if push_remote and not scoped_elsewhere and _g._has_remote(remote_name):
-        rc, _out, error = _g._git_network_bounded(
-            ["push", remote_name, f"{source_sha}:refs/heads/{stable_branch}"]
+    if publish:
+        if refusal:
+            result["remote_skipped"] = refusal
+            return True, result
+        rc, _out, error = push_approved(target,
+            ["push", "--no-follow-tags", remote_name, f"{source_sha}:refs/heads/{stable_branch}"]
         )
         if rc == 0:
             result["remote_pushed"] = True

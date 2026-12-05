@@ -35,7 +35,7 @@ def test_promotion_push_uses_captured_sha_when_dev_advances(tmp_path, monkeypatc
     repo, first, second = _history_repo(tmp_path)
     _git(repo, "branch", "ouroboros-stable", first)
     git_ops.init(repo, tmp_path / "data", "")
-    monkeypatch.setattr(git_ops, "_has_remote", lambda _name=None: True)
+    _git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
     pushed = []
 
     def fake_push(args, **_kwargs):
@@ -55,8 +55,32 @@ def test_promotion_push_uses_captured_sha_when_dev_advances(tmp_path, monkeypatc
     assert _git(repo, "rev-parse", "ouroboros-stable") == second
     assert _git(repo, "rev-parse", "ouroboros") != second
     assert pushed == [[
-        "push", "origin", f"{second}:refs/heads/ouroboros-stable"
+        "push", "--no-follow-tags", "origin", f"{second}:refs/heads/ouroboros-stable"
     ]]
+
+    # The update source never receives the promotion; the local recovery branch moves all the same.
+    third = _git(repo, "rev-parse", "ouroboros")
+    _git(repo, "remote", "set-url", "origin", "https://reader@github.com/razzant/ouroboros.git")
+    ok, result = git_ops.promote_branch_exact("ouroboros", "ouroboros-stable", push_remote=True)
+    assert ok and result["sha"] == _git(repo, "rev-parse", "ouroboros-stable") == third != second
+    assert result["remote_pushed"] is False and "No separate code copy" in result["remote_skipped"] and len(pushed) == 1
+
+
+def test_stable_push_keeps_the_destination_seen_before_local_promotion(tmp_path, monkeypatch):
+    from supervisor import git_ops_remotes
+
+    repo, _first, second = _history_repo(tmp_path)
+    git_ops.init(repo, tmp_path / "data", "")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "first-copy"))
+    push = git_ops_remotes.push_approved
+    def switch_before_push(target, args):
+        _git(repo, "remote", "set-url", "origin", str(tmp_path / "second-copy"))
+        return push(target, args)
+
+    monkeypatch.setattr(git_ops_remotes, "push_approved", switch_before_push)
+    monkeypatch.setattr(git_ops, "_git_network_bounded", lambda *_a, **_k: pytest.fail("unexpected transfer"))
+    ok, result = git_ops.promote_branch_exact("ouroboros", "ouroboros-stable", push_remote=True)
+    assert ok and result["sha"] == second and not result["remote_pushed"] and result["remote_error"]
 
 
 def test_event_promotion_refuses_while_managed_update_is_active(monkeypatch):
