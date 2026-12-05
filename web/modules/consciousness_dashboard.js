@@ -132,7 +132,7 @@ export function summaryHtml(snapshot, { hasSocket = true, toggling = '' } = {}) 
     const panicChoice = snapshot.enabled === true && snapshot.panicChoiceAvailable
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="panic-choice"${hasSocket && !toggling ? '' : ' disabled'}>${toggling === 'read-panic' ? switchReadingWords() : escapeHtml(tr('consciousness.switch.allow_panic_resume', 'Allow Panic resume'))}</button>` : '';
     // It cannot wake until Ouroboros starts again: the next step is beside the words that say so.
-    const restart = snapshot.enabled && snapshot.status === 'stopped'
+    const restart = (snapshot.enabled || snapshot.savedOn) && snapshot.status === 'stopped'
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="restart"${hasSocket ? '' : ' disabled'}>Restart</button>` : '';
     return `<div class="dashboard-hero">
             <p class="dashboard-hero-kicker">${escapeHtml(kicker)}</p>

@@ -546,14 +546,14 @@ def test_admit_words_enforces_confirmed_link_unreadable_panic_and_standing_rules
         assert fact == {} and why.startswith(peer_letters.HELD) and "Silent" in why and reads == []
         edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE)
 
-        real_switch = place_projection.switch_state
+        real_switch = place_projection.linked_speech_switch_state
         for bad_switch in ("panic", "unknown", ""):
-            monkeypatch.setattr(place_projection, "switch_state", lambda _r, s=bad_switch: s)
+            monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _r, s=bad_switch: s)
             fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
             assert fact == {} and why.startswith(peer_letters.HELD) and reads == [], bad_switch
-        monkeypatch.setattr(place_projection, "switch_state", real_switch)
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
 
-        # Genuinely corrupt state.json on disk -> switch_state returns "unknown" -> fail closed
+        # Genuinely corrupt state.json on disk -> linked_speech_switch_state returns "unknown" -> fail closed
         state_file = pair.root_b / "state" / "state.json"
         saved_state = state_file.read_bytes()
         backup_file = pair.root_b / "state" / "state.last_good.json"
@@ -698,15 +698,15 @@ def test_external_readers_require_explicit_root_and_link_and_withhold_without_sa
         with acting_as(pair.root_b):
             edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=True)
 
-        real_switch = place_projection.switch_state
-        monkeypatch.setattr(place_projection, "switch_state", lambda _r: "panic")
+        real_switch = place_projection.linked_speech_switch_state
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _r: "panic")
         assert_withheld("panic", "panic_hold")
-        monkeypatch.setattr(place_projection, "switch_state", lambda _r: "unknown")
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _r: "unknown")
         assert_withheld("unreadable_panic_control", "unknown")
         # Stop is NOT blocked by unreadable Panic control
         stopped = client.post(f"/api/letters/{c_letter['letter_id']}/cancel", headers=pair.headers())
         assert stopped.status_code == 200 and stopped.json()["state"] == "cancelled", stopped.text
-        monkeypatch.setattr(place_projection, "switch_state", real_switch)
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
 
         monkeypatch.setenv(safety_config.OWNER_RULES_KEY, "New owner restriction.")
         assert_withheld("owner_rules_changed", "rules_changed")

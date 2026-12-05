@@ -973,10 +973,11 @@ class ScheduleActionRequest(TypedDict):
     """``POST /api/schedules/{schedule_id}/action``: a lifecycle action governs future runs and
     never stops a run already admitted."""
 
-    action: Literal["disable", "delete", "restore"]
+    action: Literal["disable", "delete", "restore", "make_owner"]
     reason: str
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
+    expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;

@@ -1125,21 +1125,51 @@ class TelegramClient:
             return str(exc) == "Telegram API editMessageText: message is not modified."
 
 
+async def edit_panel(api, client, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]],
+                     **format_options) -> int:
+    """Return the message that carries this panel, or 0 when a fresh send's id is unknown."""
+    if await client.edit_message_text_with_inline_keyboard(chat_id, message_id, text, keyboard, **format_options):
+        return message_id
+    api.log("warning", "Telegram panel edit failed; sending a fresh panel.")
+    return await client.send_message_with_inline_keyboard(chat_id, text, keyboard, **format_options)
+
+
 _MENU_TEXTS_EN = {
     "menu_title_strict": "🤖 **Ouroboros Control Panel**\nStrict mode is active. Owner /panic remains available.\n\nSelect action:",
     "menu_title": "🤖 **Ouroboros Control Centre**\nCommand Mode: `{command_mode}`\nLanguage: `{language}`\n\nExplore and monitor the core using the buttons below:",
     "btn_metrics": "📉 Status & Metrics",
-    "btn_mind": "🧠 Mind & BG",
+    "btn_mind": "🧠 Consciousness",
     "btn_tasks": "📋 Tasks",
     "btn_language": "🌐 Interface language",
     "btn_refresh": "🔄 Update parameter card",
     "btn_back": "⬅️ Back to main panel",
-    "btn_stop_bg": "🔴 Pause background thoughts",
-    "btn_start_bg": "🟢 Resume background thoughts",
+    "btn_stop_bg": "Turn off consciousness",
+    "btn_start_bg": "Turn on consciousness",
     "metrics_title": "📊 **Ouroboros live metrics**\n\n{info_text}\n---",
     "mind_title": "🧠 **Background Consciousness**\n\nCurrent state: {state_str}\n\nBackground thinking processes information between your chat queries.",
-    "mind_state_active": "🟢 **Thinking** (running)",
-    "mind_state_sleeping": "🔴 **Sleeping** (paused)",
+    "mind_panel_title": "🧠 Consciousness",
+    "mind_preview_in_app": "The full preview does not fit in Telegram. To continue, open Dashboard › Consciousness in the Ouroboros app.",
+    "mind_gloss": "When Ouroboros acts",
+    "mind_state_unknown": "The current position could not be read.",
+    "mind_switch_on_title": "Turn on consciousness?",
+    "mind_switch_off_title": "Turn off consciousness?",
+    "mind_switch_unread": "What it would change could not be read.",
+    "mind_preview_door": "To see what changes before deciding, open Dashboard › Consciousness in the Ouroboros app.",
+    "mind_switch_kept": "Left as it is.",
+    "mind_switch_expired": "This preview is no longer current. Open Consciousness again.",
+    "mind_switch_opening": "The panel is still opening. Tap the button again in a moment.",
+    "mind_switch_reading": "Reading…",
+    "mind_confirm_on": "Turn on",
+    "mind_keep_on": "Keep off",
+    "mind_confirm_off": "Turn off",
+    "mind_keep_off": "Keep on",
+    "mind_turn_requested": "Requesting the change…",
+    "mind_turn_unconfirmed": "The request was sent. The new position is not confirmed yet.",
+    "mind_already_on": "Consciousness is already on",
+    "mind_desktop_only": "Panic-stopped tasks stay stopped here. You can resume them individually.",
+    "mind_people_week": "People who wrote in the last 7 days:",
+    "mind_people_count": "{place}: {n}",
+    "mind_people_at_least": "{place}: at least {n}",
     "tasks_title": "📋 Tasks",
     "lang_title": (
         "🌐 **Interface language of this installation**\n"
@@ -1169,7 +1199,6 @@ _MENU_TEXTS_EN = {
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
-    "injecting_consciousness": "Injecting consciousness signal...",
     "restricted_safe": "⛔ Restricted in safe mode",
     "unknown_command": "Unknown command",
     "use_miniapp": "Use the Mini App.",

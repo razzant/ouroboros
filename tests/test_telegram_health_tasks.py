@@ -271,7 +271,7 @@ def _presser(plugin, monkeypatch, api, state):
         update = {"callback_query": {"id": "cb", "data": data, "from": {"id": 4242},
                                      "message": {"message_id": 7, "chat": {"id": 4242}}}}
         assert asyncio.run(plugin._handle_poll_callback(api, Telegram(), update, "4242", plugin._COMMAND_MODE_FULL,
-                                                        "ru", lambda: None)) == "ru"
+                                                        "ru", lambda: None, panels=plugin.telegram_mind.PanelSession())) == "ru"
         return sent
     return press
 

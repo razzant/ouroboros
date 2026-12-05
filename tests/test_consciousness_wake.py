@@ -1752,6 +1752,7 @@ def describe(monkeypatch):
     holder = {}
     monkeypatch.setattr(consciousness_view, "time", SimpleNamespace(time=lambda: wake._parse_iso("2027-01-15T12:00:00Z")))
     monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda: dict(holder)))
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     return lambda snapshot, enabled=True: (holder.clear(), holder.update(snapshot), server._describe_bg_consciousness_state(enabled))[2]
 
 
@@ -1806,9 +1807,11 @@ def test_projection_without_a_constructed_clock_says_why_and_is_never_running(mo
     monkeypatch.setattr(server, "_supervisor_error", None)
     starting = server._describe_bg_consciousness_state(True)
     assert starting["status"] == "starting" and starting["detail"] == "Waits for Ouroboros to finish starting."
+    assert starting["enabled"] is None and starting["saved_enabled"] is True
     monkeypatch.setattr(server, "_supervisor_error", "Supervisor init failed: boom")
     failed = server._describe_bg_consciousness_state(True)
     assert failed["status"] == "stopped" and failed["detail"].endswith("Restart Ouroboros.")
+    assert failed["enabled"] is None and failed["saved_enabled"] is True
     assert server._describe_bg_consciousness_state(False)["status"] == "disabled"
 
 

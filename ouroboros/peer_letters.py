@@ -671,7 +671,7 @@ def _speech_check(root: Any, place_id: str, *, link_id: str = "", kind: str = "o
     this one any more: unconnected, revoked, another link), ``link_paused`` (its link carries no words now: Paused,
     its code unconfirmed, not marked mine), ``link_silent`` (the place is not Active) or ``panic_hold``."""
     from ouroboros.peer_links import CONNECTOR, PeerLinkError, effective_permissions, link_of_place
-    from ouroboros.place_projection import switch_state
+    from ouroboros.place_projection import linked_speech_switch_state
     from ouroboros.places import STATE_ACTIVE, PlaceError, place_records
 
     try:
@@ -707,7 +707,7 @@ def _speech_check(root: Any, place_id: str, *, link_id: str = "", kind: str = "o
     if place.state != STATE_ACTIVE:
         return {}, "link_silent", (f"{HELD}: {place.label or place.place_id} is {place.state.title()}: nothing is "
                                    "sent there until my human makes it Active again; nothing was sent.")
-    switch = switch_state(root)
+    switch = linked_speech_switch_state(root)
     if switch == "panic":
         return {}, "panic_hold", (f"{HELD}: a Panic holds outgoing words to {place.label or place.place_id} until my "
                                   "human's manual return; nothing was sent.")

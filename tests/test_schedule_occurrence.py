@@ -142,6 +142,10 @@ def test_final_schedule_snapshot_has_its_own_q_phase(q, monkeypatch, write_snaps
 
 def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
+
+    # The wake row is the mind's own work: confirm the switch On, so the cap (not own time) holds it.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: {
         "status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""})
@@ -169,7 +173,10 @@ def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
 
 def test_a_named_continuation_is_outside_the_cap_but_not_outside_money(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
 
+    # The wake rows are the mind's own work: confirm the switch On, so the cap and the money window decide.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
@@ -611,7 +618,10 @@ def test_receipt_and_dispatch_mark_are_monotonic_and_require_committed_identity(
 def test_the_allowance_is_read_just_before_admission_not_during_prepare(q, monkeypatch):
     from ouroboros import consciousness_allowance
     from supervisor import schedule_occurrence as occurrences
+    from supervisor import state
 
+    # The wake row is the mind's own work: confirm the switch On, so admission reads the allowance itself.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
     _row(q, intent={"kind": "system_repo"}, metadata={"initiator": "consciousness"})

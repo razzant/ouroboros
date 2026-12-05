@@ -116,13 +116,13 @@ def test_a_panic_awaiting_my_humans_return_keeps_the_owed_reply_unsent(tmp_path,
     _settle_turns(pair, monkeypatch, {"Held.": ("message", "Reply held by Panic.", "")}, [])
     with _both_sides(pair, monkeypatch) as (client_a, client_b):
         turn = _unreported_turn(pair, monkeypatch, client_b, "Held.")
-        real_switch = place_projection.switch_state
-        monkeypatch.setattr(place_projection, "switch_state", lambda root: "panic")
+        real_switch = place_projection.linked_speech_switch_state
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "panic")
         replies.resume_owed(pair.root_b)
         _poll_until(_replies_idle, label="no reply thread")
         assert _owed(pair.root_b) == [(pair.link_id, turn)]
         assert "Reply held by Panic." not in [m["text"] for m in _room(client_a, pair.root_a, pair.place_a)]
-        monkeypatch.setattr(place_projection, "switch_state", real_switch)
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
         replies.resume_owed(pair.root_b)
         _poll_until(lambda: "Reply held by Panic." in [m["text"] for m in _room(client_a, pair.root_a, pair.place_a)],
                     label="A received it after the return")
@@ -250,14 +250,14 @@ def test_a_panic_during_delivery_keeps_the_reply_owed_and_an_unconfirmed_attempt
     _enable_consciousness(pair.root_b, monkeypatch, enabled=True, autonomy="act", allowance_usd=5.0)
     _settle_turns(pair, monkeypatch, {"Wait.": ("message", "Reply after the Panic.", ""),
                                       "Lost.": ("message", "Reply whose answer was lost.", "")}, [])
-    real_switch, panic = place_projection.switch_state, {"reads": 0, "after": None}
+    real_switch, panic = place_projection.linked_speech_switch_state, {"reads": 0, "after": None}
 
     def switch(root):  # the switch's one reading, turned to a Panic from a given reading on
         panic["reads"] += 1
         after = panic["after"]
         return "panic" if after is not None and panic["reads"] > after else real_switch(root)
 
-    monkeypatch.setattr(place_projection, "switch_state", switch)
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", switch)
     real_request = peer_gw.PeerGateway._request
 
     def lose_answer_then_panic(self, method, path, **kw):
@@ -426,7 +426,7 @@ def _abstract_sender(tmp_path, monkeypatch, *, states=(), record=None, link_usab
                                    drive_root=str(tmp_path))
     monkeypatch.setattr(peer_gw, "PeerGateway", _Wire(journal, answers))
     monkeypatch.setattr(peer_gw, "peer_outgoing_speech_refusal", lambda root, place_id: None)
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda *args: set(states))
     monkeypatch.setattr(peer_links, "link_of_place", lambda root, place_id: ("link-0001", {"peer_install_id": "install-a"}))
     monkeypatch.setattr(peer_links, "outgoing_link", lambda place_id, drive_root=None: link if link_usable else None)
@@ -932,7 +932,7 @@ def test_automatic_reply_lost_receipt_reconciles_confirmed_even_under_pause_and_
 def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revocation_stays_terminal(
         tmp_path, monkeypatch):
     """Transient storage errors (``owed_record``, ``speech_basis``, ``record_sending``, ``places_unreadable``,
-    ``peer_links_unreadable``), unreadable switch (``switch_state == 'unknown'``), and lawful Pause/Silence between
+    ``peer_links_unreadable``), unreadable switch (``linked_speech_switch_state == 'unknown'``), and lawful Pause/Silence between
     check and send all keep an unsent reply owed with no ``Reply held``; real revocation (even though it pauses the
     place) keeps its terminal hold."""
     import ouroboros.peer_replies as replies
@@ -957,13 +957,13 @@ def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revoc
         turn = _unreported_turn(pair, monkeypatch, client_b, "Keep.")
 
         # 1. Unreadable switch ("unknown") in resume_owed and in _deliver_output.
-        real_switch = place_projection.switch_state
-        monkeypatch.setattr(place_projection, "switch_state", lambda root: "unknown")
+        real_switch = place_projection.linked_speech_switch_state
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "unknown")
         resume()
         assert _owed(pair.root_b) == [(pair.link_id, turn)] and _held_notices(client_b, pair) == []
         assert replies._deliver_until_settled(pair.root_b, pair.link_id, turn) is False
         assert _owed(pair.root_b) == [(pair.link_id, turn)] and _held_notices(client_b, pair) == []
-        monkeypatch.setattr(place_projection, "switch_state", real_switch)
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
 
         # 2. Transient owed_record PeerLinkError.
         real_owed_read = peer_links.owed_record
@@ -1039,7 +1039,7 @@ def test_resume_owed_does_not_head_of_line_block_healthy_peer_behind_unreachable
     monkeypatch.setattr("ouroboros.peer_channel_queue._has_pending_files_for_link", lambda *a: True)
     monkeypatch.setattr(peer_links, "sending_records", lambda root: [])
     monkeypatch.setattr(peer_links, "owed_version", lambda root, lid, ref: (lid, ref))
-    monkeypatch.setattr("ouroboros.place_projection.switch_state", lambda root: "on")
+    monkeypatch.setattr("ouroboros.place_projection.linked_speech_switch_state", lambda root: "on")
 
     def fake_deliver(root, ref, *, link_id, seen):
         if link_id == "link-slow":
@@ -1092,7 +1092,7 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
     place = SimpleNamespace(place_id="place-b", conversation_id="link-0001", account_id="install-a",
                             provider="ouroboros", connector="ouroboros")
     notices: list[str] = []
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda *a: set())
     monkeypatch.setattr(peer_links, "sending_record", lambda *a: None)
     monkeypatch.setattr(peer_links, "record_sending", lambda *a, **kw: 1)
@@ -1215,7 +1215,7 @@ def test_automatic_output_repeat_freezes_original_empty_or_addressed_reply_to_an
     )
     place = SimpleNamespace(place_id="place-b", conversation_id="link-0001", account_id="install-a",
                             provider="ouroboros", connector="ouroboros")
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(peer_links, "link_of_place", lambda *a: ("link-0001", {"peer_install_id": "install-a"}))
     monkeypatch.setattr(peer_links, "outgoing_link", lambda *a, **kw: link)
     monkeypatch.setattr(peer_gw, "peer_outgoing_speech_refusal", lambda *a: None)

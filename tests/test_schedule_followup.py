@@ -904,13 +904,18 @@ def test_schedule_followup_registration_surfaces():
 
 
 def _own_time(monkeypatch, switch):
-    """The switch as the dispatch hold reads it; ``switch["on"]`` flips it mid-test."""
-    from supervisor import queue, state
+    """The saved switch and a ready supervisor for these views; tests can replace either observation."""
+    from types import SimpleNamespace
+
+    from supervisor import panic_choice, queue, state
 
     reader = lambda: {"bg_consciousness_enabled": switch["on"], "owner_chat_id": 1}  # noqa: E731
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(
+        stopped_here=lambda _root: False, running_here=lambda _root: switch["on"] is True))
     monkeypatch.setattr(state, "load_state", reader)
     monkeypatch.setattr(queue, "load_state", reader)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **kw: False)
     monkeypatch.setattr("ouroboros.consciousness_allowance.allowance_window", lambda root, now=None: {
         "status": "available", "limit_usd": 20.0, "settled_usd": 0.0, "accounted_usd": 0.0, "remaining_usd": 20.0,
         "unknown_unmetered": 0, "resets_at": ""})
@@ -1015,24 +1020,24 @@ def test_a_switch_turned_off_during_a_pass_holds_a_declared_note_and_occurrence_
     queue, pending = _fresh_queue(root)
     for name in ("first", "second"):
         _followup(_owner_turn(tmp_path), mine=True, notify=notify, run_at="2000-01-01T00:00:00+00:00", objective=name)
-    real = consciousness_carriers.autonomous_work_enabled
-    monkeypatch.setattr(consciousness_carriers, "autonomous_work_enabled",
-                        lambda task, root: readings.append(1) or (len(readings) == 1 and real(task, root)))
+    real = consciousness_carriers.own_time_enabled
+    monkeypatch.setattr(consciousness_carriers, "own_time_enabled",
+                        lambda root: readings.append(1) or (len(readings) == 1 and real(root)))
     queue.check_scheduled_tasks()  # the first look: on; every later reading: off
     assert shown == [] and pending == []
     assert all(not row.get("completed_at") and row["enabled"] and "occurrence" not in row for row in _rows(root).values())
     first_look = len(readings)
     # Still off: the next passes neither prepare nor write anything, and no pass is due at once (no tick loop).
-    monkeypatch.setattr(consciousness_carriers, "autonomous_work_enabled", lambda task, root: False)
+    monkeypatch.setattr(consciousness_carriers, "own_time_enabled", lambda root: False)
     queue.check_scheduled_tasks()
     _assert_quiet_while_off(queue, root, monkeypatch)
-    monkeypatch.setattr(consciousness_carriers, "autonomous_work_enabled", real)
+    monkeypatch.setattr(consciousness_carriers, "own_time_enabled", real)
     queue.check_scheduled_tasks()
     assert len(shown if notify else pending) == 2
     assert first_look >= 2  # one shared first look, then one fresh reading per consuming decision
     readings.clear()
-    monkeypatch.setattr(consciousness_carriers, "autonomous_work_enabled",
-                        lambda task, root: readings.append(1) or False)
+    monkeypatch.setattr(consciousness_carriers, "own_time_enabled",
+                        lambda root: readings.append(1) or False)
     for name in ("third", "fourth"):
         _followup(_owner_turn(tmp_path), mine=True, notify=notify, run_at="2000-01-01T00:00:00+00:00", objective=name)
     readings.clear()
@@ -1091,19 +1096,34 @@ def test_a_republished_occurrence_keeps_the_author_it_froze(tmp_path, monkeypatc
     _own_time(monkeypatch, switch)
     root = tmp_path / "data"
     queue, pending = _fresh_queue(root)
-    _followup(_owner_turn(tmp_path), mine=True, run_at="2000-01-01T00:00:00+00:00", objective="My study")
+    _followup(_owner_turn(tmp_path), mine=True, cron="0 9 * * *", objective="My study")
     [sid] = _rows(root)
+    from supervisor import queue_schedules
+
+    with queue_schedules.schedule_transaction(root):
+        data = queue_schedules.load_schedule_store(root)
+        data["tasks"][0]["next_run_at"] = "2000-01-01T09:00:00+00:00"
+        queue_schedules._write_scheduled_tasks(data, root)
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **_k: False)
     queue.check_scheduled_tasks()  # admitted, then withdrawn: the receipt stays to republish
     assert pending == [] and _rows(root)[sid]["occurrence"]["phase"] == "admitted"
     monkeypatch.undo()
     _own_time(monkeypatch, switch)
-    queue.patch_scheduled_task(sid, {"name": "Theirs now"}, reason="owner", actor="owner:gateway",
-                               drive_root=root, writer_kind="owner")
+    from supervisor.schedule_lifecycle import assignment_revision
+
+    outcome = queue.mutate_scheduled_task("make_owner", sid, reason="Make future runs mine", actor="owner:gateway",
+        drive_root=root, owner_door=True, expected_assignment_revision=assignment_revision(_rows(root)[sid]))
+    assert outcome["ok"]
     assert _rows(root)[sid]["writer_kind"] == "owner"
     switch["on"] = False
     queue.check_scheduled_tasks()
     assert pending == [] and _rows(root)[sid]["hold"]["reason"] == "own_time_off"
+    from supervisor.followup_policy import observed_store
+
+    [visible] = queue_schedules.schedule_activity_projection(
+        observed_store(root, queue_schedules.load_schedule_store(root)))["tasks"]
+    assert visible["status"] == "waiting" and visible["enabled"] and not visible["requires_consciousness"]
+    assert visible["occurrence"]["phase"] == "admitted" and visible["waiting_detail"]["reason"] == "own_time_off"
 
 
 def test_my_humans_accepted_task_is_republished_by_its_receipt_while_off(tmp_path, monkeypatch):
@@ -1232,8 +1252,8 @@ def test_a_declared_schedule_keeps_its_author_through_same_assignment_edits_by_a
     rewritten = manage(wake, action="update", objective="My refined study")  # the mind's own new assignment
     assert rewritten["changed"] and writer() == ("consciousness", True) and "author_changed" not in rewritten
     theirs = manage(owner, action="update", objective="Their report")
-    assert writer() == ("owner", False) and "became your human's" in theirs["author_changed"]
-    # My human's verified words hand a declared row over even on a re-time that changes no assignment.
+    assert writer() == ("owner", False) and "future runs are your human's work" in theirs["author_changed"]
+    # Verified instructions to re-time the same assignment do not take it over.
     from ouroboros.loop_messages import _record_owner_directive
     from tests.test_owner_words_carried import _owner_root
 
@@ -1242,39 +1262,76 @@ def test_a_declared_schedule_keeps_its_author_through_same_assignment_edits_by_a
     citing = _owner_root(tmp_path, {"owner_ingress": True})
     _record_owner_directive(citing, source="owner_mailbox", content="Move my study to next year please", msg_id="m-1")
     cited = manage(citing, action="update", run_at="2033-01-01T00:00:00+00:00", owner_words="Move my study to next year")
-    assert cited["changed"] and writer() == ("owner", False) and "became your human's" in cited["author_changed"]
+    assert cited["changed"] and writer() == ("consciousness", True) and "author_changed" not in cited
     declared = manage(owner, action="update", objective="My next study", mine=True)
     assert declared["changed"] and writer() == ("consciousness", True)
     assert not (_rows(root)[sid]["task"]["metadata"].get("owner_corpus"))
 
 
-def test_an_undeclared_schedule_a_wake_stamped_is_my_humans_after_their_turn_edits_it(tmp_path, monkeypatch):
-    """Without ``mine`` nothing changes: an owner turn's re-time or restore of a schedule a wake wrote makes it theirs."""
+def test_an_agent_lifecycle_step_keeps_whose_work_an_undeclared_schedule_is(tmp_path, monkeypatch):
+    """#4206: an agent tool's step of the same work (re-time, disable, restore, delete) keeps the row's author in
+    either direction: a wake managing my human's schedule leaves it theirs, an owner turn managing a wake's leaves it
+    the mind's. A new assignment takes its writer's kind; the owner's buttons keep the existing assignment."""
     import json
 
     from ouroboros.tools.followup import _manage_schedules
 
     _own_time(monkeypatch, {"on": True})
     root = tmp_path / "data"
-    assert _followup(_wake_turn(tmp_path), objective="Wake study").startswith("FOLLOWUP_SCHEDULED")
-    [sid] = _rows(root)
-    assert _rows(root)[sid]["writer_kind"] == "consciousness"
     owner, wake = _owner_turn(tmp_path), _wake_turn(tmp_path)
-    steps = (("update", {"run_at": "2031-01-01T00:00:00+00:00"}, {"run_at": "2032-01-01T00:00:00+00:00"}),
-             ("disable", {}, {}), ("restore", {}, {}))
-    for action, owner_args, wake_args in steps:
-        # The wake takes the row back first (the base last-writer rule), so each owner step meets a wake's row.
-        wake_action = "update" if action == "update" else ("disable" if action == "restore" else "restore")
-        json.loads(_manage_schedules(wake, schedule_id=sid, reason="r", action=wake_action,
-                                     **(wake_args if action == "update" else {})))
-        assert _rows(root)[sid]["writer_kind"] == "consciousness", action
-        assert json.loads(_manage_schedules(owner, schedule_id=sid, reason="r", action=action, **owner_args))["changed"]
-        assert _rows(root)[sid]["writer_kind"] == "owner", action
+    assert _followup(wake, objective="Wake study").startswith("FOLLOWUP_SCHEDULED")
+    assert _followup(owner, objective="Their report", name="Theirs").startswith("FOLLOWUP_SCHEDULED")
+    own_sid = next(sid for sid, row in _rows(root).items() if row["task"]["text"] == "Wake study")
+    their_sid = next(sid for sid in _rows(root) if sid != own_sid)
+    recorded = {sid: (row["writer_kind"], row["writer_origin"]) for sid, row in _rows(root).items()}
+    assert recorded[own_sid][0] == "consciousness" and recorded[their_sid][0] == "owner"
+    steps = (("update", {"run_at": "2031-01-01T00:00:00+00:00"}), ("disable", {}), ("restore", {}),
+             ("update", {"run_at": "2032-01-01T00:00:00+00:00", "name": "Renamed"}), ("delete", {}), ("restore", {}))
+    for ctx, sid in ((owner, own_sid), (wake, their_sid)):
+        for action, args in steps:
+            assert json.loads(_manage_schedules(ctx, schedule_id=sid, reason="r", action=action, **args))["changed"]
+            row = _rows(root)[sid]
+            assert (row["writer_kind"], row["writer_origin"]) == recorded[sid], (sid, action)
+    # A new assignment the owner turn writes is theirs; the owner's own door re-authors as before.
+    assert json.loads(_manage_schedules(owner, schedule_id=own_sid, reason="r", action="update",
+                                        objective="Their study now"))["changed"]
+    assert _rows(root)[own_sid]["writer_kind"] == "owner"
+    from supervisor import queue
+    assert json.loads(_manage_schedules(wake, schedule_id=own_sid, reason="r", action="update",
+                                        objective="My study again"))["changed"]
+    assert _rows(root)[own_sid]["writer_kind"] == "consciousness"
+    queue.mutate_scheduled_task("disable", own_sid, reason="owner", actor="owner:gateway", writer_kind="owner",
+                                drive_root=root)
+    assert _rows(root)[own_sid]["writer_kind"] == "consciousness"
+
+
+def test_an_agent_lifecycle_step_attributes_nothing_to_a_row_with_no_recorded_writer(tmp_path, monkeypatch):
+    """A legacy row without a writer stamp stays unstamped through a wake's or an owner turn's step: its fired work
+    keeps the derivation it had, and no side is credited with it."""
+    import json
+
+    from ouroboros.tools.followup import _manage_schedules
+    from supervisor import queue_schedules
+
+    _own_time(monkeypatch, {"on": True})
+    root = tmp_path / "data"
+    assert _followup(_owner_turn(tmp_path), objective="Old report").startswith("FOLLOWUP_SCHEDULED")
+    [sid] = _rows(root)
+    with queue_schedules.schedule_transaction(root):
+        data = queue_schedules.load_schedule_store(root)
+        for key in ("writer_kind", "writer_origin"):
+            data["tasks"][0].pop(key, None)
+        queue_schedules._write_scheduled_tasks(data, root)
+    for ctx in (_wake_turn(tmp_path), _owner_turn(tmp_path)):
+        for action in ("disable", "restore"):
+            assert json.loads(_manage_schedules(ctx, schedule_id=sid, reason="r", action=action))["changed"]
+            row = _rows(root)[sid]
+            assert "writer_kind" not in row and "writer_origin" not in row, action
 
 
 def test_a_declared_editor_retiming_my_humans_reminder_leaves_it_theirs_to_take_back(tmp_path, monkeypatch):
-    """A declared root re-times my human's reminder: the row behaves as on the base (the editor's kind, never its
-    declaration), so it is not held while own time is off, and my human's next re-time makes it theirs."""
+    """A declared root re-times my human's reminder: the row stays theirs (a lifecycle step keeps its author, never
+    the editor's declaration), so it is not held while own time is off, and my human's next re-time keeps it theirs."""
     import json
 
     from ouroboros.consciousness_authority import declared_own_origin
@@ -1293,7 +1350,7 @@ def test_a_declared_editor_retiming_my_humans_reminder_leaves_it_theirs_to_take_
     declared_root.task_metadata.update(declared_own_origin({"owner_ingress": True, "task_id": "turn-1"}))
     assert json.loads(_manage_schedules(declared_root, action="update", schedule_id=sid, reason="r",
                                         run_at="2000-01-01T00:00:00+00:00"))["changed"]
-    assert not _rows(root)[sid]["writer_origin"].get("own_declared")
+    assert not _rows(root)[sid]["writer_origin"].get("own_declared") and _rows(root)[sid]["writer_kind"] == "owner"
     assert json.loads(_manage_schedules(owner, action="update", schedule_id=sid, reason="r",
                                         run_at="2000-01-02T00:00:00+00:00"))["changed"]
     assert _rows(root)[sid]["writer_kind"] == "owner"
@@ -1348,14 +1405,21 @@ def test_the_waiting_note_follows_the_resulting_row(tmp_path, monkeypatch):
     retimed = json.loads(_manage_schedules(owner, action="update", schedule_id=sid, reason="later",
                                            run_at="2031-01-01T00:00:00+00:00"))
     assert "fires only once the consciousness switch is on" in retimed["argument_note"]
-    assert "owner_words" in retimed["argument_note"]  # the way to hand it over
+    assert "owner_words" not in retimed["argument_note"]  # a waiting receipt does not suggest taking over
     paused = json.loads(_manage_schedules(owner, action="disable", schedule_id=sid, reason="pause"))
     assert paused["changed"] and "note" not in paused  # a paused row does not fire at all
-    # The note comes from the locked write's own result: a read failing right after the commit does not lose it.
-    from ouroboros.tools import followup
-    monkeypatch.setattr(followup, "_stored_row", lambda root, audit_row: audit_row)
-    restored = json.loads(_manage_schedules(owner, action="restore", schedule_id=sid, reason="resume"))
+    from supervisor import consciousness_carriers, queue
+
+    # A post-mutation list read is unnecessary. The same switch sample must drive both parts of the receipt.
+    reads = []
+    with monkeypatch.context() as receipt:
+        receipt.setattr(queue, "load_schedule_store", lambda *_: pytest.fail("receipt must not reload the schedule store"))
+        receipt.setattr(consciousness_carriers, "observe_own_time", lambda root: reads.append(root) or "off")
+        restored = json.loads(_manage_schedules(owner, action="restore", schedule_id=sid, reason="resume"))
     assert restored["changed"] and "fires only once the consciousness switch is on" in restored["note"]
+    assert (restored["schedule"]["author"], restored["schedule"]["requires_consciousness"],
+            restored["schedule"]["status"], restored["schedule"]["own_time_wait"]) == ("own", True, "waiting", "off")
+    assert len(reads) == 1
     deleted = json.loads(_manage_schedules(owner, action="delete", schedule_id=sid, reason="drop"))
     assert deleted["changed"] and "note" not in deleted  # a withdrawn row never fires
     assert json.loads(_manage_schedules(owner, action="restore", schedule_id=sid, reason="back"))["changed"]
@@ -1434,3 +1498,80 @@ def test_a_declared_schedule_refuses_what_makes_it_someone_elses(tmp_path, monke
     # A note is always independent: beside mine, related is the same ignored argument as without it.
     note = _followup(_owner_turn(tmp_path), mine=True, notify=True, relation="related")
     assert note.startswith("FOLLOWUP_SCHEDULED: note ") and "relation='related' ignored" in note
+
+
+
+def test_linked_letter_schedule_retains_its_terms_through_text_edits_and_owner_takeover(tmp_path, monkeypatch):
+    """A later step of a letter keeps its actual origin and money on both editors and at task materialization."""
+    import json
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.dialogue_provenance import LINK_KEY, recorded_author
+    from ouroboros.gateway.schedules import api_schedules_action, api_schedules_list, api_schedules_upsert
+    from ouroboros.peer_letters import CARRIED, letter_schedule
+    from ouroboros.tools.followup import _manage_schedules, _register_followup
+
+    _own_time(monkeypatch, {"on": False})
+    root = tmp_path / "data"
+    queue, pending = _fresh_queue(root)
+    peer = _ctx(tmp_path, task_id="letter-root")
+    peer.current_chat_id = 1
+    letter = {"peer_letter": {"place_id": "place-1", "link_id": "link-1", "letter_id": "letter-1"},
+              "letter_author": recorded_author("Linked reviewer", basis=LINK_KEY, key_id="link-1")}
+    peer.task_metadata.update(letter, work_kind="owner", root_cost_ceiling_usd=2.5)
+    trigger = {"type": "once", "run_at": "2999-01-01T00:00:00+00:00"}
+    binding = {"billing_group_id": "letter-root", "billing_group_limit_usd": 4.0,
+               "billing_group_limit_source": "task", "billing_group_limit_revision": "r1"}
+    relation = {"kind": "related", "revision": "r1", "billing_group": binding,
+                "deadline_at": "2999-02-01T00:00:00+00:00"}
+    origin = {"task_id": peer.task_id, "root_task_id": peer.task_id}
+    assert _register_followup(peer, peer.task_id, root, "Finish the index", "", trigger, "", "", "",
+                              origin, relation).startswith("FOLLOWUP_SCHEDULED")
+    [sid] = _rows(root)
+    path = "/api/schedules"
+    app = Starlette(routes=[Route(path, endpoint=api_schedules_list, methods=["GET"]),
+                            Route(path, endpoint=api_schedules_upsert, methods=["POST"]),
+                            Route(path + "/{schedule_id}/action", endpoint=api_schedules_action, methods=["POST"])])
+    app.state.drive_root = root
+
+    def materialize():
+        row = _rows(root)[sid]
+        assert letter_schedule(peer.task_metadata, row)
+        assert row["followup_relation"] == relation and row["continuation_of"] == origin
+        candidate = queue._task_from_schedule(row)
+        meta = candidate["metadata"]
+        assert {key: meta[key] for key in CARRIED} == letter
+        assert meta["work_kind"] == "owner" and not meta.get("owner_ingress")
+        assert meta["root_cost_ceiling_usd"] == 2.5 and meta["billing_group"] == binding
+        assert candidate["deadline_at"] == relation["deadline_at"]
+        return candidate
+
+    with TestClient(app) as client:
+        [view] = client.get(path).json()["tasks"]
+        assert view["author"] == "peer" and view["requires_consciousness"] is False
+        assert view["assignment_revision"] and not view.get("own_time_wait")
+        reply = json.loads(_manage_schedules(_owner_turn(tmp_path), action="update", schedule_id=sid,
+                                             reason="Add figures", objective="Finish the index with figures"))
+        assert reply["changed"] and reply["schedule"]["author"] == "peer" and "author_changed" not in reply
+        reply = client.post(path, json={"id": sid, "trigger": trigger,
+                                       "task": {"type": "task", "text": "Finish the index with totals", "chat_id": 1}})
+        assert reply.status_code == 200 and reply.json()["ok"] and reply.json()["schedule"]["author"] == "peer"
+        [view] = client.get(path).json()["tasks"]
+        before = materialize()
+        result = client.post(f"{path}/{sid}/action", json={"action": "make_owner", "reason": "Take over the index",
+                             "expected_assignment_revision": view["assignment_revision"]}).json()
+        assert result["changed"] and result["ok"] and result["schedule"]["author"] == "owner"
+        [taken] = client.get(path).json()["tasks"]
+        assert taken["author"] == "owner" and not taken.get("assignment_revision")
+        assert taken["requires_consciousness"] is False and taken["enabled"] == view["enabled"]
+        assert taken["followup_hold"] == view["followup_hold"]  # unrelated controls are untouched
+        assert materialize()["text"] == before["text"] == "Finish the index with totals"
+        assert not before["metadata"].get("owner_adopted")  # this earlier materialization was not restamped
+        reply = json.loads(_manage_schedules(peer, action="update", schedule_id=sid, reason="Clarify appendix",
+                                             context="Use totals from the appendix"))
+        assert reply["changed"] and reply["schedule"]["author"] == "owner" and "author_changed" not in reply
+        assert materialize()["context"] == "Use totals from the appendix"
+        assert pending == []  # no schedule scan or model call in this mutation/materialization test
