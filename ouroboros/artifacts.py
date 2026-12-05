@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
-from ouroboros.artifact_storage import clone_file, temporary_sibling
+from ouroboros.artifact_storage import clone_file, is_atomic_temp, temporary_sibling
 from ouroboros.utils import atomic_write_json, file_identity, read_json_dict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
@@ -1493,7 +1493,9 @@ def collect_task_artifact_records(
     drive_root: Union[pathlib.Path, str], task_id: str, *, measure: bool = True, strict: bool = False,
     require_registered: bool = False, anchor: Any = None,
 ) -> List[Dict[str, Any]]:
-    """List deliverables by handle, excluding metadata, inputs and SQLite WAL indexes (refused unread:
+    """List deliverables by handle, excluding metadata, inputs, an atomic writer's temporary (its signature, never
+    opened: ``temp_sweep.is_atomic_temp``) unless the manifest registers that top-level name as a deliverable (a
+    result saved under such a name), and SQLite WAL indexes (refused unread:
     ``ConfinedDirectory.open_for_read``). Unmeasured rows keep registered identities; measurement
     hashes the open file. Strict reads raise on unreadable files/metadata; ``anchor`` confines child stores."""
     from ouroboros.confined_files import confined_directory, read_confined_json
@@ -1517,7 +1519,8 @@ def collect_task_artifact_records(
             path = store.joinpath(*relative, name)
             if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME}
                     or path in {receipts, store / (_ARTIFACT_MANIFEST + ".lock")}
-                    or not relative and name in {_ATTACHMENTS_SUBDIR, _CHAT_MEDIA_SUBDIR, _SOURCE_HANDLES_SUBDIR}):
+                    or not relative and name in {_ATTACHMENTS_SUBDIR, _CHAT_MEDIA_SUBDIR, _SOURCE_HANDLES_SUBDIR}
+                    or not is_directory and is_atomic_temp(name) and (relative or name not in manifest)):
                 continue
             try:
                 if is_directory:

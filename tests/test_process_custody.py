@@ -53,6 +53,9 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/workspace_patch_capture.py",  # waited synchronous child
     # One review delta's blob reader: waited in the call, killed at the same 600 s bound as review Git reads.
     "ouroboros/delegate_named_evidence.py",
+    # A capture's first-clone helper (Linux FICLONE): one stdlib-only child per capture, killed at its answer bound,
+    # on a failure or at the capture's end, and reaped before the capture removes anything it may write into.
+    "ouroboros/artifact_storage.py",
     # One raw-blob fast-import per staging call: reaped before the call returns,
     # killed on any early exit (stage_raw_payload_inventory).
     "ouroboros/subagent_worktrees.py",
@@ -217,6 +220,7 @@ _PROCESS_KINDS = {
     "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
     "supervisor/update_merge.py::_run_update_smoke": "tracked command",
     "ouroboros/delegate_named_evidence.py::private_review_paths": "waited helper",
+    "ouroboros/artifact_storage.py::_FirstClones._ask": "capture clone helper",
     "ouroboros/tools/github.py::_capture_stdout": "waited helper",
     "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
     "ouroboros/workspace_patch_capture.py::_append_git_output": "waited helper",
@@ -364,6 +368,8 @@ _STOPPERS = {
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),
+    "capture clone helper": ("waited: its capture's context kills and reaps it at the end, on a failure or past its "
+                             "answer bound; a dead caller's pipe ends it",),
     "contained run": ("lifeline: a gate or test run's container; its guardian ends members whose owner is gone",),
     "server generation": {
         "quit": ("launcher close: stop_agent",),

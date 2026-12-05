@@ -677,6 +677,129 @@ def test_a_task_artifact_listing_leaves_a_held_index_unopened_and_keeps_both_loc
     assert listing in {"unmeasured", "view"} or all(row["sha256"] for row in result)
 
 
+def _linux_helper(monkeypatch):
+    """A capture's Linux clone path on this POSIX host: ``private_clones`` gives ``_FirstClones``, the real helper."""
+    from types import SimpleNamespace
+    from ouroboros import artifact_storage
+
+    monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX record locks; a Windows lock belongs to its handle")
+@pytest.mark.parametrize("entry", ["clone_bytes", "linux_helper"])
+@pytest.mark.parametrize("link", ["hard", "symbolic"])
+@pytest.mark.parametrize("renamed", ["after_the_check", "before_the_check"])
+def test_a_clone_never_opens_a_database_renamed_over_its_checked_source(tmp_path, monkeypatch, renamed, link, entry):
+    """A capture's byte-only clone of an unchanged file never opens its source in this process: macOS ``clonefile``
+    clones by name (``artifact_storage.clone_bytes``), and Linux, whose ``FICLONE`` reads a descriptor, clones it in
+    the capture's helper process (``private_clones``; here the real helper on any POSIX host); the SQLite check reads
+    the clone. A link to a live database renamed over the source after its entry's check is told by the clone's header
+    and removed, or refused; an open of it here, closed whatever the clone answered, would drop this process's SHARED
+    lock. Renamed before the check, a symbolic link is refused by the entry's stat (the helper never follows it) and a
+    hard one by its clone's header."""
+    from ouroboros import artifact_storage
+
+    if entry == "clone_bytes" and sys.platform != "darwin":
+        pytest.skip("clonefile clones by name (macOS); Linux FICLONE reads a descriptor, in the capture's helper")
+    if entry == "linux_helper":
+        _linux_helper(monkeypatch)
+    use_journal(monkeypatch, "WAL")
+    data, folder = tmp_path / "data", tmp_path / "work"
+    database = _live_store(data)
+    folder.mkdir()
+    source, destination = folder / "out.bin", tmp_path / "private" / "clone.bin"
+    source.write_bytes(b"an unchanged input\n" * 64)
+    destination.parent.mkdir(mode=0o700)
+    owner, name, at = ((artifact_storage, "clone_file", 0) if entry == "clone_bytes"
+                       else (artifact_storage._FirstClones, "_ask", 1))  # what reaches the source's bytes
+    real, asked = getattr(owner, name), []
+
+    def rename_the_database_over(path):
+        alias = folder / "alias"
+        (os.link if link == "hard" else os.symlink)(database, alias)
+        os.replace(alias, path)
+
+    def past_the_check(*args, **kwargs):
+        asked.append(args[at])
+        if renamed == "after_the_check":
+            rename_the_database_over(pathlib.Path(args[at]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, past_the_check)
+    with store.open_store(data, write=False):
+        assert _shared_held(database)
+        if renamed == "before_the_check":
+            rename_the_database_over(source)
+        if entry == "clone_bytes":
+            cloned = artifact_storage.clone_bytes(source, destination, 0o600)
+        else:
+            with artifact_storage.private_clones() as first:
+                cloned = first(source, destination)
+        assert _shared_held(database), "the clone opened and closed a descriptor of the database"
+    assert cloned is False and list(destination.parent.iterdir()) == []
+    assert len(asked) == (entry == "linux_helper" or renamed == "after_the_check" or link == "hard")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX record locks; a Windows lock belongs to its handle")
+@pytest.mark.parametrize("path", ["native", "linux_helper"])
+@pytest.mark.parametrize("reach", ["linked", "beside_a_link", "linked_after_the_check"])
+def test_a_capture_s_clone_never_opens_the_live_index_through_another_name(tmp_path, monkeypatch, reach, path):
+    """An unchanged input a capture clones (``delegate_directory._clone_from_source``) can be a hard link to this
+    process's live WAL index under an ordinary name, which the index rule, a name, does not see: a raw read through it
+    borrows a descriptor of a file no connection is counted on, and its return closes it, dropping the read
+    transaction's locks. So the capture never opens its source (``clonefile`` clones by name on macOS, and on Linux the
+    capture's helper process opens it: ``linux_helper``, the real helper on any POSIX host) and the checks read the
+    clone; it never clones a ``-shm`` name (whose index check reads its sibling's header, here the link's), and a link
+    renamed over the checked entry before the clone is cloned out of this process too: each is left to the engine's
+    copy, the read transaction keeps its read mark and no descriptor is borrowed."""
+    from ouroboros import artifact_storage, confined_files, delegate_directory
+
+    if path == "native" and not artifact_storage.clone_supported():
+        pytest.skip("no clone on this platform")
+    if path == "linux_helper":
+        _linux_helper(monkeypatch)
+    use_journal(monkeypatch, "WAL")
+    data, folder = tmp_path / "data", tmp_path / "work"
+    database = _live_store(data)
+    index = database.with_name(database.name + "-shm")
+    folder.mkdir()
+    source = folder / ("notes-shm" if reach == "beside_a_link" else "unchanged.bin")
+    if reach == "linked":
+        os.link(index, source)
+    else:
+        source.write_bytes(b"an unchanged input\n" * 64)
+    if reach == "beside_a_link":
+        os.link(index, folder / "notes")
+    swapped = []
+
+    def linked_after_the_check(original, at):
+        def call(*args, **kwargs):  # the entry's stat said a plain file; the next step reaches the index
+            if not swapped and os.path.basename(args[at]) == source.name:
+                swapped.append(os.link(index, folder / ".link"))
+                os.replace(folder / ".link", source)
+            return original(*args, **kwargs)
+        return call
+
+    if reach == "linked_after_the_check":  # whichever comes first: an open of the entry, a clone or a helper's request
+        monkeypatch.setattr(confined_files.ConfinedDirectory, "open_for_read",
+                            linked_after_the_check(confined_files.ConfinedDirectory.open_for_read, 1))
+        monkeypatch.setattr(artifact_storage, "clone_file", linked_after_the_check(artifact_storage.clone_file, 0))
+        monkeypatch.setattr(artifact_storage._FirstClones, "_ask",
+                            linked_after_the_check(artifact_storage._FirstClones._ask, 1))
+    expected = {"sha256": "sha256:" + "0" * 64, "sizeBytes": os.stat(source).st_size}
+    key = store._identity_key(os.stat(index))
+    with store.open_store(data, write=False):
+        assert _reset_refused(database)
+        with artifact_storage.private_clones() as first:
+            captured = delegate_directory._clone_from_source(
+                source.name, tmp_path / "captured.bin", expected, first=first, source_root=folder,
+                staging=tmp_path / "staging", mode=0o600, secrets=())
+        assert _reset_refused(database), "the clone opened and closed a descriptor of the live index"
+        assert key not in store._INODES, "a descriptor of the index was borrowed"
+    assert captured is None and not (tmp_path / "captured.bin").exists()
+    assert len(swapped) == (reach == "linked_after_the_check")
+
+
 def _matrix(root):
     """Every name the index rule tells apart, in one task artifact folder; only links may be missing."""
     def database(path):

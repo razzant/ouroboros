@@ -88,8 +88,9 @@ def _drifted_no_change(manifest: Dict[str, Any]) -> bool:
 
 def _capture_failed_refusal(rid: str, cap_status: str, note: str, step: str = "") -> str:
     """The ONE typed refusal for disposing over a non-usable capture (C1-R3).
-    Shared by the capture-at-disposition seam and the reject branch's own guard
-    so they cannot drift; no caller records a disposition over this message. Its
+    Shared by the capture-at-disposition seam, the reject branch's own guard and a
+    folder run's remote projection (``integrate_directory_result``) so they cannot
+    drift; no caller records a disposition over this message. Its
     next step follows the cause (#1651): a blind repeat heals only a transient one."""
     return (
         f"⚠️ INTEGRATE_DELEGATED_CAPTURE_FAILED: run {rid} has no confirmed usable capture "
