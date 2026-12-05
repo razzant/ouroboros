@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.config import (
     SETTINGS_DEFAULTS, defaults_for_settings_document, normalize_settings_raw, serialize_settings,
 )
+from ouroboros.settings_defaults import GITHUB_LOCAL_REVISION
 from ouroboros.settings_scales import (
     EFFORT_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, LOCAL_GPU_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY,
     SUBAGENT_CAP_FORMAT_KEY,
@@ -28,6 +29,10 @@ from ouroboros.utils import atomic_write_json, write_text_atomic
 DEFAULT_COLAB_APP_ROOT = "/content/drive/MyDrive/Ouroboros"
 DEFAULT_COLAB_REPO_DIR = "/content/ouroboros_repo"
 DEFAULT_OFFICIAL_REPO_URL = "https://github.com/razzant/ouroboros.git"
+# The quickstart cell reads this from the checkout it selected before starting that checkout's server with a GitHub
+# token and no chosen code copy: this server connects or creates a copy only after the owner chose one. An older
+# server (no such name) connects or creates one from the token alone.
+CODE_COPY_WAITS_FOR_CHOICE = True
 
 _SECRET_KEYS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN")
 
@@ -87,8 +92,7 @@ def collect_colab_secrets() -> Dict[str, str]:
     Cloud.ru are collected optionally, and OpenRouter is prompted only if none
     is found, so a single-direct-provider Colab user is not forced to enter
     OpenRouter.
-    The GitHub token is optional (it only enables personal self-modification
-    persistence), so a quick prototype never blocks on a GitHub prompt.
+    The optional GitHub token enables GitHub tools and can restore a chosen code copy.
     """
     # Providers the one-click Colab launch can auto-route models for via
     # apply_runtime_provider_defaults (OpenRouter is the default aggregator;
@@ -182,14 +186,16 @@ def build_colab_settings(
     # former key is lost, then written back to Drive as the owner's choice. Private
     # sentinel keys stay out of the document; its format markers and local-only Fallback stay in.
     loaded = {k: v for k, v in normalize_settings_raw(document).items()
-              if not str(k).startswith("_") or k in (EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, MODEL_CAP_FORMAT_KEY,
-                                                      SUBAGENT_CAP_FORMAT_KEY,
+              if not str(k).startswith("_") or k in (GITHUB_LOCAL_REVISION, EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY,
+                                                      MODEL_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY,
                                                       LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY)} if document else {}
     if OWNER_CAP_FORMAT_KEY not in document and optional_bound_value(OWNER_CAP_KEY, document.get(OWNER_CAP_KEY)) == 1:
         loaded[OWNER_CAP_KEY] = ""  # Colab's own first-launch 1, read once as blank (migration A)
     settings.update(normalize_effort_document(loaded))
     if github_repo:
         settings["GITHUB_REPO"] = github_repo
+    elif "GITHUB_REPO" not in loaded:
+        settings.pop("GITHUB_REPO", None)
     for key, explicit in (
         ("TOTAL_BUDGET", None if total_budget is None else float(total_budget)),
         ("OUROBOROS_RUNTIME_MODE", runtime_mode),
@@ -291,7 +297,7 @@ def export_colab_env(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings_pa
     return env
 
 
-def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
+def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str, slug: str) -> bool:
     """Fast-forward the local branch to origin/<branch> if origin is ahead.
 
     Restores self-modification commits pushed to the personal origin in an
@@ -302,36 +308,46 @@ def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
     cwd = str(repo_dir)
     ref = f"refs/ouroboros-colab/personal/{branch}"
     try:
-        # Updates → Check fetches independently; it does not own this ref.
-        _run_colab_git_network(["fetch", "--no-write-fetch-head", "--refmap=", "origin",
-                                f"+refs/heads/{branch}:{ref}"], cwd=repo_dir)
-        tip = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=cwd,
-                             capture_output=True, text=True, check=True).stdout.strip()
-        rc = subprocess.run(["git", "merge", "--ff-only", tip], cwd=cwd, capture_output=True).returncode
-        return rc == 0
+        from ouroboros.repo_remotes import automatic_push_off, origin_endpoints
+        from supervisor.git_ops_remotes import _remote_in_use, personal_transfer_credentials
+
+        with _remote_in_use():
+            origin = origin_endpoints(repo_dir)
+            if automatic_push_off(repo_dir) or not origin.matches(slug):
+                return False
+            # Git uses origin's first fetch URL; scope credentials to it and leave the push URL alone.
+            config = personal_transfer_credentials(origin.fetch[:1])
+            options = [arg for entry in config for arg in ("-c", entry)]
+            _run_colab_git_network([*options, "fetch", "--no-write-fetch-head", "--refmap=", "origin",
+                                    f"+refs/heads/{branch}:{ref}"], cwd=repo_dir)
+            tip = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=cwd,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            if automatic_push_off(repo_dir) or origin_endpoints(repo_dir) != origin:
+                return False
+            rc = subprocess.run(["git", "merge", "--ff-only", tip], cwd=cwd, capture_output=True).returncode
+            return rc == 0
     except Exception:
         return False
 
 
 def configure_colab_personal_origin(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings: Dict[str, Any], *, branch: str = "ouroboros") -> Dict[str, Any]:
-    """Configure the personal origin remote, creating a fork when needed, and
-    best-effort restore prior self-modification commits pushed to that origin."""
+    """Best-effort restore from a previously chosen code copy."""
     from supervisor.git_ops_updates import FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending
 
     if colab_checkout_kind(pathlib.Path(repo_dir)) == "foreign":
         return {"ok": False, "message": FOREIGN_COLAB_CHECKOUT}
     if colab_update_pending(pathlib.Path(repo_dir)):
         return {"ok": False, "message": "Personal origin left unchanged during Colab update recovery."}
+    slug = str(settings.get("GITHUB_REPO") or "").strip()
+    if not slug:
+        return {"ok": True, "message": "No code copy configured", "repo": "", "restored_from_origin": False}
     token = str(settings.get("GITHUB_TOKEN") or "").strip()
     if not token:
         return {"ok": False, "error": "GITHUB_TOKEN is not configured"}
     from supervisor import git_ops
     git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), "", *git_ops.managed_branch_defaults(pathlib.Path(repo_dir)))
-    ok, message, resolved = git_ops.configure_personal_remote(str(settings.get("GITHUB_REPO") or ""), token, auto_fork=True, confirm_replace_origin=False)
-    restored = False
-    if ok and resolved:
-        settings["GITHUB_REPO"] = resolved
-        restored = _ff_to_origin_if_ahead(repo_dir, branch)
+    ok, message, resolved = git_ops.configure_personal_remote(slug, token)
+    restored = bool(ok and resolved and _ff_to_origin_if_ahead(repo_dir, branch, resolved))
     return {"ok": ok, "message": message, "repo": resolved, "restored_from_origin": restored}
 
 
@@ -364,14 +380,11 @@ def clone_or_update_repo(
     if "managed" in remotes:
         subprocess.run(["git", "remote", "set-url", "managed", source_url], cwd=str(repo_dir), check=False)
     else:
-        from ouroboros.repo_remotes import normalize_repo_slug
-        origin_url = ""
-        if "origin" in remotes:
-            origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=str(repo_dir), capture_output=True, text=True, check=False).stdout.strip()
-        # Only reclassify a clone-default origin still pointing at the official
-        # upstream as `managed`; a personal `origin` is the persistence target and
-        # must be preserved (role-based remotes: managed=official, origin=personal).
-        if "origin" in remotes and normalize_repo_slug(origin_url) == normalize_repo_slug(source_url):
+        from ouroboros.repo_remotes import origin_endpoints, same_repository
+
+        origin = origin_endpoints(repo_dir)
+        if (origin.replaceable and origin.fetch and origin.push
+                and all(same_repository(url, source_url, repo_dir) for url in (*origin.fetch, *origin.push))):
             subprocess.run(["git", "remote", "rename", "origin", "managed"], cwd=str(repo_dir), check=False)
             subprocess.run(["git", "remote", "set-url", "managed", source_url], cwd=str(repo_dir), check=False)
         else:

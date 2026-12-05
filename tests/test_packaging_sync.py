@@ -62,11 +62,14 @@ def test_web_package_lock_root_entries_match_version():
     assert version_carrier_desyncs(version, web_package_lock_text=lock_text, detailed=True) == []
 
 
-def test_push_to_remote_push_tags_compatibility(monkeypatch):
+def test_push_to_remote_push_tags_compatibility(tmp_path, monkeypatch):
     from supervisor import git_ops
+    from tests._workspace_git import git, git_repository
 
     commands = []
-    monkeypatch.setattr(git_ops, "_has_remote", lambda _name: True)
+    repo = git_repository(tmp_path / "repo", unborn=True)
+    git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(
         git_ops,
         "_git_network_bounded",

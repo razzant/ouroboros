@@ -55,10 +55,13 @@ starts working at once and does not open it; the wizard stays reachable at
 `/onboarding`. The check is that access is configured, not that it works: a wrong
 key shows at the first request. That is the usual first run of a container or a
 service unit configured by variables alone, and of a Colab launch, which saves the
-budget and Access level with the code of the final checkout. With a local update
-pending, the notebook starts the existing checkout after a successful `pip install -e .`,
-using its saved settings and leaving personal origin and Telegram setup alone. Every launch
-reads that file anew after the secrets prompt, so rerunning the cell keeps what Settings saved
+budget and Access level with the code of the final checkout. With an update or
+version switch pending, the notebook continues it with the saved settings, without Telegram setup.
+If a version it may start could create a GitHub fork or push code you keep here, the cell stops
+first; confirming an existing repository saves it and continues. If you keep code here and an allowed launch without
+`origin` may run a version that does not honor that choice, the cell warns each time. Leave `origin` unset until a
+compatible version is running. Every launch reads the settings file anew after the secrets prompt, so rerunning the
+cell keeps what Settings saved
 since, beside any launch variable set explicitly. A file it cannot read, an update channel saved
 after the checkout was chosen, or a change to the file after that final read (proved under the
 lock Settings' own Save takes, immediately before the write) stops the launch and leaves the file

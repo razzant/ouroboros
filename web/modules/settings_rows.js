@@ -469,13 +469,13 @@ export const ROWS = [
     // rows of the same kind that the page learns of when it reads. The legacy base address stands in the fold of the
     // OpenAI key's page.
     { id: 'GITHUB_TOKEN', keys: ['GITHUB_TOKEN'], page: 'accounts', fold: false,
-        name: 'GitHub token', meta: 'Pull requests, issues and its own repository.', more: '',
+        name: 'GitHub token', meta: 'Gives tools access to issues and pull requests without connecting a code copy.', more: '',
         control: { kind: 'secret' }, aliases: ['GitHub Token', 'Stored Secrets', 'Secrets', 'personal access token', 'PAT'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'GITHUB_REPO', keys: ['GITHUB_REPO'], page: 'accounts', fold: false,
-        name: 'GitHub repository', meta: 'Where Ouroboros keeps its own code, as owner/name.', more: '',
-        control: { kind: 'text', empty: 'none' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        name: 'GitHub code copy', meta: 'Optional destination for changes to Ouroboros itself.', more: '',
+        control: { kind: 'door', to: 'accounts/github-code' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OPENAI_BASE_URL', keys: ['OPENAI_BASE_URL'], page: 'accounts/key/openai', fold: true,
         name: 'Legacy base address', meta: 'An older OpenAI-style server reached with the OpenAI key. Empty uses OpenAI itself.',
         more: 'For installs that still use one. A new custom server gets its own key under OpenAI Compatible. '

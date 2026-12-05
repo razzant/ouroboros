@@ -224,8 +224,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
-        "_git_network_bounded", "_has_remote", "configure_remote",
-        "ensure_official_update_remote", "git_capture",
+        "_git_network_bounded", "_has_remote", "_managed_remote_name", "configure_remote",
+        "ensure_official_update_remote", "git_capture", "managed_update_remote_url",
     })),
     "supervisor/git_ops_rescue.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "DRIVE_ROOT", "REPO_DIR", "_atomic_write_bytes",

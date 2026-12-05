@@ -1899,27 +1899,47 @@ def test_generic_save_remerges_once_and_second_conflict_preserves_foreign_write(
         assert response.json()["code"] == "settings_precondition_failed" and response.json()["saved"] is False
 
 
-def test_github_follow_up_writes_one_field_and_the_save_answers_one_receipt(row_client, monkeypatch):
-    """The repository the remote resolved lands as one field: a write another process committed after the save
-    survives it, and the answer keeps the save's old side with the follow-up's value and token."""
-    from ouroboros.gateway import owner_settings
+def test_saving_only_the_github_token_does_not_configure_git(row_client, monkeypatch):
     from supervisor import git_ops
+
+    client, path, _ = row_client
+    provisioning = []
+
+    def record(*args, **kwargs):
+        provisioning.append((args, kwargs))
+        return False, "Synthetic provisioning blocked", ""
+
+    monkeypatch.setattr(git_ops, "configure_personal_remote", record)
+    response = client.post("/api/settings", json={"GITHUB_TOKEN": "fake-github-secret"})
+    assert response.status_code == 200, response.text
+    assert not provisioning, "Token-only must not provision Git"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["GITHUB_TOKEN"] == "fake-github-secret" and not stored.get("GITHUB_REPO")
+    assert response.json()["changes"]["GITHUB_TOKEN"] == {"withheld": "secret"}
+    assert "fake-github-secret" not in response.text
+
+
+@pytest.mark.parametrize("body,cleared", [
+    ({"GITHUB_REPO": "example/typed", "GITHUB_REPLACE_ORIGIN_CONFIRMED": True}, False),  # naming one needs its preview
+    ({"GITHUB_REPO": ""}, True),
+    ({"unset": ["GITHUB_REPO"]}, True),
+])
+def test_generic_settings_clear_the_code_copy_but_never_name_one(row_client, body, cleared, monkeypatch):
+    from supervisor import git_ops_remotes
+
+    calls = []
+    monkeypatch.setattr(git_ops_remotes, "keep_code_local", lambda: (calls.append("local_only") or True, ""))
     client, path, _ = row_client
     document = json.loads(path.read_text(encoding="utf-8"))
-    path.write_text(json.dumps({**document, "GITHUB_TOKEN": "gh-private", "GITHUB_REPO": "owner/old"}), encoding="utf-8")
-
-    def resolve(slug, token, **_kwargs):
-        owner_settings._owner_update_settings(owner_settings.fields_on_saved_document({"OUROBOROS_TOOL_TIMEOUT_SEC": 432}))
-        return True, "configured", "owner/resolved"
-
-    monkeypatch.setattr(git_ops, "configure_personal_remote", resolve)
-    response = client.post("/api/settings", json={"GITHUB_REPO": "owner/typed"})
-    assert response.status_code == 200, response.text
-    stored = json.loads(path.read_text(encoding="utf-8"))
-    assert stored["GITHUB_REPO"] == "owner/resolved" and stored["OUROBOROS_TOOL_TIMEOUT_SEC"] == 432
-    token = client.get("/api/settings").json()["_meta"]["tokens"]["GITHUB_REPO"]
-    assert response.json()["changes"]["GITHUB_REPO"] == {"old": "owner/old", "new": "owner/resolved", "token": token}
-    assert "gh-private" not in response.text
+    path.write_text(json.dumps({**document, "GITHUB_REPO": "example/old"}), encoding="utf-8")
+    response = client.post("/api/settings", json=body)
+    stored = json.loads(path.read_text(encoding="utf-8")).get("GITHUB_REPO", "")
+    assert calls == (["local_only"] if cleared else [])
+    if cleared:
+        assert response.status_code == 200 and not stored, response.text
+    else:
+        assert response.status_code == 409 and response.json()["code"] == "github_origin_confirmation_required"
+        assert stored == "example/old"
 
 
 @pytest.mark.parametrize("kind", ["structure", "checker", "scalar"])

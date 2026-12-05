@@ -206,7 +206,13 @@ def test_boot_finalize_restores_stash_and_is_replay_safe(tmp_path, monkeypatch, 
         settings_path.write_text(json.dumps(settings), encoding="utf-8")
         files = (git_dir / update_merge.UPDATE_TX_MARKER_NAME, meta_path, git_dir / "config", git_dir / "index", settings_path)
         before = [path.read_bytes() for path in files]
+        status_before = _git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
+        status_before.check_returncode()
+        assert not status_before.stdout, status_before.stdout
         _run_notebook_repo_recovery(repo, settings_path, settings)
+        status_after = _git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
+        status_after.check_returncode()
+        assert not status_after.stdout, status_after.stdout
         assert colab_bootstrap.clone_or_update_repo(repo, str(repo), source_branch="ouroboros") == repo
         assert "left unchanged" in colab_bootstrap.configure_colab_personal_origin(repo, tmp_path, {})["message"]
         assert _git(repo, "rev-parse", "HEAD").stdout.strip() == landed
