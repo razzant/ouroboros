@@ -28,14 +28,8 @@ import pathlib
 import pytest
 
 from ouroboros.tools import control_routing, control_scheduling, control_task_results
-from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.tool_result import (
-    LegacyTextResultAdapter,
-    ToolResult,
-    _install_tool_result_sidecar,
-    _published_tool_result,
-    _restore_tool_result_sidecar,
-)
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.tools.tool_result import LegacyTextResultAdapter
 from tests._published_results import published_result as _published  # noqa: F401 - also read by the differential suite
 
 
@@ -236,25 +230,20 @@ def test_an_id_this_tree_never_registered_has_no_result_to_read(tmp_path):
 
 
 def test_a_wait_that_embeds_the_unknown_read_keeps_the_wait_result(tmp_path):
-    """The embedded read publishes, but the wait returns a LONGER string.
-
-    The registry accepts a published result only when its text is exactly what the
-    handler returned, so the wait's own answer is never replaced by the read's
-    `unavailable` — the guard that keeps a helper's publication from escaping its
-    caller, asserted rather than assumed.
-    """
+    """The wait includes the lookup diagnostic but keeps its own result code."""
     ctx = _ctx(tmp_path)
-    sentinel = object()
-    token = _install_tool_result_sidecar(ctx, sentinel)
-    try:
-        text = control_task_results._wait_for_task(ctx, "4f2a1c", timeout_sec=0)
-        published = _published_tool_result(ctx, sentinel)
-    finally:
-        _restore_tool_result_sidecar(token)
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
 
-    assert text.startswith("Task wait timed out after ")
-    assert text.endswith("Task 4f2a1c: unknown or not yet registered")
-    assert isinstance(published, ToolResult) and published.text != text
+    waited = registry.execute_result("wait_task", {"task_id": "4f2a1c", "timeout_sec": 0})
+    read = registry.execute_result("get_task_result", {"task_id": "4f2a1c"})
+
+    assert (read.status, read.code) == ("unavailable", "LEGACY_UNAVAILABLE")
+    assert read.text == "Task 4f2a1c: unknown or not yet registered"
+    assert (waited.status, waited.code) == ("ok", "OK")
+    assert waited.text.startswith("Task wait timed out after ")
+    assert waited.text.endswith("\n\n" + read.text)
+    assert "whole_child_candidate" not in waited.meta
 
 
 def test_the_wait_set_cap_refusal_names_the_configured_cap(tmp_path):

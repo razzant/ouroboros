@@ -839,7 +839,6 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
         witness.leave()
 
 
-@POSIX_WITNESS
 @pytest.mark.parametrize("left_by_the_owner, retired", [(None, True), (False, False)], ids=["a measured retirement", "a lost witness"])
 def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(monkeypatch, left_by_the_owner, retired):
     """A wait for the handle's other owner that ran the deadline out: no new sample is taken, and only the proof a
@@ -861,6 +860,7 @@ def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(mon
     assert samples == ["read"], "nothing is measured once the deadline came"
 
 
+@POSIX_WITNESS
 @pytest.mark.parametrize("unknown", ["reaped unseen", "reaped after its exit was seen", "birth unread at creation"])
 def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, unknown):
     """Not contention: the leader was reaped by someone else (before its Popen saw the exit, so the witness field is
