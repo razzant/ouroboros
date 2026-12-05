@@ -79,10 +79,10 @@ def test_remote_investigation_preserves_folderless_scope(tmp_path, monkeypatch, 
     import subprocess
     from pathlib import Path
 
-    from ouroboros import delegate_custody as dc, skill_catalogue, subagent_work_order, subagent_worktrees
+    from ouroboros import delegate_custody as dc
+    from ouroboros import execution_domain, skill_catalogue, subagent_work_order, subagent_worktrees
     from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY, candidate_apply_possible
     from ouroboros.remote_engines import RemoteEngineGateway
-    from ouroboros import execution_domain
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
     from tests.test_investigation_start_roots import _consumer, _folderless, _scratch_files
 

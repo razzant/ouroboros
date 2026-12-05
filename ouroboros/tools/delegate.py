@@ -534,8 +534,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             readonly_root, root = inputs.scope_root, inputs.scope_root or root
             preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
-                target_root = record_auth["target_root"]
-                authority_source = record_auth["source"]
+                target_root, authority_source = record_auth["target_root"], record_auth["source"]
                 if workspace == "in_place":
                     snapshot, snap_error, resource_ref, run_binding = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
@@ -581,7 +580,6 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             instructions += inputs.instruction + run_binding  # also restated in continued prompts by their owners
             continuation = with_run_binding(continuation, authority, run_binding, execution_root or scope_root, inputs.selection_note, named_notes=_named_notes[0])
             sticky = authority.mode == "plan" or bool(continuation.custody.get("thread_id"))
-            # Use the thread's recorded folder for continuing turns, the current scope for a new plan.
             thread_folder = ((continuation.folder or "") if continuation.custody.get("thread_id") else scope_root) if sticky else ""
             used_workspace = start_workspace({"execution": {"workspaceRoot": execution_root}},
                                              root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else "",

@@ -1212,8 +1212,8 @@ def provision_payload_snapshot(
     data_dir: Optional[Any] = None,
 ) -> ExecutionSnapshotHandle:
     """Copy the loader-visible payload; a changed content hash refuses the start."""
-    from ouroboros.tools.delegate_integration import payload_content_hash
     from ouroboros.skill_loader import _iter_payload_files
+    from ouroboros.tools.delegate_integration import payload_content_hash
 
     def copy(target, dest):
         source_hash = payload_content_hash(target)

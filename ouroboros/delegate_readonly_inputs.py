@@ -81,9 +81,9 @@ NO_INPUTS = ReadonlyInputs("", "", None, "")
 def remote_input_snapshot(ctx, drive, gateway, authority, inputs, invocation_id, strategy, scope_paths):
     """Provision a Git landing area only for this new, host-prepared folderless investigation."""
     from ouroboros.delegate_shared import _fail
+    from ouroboros.subagent_worktrees import provision_input_snapshot
     from ouroboros.tool_access import folderless_scratch_dir
     from ouroboros.tools.delegate_integration import _record_baseline_manifest
-    from ouroboros.subagent_worktrees import provision_input_snapshot
 
     ref = getattr(gateway, "engine_ref", None) or {}
     if (not inputs.scope_root or authority.mode != "agent" or not authority.investigation
