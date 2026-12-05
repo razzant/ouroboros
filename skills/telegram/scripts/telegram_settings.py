@@ -231,8 +231,9 @@ def miniapp_enabled(state_dir: Path) -> bool:
     return raw in _TRUE
 
 
-def merge_settings(state_dir: Path, patch: dict[str, Any], api: Any = None) -> dict[str, Any]:
-    return merge_settings_if(state_dir, lambda _current: patch, api)[1]
+def merge_settings(state_dir: Path, patch: Any, api: Any = None) -> dict[str, Any]:
+    """Apply ``patch``, or what it decides from the settings inside their lock (``merge_settings_if``)."""
+    return merge_settings_if(state_dir, patch if callable(patch) else lambda _current: patch, api)[1]
 
 
 def _commit(api: Any, write: Any) -> None:
@@ -311,6 +312,7 @@ _SETTINGS_FORM_KEYS = (
 _PAIRING_CODE_FIELD, _PAIRING_DIGEST_KEY = "TELEGRAM_PAIRING_CODE", "TELEGRAM_PAIRING_DIGEST"
 _PAIRING_SPENT_KEY = "TELEGRAM_PAIRING_SPENT"  # lib/telegram_pairing.SPENT_KEY
 _PAIRING_CODE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+_PAIRING_LINK = re.compile(r"[0-9a-f]{64}")
 
 
 def _pairing_digest(code: Any, stored: dict) -> str | None:
@@ -321,6 +323,25 @@ def _pairing_digest(code: Any, stored: dict) -> str | None:
         return None
     armed = hashlib.sha256(code.encode("utf-8")).hexdigest()
     return None if armed == str(stored.get(_PAIRING_SPENT_KEY) or "").strip() else armed  # a binding spent it
+
+
+def _owner_decision(payload: dict, code: Any, names_owner: bool, setup: Any):
+    """A local Save's write, decided on the settings as they stand inside their lock: the code a setup post arms, and,
+    where the owner names the owner chat, the link that spends: the wizard's (``setup``), else the armed one. An
+    unverified record or a malformed field names none, and the spent mark that stands is then kept."""
+    def decide(current: dict) -> dict:
+        patch = dict(payload)
+        armed = _pairing_digest(code, current)
+        if armed:
+            patch[_PAIRING_DIGEST_KEY] = armed
+        if names_owner:  # like a binding: neither link becomes a second way in after a later unbind
+            patch[_PAIRING_DIGEST_KEY] = ""
+            for link in (setup, armed, current.get(_PAIRING_DIGEST_KEY)):
+                if isinstance(link, str) and _PAIRING_LINK.fullmatch(link):
+                    patch[_PAIRING_SPENT_KEY] = link
+                    break
+        return patch
+    return decide
 
 
 def _waiting_setup_link(api) -> Optional[str]:
@@ -401,23 +422,15 @@ def make_settings_save(api, setup_link: Any = None):
             saved_files_dir = validate_telegram_files_dir(stored.get("TELEGRAM_API_FILES_DIR")) or ""
         except ValueError:
             saved_files_dir = None
-        owner_ignored = server_ignored = False
-        if _PAIRING_CODE_FIELD in data:  # names who becomes the owner: the local session only, like the chat ID
-            armed = _pairing_digest(data.get(_PAIRING_CODE_FIELD), stored) if request_may_change_owner(request) else None
-            owner_ignored |= not request_may_change_owner(request)
-            if armed:
-                payload[_PAIRING_DIGEST_KEY] = armed
-        if request_may_change_owner(request) and str(payload.get("TELEGRAM_CHAT_ID") or "").strip():
-            # The owner names the owner chat: like a binding, it spends the posted code and the wizard's waiting link,
-            # so neither becomes a second way in after a later unbind.
-            payload[_PAIRING_DIGEST_KEY] = ""
+        local = request_may_change_owner(request)
+        owner_ignored, server_ignored = _PAIRING_CODE_FIELD in data and not local, False
+        names_owner, setup = local and bool(str(payload.get("TELEGRAM_CHAT_ID") or "").strip()), None
+        if names_owner:
             try:
-                spent = setup_link()
+                setup = setup_link()  # before the locked read of the settings: the order a moving code cannot slip
             except Exception:  # noqa: BLE001 — an unreadable record names no link to spend
-                spent = None
-            if spent:
-                payload[_PAIRING_SPENT_KEY] = spent
-        if not request_may_change_owner(request):
+                setup = None
+        if not local:
             if "TELEGRAM_CHAT_ID" in payload:
                 payload.pop("TELEGRAM_CHAT_ID", None)
                 owner_ignored = True
@@ -428,7 +441,9 @@ def make_settings_save(api, setup_link: Any = None):
             if "TELEGRAM_API_FILES_DIR" in payload:
                 server_ignored |= payload.pop("TELEGRAM_API_FILES_DIR") != saved_files_dir
         try:
-            merge_settings(Path(api.get_state_dir()), payload, api)
+            # A code names who becomes the owner: the local session only, like the chat ID.
+            code = data.get(_PAIRING_CODE_FIELD) if local else None
+            merge_settings(Path(api.get_state_dir()), _owner_decision(payload, code, names_owner, setup), api)
         except TelegramSettingsError as exc:
             return JSONResponse(
                 {"ok": False, "message": str(exc)},

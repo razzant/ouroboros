@@ -386,6 +386,25 @@ def source_by_id(rows: List[Dict[str, Any]], source_id: str) -> Optional[Dict[st
     return next((row for row in rows if row["id"] == str(source_id or "")), None)
 
 
+def source_token(row: Optional[Dict[str, Any]]) -> str:
+    """A starter item's ``source_view`` as the onboarding page holds it: its source's opaque ``source_key`` and
+    part (never an address), ``""`` when no source has the item's id. One source changed or replaced under the
+    same id changes it."""
+    return f"{source_key(row) or '?'}|{row.get('part') or ''}" if row else ""
+
+
+def moved_source_tokens(ids: Optional[List[str]], shown: Optional[Dict[str, str]],
+                        settings: Dict[str, Any]) -> List[str]:
+    """The ticked items whose source is no longer the token the page showed (``starter_sources``), read from the
+    settings a completion commits: one missing from ``shown`` too, since the page then did not say. ``[]`` when
+    the page sent no tokens (an older page; see ``skill_starter.reset_selection_for_completion``)."""
+    if shown is None or not ids:
+        return []
+    rows = load_sources(settings)
+    return [item for item in dict.fromkeys(ids)
+            if shown.get(item) != source_token(source_by_id(rows, item.partition("/")[0]))]
+
+
 def save_sources(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Persist the list and its Settings folder together under the settings lock."""
     from ouroboros.gateway.owner_settings import (
@@ -476,7 +495,8 @@ __all__ = [
     "BUILTIN_ID", "CLAWHUB_ID", "HUB_COMMUNITY_ID", "HUB_OFFICIAL_ID", "KINDS", "LOCAL_ID", "SOURCES_SETTING",
     "STANDARD_SKILL_FOLDERS", "SUGGESTIONS_SETTING", "SkillSourceError", "TRUSTS", "derived_sources", "load_sources",
     "normalize_source", "parse_sources", "repo_from_catalog_url", "repository_owner", "resolved_folder",
-    "save_sources", "source_by_id", "source_key", "source_suggestions", "source_view", "sources_problem",
+    "moved_source_tokens", "save_sources", "source_by_id", "source_key", "source_suggestions", "source_token",
+    "source_view", "sources_problem",
     "standard_skill_dirs", "effective_registry_url",
     "validate_git_url", "view_fields", "with_added_source", "with_changed_source", "without_source",
 ]

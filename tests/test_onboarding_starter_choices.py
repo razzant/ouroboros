@@ -147,10 +147,68 @@ def test_untouched_starter_offer_and_saved_default_select_the_same_skills(onboar
     assert onboarding.saved()["OPENAI_API_KEY"] == "fixture-key-for-onboarding"
 
 
+def _shown_views(ids):
+    """The views the Skills step shows for these items over the default sources (synthetic: no source is read)."""
+    from ouroboros.skill_sources import load_sources, source_by_id, source_token
+
+    rows = load_sources({})
+    return {item: source_token(source_by_id(rows, item.partition("/")[0])) for item in ids}
+
+
+def test_ticks_whose_shown_source_changed_are_asked_again_and_nothing_is_saved(onboarding):  # noqa: F811
+    """Finish sends the view each tick was shown from. Unchanged views save as before; a tick whose source is no longer
+    the one shown (another view, a missing view) refuses the whole completion with exactly those items, nothing
+    saved or started, so the page can ask for them again without losing the rest of the draft."""
+    ids = ["builtin/telegram", "ouroboros/duckduckgo"]
+    shown = _shown_views(ids)
+    assert shown["builtin/telegram"] == "builtin|" and shown["ouroboros/duckduckgo"].endswith("|official")
+    for moved, views in ((["ouroboros/duckduckgo"], {**shown, "ouroboros/duckduckgo": "git:another|official"}),
+                         (["ouroboros/duckduckgo"], {"builtin/telegram": shown["builtin/telegram"]}),
+                         (["builtin/telegram"], {**shown, "builtin/telegram": ""})):
+        refused = onboarding.client.post("/api/onboarding/complete", json={
+            **WIZARD_PAYLOAD, "starter_skills": ids, "starter_sources": views})
+        assert refused.status_code == 409, refused.text
+        body = refused.json()
+        assert (body["code"], body["saved"], body["items"]) == ("starter_source_changed", False, moved)
+        assert not onboarding.settings_path.exists() and "starter" not in onboarding.calls
+    saved = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "starter_skills": ids, "starter_sources": shown})
+    assert saved.status_code == 200, saved.text
+    assert [ids_ for _drive, ids_ in onboarding.calls["starter"]] == [ids]
+
+
+@pytest.mark.parametrize("page", ["current", "older"])
+def test_a_reset_binds_the_shown_view_and_an_older_page_s_external_tick_is_never_reinterpreted(
+        onboarding, monkeypatch, page):  # noqa: F811
+    """After Reset a page that sent its views binds exactly them. An older page that sent none cannot say which source
+    it showed: its built-in tick binds the one fixed built-in source, its Hub tick is bound unverified and settles as
+    not installed automatically, never from whatever source holds that id later."""
+    from ouroboros import skill_starter
+    from ouroboros.gateway import onboarding as routes
+    from ouroboros.skill_sources import load_sources
+    from tests._shared import _finish_reset
+
+    drive = onboarding.settings_path.parent
+    _finish_reset(drive)
+    monkeypatch.setattr(routes, "after_onboarding", lambda *_a, **_k: None)
+    ids = ["builtin/telegram", "ouroboros/duckduckgo"]
+    body = {"starter_skills": ids, **({"starter_sources": _shown_views(ids)} if page == "current" else {})}
+    completed = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **body})
+    assert completed.status_code == 200, completed.text
+    views = json.loads(onboarding.saved()[skill_starter.RESET_SELECTION_SETTING])["sources"]
+    assert views["builtin"] == {"key": "builtin", "part": ""}
+    assert views["ouroboros"].get("unverified", False) is (page == "older") and views["ouroboros"]["part"] == "official"
+    refusal = skill_starter._identity_refusal(views, load_sources(onboarding.saved()), "ouroboros/duckduckgo")
+    assert (refusal or {}).get("code") == ("source_unverified" if page == "older" else None)
+    assert skill_starter._identity_refusal(views, load_sources(onboarding.saved()), "builtin/telegram") is None
+
+
 @pytest.mark.parametrize("choices", [
     {"skill_source_trust": {"ouroboros": "always"}},
     {"skill_source_trust": {"no-such-source": "trusted"}},
     {"starter_skills": "builtin/telegram"},
+    {"starter_skills": ["builtin/telegram"], "starter_sources": ["builtin|"]},
+    {"starter_skills": ["builtin/telegram"], "starter_sources": {"builtin/telegram": 1}},
 ])
 def test_malformed_starter_choices_save_nothing_and_start_nothing(onboarding, choices):  # noqa: F811
     response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **choices})

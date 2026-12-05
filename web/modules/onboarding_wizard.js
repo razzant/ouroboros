@@ -1533,6 +1533,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
+        if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
         state.error = kept === earlier ? `${notice.text} — ${EARLIER_SAVE_KEPT_TEXT}` : notice.text;
         render();
     }

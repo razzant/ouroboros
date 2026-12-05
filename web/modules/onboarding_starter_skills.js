@@ -8,8 +8,10 @@
 // close the list together as «More». One small sentence explains where hub skills come from, with choices behind it. Inside a
 // group what works at once leads and what needs a key comes last. The rows arrive in one short sequence on entering
 // the step, both columns at one pace, never on a repaint (DESIGN §7). A skill that declares a connection card (`connection`) stands first, as that card
-// (onboarding_connection_card.js). Nothing installs here: the one atomic Finish carries the ticked ids, the trust
-// choices and a card's values, and the host installs them in the background after start. Summary shows one row back
+// (onboarding_connection_card.js). Nothing installs here: the one atomic Finish carries the ticked ids with the source
+// view each was shown from (`source_view`), the trust choices and a card's values, and the host installs them in the
+// background after start. A tick whose source changes under it (a later read, or Finish's 409 `starter_source_changed`)
+// is unticked and its row says so until the person ticks it again; nothing else of the draft moves. Summary shows one row back
 // to the step. A list that cannot be read leaves the host's defaults in place and says so. Where the step is not
 // offered (a returning install), Summary's row says skills change in Extensions › Skills and keeps the hub's trust
 // sentence with its choices, which Finish still applies.
@@ -21,6 +23,7 @@ import { createConnectionCard, normalizeConnection } from './onboarding_connecti
 const BUILT_IN_TITLE = 'Built in';
 const MORE = { category: 'more', label: 'More' };  // where categories of a single skill close the list together
 const ARRIVE_LAST = 12;  // a column's twelfth place and later arrive together: the whole entrance stays within 700 ms
+const RECHECK_TEXT = 'The source for this skill changed. Tick it again to install it.';
 const FOCUS_KEYS = ['starterItem', 'starterAll', 'starterTrustToggle', 'starterTrust', 'connectionToggle', 'connectionToken',
     'connectionCheck', 'connectionOption'];
 
@@ -86,6 +89,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     read = () => skillSourcesApi.starterSkills(), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, card = {} } = {}) {
     const state = { status: 'loading', groups: [], ticked: new Set(), trust: {}, rows: [], sources: [], more: 0, trustOpen: false, error: '', ticksChanged: false, untickNew: false };
     const editedTicks = new Set();
+    const recheck = new Set();  // ticks whose source changed after the page showed them: asked again, never re-ticked
     let host = null;
     let view = '';  // what the mounted node shows: the step's list, Summary's row, or nothing
     let painted = '';
@@ -114,26 +118,43 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     function chooseTick(id, checked) {
         state.ticksChanged = true;
         editedTicks.add(id);
-        if (checked) state.ticked.add(id);
-        else state.ticked.delete(id);
+        if (checked) { state.ticked.add(id); recheck.delete(id); } else state.ticked.delete(id);
     }
 
-    async function refresh() {
-        if (destroyed || (deadline !== null && now() > deadline)) return;
+    // A tick stays bound to the source the page showed it from: when that source changes, the tick goes and the row
+    // asks again, rather than carrying the old tick over to the new source.
+    function askAgain(id) {
+        state.ticksChanged = true;  // the list is explicit from here: an unread hub never turns it back into defaults
+        editedTicks.add(id);
+        recheck.add(id);
+        state.ticked.delete(id);
+    }
+
+    async function refresh({ force = false } = {}) {
+        if (destroyed || (!force && deadline !== null && now() > deadline)) return;
         try {
             const data = await read();
             if (destroyed) return;
-            const known = new Set(items().map((item) => item.id));
-            const groups = new Map(state.groups.map((group) => [group.category, group]));
-            for (const group of normalizeStarterGroups(data?.groups)) {
+            const shown = new Map(items().map((item) => [item.id, item]));  // whatever category it was shown in
+            const known = new Set(shown.keys());
+            const incoming = normalizeStarterGroups(data?.groups);
+            const moved = new Map(incoming.flatMap((group) => group.items.map((item) => [item.id, group.category])));
+            // One row per id: an item that moved category leaves its old group, so no stale twin keeps its old view.
+            const groups = new Map(state.groups.map((group) => [group.category, { ...group,
+                items: group.items.filter((item) => !moved.has(item.id) || moved.get(item.id) === group.category) }]));
+            for (const group of incoming) {
                 const merged = new Map((groups.get(group.category)?.items || []).map((item) => [item.id, item]));
                 for (const item of group.items) {
+                    // Any difference asks again, a view that went missing or appeared included: a tick never moves
+                    // silently to what a later read says.
+                    if (state.ticked.has(item.id) && shown.has(item.id)
+                        && shown.get(item.id).source_view !== item.source_view) askAgain(item.id);
                     merged.set(item.id, item);
-                    if (!known.has(item.id) && item.recommended && !state.untickNew) state.ticked.add(item.id);
+                    if (!known.has(item.id) && item.recommended && !state.untickNew && !recheck.has(item.id)) state.ticked.add(item.id);
                 }
                 groups.set(group.category, { ...group, items: [...merged.values()] });
             }
-            state.groups = [...groups.values()];
+            state.groups = [...groups.values()].filter((group) => group.items.length);
             refreshVoiceDefaults();
             state.rows = Array.isArray(data?.hub_rows) ? data.hub_rows.filter((row) => row?.id) : [];
             state.sources = Array.isArray(data?.sources) ? data.sources : [];
@@ -203,11 +224,13 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         // The catalog's own words translate (the interface layer); a name, a skill author's text and a line composed
         // from setting names stay as they are.
         const authored = (own) => (own ? '' : ' data-i18n-authored');
+        const again = recheck.has(item.id) && !on;
         return `<label class="skills-starter-skill" data-starter-skill="${escapeHtml(item.id)}" style="--arrive: ${order}">
             <input type="checkbox" class="ui-checkbox" data-starter-item="${escapeHtml(item.id)}"${on ? ' checked' : ''}>
             <span class="skills-starter-words"><strong${authored(title)}>${escapeHtml(title || item.name)}</strong>
                 <span class="skills-starter-pitch"${authored(pitch)}>${escapeHtml(pitch || item.description || '')}</span>${needs ? `
-                <span class="skills-starter-needs" aria-hidden="true">· ${escapeHtml(mark || 'needs setup')}</span><span class="skills-starter-sr"${authored(typeof item.needs === 'string')}>${escapeHtml(needs)}</span>` : ''}</span>
+                <span class="skills-starter-needs" aria-hidden="true">· ${escapeHtml(mark || 'needs setup')}</span><span class="skills-starter-sr"${authored(typeof item.needs === 'string')}>${escapeHtml(needs)}</span>` : ''}${again ? `
+                <span class="skills-starter-recheck" data-starter-recheck>${escapeHtml(RECHECK_TEXT)}</span>` : ''}</span>
         </label>`;
     }
 
@@ -334,6 +357,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const box = event.target.closest('[data-starter-item]');
         if (!box) return;
         chooseTick(box.dataset.starterItem, box.checked);
+        if (box.checked) box.closest('[data-starter-skill]')?.querySelector('[data-starter-recheck]')?.remove();
         const count = host.querySelector('.skills-starter-count');
         if (count) count.textContent = countText();
     }
@@ -377,13 +401,26 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             if (state.status !== 'ready') return {};
             if (!offered) return { skill_source_trust: { ...state.trust } };
             const connections = connection?.payload();
+            const ticked = tickedItems();
+            // The view each tick was shown from; a list without them (an older host) sends none and the host says so.
+            const views = ticked.every((item) => typeof item.source_view === 'string')
+                ? { starter_sources: Object.fromEntries(ticked.map((item) => [item.id, item.source_view])) } : {};
             return {
-                ...(useDefaults() ? {} : { starter_skills: tickedItems().map((item) => item.id) }),
+                ...(useDefaults() ? {} : { starter_skills: ticked.map((item) => item.id), ...views }),
                 skill_source_trust: { ...state.trust },
                 ...(connections ? { connections } : {}),
             };
         },
-        snapshot: () => ({ ...state, ticked: [...state.ticked], view, arrived, connection: connection?.snapshot() || null }),
+        /** Finish's 409 `starter_source_changed`: these ticks are unticked and asked again, and the list is read anew so
+         * a fresh tick carries the source as it is now; every other tick and choice stays. */
+        async reconfirm(ids) {
+            if (!offered) return;
+            for (const id of Array.isArray(ids) ? ids : []) if (typeof id === 'string') askAgain(id);
+            open();  // Return to the list in the same draft, just like Summary’s Change action.
+            paint();
+            await refresh({ force: true });
+        },
+        snapshot: () => ({ ...state, ticked: [...state.ticked], recheck: [...recheck], view, arrived, connection: connection?.snapshot() || null }),
         destroy() {
             destroyed = true;
             clearTimer(timer);

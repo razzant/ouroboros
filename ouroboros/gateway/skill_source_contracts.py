@@ -360,10 +360,13 @@ class StarterSkillItem(TypedDict, total=False):
     when the catalog says nothing) and ``mark`` the same in a few words for its row. ``recommended`` is the tick
     from the saved settings. ``default_with_keys`` gives supported voice key names and booleans the Accounts draft
     can update; an empty map leaves the default off (a voice declaration no bundled one matches, or a manifest not
-    read). ``needs_keys`` names settings the skill reads."""
+    read). ``needs_keys`` names settings the skill reads. ``source_view`` is the opaque view of the source this item is
+    offered from (its ``source_key`` and part, never an address; "" when no source has its id): Finish sends it back
+    for every ticked item (``starter_sources``)."""
 
     id: Required[str]
     name: Required[str]
+    source_view: str
     title: str
     pitch: str
     needs: Optional[str]

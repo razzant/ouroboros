@@ -1006,8 +1006,8 @@ link that hold it: a check that failed, is still running or never ran sends the 
 armed. A draft that is no token (a space or line break inside, more than 512 characters) is said so in the page and
 never checked or sent; the identity route answers it 400, never `refused`. Finish saves the token alone in its one
 settings write, never the code; the completion route refuses a card's values from the Telegram Mini App, since a code names the account's owner.
-Once that write is saved, the owner's consent (the code and the options) is noted in `state/skill_starter.json`
-(`connections`), never in Settings or a log. Once the skill serves, the host makes one post of every
+Before that write the owner's consent (the code and the options) is noted in `state/skill_starter.json`
+(`connections`), never in Settings or a log; a code that cannot be noted saves nothing. Once the skill serves, the host makes one post of every
 `store: skill_settings` value of the card that shares a route (here the code and the option) to
 `/api/extensions/<skill>/<route>` from the server itself over
 loopback, so the route's own guard (owner changes only from the owner's local session) reads it as local; no request
