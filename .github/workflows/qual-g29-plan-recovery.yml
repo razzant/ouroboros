@@ -1,0 +1,46 @@
+name: G29 plan recovery on Ubuntu
+on:
+  push:
+    branches: ['qual/g29-a-4e4655736e21']
+permissions:
+  contents: read
+jobs:
+  plan-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact product parent, then leave the QA-only commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = '06f087da965663c2e23043ed71dbbd04653673d9'
+          test "$(git rev-parse HEAD^^)" = '79adffc308b2880d3d5e1ee1b19a13c804fdbf55'
+          test "$(git rev-parse 'HEAD^^{tree}')" = '4e4655736e215a684ee5152881a0eaf5e6dddf8a'
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qual-g29-plan-recovery.yml')"
+          git checkout --detach '06f087da965663c2e23043ed71dbbd04653673d9'
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Exercise council recovery and the two named-reviewer request shapes
+        shell: bash
+        run: |
+          set -eu
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/test-env" uv sync --locked --group dev --extra browser --no-install-project --python "$(command -v python)"
+          py="$RUNNER_TEMP/test-env/bin/python"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/proof" --timeout 600 -- "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -q \
+            tests/test_plan_explicit_continuation.py::test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier \
+            tests/test_plan_explicit_continuation.py::test_collect_plan_session_seat_after_dispatcher_loss \
+            tests/test_plan_explicit_continuation.py::test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_billing \
+            tests/test_plan_explicit_continuation.py::test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one \
+            tests/test_plan_explicit_continuation.py::test_collect_plan_seat_requires_positive_windows_process_absence \
+            tests/test_review_operation_collection.py::test_pending_invocation_without_run_is_unknown_and_never_reposted \
+            tests/test_review_strict_model.py
