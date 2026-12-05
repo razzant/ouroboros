@@ -49,8 +49,8 @@ from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, capture, draft_signer,
                                        source_time_span)
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, render_memory_row, render_row_text, stamp_summary,
-                                           row_class, warm_lineage)
+from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
+                                           render_row_text, stamp_summary, row_class, warm_lineage)
 from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, fix_map, quote_line as quote_line,
                                          page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
@@ -589,30 +589,43 @@ def _row_texts(root: pathlib.Path, entries: List[Entry]) -> Dict[str, Dict[str, 
 
 
 def _row_head(entry: Entry, author: Mapping[str, Any]) -> str:
-    """``[<ts>; <author>; row:…]`` from a row's facts alone: the header of its line and of its address line."""
-    address, meta, _pos = entry
-    return f"[{meta.get('ts') or 'time not recorded'}; {author.get('label')}; {chat_chain.format_address(address)}]"
+    """``[<author>; row:…]`` from a row's facts alone (``memory_row_header``): the header of its line and of its
+    address line."""
+    return memory_row_header(entry[0], entry[1], author=author)
 
 
-def _row_line(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]], root: pathlib.Path | None = None) -> str:
+def _row_line(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]],
+              root: pathlib.Path | None = None, *, reaction_excerpt: bool = True) -> str:
     row = texts.get(entry[0]["row_sha256"])
     if row is None:
         return _row_head(entry, author) + " (row unreadable by its address)"
-    return render_memory_row(entry[0], row, author=author, indent=INDENT, model_reply=True, root=root)
+    return render_memory_row(entry[0], row, author=author, indent=INDENT, model_reply=True,
+                             reaction_excerpt=reaction_excerpt, root=root)
 
 
-def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]], root: pathlib.Path | None = None) -> Dict[str, Any]:
+def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]],
+            root: pathlib.Path | None = None, *,
+            heading: Optional[Mapping[str, Any]] = None, reaction_excerpt: bool = True) -> Dict[str, Any]:
     """A verbatim lane-1 line with the facts its address line needs (head, size, position); my human's side is
-    ``owner_speech``'s."""
-    from ouroboros.dialogue_provenance import owner_speech
+    ``owner_speech``'s. ``heading``: the author as the row's head prints it under a room line that states its
+    route (``label_under_route``), else ``author``; ``reaction_excerpt``: ``render_memory_row``'s. Only another
+    conversation's room sets them (``memory_view_conversations._write_lines``)."""
+    from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, wordless_reaction
     from ouroboros.memory_view_work import speech_facts
 
     row = texts.get(entry[0]["row_sha256"])
     facts = speech_facts(row or entry[1], author)
+    # Only an incoming wordless fact uses the compact target; outgoing receipts keep their full fact.
+    if (not reaction_excerpt and row is not None and author.get("kind") == "place_fact"
+            and row.get("direction") == "in" and row.get("type") != "presence_delivery" and row.get("text", "") == ""
+            and reaction_target_excerpt(_mapping(wordless_reaction(row).get("target")))):
+        facts["reaction_excerpt_omitted"] = True
+    heading = heading or author
     return {**facts, "owner_side": owner_speech(entry[1], author),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
-            "line": _row_line(entry, author, texts, root), "head": _row_head(entry, author), "kind": author.get("kind"),
+            "line": _row_line(entry, heading, texts, root, reaction_excerpt=reaction_excerpt),
+            "head": _row_head(entry, heading), "kind": author.get("kind"),
             "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2],
             "chars": len(facts["program_words"]) if "program_words" in facts else entry[1].get("text_chars", 0)}
 
@@ -692,7 +705,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
 def _loose_line(entry: Entry, cls: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]]) -> str:
     """A lane-2 row without a task: a host notice by its words, anything else by type and size only."""
     address, meta, _pos = entry
-    head = f"[{meta.get('ts') or 'time not recorded'}; {cls['author'].get('label')}; {chat_chain.format_address(address)}]"
+    head = _row_head(entry, cls["author"])
     fact = _typed_fact(meta)
     if fact:
         return f"{head} {fact}"
@@ -1121,19 +1134,22 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
     return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)}; opening, no retelling): " + " ".join(opening)[:160]
 
 
-def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
-    """All a range line reads of its rows (``_rows_line``): how many, how many are my replies, reactions and host
-    notices, and the time and address of the first and the last by position; a price of the line is keyed by it."""
+def stored_row_extents(items):
+    """Time and address in storage order, covering a coalesced row's captured bounds, not just its representative."""
     first = min(items, key=lambda i: i.get("first_pos", min(i["positions"]) if i.get("positions") else i["pos"]))
     last = max(items, key=lambda i: i.get("last_pos", max(i["positions"]) if i.get("positions") else i["pos"]))
+    first_addr = (first.get("stored_bounds") or (first.get("first") or first["address"],))[0]
+    last_addr = (last.get("stored_bounds") or (None, last.get("last") or last["address"]))[1]
+    return (str(first.get("first_ts") or first.get("ts")), first_addr), (str(last.get("last_ts") or last.get("ts")), last_addr)
+
+
+def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+    """A range line's price key: counts by kind and the stored endpoints with their timestamps."""
+    first, last = stored_row_extents(items)
     total = sum(int(item.get('occurrences', 1)) for item in items)
     hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
-    first_ts = str(first.get("first_ts") or first["ts"])
-    last_ts = str(last.get("last_ts") or last["ts"])
-    first_addr = str((first.get("stored_bounds") or (first.get("first") or first["address"],))[0])
-    last_addr = str((last.get("stored_bounds") or (None, last.get("last") or last["address"]))[1])
     return (total, sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
-            hosts, first_ts, first_addr, last_ts, last_addr)
+            hosts, *first, *last)
 
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:

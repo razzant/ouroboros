@@ -93,6 +93,24 @@ def test_a_failed_bind_leaves_no_trace_in_any_reader(bound, monkeypatch):
     assert registry.project_chat_for_task(bound, "t1") > 0  # the stored binding still reads
 
 
+@pytest.mark.parametrize("held_chat", [None, True, "1200", 0, -1, 2**63])
+def test_strict_binding_validates_the_held_address_before_using_the_reservation(tmp_path, monkeypatch, held_chat):
+    data = {"work": {"project_id": "alpha", "project_chat_id": held_chat}}
+    monkeypatch.setattr(registry, "_map", lambda *_: data)
+    rooms = registry.RoomResolver(tmp_path, strict=True, reserved={"alpha": {"chat_id": 1300}})
+    with pytest.raises(ValueError):
+        rooms.binding_chat("work")
+    assert rooms.binding_chat("unbound") == 0
+
+
+def test_strict_binding_keeps_the_registry_address_for_a_valid_held_address(tmp_path, monkeypatch):
+    data = {"work": {"project_id": "alpha", "project_chat_id": 1200}}
+    monkeypatch.setattr(registry, "_map", lambda *_: data)
+    rooms = registry.RoomResolver(tmp_path, strict=True, reserved={"alpha": {"chat_id": 1300}})
+    assert rooms.binding_chat("work") == 1300
+    assert registry.RoomResolver(tmp_path).binding_chat("work") == 1200
+
+
 def test_a_held_malformed_row_is_unavailable_to_a_strict_reader_and_absent_to_a_display(bound):
     save_bindings(bound, {"bindings": {**load_bindings(bound)["bindings"], "broken": None}})
     for read in (lambda: registry.project_binding_for_task(bound, "broken", strict=True),

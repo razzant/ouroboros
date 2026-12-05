@@ -565,24 +565,26 @@ def test_a_projects_other_openings_are_not_read_for_a_period_or_a_pages_end(tmp_
 
 @pytest.mark.parametrize("saved", ["exact", "client", "checksum"])
 def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_path, saved):
-    """An archived opening's list time is written "[1]" but filed under "". Only the old client-id probe finds it
-    in this fixture. Both the task page's rows and its persisted room end agree with the ordinary room read."""
+    """An archived opening's list time is written "[1]" but filed under "". The sole binding with an exact ref needs
+    neither a client id nor another binding's probe. The task page and its room end agree with the ordinary reader."""
     from ouroboros.projects_registry import create_project
 
     _dialogue.confirm_first_use(tmp_path)
     project = create_project(tmp_path, "archived-opening")
     room = int(project["chat_id"])
     work = {"ts": "2026-11-29T00:01:00Z", "chat_id": room, "direction": "out", "text": "the work", "task_id": "t-keep"}
-    opening = {"ts": [1], "chat_id": 1, "direction": "in", "text": "open the archive", "client_message_id": "archived"}
-    _dialogue.seed(tmp_path, live={"chat": [work, opening]})
+    opening = {"ts": [1], "chat_id": 1, "direction": "in", "text": "open the archive",
+               "client_message_id": "archived" if saved == "client" else ""}
+    twin = {**opening, "ts": "[1]"}  # same words and printed time, another original
+    _dialogue.seed(tmp_path, live={"chat": [work, opening, *([twin] if saved == "exact" else [])]})
     _dialogue.import_all(tmp_path)
     written = cc.row_address(opening)["ts"]
     assert (written, cc.row_slot(opening)) == ("[1]", (1, ""))
     ref = {"exact": _owner_ref(opening), "client": _owner_ref(opening, exact=False), "checksum": _checksum_ref(opening)}
     _bindings(tmp_path, project, {"t-keep": {**ref[saved], "ts": written}})
     whole = _whole(tmp_path, room)
-    assert [row["text"] for _address, row, _pos in whole] == ["the work"] + (
-        ["open the archive"] if saved == "client" else [])
+    assert [row["text"] for _address, row, _pos in whole] == ["the work", "open the archive"]
+    assert whole[-1][0]["row_sha256"] == cc.source_row_id(opening)
     end = max(pos for _address, _row, pos in whole)
     assert cc.last_room_position(tmp_path, str(room)) == end
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=room)
@@ -592,6 +594,23 @@ def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_pat
     record = ChronicleStore(tmp_path).get(page["node_id"])
     assert record["covers"]["rows"] == [address["row_sha256"] for address, _row, _pos in whole]
     assert record["metadata"]["terminal_after_pos"] == end
+    if saved == "exact":
+        import urllib.parse
+
+        from ouroboros.gateway import recall
+
+        query = [("words", "open the archive")]
+        status, scoped, _mode = recall.answer(tmp_path, [*query, ("room_id", str(room))])
+        assert status == 200 and scoped["total"] == 1, scoped
+        hit, = scoped["rows"]
+        assert hit["address"].endswith(whole[-1][0]["row_sha256"])
+        status, global_read, _mode = recall.answer(tmp_path, query)
+        assert status == 200 and global_read["total"] == 2
+        assert [row for row in global_read["rows"] if str(room) in row["rooms"]] == [hit]
+        parts = urllib.parse.urlsplit(hit["reopen"]["path"])
+        status, reopened, _mode = recall.answer(tmp_path, urllib.parse.parse_qsl(parts.query))
+        assert status == 200 and reopened["row"]["address"] == hit["address"]
+        assert set(reopened["row"]["rooms"]) == {"1", str(room)}
 
 
 def test_task_read_uses_the_rooms_joint_opening_probes_for_an_archived_stamp(tmp_path):
@@ -617,6 +636,15 @@ def test_task_read_uses_the_rooms_joint_opening_probes_for_an_archived_stamp(tmp
         ("archived opening", 0), ("other opening", 2),
     ]
     assert list(cc.iter_room_rows(tmp_path, str(room), task_ids=["t-unbound"])) == whole[:1]
+
+    from ouroboros.dialogue_recall import search
+    from ouroboros.dialogue_words import parse
+    from ouroboros.memory import Memory
+
+    found = search(Memory(tmp_path), parse(["archived opening"]), room=room, filters={})
+    address = cc.format_address(whole[0][0])
+    assert found["observed"] == 1 and [hit["address"] for hit in found["hits"]] == [address]
+    assert list(cc.iter_room_rows(tmp_path, str(room), from_addr=address, to_addr=address)) == whole[:1]
 
 
 def test_a_period_reads_past_the_first_batch_of_candidates(tmp_path, monkeypatch, decodes):

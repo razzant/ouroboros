@@ -181,12 +181,25 @@ def test_one_row_grammar_serves_memory_read_and_the_view_and_only_indents_later_
     address = chat_chain.row_address(row)
     author = row_author(row)
     header = memory_row_header(address, row, author=author)
-    assert header == (f"[2026-08-21T10:00:00+00:00; {author['label']}; {chat_chain.format_address(address)}]")
+    assert header == f"[{author['label']}; {chat_chain.format_address(address)}]"  # the time once, in the address
     assert render_memory_row(address, row, author=author) == _chronicle_view(row)  # memory_read prints it as is
     indented = render_memory_row(address, row, author=author, indent="  ")
     assert indented == header + " first line\n  ## not a section"
     assert "\n## " in _chronicle_view(row) and "\n## " not in indented
     assert memory_row_header(address, {"ts": ""}, author={}).startswith("[time not recorded; author not recorded; ")
+    other = {**row, "ts": "2026-08-21T10:00:00Z"}  # a time the address does not carry as recorded still leads
+    assert memory_row_header(address, other, author=author) == f"[2026-08-21T10:00:00Z; {header[1:]}"
+
+
+def test_memory_header_keeps_falsy_recorded_times_outside_the_unchanged_address():
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.dialogue_provenance import memory_row_header
+
+    for stamp in (0, 0.0, -0.0, False):
+        row = {"chat_id": 1, "ts": stamp, "direction": "in", "text": "A stored row"}
+        address = format_address(row_address(row))
+        assert address.startswith("row:1@#")
+        assert memory_row_header(row_address(row), row, author={"label": "User"}) == f"[{stamp}; User; {address}]"
 
 
 def test_memory_and_evidence_keep_a_relays_quoted_owner_words_and_what_a_reply_answers(tmp_path):
@@ -220,7 +233,7 @@ def test_memory_and_evidence_keep_a_relays_quoted_owner_words_and_what_a_reply_a
         assert "Please answer the owner." in text and "Why is that here?" in text
         assert format_address(row_address(owner)) in text and notice_address in text
     owner_text = render_memory_row(row_address(owner), owner, author=row_author(owner))
-    assert owner_text.startswith("[2026-10-01T00:01:00Z; ") and "Why is that here?" in owner_text
+    assert owner_text.startswith(f"[User; {format_address(row_address(owner))}] ") and "Why is that here?" in owner_text
     assert notice_address in owner_text and "A specific project observation." in owner_text
     evidence = read_room_source(tmp_path, beta["chat_id"], task_id="recipient")
     assert "Why is that here?" in evidence["text"] and notice_address in evidence["text"]

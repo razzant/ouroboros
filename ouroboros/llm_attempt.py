@@ -827,8 +827,8 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     return priced_for(candidate, context) if helper else candidate
 
 
-def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None):
-    """Close over one final candidate without putting it in accounting rows."""
+def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None, exposure=None):
+    """Close over the final candidate; adapter exposure facts describe it only in the seal."""
     predicate = current_physical_attempt_predicate()
 
     def _persist(reservation):
@@ -864,6 +864,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "candidate_context_sha256": request.candidate_context_sha256,
                 "candidate_context_size_bytes": request.candidate_context_size_bytes,
                 "candidate_measurement_kind": request.candidate_measurement_kind,
+                "exposure_facts": exposure(candidate) if exposure is not None else None,
                 "physical_context": asdict(request.physical_context) if request.physical_context is not None else None,
                 "file_witness": getattr(request.physical_context, "base_prompt_source", None),  # the seal's check only
                 "bible_witness": getattr(request.physical_context, "bible_source", None),

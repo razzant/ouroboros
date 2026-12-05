@@ -910,21 +910,21 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
 
     ctx = tools._ctx
     handoff = state.get("_working_handoff") or {}
-    same_id = str(handoff.get("source_task_id") or ctx.task_id) == str(ctx.task_id)
+    source_task = str(handoff.get("source_task_id") or ctx.task_id)  # load_recovery verified the frozen source's identity
+    same_id = source_task == str(ctx.task_id)
     restore_continuation_state(tools, state if same_id else {
         **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
                        "_delivery_effective_criteria", "_delivery_material_tool_indices"}},
-        "acceptance": {}}, messages, trace, usage, seen)
+        "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
     saved = state.get("usage") or {}
     if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
         usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     if record := saved.get(TIMEOUT_REPEAT_KEY):
-        source = str(handoff.get("source_task_id") or ctx.task_id)
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {
-            row: {"task_id": source, **record[row]} for row in ("first", "repeat") if isinstance(record.get(row), dict)})}
+            row: {"task_id": source_task, **record[row]} for row in ("first", "repeat") if isinstance(record.get(row), dict)})}
         if not same_id:
             usage.setdefault("_vision_caption_memo", dict(state["usage"].get("_vision_caption_memo") or {}))
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
@@ -961,7 +961,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     try:
         from ouroboros import delegate_custody as custody
 
-        runs = observe_task_runs(custody.custody_root(ctx), str(handoff.get("source_task_id") or ctx.task_id),
+        runs = observe_task_runs(custody.custody_root(ctx), source_task,
                                  reason="working_recovery_disclosure", request_stop=False)
     except Exception:
         runs = {"custody_read": "failed", "runs": []}

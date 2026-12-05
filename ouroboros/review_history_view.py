@@ -1260,6 +1260,7 @@ def review_note_options(ctx: Any) -> dict:
         "groupable": bool(entry["bound_decision"] and entry["row"].get("history_role") == "historical"),
         **({"concluded": True, "ended": entry["ended"]} if entry.get("concluded") else {}),
         "decision_kind": entry["row"].get("decision_kind"), "finding_id": entry["row"].get("finding_id"),
+        "history_role": entry["row"].get("history_role") or "unknown",
         **({"seat_id": entry["row"].get("seat_id"), "objection_id": entry["row"].get("objection_id")}
            if entry["row"].get("decision_kind") == "plan_objection" else {}),
         "status": {k: v for k, v in entry["row"].get("status", {}).items() if k != "rationale"}

@@ -32,7 +32,7 @@ from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKEN
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
-from ouroboros.loop_routes import fallback_candidates as _route_candidates
+from ouroboros.loop_routes import fallback_candidates as _route_candidates, working_messages_on_model_switch
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_candidate, _record_presend_fit_refusal,
                                          _run_emergency_address_pass, _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
@@ -67,11 +67,16 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
 
     The loop and discovery still hold the resident list by reference. The accepted call already recorded the
     measured facts; never replace them with a raw estimate or replay its reasoning to another family unsanitized."""
+    from ouroboros.context_renewal import retain_adopted_native_sources
+
+    slot = candidate.tools._ctx
+    retain_adopted_native_sources(messages, candidate.messages,
+                              source_target=(getattr(slot, "drive_root", None), getattr(slot, "task_id", "")))
     ctx.active_model, ctx.active_use_local = candidate.active_model, candidate.active_use_local
     messages[:] = candidate.messages  # the selection's sent facts are history, distinct from the adopted route
     if tool_schemas is not None:
         tool_schemas[:] = candidate.tool_schemas
-    plan, slot = candidate.context_fit_plan, candidate.tools._ctx
+    plan = candidate.context_fit_plan
     settle_copied_contributions(slot, messages)
     slot.active_model, slot.active_use_local = candidate.active_model, candidate.active_use_local
     if plan is not None:
@@ -83,7 +88,7 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
 def _fallback_rows(source, model, slot=None):
     """Copy the acting frame; no route may inherit another trial's narrowing, even in the same family (its notes: ``carry_contributions``)."""
     plan, messages, schemas, mode, acting = source
-    rows = LLMClient.sanitize_reasoning_on_model_switch(messages, acting, model)
+    rows = working_messages_on_model_switch(messages, acting, model, trial=True)
     rows = copy.deepcopy(messages) if rows is messages else rows
     carry_contributions(slot, messages, rows)
     return plan, rows, None if schemas is None else list(schemas), mode
@@ -1003,7 +1008,10 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
             waiter=current_model_wait(), is_primary=ctx.fallback_is_primary,
             usage=ctx.accumulated_usage, round_idx=ctx.round_idx)
     else:
-        prepared = LLMClient.sanitize_reasoning_on_model_switch(ctx.messages, ctx.active_model, model)
+        slot = ctx.tools._ctx
+        prepared = working_messages_on_model_switch(
+            ctx.messages, ctx.active_model, model,
+            source_target=(getattr(slot, "drive_root", None), getattr(slot, "task_id", "")))
         carry_contributions(ctx.tools._ctx, ctx.messages, prepared, adopt=True)  # the acting rows' copies replace them
     if native_reset:
         from ouroboros.llm_messages import drop_source_native_messages, reset_native_messages

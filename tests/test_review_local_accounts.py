@@ -20,6 +20,7 @@ from ouroboros.loop_tool_execution import process_tool_results
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.compact_context import _compact_context, record_context_view
 from tests import _legacy_plan_shared as legacy
+from tests._tool_result_delivery_shared import read_menu_json
 from tests.test_main_authored_context import call
 from tests.test_review_view_integration import _three, _capture, _index, harness as _harness, staged_body as _staged_body
 from tests.test_review_history_view import record_view
@@ -192,9 +193,11 @@ def test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
     observed = _capture(ctx)
     record_context_view(ctx, observed, [])
     inspection = json.loads(_compact_context(ctx, inspect=True))
-    entries = inspection["review_decisions"]["entries"]
+    menu = inspection["review_decisions"]
+    assert menu["source_status"] == "retained"
+    entries = read_menu_json(ctx, menu["source"])["entries"]
     group = [e["decision_ref"] for e in entries if e["groupable"]]
-    current = [e for e in entries if not e["groupable"] and e["bound_decision"]]
+    current = [e for e in entries if not e["groupable"] and e["decision_ref"]]
     assert group and current
     after, receipt, _ = apply_local(ctx, observed, FIRST, all_units=True, review_notes=[
         {"bound_decisions": group, "remark": "Earlier presentation alternatives.", "reason": "I chose charts under the prior owner contract; new accessibility needs may reopen that choice."},
