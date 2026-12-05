@@ -361,6 +361,14 @@ def test_contributor_packet_is_the_pre_move_packet(tmp_path, monkeypatch):
     for receipt in [*old["review_execution"]["receipts"], *new["review_execution"]["receipts"]]:
         if receipt["configured"].get("route", {}).get("kind") == "agent_session":
             receipt["configured"].pop("delivery", None)
+    # Declared (#4896): an API seat's observed model is the name its reply gives itself. The request and
+    # pricing target the pre-move packet showed there stays in the packet as ``api_response_target``.
+    # The golden's replies name no model, so those seats read ``not_reported``: not a mismatch.
+    for receipt in old["review_execution"]["receipts"]:
+        if receipt["configured"]["route"]["kind"] == "api_chat":
+            assert receipt["model_verification"] == "exact", receipt["slot_id"]
+            receipt.update(api_response_target=receipt["observed"]["model"], model_verification="not_reported")
+            receipt["observed"]["model"] = None
     assert new == old
 
     # The review ran the installed body's rules, not the proposal's relaxed
