@@ -954,6 +954,15 @@ test('a new agent is an unsaved form whose on/off is a field of it; its Save add
     const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
     assert.equal(field('enabled').getAttribute('role'), null, 'a checkbox of the form, not a switch that writes');
     assert.equal(field('enabled').classList.contains('ui-checkbox'), true);
+    // Each draft box's row is its label: the visible words press it, its name stays its own, its line describes it.
+    for (const [name, words] of [['enabled', 'Available'], ['review_eligible', 'Reviewer']]) {
+        const row = field(name).parentElement;
+        assert.equal(row.tagName.toLowerCase(), 'label');
+        assert.equal(row.classList.contains('agent-use'), true);
+        assert.equal(row.querySelector('.ui-row-title').textContent, words);
+        assert.equal(field(name).getAttribute('aria-label'), words);
+        assert.ok(field(name).getAttribute('aria-describedby').split(' ').includes(row.querySelector('.ui-row-meta').id));
+    }
     await page.press(field('enabled'), false);
     assert.equal(page.server.posts.length, 0, 'the on/off of an unsaved agent writes nothing');
     const save = page.container.querySelector('[data-editor-save]');
