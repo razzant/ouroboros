@@ -31,7 +31,8 @@ dependencies = [
     "requests",
     # Runtime self-update and install paths execute ``sys.executable -m pip``.
     # uv-created source/tool environments do not seed pip unless it is declared.
-    "pip",
+    # Floor: pip's vendored CA bundle drops the distrusted emSign ECC Root CA - G3 from 26.2.2.
+    "pip>=26.2.2",
     "httpx[socks]>=0.28",  # SOCKS transport plus socks5h URL support (HTTPX 0.28+).
     # Native process command/tree observations for shared-daemon custody on Windows.
     "psutil>=7.2; sys_platform == 'win32'",
