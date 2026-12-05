@@ -1050,9 +1050,11 @@ def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp
     names = [name for name in parameters if name != "self"]
     given = {"messages": [{"role": "user", "content": "hi"}], "model": "local", "use_local": True, "max_tokens": 32,
              "response_format": {"type": "json_object"}}
-    # The entry's parameters as they stood before ``work_role``, every one by position.
-    positional = [given.get(name, parameters[name].default) for name in names if name != "work_role"]
+    # The entry's parameters as they stood before ``work_role``, every one by position (keyword-only ones never are).
+    positional = [given.get(name, parameters[name].default) for name in names
+                  if name != "work_role" and parameters[name].kind is not parameters[name].KEYWORD_ONLY]
     call = getattr(client, entry)
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="positional")):
         reply = asyncio.run(call(*positional)) if entry == "chat_async" else call(*positional)
-    assert reply[0]["content"] == "OK" and names[-1] == "work_role"
+    assert reply[0]["content"] == "OK"
+    assert [name for name in names if parameters[name].kind is not parameters[name].KEYWORD_ONLY][-1] == "work_role"

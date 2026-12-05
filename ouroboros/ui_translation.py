@@ -33,6 +33,21 @@ permanent English. A batch cut by the output budget is a failed batch, never a p
 trusted one. Each applied batch broadcasts
 ``ui_i18n_updated`` so every client repaints from the new revision.
 
+A Telegram panel asks for its own words (``request_words``): the same worker takes exactly
+those keys from the same queue and writes them without that frame, so a press on the phone
+wakes neither the other waiting rows nor an open window; an ordinary batch leaves them alone,
+and what a person is shown as waiting counts them out (``i18n_memory.ordinary_row``).
+The window reads them with its next dictionary; an ordinary run that ends with nothing new of
+its own sends the one owed frame, unless a later revision's frame was handed on since. Every
+writer in this process hands its frame on through ``announce`` (an ordinary batch, an Import, a
+Regenerate, an owner pin relayed by the host or broadcast directly, and this catch-up). Under
+the worker's one short lock, per data root and language, a revision a taken frame already told
+of (that one or a later one, as a pin delayed in the host's queue may arrive) sends nothing and
+settles nothing; a newer one is enqueued without blocking, and only a frame the server loop took
+moves that mark and settles the quiet write it covers. The file's revision, which a refusal also
+advances, never does. A memory file rewound by hand under a running process is not followed:
+its lower revisions read as told until the process restarts.
+
 A free-text language ("Quenya", "invent a language and translate everything into it")
 becomes a language profile through ``resolve_language_request``: one light call answers
 the tag (a real BCP-47 tag, or ``art-x-<slug>`` for an invented language), the label,
@@ -72,7 +87,7 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 CatalogTable = Callable[[], Dict[str, str]]
 _EXTRA_CATALOGS: Dict[str, Tuple[CatalogTable, str]] = {}
-# Keys taken from the queue for the batch at the model right now, per language: the
+# Ordinary rows taken from the queue for the batch at the model right now, per language: the
 # gateway adds them to the pending count so the status never dips mid-batch.
 _IN_FLIGHT: Dict[str, int] = {}
 
@@ -175,15 +190,17 @@ def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tu
 
 def _light_route() -> Tuple[str, bool, bool]:
     """``(model, use_local, available)`` for the Light slot by its one rule (``route_choice.following_route``); a
-    cloud route without a credential takes the first credentialed slot, and a local-only install uses local."""
-    from ouroboros.provider_models import model_has_credentials, resolve_credentialed_model, review_model_uses_local
+    cloud route without a credential takes the first credentialed slot, and a local-only install uses local unless the
+    Light it follows can serve there (a subscription needs no key), as consolidation follows it."""
+    from ouroboros.provider_models import (local_only_review_route_env, model_has_credentials,
+                                           resolve_credentialed_model)
     from ouroboros.route_choice import following_route
 
     model, use_local = following_route("light")
     if not use_local:
-        model = resolve_credentialed_model(model)
-        use_local = review_model_uses_local(model)
-    return model, use_local, bool(model) and (use_local or model_has_credentials(model))
+        served = model_has_credentials(model, use_local=False)
+        model, use_local = resolve_credentialed_model(model), local_only_review_route_env() and not served
+    return model, use_local, bool(model) and (use_local or model_has_credentials(model, use_local=False))
 
 
 def _timeout_sec() -> float:
@@ -361,6 +378,24 @@ def _source_text(key: str, facts: Dict[str, Any], catalog: Dict[str, Dict[str, A
     return "" if memory.is_code_key(key) else memory.split_scope(key)[0]
 
 
+def _holds(current: Dict[str, Any], text: str, context: Dict[str, Any], *, panel: bool) -> bool:
+    """Whether the memory's entry already answers a request for ``text``. Pins hold even over a queued stale report.
+    A generated entry for a panel: unless it translates another English by its source or, written before text keys
+    kept one, its hash (a batch out while the panel was drawn may have written an older one). Anyone else's: unless it
+    translates another English by its source hash (a phone's batch may have written its own English under a window's
+    template key) or its reader reported it stale, and that report still counts when the very English it names was
+    written since without a window's frame."""
+    if current.get("provenance") != "generated":
+        return True
+    if panel:
+        return memory.translates(current, text)
+    known_source = current.get("source_hash")
+    if known_source and known_source != memory.source_hash(text):
+        return False
+    return not context.get("stale") or (
+        bool(known_source) and memory.key_text(context.get("source")) == memory.key_text(text))
+
+
 def _validate_answer(item: Dict[str, Any], answer: Dict[str, Any], categories: List[str]) -> Optional[Dict[str, Any]]:
     """``{"text"}`` or ``{"forms"}`` for a well-formed answer, else ``None``: the SAME placeholders
     as the source (specs included), no markup the source lacks, balanced inline slots, and for a
@@ -393,13 +428,15 @@ def _validate_answer(item: Dict[str, Any], answer: Dict[str, Any], categories: L
     return {"text": text} if _ok(text) else None
 
 
-def _broadcast(message: Dict[str, Any]) -> None:
+def _broadcast(message: Dict[str, Any]) -> bool:
+    """Whether a running server loop took the frame (``broadcast_ws_sync``); never whether a window read it."""
     try:
         from ouroboros.gateway.ws import broadcast_ws_sync
 
-        broadcast_ws_sync(message)
+        return broadcast_ws_sync(message) is True
     except Exception:
         log.debug("ui translation broadcast skipped", exc_info=True)
+        return False
 
 
 def _refuse(drive_root: pathlib.Path, tag: str, keys: List[str], reason: str) -> None:
@@ -410,44 +447,102 @@ def _refuse(drive_root: pathlib.Path, tag: str, keys: List[str], reason: str) ->
         log.debug("ui translation: refused keys not recorded", exc_info=True)
 
 
-def translate_batch(drive_root: pathlib.Path, tag: str, *, client: Any = None,
-                    limit: int = BATCH_KEYS) -> Dict[str, Any]:
+def translate_batch(drive_root: pathlib.Path, tag: str, *, client: Any = None, limit: int = BATCH_KEYS,
+                    only: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Take one batch from the queue, translate it, write it. Returns the batch facts
-    (``taken``, ``applied``, ``requeued``, ``dropped``, ``error``). Never raises."""
+    (``taken``, ``applied``, ``requeued``, ``dropped``, ``error``). Never raises. ``only`` takes those keys alone
+    (``memory.take_pending``) and tells no window: the facts carry the ``revision`` written instead. A code whose
+    host catalog says another English now is left to the ordinary run, which translates the catalog's."""
     facts: Dict[str, Any] = {"taken": 0, "applied": 0, "requeued": 0, "dropped": 0, "error": ""}
-    taken = memory.take_pending(drive_root, tag, limit)
+    catalog = None
+    if only:
+        catalog = catalog_entries()  # read once: the English a panel's words were admitted by is the English sent
+        only = {key: context for key, context in only.items()
+                if key not in catalog or memory.key_text(catalog[key]["text"]) == memory.key_text(context.get("source"))}
+    taken = memory.take_pending(drive_root, tag, limit, only)
     facts["taken"] = len(taken)
     if not taken:
         return facts
-    _IN_FLIGHT[tag] = len(taken)
+    _IN_FLIGHT[tag] = sum(memory.ordinary_row(key, row) for key, row in taken)
     try:
-        return _translate_taken(drive_root, tag, taken, facts, client=client)
+        _translate_taken(drive_root, tag, taken, facts, client=client, only=only, catalog=catalog)
     finally:
         _IN_FLIGHT.pop(tag, None)
+    if facts.get("named"):  # covered when the batch's own frame already told of its later revision
+        revision, count = facts.pop("named")
+        announce(drive_root, tag, revision, applied=count)
+    return facts
+
+
+def _name_sources(drive_root: pathlib.Path, tag: str, named: List[Tuple[str, str, Dict[str, Any]]],
+                  facts: Dict[str, Any], *, panel: bool) -> None:
+    """Write the English an older text-key entry's hash already proves (``memory.name_source``); nothing is asked of
+    the model. A panel's write is quiet (its ``revision``); an ordinary one is told after the batch
+    (``translate_batch``), so a batch that also buys words sends its one frame. A write that fails puts the taken rows
+    back as they were."""
+    changed = 0
+    retry = []
+
+    def _apply(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal changed
+        for key, text, row in named:
+            if memory.name_source(current, key, text):
+                changed += 1
+                continue
+            entry = current["entries"].get(key)
+            if not entry or (entry.get("provenance") == "generated" and
+                             ("source" not in entry or not memory.translates(entry, text))):
+                retry.append((key, row))  # Import or Regenerate changed the row before we took the file lock.
+        return current if changed else None
+
+    try:
+        written = memory.update_memory(drive_root, tag, _apply)
+    except (memory.MemoryFormatError, TimeoutError, FileNotFoundError) as exc:
+        facts["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        retry = [(key, row) for key, _text, row in named]
+    else:
+        if changed and panel:
+            facts["revision"] = written["revision"]
+        elif changed:
+            facts["named"] = (written["revision"], changed)
+    if retry:
+        memory.requeue_pending(drive_root, tag, retry)
+        facts["requeued"] += len(retry)
+    if len(named) > len(retry):
+        facts["satisfied"] = facts.get("satisfied", 0) + len(named) - len(retry)
 
 
 def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, Dict[str, Any]]],
-                     facts: Dict[str, Any], *, client: Any = None) -> Dict[str, Any]:
+                     facts: Dict[str, Any], *, client: Any = None,
+                     only: Optional[Dict[str, Dict[str, Any]]] = None,
+                     catalog: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     doc = memory.cached_memory(drive_root, tag)
-    catalog = catalog_entries()
+    catalog = catalog_entries() if catalog is None else catalog
     entries = (doc or {}).get("entries", {})
     batch: List[Dict[str, Any]] = []
     back: List[Tuple[str, Dict[str, Any]]] = []
     refused: List[str] = []
+    named: List[Tuple[str, str, Dict[str, Any]]] = []
     for index, (key, queued) in enumerate(taken):
-        text = _source_text(key, queued, catalog)
-        if not text:
-            facts["dropped"] += 1  # a code nobody can read the English of
+        # A panel asks in its own words; the row it took goes back as it was when the batch fails.
+        asked = queued if only is None else {"context": only[key]}
+        text = _source_text(key, asked, catalog)
+        if not text or only is not None and key in ((doc or {}).get("refused") or {}):
+            facts["dropped"] += 1  # a code nobody can read the English of, or a panel's refused while it asked again
             continue
         current = entries.get(key)
-        context_flags = queued.get("context") if isinstance(queued.get("context"), dict) else {}
-        if current is not None and not context_flags.get("stale"):
+        context = dict(asked["context"]) if isinstance(asked.get("context"), dict) else {}
+        if current is not None and memory.name_source({"entries": {key: dict(current)}}, key, text):
+            named.append((key, text, queued))  # its hash proves these words translate the template: name it
+            continue
+        if current is not None and _holds(current, text, context, panel=only is not None):
             facts["satisfied"] = facts.get("satisfied", 0) + 1  # already in the memory: nothing to buy
             continue
-        context = dict(queued.get("context") or {})
         context.pop("source", None)
         batch.append({"id": index, "key": key, "text": text, "plural": "{n}" in text,
                       "context": context, "queued": queued})
+    if named:
+        _name_sources(drive_root, tag, named, facts, panel=only is not None)
     if not batch:
         return facts
 
@@ -474,7 +569,7 @@ def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, 
         content, stop = _call_light(drive_root, messages, client=client, cache_affinity=f"{USAGE_CATEGORY}:{tag}")
     except LanguageResolveError as exc:
         memory.requeue_pending(drive_root, tag, [(item["key"], item["queued"]) for item in batch])
-        facts["requeued"] = len(batch)
+        facts["requeued"] += len(batch)
         facts["error"] = exc.code
         return facts
     except Exception as exc:  # noqa: BLE001 — a failed batch is requeued with its cause, attempts untouched
@@ -521,7 +616,9 @@ def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, 
         _refuse(drive_root, tag, refused, "no valid answer after the attempt bound")
     if accepted:
         hashes = {key: memory.source_hash(item["text"]) for item in batch for key in [item["key"]] if key in accepted}
-        sources = {item["key"]: item["text"] for item in batch if item["key"] in accepted and memory.is_code_key(item["key"])}
+        # The English each code translated, and a text key's when it is not the key's own (a window's template)
+        sources = {item["key"]: item["text"] for item in batch if item["key"] in accepted and (memory.is_code_key(
+            item["key"]) or memory.key_text(item["text"]) != memory.key_text(memory.split_scope(item["key"])[0]))}
         model, _use_local, _available = _light_route()
         applied = {"count": 0}
 
@@ -538,9 +635,10 @@ def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, 
             memory.requeue_pending(drive_root, tag, [(k, item["queued"]) for item in batch for k in [item["key"]] if k in accepted])
             return facts
         facts["applied"] = applied["count"]
-        if applied["count"]:
-            _broadcast({"type": "ui_i18n_updated", "language": tag, "revision": written["revision"],
-                        "applied": applied["count"]})
+        if applied["count"] and only is not None:
+            facts["revision"] = written["revision"]
+        elif applied["count"]:
+            announce(drive_root, tag, written["revision"], applied=applied["count"])
     return facts
 
 
@@ -560,10 +658,18 @@ class _Worker:
         self.status: Dict[str, Any] = {"state": "idle", "error": "", "updated_at": "", "applied": 0, "language": ""}
         self.batch_keys: Dict[str, int] = {}  # per language: the batch size the route's output bound allowed
         self.halt: Optional[threading.Event] = None  # the host's teardown event: no batch starts once it is set
+        self.due = False  # an ordinary run over the whole queue was asked for
+        self.asked: Dict[str, Dict[str, Dict[str, Any]]] = {}  # per language: the keys panels asked for, no others
+        self.quiet: Dict[Tuple[str, str], int] = {}  # (root, language) → the revision no window was told of
+        self.framed: Dict[Tuple[str, str], int] = {}  # (root, language) → the newest revision a taken frame told of
 
-    def schedule(self, drive_root: pathlib.Path) -> None:
+    def schedule(self, drive_root: pathlib.Path, tag: str = "", only: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         with self.lock:
             self.drive_root = pathlib.Path(drive_root)
+            if only is None:
+                self.due = True
+            else:
+                self.asked.setdefault(tag, {}).update(only)
             self.wake.set()
             if self.thread is None or not self.thread.is_alive():
                 self.stop.clear()
@@ -584,15 +690,55 @@ class _Worker:
                         self.thread = None  # nothing more to do: the next hook starts a new thread
                         break
                 continue
-            self.wake.clear()
-            root = self.drive_root
+            with self.lock:
+                self.wake.clear()
+                root, due, asked = self.drive_root, self.due, self.asked
+                self.due, self.asked = False, {}
             tag = memory.current_language()
             if root is None or not tag or is_english(tag):
                 self._set("idle")
                 continue
-            self._drain(root, tag)
+            if asked.get(tag):
+                self._drain(root, tag, asked[tag])
+            if due:
+                self._drain(root, tag)
 
-    def _drain(self, root: pathlib.Path, tag: str) -> None:
+    def _told(self, root: pathlib.Path, tag: str, only: Any) -> None:
+        """An ordinary run ended well: a quiet write no taken frame covered since is told now, once. A window may have
+        asked for those very words before, during or after it, and would otherwise wait for its next load. A press's
+        own run tells nothing; a frame the loop did not take leaves the debt for the next ordinary run."""
+        if only is not None:
+            return
+        key = _frame_key(root, tag)
+        with self.lock:
+            revision = self.quiet.get(key)
+            if revision is not None and self._hand_on(key, tag, revision, 0, _broadcast) == "covered":
+                del self.quiet[key]
+
+    def _quiet(self, root: pathlib.Path, tag: str, revision: int) -> None:
+        """A panel's write, owed a frame unless a taken frame already told of it or of a later revision."""
+        key = _frame_key(root, tag)
+        with self.lock:
+            if revision > self.framed.get(key, 0):
+                self.quiet[key] = max(self.quiet.get(key, 0), revision)
+
+    def _hand_on(self, key: Tuple[str, str], tag: str, revision: int, applied: Optional[int],
+                 send: Callable[[Dict[str, Any]], Any]) -> str:
+        """Under ``self.lock``, the one place a frame is checked and enqueued: ``covered`` when a taken frame already
+        told of this revision or a later one (no send; a newer quiet write stays owed), ``taken`` when the loop took
+        it (the mark moves and the quiet write it covers is settled), else ``not_taken`` (nothing moves)."""
+        if revision <= self.framed.get(key, 0):
+            return "covered"
+        frame = {"type": "ui_i18n_updated", "language": tag, "revision": revision,
+                 **({} if applied is None else {"applied": applied})}
+        if send(frame) is not True:
+            return "not_taken"
+        self.framed[key] = revision
+        if self.quiet.get(key, revision + 1) <= revision:
+            del self.quiet[key]
+        return "taken"
+
+    def _drain(self, root: pathlib.Path, tag: str, only: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         client = self.client_factory() if self.client_factory else None
         self.status["language"] = tag
         self._set("running")
@@ -600,8 +746,11 @@ class _Worker:
             pending = memory.pending_count(root, tag)
             if not pending:
                 self._set("idle")
+                self._told(root, tag, only)
                 return
-            facts = translate_batch(root, tag, client=client, limit=self.batch_keys.get(tag, BATCH_KEYS))
+            facts = translate_batch(root, tag, client=client, limit=self.batch_keys.get(tag, BATCH_KEYS), only=only)
+            if facts.get("revision"):
+                self._quiet(root, tag, facts["revision"])  # an ordinary batch's taken frame settles it in ``announce``
             self.status["applied"] = int(self.status.get("applied") or 0) + int(facts["applied"])
             if facts["error"] == "output_truncated" and int(facts["taken"]) > 1:
                 # The answer did not fit this route's output bound: the queue is asked again in half
@@ -617,6 +766,7 @@ class _Worker:
                 return
             if facts["taken"] == 0:
                 self._set("idle")
+                self._told(root, tag, only)
                 return
         self._set("idle")
 
@@ -648,6 +798,39 @@ def on_language_event(event: str, drive_root: pathlib.Path, tag: str) -> None:
         except Exception:
             log.warning("ui translation: catalog enqueue failed for %s", tag, exc_info=True)
     _WORKER.schedule(pathlib.Path(drive_root))
+
+
+def _frame_key(drive_root: Any, tag: str) -> Tuple[str, str]:
+    """One data root however it is spelled (a symlink, a relative path) and one language: resolved before any lock."""
+    try:
+        root = str(pathlib.Path(drive_root).resolve())
+    except (OSError, RuntimeError, TypeError, ValueError):
+        root = str(drive_root)
+    return root, normalize_language_tag(str(tag or "").strip()) or str(tag or "").strip()
+
+
+def announce(drive_root: pathlib.Path, tag: str, revision: int, *, applied: Optional[int] = None,
+             send: Optional[Callable[[Dict[str, Any]], Any]] = None) -> str:
+    """Hand ``ui_i18n_updated`` for ``revision`` on to open windows, as every writer in this process does (an ordinary
+    batch with its ``applied``, an Import or a Regenerate, an owner pin), and name the outcome: ``taken``,
+    ``covered`` (a taken frame already told of it or of a later revision: nothing is sent) or ``not_taken``. ``send``
+    is the writer's own seam (the gateway's, the host bridge's), else ``broadcast_ws_sync``; only ``True`` counts.
+    The check, the nonblocking enqueue and its mark land under one short lock, so no frame follows one it is older
+    than and a panel's quiet write a taken frame covers is owed nothing more. A frame not taken settles nothing: the
+    debt waits for the next ordinary run. Never a disk read inside the lock; never a claim that a window read."""
+    key = _frame_key(drive_root, tag)
+    with _WORKER.lock:
+        return _WORKER._hand_on(key, tag, int(revision), applied, send or _broadcast)
+
+
+def request_words(drive_root: pathlib.Path, tag: str, wanted: Dict[str, Dict[str, Any]]) -> None:
+    """Ask for exactly these keys (key → its English ``source``, role and slot names) in one queue write. Nothing
+    queued, nothing woken; the next drawing asks again."""
+    if not wanted or is_english(tag):
+        return
+    items = [{"key": key, "context": context} for key, context in wanted.items()]
+    if memory.record_missing(drive_root, tag, items, panel=True)["accepted"]:
+        _WORKER.schedule(drive_root, tag, dict(wanted))
 
 
 def start_background(drive_root: pathlib.Path, halt: Optional[threading.Event] = None) -> None:
@@ -754,5 +937,5 @@ __all__ = [
     "UI_TRANSLATION_MAX_TOKENS", "BATCH_KEYS", "MAX_ATTEMPTS", "LanguageResolveError",
     "register_catalog", "catalog_entries", "catalog_source_hashes", "enqueue_catalog",
     "translate_batch", "generator_status", "set_client_factory", "on_language_event",
-    "start_background", "stop_background", "resolve_language_request",
+    "announce", "request_words", "start_background", "stop_background", "resolve_language_request",
 ]

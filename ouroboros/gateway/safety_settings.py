@@ -111,11 +111,6 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
         if "OUROBOROS_SUBAGENTS" in settings:
             canonical = normalize_configured_subagents(settings["OUROBOROS_SUBAGENTS"])[1]
             settings["OUROBOROS_SUBAGENTS"] = canonical
-        from ouroboros.config import load_settings
-        from ouroboros.remote_placement import save_route_error
-
-        if route_error := save_route_error(settings, load_settings()):  # as Settings judges it: Main alone names one
-            return unsaved_error(route_error, 400, code="remote_route_role_invalid")
         safety_configuration(settings)
         # What Main or a role that follows it would newly send to a server engine: judged under the write with the
         # owner's ``recipient_confirmation`` beside ``settings`` (gateway.settings._run_settings_writer); this door may
@@ -139,10 +134,13 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
         if action == "safety_model":
             from ouroboros.config import load_settings_lock_held
             from ouroboros.gateway.settings import REVIEW_LANES_KEY, review_pool_save_judgement
+            from ouroboros.remote_placement import save_route_error
             from ouroboros.server_runtime import has_startup_ready_provider
 
             # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
             stored = load_settings_lock_held(persist_upgrades=False)
+            if error := save_route_error(changes, stored):
+                raise _RemoteRouteInvalid(error)
             effective = {**stored, **changes}
             if str(effective.get("LOCAL_MODEL_SOURCE", "") or "").strip() and not has_startup_ready_provider(effective):
                 raise ValueError("Local-only setups must route at least one model to the local runtime.")
@@ -173,8 +171,14 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
             return post_commit_failure_response(exc, boundary)
         if isinstance(exc, _EmptyReviewPool):
             return unsaved_error(str(exc), 400, code="empty_review_pool")
+        if isinstance(exc, _RemoteRouteInvalid):
+            return unsaved_error(str(exc), 400, code="remote_route_role_invalid")
         raise
 
 
 class _EmptyReviewPool(ValueError):
     """This exact locked roster needs the owner's empty-pool confirmation."""
+
+
+class _RemoteRouteInvalid(ValueError):
+    """A touched model role cannot use that computer in the settings being saved."""

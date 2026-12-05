@@ -147,10 +147,16 @@ whole settings file or credentials. Repeated restarts do not fix a parser mismat
 ## Moving an installed app to a new bundled Python
 
 Packages built from this source bundle CPython 3.12.15; 7.11.0 and earlier
-bundle Python 3.10. Pillow 13, which carries the image-decoder security
-fixes, needs Python 3.11 or newer, so an app on 3.10 keeps Pillow 12.3 after
-Dashboard → Updates: it keeps working, and stays exposed until the app itself
-is replaced. Only a new application package or image changes the interpreter.
+bundle Python 3.10. The image-decoder fixes in Pillow 13 and the model-download
+lock fixes in filelock 4.3.3 need Python 3.11 or newer. On Python 3.10,
+Dashboard → Updates keeps Pillow 12.3 and filelock 3.32.2 without those fixes.
+Plain pip installs on 3.10 have no new filelock requirement. Only a new
+application package or image changes the interpreter.
+
+On Unix, keep the Hugging Face model cache (normally `~/.cache/huggingface/hub`;
+overridable with `HF_HOME` or `HF_HUB_CACHE`) in a directory other accounts cannot
+modify. With the old lock library, a cache writable by other users can allow
+duplicate downloads or damage to files your account can write.
 
 Desktop (macOS, Windows, Linux):
 
@@ -173,12 +179,13 @@ Desktop (macOS, Windows, Linux):
    copy files on Python 3.12 ("changed during read" on attachments, generated
    images and delegated results); when nothing is newer, this Update
    changes nothing. To check, run the app's interpreter with your data directory's user
-   packages and expect 3.12.15 and Pillow 13. On macOS:
+   packages and expect 3.12.15 and Pillow 13. With this checkout's runtime lock,
+   filelock should report 4.3.3. On macOS:
 
    ```bash
    PYTHONUSERBASE="$HOME/Ouroboros/data/state/python-userbase" \
      /Applications/Ouroboros.app/Contents/Frameworks/python-standalone/bin/python3 \
-     -B -c "import sys, PIL; print(sys.version.split()[0], PIL.__version__, PIL.__file__)"
+     -B -c "import sys, PIL, filelock; print(sys.version.split()[0], PIL.__version__, PIL.__file__); print(filelock.__version__, filelock.__file__)"
    ```
 
    On Linux the interpreter is `_internal/python-standalone/bin/python3` in the
@@ -200,9 +207,9 @@ new app and start the kept one: it reads its own 3.10 packages and environments
 rebuild again. A managed container moves the same way: Update on the current
 image, then start the new image on the same volumes (Containers below).
 Android's Ubuntu 24.04 environment already runs Python 3.12, so its Update alone
-brings Pillow 13. A source checkout on Python 3.10 keeps Pillow 12.3; recreating
-its environment on Python 3.12
-(`uv sync --locked --extra browser --group dev --python 3.12`) brings Pillow 13.
+brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 keeps
+Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
+(`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
 The move leaves what only the old app reads; delete it once that app is gone:
 `state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)

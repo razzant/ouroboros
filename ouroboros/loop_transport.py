@@ -68,6 +68,7 @@ from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
+from ouroboros.model_slots import local_lane_label
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -101,8 +102,13 @@ class TransportWaitEpisode:
     outcome_custody: Dict[str, Any] = field(default_factory=dict)
     continuation_granted: bool = False
     engine_unanswered: bool = False  # its latest failure: the own Claudexor daemon, before create (``engine_unanswered``)
+    consent_unconfirmed: bool = False  # its latest failure: its server engine not confirmed (``consent_unconfirmed``)
     # A context-only place arrival shortens no backoff: it reaches the next round's drain at the scheduled redial.
     mailbox_peek: OwnerMailboxPeek = field(default_factory=lambda: OwnerMailboxPeek(waking_only=True), repr=False)
+
+    def note_unsent(self, usage: Any) -> None:
+        """Word the next notes by the latest failure: ``None`` for one that was sent or refused by the provider."""
+        self.engine_unanswered, self.consent_unconfirmed = engine_unanswered(usage), consent_unconfirmed(usage)
 
     @property
     def waited_sec(self) -> float:
@@ -264,6 +270,10 @@ PRIMARY_REFUSAL_KINDS = frozenset({"provider_transient", "rate_limit"})
 
 
 SLOT_WAITED_KEY = "_slot_waited_sec"  # a work's seconds in the install's own queue so far (its facts line states them)
+CONSENT_WAIT_WORDS = ("🌐 Sending to this work's server engine is not confirmed where the work runs now, or its confirmation "
+                      "cannot be read, so this request was not sent ($0). Confirm it with the model on this work's card or in "
+                      "its room's Model sheet (the Main chat's, outside a room); the work keeps its model and retries by "
+                      "itself within its existing limits.")
 
 
 def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = None) -> Callable[[float, bool], None]:
@@ -288,6 +298,18 @@ def engine_unanswered(usage: Any) -> bool:
     if not isinstance(usage, dict) or usage.get("_last_llm_error_kind") != "transport_unavailable":
         return False
     return daemon_not_delivered(usage.get("_acting_route_failure") or usage.get("_last_llm_failure"))
+
+
+def consent_unconfirmed(usage: Any) -> bool:
+    """The acting route's latest attempt met this computer's own refusal to send to a server engine for this work where it
+    runs now, its confirmation absent or unreadable alike (``remote_recipients.admit_send``): nothing was sent, and the
+    wait's words (``CONSENT_WAIT_WORDS``) claim neither. Routes and redials stay; a confirmation lets the next one through."""
+    from ouroboros.remote_recipients import SEND_REFUSAL
+
+    if not isinstance(usage, dict) or usage.get("_last_llm_error_kind") != "transport_unavailable":
+        return False
+    failure = usage.get("_acting_route_failure") or usage.get("_last_llm_failure") or {}
+    return failure.get("provider_code") == SEND_REFUSAL
 
 
 def primary_refusal_wait(ctx: Any, error_kind: str) -> bool:
@@ -390,9 +412,8 @@ def reconcile_transport_wait(
     probe's freshness bound at that failure. A granted continuation whose round
     made no new attempt (a failed probe, a call that yielded to control) keeps
     its grant untouched. An answer or any other failure class ends the latch
-    exactly as before. ``engine_unanswered`` follows each redial's own failure (a deadline
-    refusal tries nothing and keeps it): a silent own daemon sets it; any other transport
-    failure, a dispatched unknown or a received refusal clears it.
+    exactly as before. ``engine_unanswered`` and ``consent_unconfirmed`` follow each redial's own failure
+    (a deadline refusal tries nothing and keeps them); the consent words are said whenever it begins.
     """
     pending = dict((getattr(ctx, "_accumulated_usage", {}) or {}).get("_pending_transport_outcome") or {})
     unknown_again = error_kind == "provider_outcome_unknown" and new_generation_after_unknown(ctx)
@@ -401,7 +422,8 @@ def reconcile_transport_wait(
         # Catalog readiness is not generation recovery. Keep the existing episode's
         # pacing, elapsed bound and prior unknown custody; only a real answer ends it.
         # A received refusal is no silent daemon: the engine's words leave with that failure.
-        episode.wait_cause, episode.continuation_granted, episode.engine_unanswered = error_kind, False, False
+        episode.wait_cause, episode.continuation_granted = error_kind, False
+        episode.note_unsent(None)
         return episode
     if (episode is not None and not episode.continuation_granted and not msg_present and pending and not unknown_again
             and error_kind == episode.wait_cause == "provider_outcome_unknown"):
@@ -427,7 +449,7 @@ def reconcile_transport_wait(
             # disclosed in the transcript) and resumes free redials.
             episode.continuation_granted = False
             episode.wait_cause = error_kind
-            episode.engine_unanswered = engine_unanswered(getattr(ctx, "_accumulated_usage", None))
+            episode.note_unsent(getattr(ctx, "_accumulated_usage", None))
             if error_kind == "provider_outcome_unknown":
                 episode.started_at = time.time()
                 episode.outcome_custody = pending
@@ -439,8 +461,8 @@ def reconcile_transport_wait(
                 outcome_custody=episode.outcome_custody,
             )
             if error_kind == "transport_unavailable":  # the grant note said "continuing"; the owner must hear otherwise
-                emit_progress("🌐 The new attempt could not reach the provider — waiting and redialing "
-                              "automatically (that attempt was $0).", incident=None)
+                emit_progress(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else "🌐 The new attempt could not reach "
+                              "the provider — waiting and redialing automatically (that attempt was $0).", incident=None)
             return episode
     if (episode is not None and not msg_present
             and episode.wait_cause != "provider_outcome_unknown" and unknown_again):
@@ -448,7 +470,8 @@ def reconcile_transport_wait(
         # episode now needs upstream proof before its next attempt; the clock,
         # backoff and redial count carry over instead of a fresh 4s episode.
         # That attempt was sent: no "not sent" or silent-engine words remain.
-        episode.wait_cause, episode.engine_unanswered = "provider_outcome_unknown", False
+        episode.wait_cause = "provider_outcome_unknown"
+        episode.note_unsent(None)
         episode.started_at = time.time()
         if pending:
             episode.outcome_custody = pending
@@ -476,6 +499,7 @@ def reconcile_transport_wait(
             interactive=interactive,
             wait_bound_sec=float(get_task_idle_timeout_sec()) if interactive else None,
             engine_unanswered=engine_unanswered(getattr(ctx, "_accumulated_usage", None)),
+            consent_unconfirmed=consent_unconfirmed(getattr(ctx, "_accumulated_usage", None)),
         )
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="entered",
@@ -493,6 +517,7 @@ def reconcile_transport_wait(
              "at once per model and trying again automatically ($0)." if capacity_refusal(getattr(ctx, "_accumulated_usage", None)) else
              "🌐 The local Claudexor engine is not answering, so this request was not sent ($0 for it). The work keeps "
              "its model, tries no other route and retries automatically within its existing limits." if episode.engine_unanswered else
+             CONSENT_WAIT_WORDS if episode.consent_unconfirmed else
              "🌐 The request did not reach the provider — waiting and redialing automatically (failed attempts are $0).")
             + ("" if interactive else " Stop cancels."),
             incident=None,
@@ -512,7 +537,7 @@ def reconcile_transport_wait(
             (f"🌐 Primary provider answered after {elapsed / 60.0:.1f} min — resuming."
              if episode.wait_cause in PRIMARY_REFUSAL_KINDS else
              f"🌐 Model response received after {elapsed / 60.0:.1f} min — resuming."
-             if episode.engine_unanswered else
+             if episode.engine_unanswered or episode.consent_unconfirmed else
              f"🌐 Provider connection restored after {elapsed / 60.0:.1f} min — resuming."),
             incident=None,
         )
@@ -536,7 +561,11 @@ def reconcile_transport_wait(
             )
         return None
     if error_kind == "transport_unavailable":  # the latest redial's own failure words the next notes
-        episode.engine_unanswered = engine_unanswered(getattr(ctx, "_accumulated_usage", None))
+        was = episode.consent_unconfirmed
+        episode.note_unsent(getattr(ctx, "_accumulated_usage", None))
+        if episode.consent_unconfirmed and not was:  # an outage turned into it: said now, as at an entry
+            episode.last_note_monotonic = time.monotonic()
+            emit_progress(CONSENT_WAIT_WORDS, incident=None)
     return episode
 
 
@@ -676,8 +705,10 @@ def transport_wait_step(
     if remaining is not None:
         remaining = max(0.0, remaining)
     capacity = capacity_refusal(getattr(getattr(tools, "_ctx", None), "_accumulated_usage", None))
-    unsent = capacity or episode.engine_unanswered  # the latest request was not sent: no slot, or no own daemon
+    # The latest request was not sent: no slot, no own daemon, or no confirmation to send to its server engine.
+    unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
     waiting_for = ("a free local model slot" if capacity else "the local Claudexor engine" if episode.engine_unanswered
+                   else "a confirmation to send to its server engine" if episode.consent_unconfirmed
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
 
     def _ended(detail: str) -> bool:
@@ -723,7 +754,8 @@ def transport_wait_step(
         episode.last_note_monotonic = time.monotonic()
         emit_progress(f"🌐 Still waiting for {waiting_for} — {elapsed / 60.0:.0f} min elapsed, {episode.redials} " + (
             "retries; the latest request was not sent" if unsent else "redials")
-            + ("; the work keeps its model" if episode.engine_unanswered else "") + "; will resume automatically.",
+            + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
+            + "; will resume automatically.",
             incident=None)  # a periodic note is never a toast; the episode always passes incident=
     emit_network_wait_event(
         drive_logs, task_id=task_id, phase="waiting", elapsed_sec=elapsed,
@@ -892,6 +924,7 @@ def _provider_terminal_text(
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
         subject = ("the primary provider was refusing requests" if wait_cause in PRIMARY_REFUSAL_KINDS
                    else "the local Claudexor engine was not answering" if engine_unanswered(accumulated_usage)
+                   else "sending to its server engine was not confirmed or could not be checked" if consent_unconfirmed(accumulated_usage)
                    else "requests were not reaching the provider" if wait_cause == "transport_unavailable"
                    else "the provider had not returned a usable answer")
         return (f"⚠️ The owner requested {action} while {subject}."
@@ -913,7 +946,7 @@ def _provider_terminal_text(
         )
     if (not unknown and not is_deadline_exhausted and _unsent_call(failure)
             and (round_idx is not None or failure.get("presend_guidance")) and (not is_transport_wait or wait_cause in PRIMARY_REFUSAL_KINDS)
-            and not (is_transport_wait and (capacity_refusal(accumulated_usage) or engine_unanswered(accumulated_usage)))):
+            and not (is_transport_wait and any(own(accumulated_usage) for own in (capacity_refusal, engine_unanswered, consent_unconfirmed)))):
         default = "The local model connection failed before dispatch." if failure.get("use_local") else "The host could not send it."
         problem = "The model request did not start generation. " + _PRESEND_WORDS.get(failure.get("failure_code"), default)
         reset = failure.get("reset_at")
@@ -946,6 +979,9 @@ def _provider_terminal_text(
             # The last request's facts only: an earlier round may have walked, or adopted another route, before.
             text = ("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), and "
                     f"{subject} ended{waited} without completing.")
+        elif consent_unconfirmed(accumulated_usage):  # its server engine unconfirmed, or unreadable, where it runs now
+            text = ("⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be "
+                    f"checked: the last request was not sent ($0 for it), and {subject} ended{waited} without completing.")
         elif waited_sec > 0:
             text = (f"⚠️ The request did not reach the provider; {subject} waited and redialed for {waited_sec / 60.0:.1f} "
                     f"min{'' if interactive else ' until its own limits ran out'} and ended as an outage, not completed.")
@@ -972,6 +1008,9 @@ def _provider_terminal_text(
             words = reported_failure_words(reported_failure_cause(failure))
             diagnosis = words or f"The model provider {problem}."
             detail = provider_failure_hint(accumulated_usage, failure=failure).strip().removeprefix(words).strip() if words else ""
+            if not words and failure.get("tool_exchange_refused"):  # the ended call's own record (``call_llm_with_retry``)
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
+                detail = (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).strip()
             detail = "\n" + detail if detail else ""
             skipped = ""
             if displaced and displaced.get("trailing_skip", True):
@@ -989,6 +1028,9 @@ def _provider_terminal_text(
             kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
             diagnosis = (provider_failure_hint(accumulated_usage, failure=failure).strip() if reported_failure_cause(failure)
                          else f"A model request ended with {_failure_words(kind)}.")
+            if failure.get("provider_code") == "tool_exchange_refused":  # a 4xx: the deciding record's own, as above
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
+                diagnosis += (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).rstrip()
             return (f"⚠️ {diagnosis} Any files written so far are preserved."
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
     custody = failure.get("attempt_custody_state")
@@ -1315,7 +1357,7 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     own = _failure_is_own(accumulated_usage, model, fresh)
     failure = accumulated_usage["_last_llm_failure"] if own else {}
     kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if own or entry else "")
-    route = f" on {model}{' (local)' if use_local else ''}" if named else ""
+    route = f" on {local_lane_label(model, use_local)}" if named else ""
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
     after = {"auth_error": "; sign-in is still needed there",
@@ -1491,12 +1533,6 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             f"{f' Configured fallbacks tried without an answer: {tried}.' if tried else ''} Nothing "
             "more was sent, and nothing sleeps to that reset."
         )
-    if kind == "model_substituted":
-        return (
-            " The route answered with a different model than the one requested, so "
-            "the answer was not accepted. Another account may serve the requested "
-            "model right away; the engine ranks this one lower for a while after this."
-        )
     if kind == "bad_request" and str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation":
         # The generic bad_request sentence below blames the caller's transcript,
         # which is wrong here: the engine refused its OWN continuation record.
@@ -1505,6 +1541,9 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "rather than the request itself. Dropping it and sending the same "
             "conversation again is the repair, and this round already spent it."
         )
+    if accumulated_usage.get("_last_llm_provider_code") == "tool_exchange_refused":  # a 4xx, or a 5xx at the end
+        from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's own quoted sentence
+        return TOOL_EXCHANGE_WORDS
     from ouroboros.llm_substitution import capability_refused
 
     if kind == "bad_request" and capability_refused(accumulated_usage):
@@ -1513,14 +1552,14 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "A later request may reach another one; when none can, the owner chat names them "
             "and Accounts shows any temporary marks."
         )
-    if kind in {"quota_exhausted", "auth_error", "request_too_large", "bad_request", "context_overflow"}:
-        guidance = {
-            "quota_exhausted": "The provider rejected the request for quota/billing reasons; retrying the same request will not help until the key/account limit changes.",
-            "auth_error": "Authentication or authorization was refused; retrying the same request will not help until the configured key, account or provider access is fixed.",
-            "request_too_large": "The provider rejected the request size/output-token shape; retrying the same request will not help without reducing context/output demand or changing model capacity.",
-            "bad_request": "The request was rejected as invalid for this route; retrying it unchanged will not help until the transcript/tool payload or the route configuration is fixed.",
-            "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
-        }.get(kind, "Retrying the same provider request will not help until the underlying request/account issue changes.")
+    if guidance := {
+        "quota_exhausted": "The provider rejected the request for quota/billing reasons; retrying the same request will not help until the key/account limit changes.",
+        "auth_error": "Authentication or authorization was refused; retrying the same request will not help until the configured key, account or provider access is fixed.",
+        "request_too_large": "The provider rejected the request size/output-token shape; retrying the same request will not help without reducing context/output demand or changing model capacity.",
+        "bad_request": "The request was rejected as invalid for this route; retrying it unchanged will not help until the transcript/tool payload or the route configuration is fixed.",
+        "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
+        "model_substituted": "The route answered with a different model than the one requested, so the answer was not accepted. Another account may serve the requested model right away; the engine ranks this one lower for a while after this.",
+    }.get(kind):
         return f" {guidance}"
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:

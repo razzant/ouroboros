@@ -4,8 +4,30 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import mcp_client
+from ouroboros import config, mcp_catalog, mcp_client, tool_effects
 from ouroboros.mcp_schema import tool_metadata, wrap_schema_text
+
+
+@pytest.fixture
+def private_catalog_refresh(tmp_path, monkeypatch):
+    annotations = tool_effects._MCP_ANNOTATIONS
+    previous = {server: annotations.get(server) for server in ("fidelity", "output")}
+    with monkeypatch.context() as scope:
+        scope.setattr(config, "DATA_DIR", tmp_path)
+        scope.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+        for server in previous:
+            scope.setitem(annotations, server, {})
+
+        def refresh(manager, server):
+            result = manager.refresh_server(server)
+            path = tmp_path / "state" / "mcp" / "catalogs" / f"server-{server}.json"
+            assert result["published"], result
+            assert mcp_catalog.catalog_path(server) == path and path.is_file()
+            return result
+
+        yield refresh
+    for server, old in previous.items():
+        assert annotations.get(server) is old, server
 
 
 @pytest.mark.parametrize("keyword", ["default", "const", "x-extension"])
@@ -46,7 +68,7 @@ def test_subschemas_and_legacy_tuple_items_are_wrapped_but_dependencies_arrays_a
     assert result["additionalProperties"] is False
 
 
-def test_manager_discovery_and_registry_preserve_full_text_and_metadata(monkeypatch):
+def test_manager_discovery_and_registry_preserve_full_text_and_metadata(monkeypatch, private_catalog_refresh):
     monkeypatch.setattr(mcp_client, "get_runtime_mode", lambda: "advanced")
     manager = mcp_client.MCPManager()
     config = {"id": "fidelity", "enabled": True, "transport": "streamable_http",
@@ -65,7 +87,7 @@ def test_manager_discovery_and_registry_preserve_full_text_and_metadata(monkeypa
 
     manager._async_list_tools = listing
     manager.reconfigure({"MCP_ENABLED": True, "MCP_SERVERS": [config]})
-    refreshed = manager.refresh_server("fidelity")
+    refreshed = private_catalog_refresh(manager, "fidelity")
     assert refreshed["tools"][0]["description"] == description
     assert manager.test_server(config)["tools"][0]["description"] == description
     assert manager.test_server(config)["tools"][0]["metadata"] == metadata
@@ -82,7 +104,7 @@ def test_manager_discovery_and_registry_preserve_full_text_and_metadata(monkeypa
     # A readOnlyHint is advice: actual configured membership, not metadata, admits calls.
     config["allowed_tools"] = ["another"]
     manager.reconfigure({"MCP_ENABLED": True, "MCP_SERVERS": [config]})
-    manager.refresh_server("fidelity")
+    private_catalog_refresh(manager, "fidelity")
     assert manager.resolve_tool_name(row["name"]).status == "disallowed"
 
 
@@ -104,7 +126,7 @@ def test_sdk_metadata_is_json_and_independent():
     {"type": "object", "properties": {"SECRET": {"type": "string"}}},
     {"type": "object", "properties": {"result": {"x-extra": {"nested": "SECRET"}}}},
 ])
-def test_output_schema_secret_literals_drop_metadata_without_withholding_tool(output_schema):
+def test_output_schema_secret_literals_drop_metadata_without_withholding_tool(output_schema, private_catalog_refresh):
     import json
 
     secret = "synthetic-output-secret"
@@ -123,7 +145,7 @@ def test_output_schema_secret_literals_drop_metadata_without_withholding_tool(ou
     config = {"id": "output", "enabled": True, "transport": "streamable_http",
               "url": "https://example.test/mcp", "auth_token": secret}
     manager.reconfigure({"MCP_ENABLED": True, "MCP_SERVERS": [config]})
-    refreshed = manager.refresh_server("output")
+    refreshed = private_catalog_refresh(manager, "output")
     tested = manager.test_server(config)
     rows = manager.list_tools_for_registry()
     assert [row["raw_name"] for row in rows] == ["bad", "good"]
@@ -135,7 +157,7 @@ def test_output_schema_secret_literals_drop_metadata_without_withholding_tool(ou
     assert secret not in json.dumps([refreshed, tested, rows, manager.status_payload()])
 
 
-def test_output_schema_annotations_and_metadata_keys_are_redacted_without_changing_literals():
+def test_output_schema_annotations_and_metadata_keys_are_redacted_without_changing_literals(private_catalog_refresh):
     import json
 
     secret = "synthetic-output-secret"
@@ -152,7 +174,7 @@ def test_output_schema_annotations_and_metadata_keys_are_redacted_without_changi
     config = {"id": "output", "enabled": True, "transport": "streamable_http",
               "url": "https://example.test/mcp", "auth_token": secret}
     manager.reconfigure({"MCP_ENABLED": True, "MCP_SERVERS": [config]})
-    refreshed = manager.refresh_server("output")
+    refreshed = private_catalog_refresh(manager, "output")
     tested = manager.test_server(config)
     row = manager.list_tools_for_registry()[0]
     assert "outputSchema" not in row["metadata"]
@@ -162,7 +184,7 @@ def test_output_schema_annotations_and_metadata_keys_are_redacted_without_changi
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_real_sdk_to_registered_schema_preserves_complete_contract(tmp_path, monkeypatch, transport):
+def test_real_sdk_to_registered_schema_preserves_complete_contract(tmp_path, monkeypatch, transport, private_catalog_refresh):
     """Cross the actual SDK/list/manager/registry path, not a synthetic list result."""
     import json
     from typing import Annotated
@@ -171,7 +193,6 @@ def test_real_sdk_to_registered_schema_preserves_complete_contract(tmp_path, mon
     from mcp.types import ToolAnnotations
     from pydantic import Field
 
-    from ouroboros import config
     from ouroboros.tools.registry import ToolRegistry
     from tests.test_mcp_headers_loopback import start_asgi
 
@@ -188,8 +209,6 @@ def test_real_sdk_to_registered_schema_preserves_complete_contract(tmp_path, mon
                 annotations=ToolAnnotations(readOnlyHint=True))(echo)
     app = server.streamable_http_app() if transport == "http" else server.sse_app()
     running = []
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     mcp_client.reset_manager_for_tests()
     try:
         port = start_asgi(app, running, "mcp-fidelity")
@@ -200,13 +219,19 @@ def test_real_sdk_to_registered_schema_preserves_complete_contract(tmp_path, mon
             "url": f"http://127.0.0.1:{port}/" + ("mcp" if transport == "http" else "sse"),
             "auth_token": token, "auth_header": "X-Token", "allowed_tools": ["echo"],
         }]}
-        # Registry reads now adopt Settings and the published catalog.
-        config.SETTINGS_PATH.write_text(json.dumps(settings))
-        monkeypatch.setattr(config, "load_settings", lambda: settings)
+        # Registry reads adopt the private Settings document and the published catalog.
+        config.SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
         manager.reconfigure(settings)
-        listing = manager.refresh_server("fidelity")
+        listing = private_catalog_refresh(manager, "fidelity")
         assert listing["ok"], listing
+        hint = tool_effects.effect_of("mcp_fidelity__echo", is_mcp=True)
+        assert (hint.effect, hint.declared) == ("read", True)
+        assert hint.annotations["readOnlyHint"] is True
         registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+        from ouroboros.tools import control
+
+        assert control.load_settings is config.load_settings
+        assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == "fidelity"
         schema = registry.get_schema_by_name("mcp_fidelity__echo")["function"]
         assert description.replace(token, "<redacted:mcp-auth-token>") in schema["description"]
         assert argument in schema["parameters"]["properties"]["text"]["description"]

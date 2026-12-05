@@ -1366,8 +1366,14 @@ def apply_at_read_seam(loaded: Dict[str, Any], *, merged: bool = False) -> Tuple
             log.warning("settings: review lanes not migrated: %s", outcome.error)
         elif outcome.noop and summary and not summary.get("rows_marked_after"):
             from ouroboros.provider_connections import configured_connections  # ids only: headless names its choice
-            log.warning("settings: the factory review rows wait for Main: %s Serving connections: %s.", NO_REACHABLE_MAIN,
-                        ", ".join(connection_id(*served) for served in configured_connections(loaded)) or "none")
+            from ouroboros.subscription_install_presets import main_without_row
+
+            if main_without_row(loaded):  # Main runs and waits for nothing: no row can name its route
+                log.info("settings: no factory reviewer row can hold Main's route; the empty review pool reviews on Main")
+            else:
+                log.warning("settings: the factory review rows wait for Main: %s Serving connections: %s.",
+                            NO_REACHABLE_MAIN,
+                            ", ".join(connection_id(*served) for served in configured_connections(loaded)) or "none")
         elif outcome.trigger == TRIGGER_NEVER_CONFIGURED:
             log.info("settings: no review settings configured; the factory review rows run (%s reviewer rows)",
                      summary.get("rows_marked_after"))

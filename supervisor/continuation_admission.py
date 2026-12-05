@@ -550,6 +550,7 @@ def _carry_inputs(q: Any, task: Dict[str, Any], predecessor: str, inputs: List[D
     having admitted nothing, frees the successor's own drive too (``continuation_inputs_unavailable``)."""
     from ouroboros.artifacts import attachment_manifest_projection, materialize_inherited_attachment_manifest
     from ouroboros.artifacts import remove_staged_attachments
+    from ouroboros.delegated_owner_projection import CONTINUE_SPANS, span_fact
     from ouroboros.owner_continue import inputs_text
 
     drive = pathlib.Path(task.get("drive_root") or q.DRIVE_ROOT)
@@ -568,6 +569,8 @@ def _carry_inputs(q: Any, task: Dict[str, Any], predecessor: str, inputs: List[D
                     attachment_images=[row for row in copied if row.get("status") == "staged" and row.get("is_image")
                                        and not row.get("path_only")])  # an inherited image stays a path here too
         task["text"] = task["objective"] = f"{task['text']}\n\n{inputs_text(predecessor, copied, authority)}"
+        if spans := (task.get("metadata") or {}).get(CONTINUE_SPANS):  # the words keep their offsets; the digest moves
+            task["metadata"].update(span_fact(task["objective"], spans["spans"]))
     return copied
 
 
@@ -608,6 +611,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
                     verdict: Dict[str, Any], sources: Dict[str, Any], admission: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.consciousness_authority import consciousness_origin_metadata
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata, presence_relation_metadata
+    from ouroboros.delegated_owner_projection import span_fact
     from ouroboros.owner_continue import AUTHOR_STOP_CAUSE, owner_corpus_rows, recorded_system_checkout, work_order_text
     from ouroboros.project_naming import work_name_open
     from ouroboros.task_pacing import recorded_producer_ceiling
@@ -627,12 +631,14 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     # Every episode carries its work: the first root's id and name. The title is
     # that name under ONE prefix, however long the chain.
     work_id, work_name, origin = _work_identity(q, predecessor, result)
+    owner_word_spans = []
     text = work_order_text(predecessor, verdict["cause"], sources, deadline_at=deadline_at,
                            authority_source=authority_source, checkout=recorded_system_checkout(result),
                            successor_task_id=str(binding.get("successor_task_id") or ""),
                            drive_mode=drive.get("memory_mode", ""),
                            stop_note=_author_stop_note(result) if verdict["cause"] == AUTHOR_STOP_CAUSE else "",
-                           tree_note=_tree_note(q, predecessor), work_name_open=bool(origin) and work_name_open(origin))
+                           tree_note=_tree_note(q, predecessor), work_name_open=bool(origin) and work_name_open(origin),
+                           owner_word_spans=owner_word_spans)
     work_name = (work_name or _work_name(result)
                  or (_work_name({"title": result.get("objective")}) or predecessor)[:80])
     title = work_name[:80]
@@ -717,6 +723,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
             # The objective is host-composed facts; the owner corpus is seeded
             # with the owner's exact words only (loop_messages seeding).
             "objective_author": {"kind": "continuation", "predecessor_task_id": predecessor},
+            **span_fact(text, owner_word_spans),
             "owner_corpus": owner_corpus_rows(sources),
             "continuation": {
                 "predecessor_task_id": predecessor, "work_id": work_id, "work_name": work_name,

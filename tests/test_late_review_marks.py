@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -815,8 +816,6 @@ PLAN_TASK = "task-1"
 
 
 def _until(predicate, timeout=20.0):
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -852,19 +851,39 @@ class _Council:
 @pytest.fixture
 def council(harness, monkeypatch):  # noqa: F811
     """An ask to the whole council (s1/m-a, s2/m-b, s3/m-c) still pending at the dispatch barrier."""
+    from ouroboros import review_custody
+
     rooms = shared.projects(harness.drive)  # Main and two Projects: the room a mark lands in is a proven one
     replies = {"m/a": _reply("The rollback path is missing.", objections=[("o1", "Add the rollback step.")]),
                "m/b": _reply("Looks sound to me."), "m/c": CLEAN}
     transport = _Council(replies)
     monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
     ctx = harness.make_ctx()
+    workers = []
+    make_thread = review_custody.threading.Thread
+
+    def owned_worker(*args, **kwargs):
+        worker = make_thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
     try:
-        _write(ctx, ask="council")
+        # Capture this dispatch's real workers, not other tests' threads or a pending-seat projection.
+        with monkeypatch.context() as dispatch:
+            dispatch.setattr(review_custody, "threading", SimpleNamespace(Thread=owned_worker))
+            _write(ctx, ask="council")
         record = plan_record_now(harness)
         assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending"] * 3, record["asks"][0]
+        assert len(workers) == len(replies) and all(worker.ident is not None for worker in workers)
         yield SimpleNamespace(h=harness, ctx=ctx, transport=transport, rooms=rooms)
     finally:
+        # A reply in the plan record can precede the worker's final publication and bookkeeping.
         transport.release()
+        deadline = time.monotonic() + 20.0
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(max(0.0, deadline - time.monotonic()))
+        assert not (live := [worker.name for worker in workers if worker.is_alive()]), live
 
 
 def plan_record_now(h):

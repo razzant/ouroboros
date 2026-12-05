@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,12 @@ def _listings(monkeypatch, root) -> list:
     return seen
 
 
+def _directory_age(monkeypatch, root, age_ns):
+    """Set only the listing reader's clock relative to the actual directory stamp."""
+    now_ns = (root / "archive").stat().st_mtime_ns + age_ns
+    monkeypatch.setattr(jsonl_tail, "time", SimpleNamespace(time_ns=lambda: now_ns))
+
+
 def _rotate(root, stamp) -> None:
     """The rotator's move: the live file becomes the newest archive, a new live file follows."""
     os.replace(root / "logs" / "events.jsonl", root / "archive" / f"events_{stamp}.jsonl")
@@ -47,23 +54,33 @@ def _rotate(root, stamp) -> None:
 
 
 def test_the_archive_listing_is_reused_until_the_log_rotates(logs, monkeypatch):
-    monkeypatch.setattr(utils, "_RACY_NS", 0)  # trust the directory as written (the tick rule has its own case)
+    _directory_age(monkeypatch, logs, utils._RACY_NS + 1)  # out of the race window, independent of clock granularity
     listed, memory = _listings(monkeypatch, logs), Memory(drive_root=logs)
 
     first = memory.read_task_recent("events.jsonl", "fresh", 200)
     assert memory.read_task_recent("events.jsonl", "fresh", 200) == first
     assert len(listed) == 1 and first[1]["archives_available"] == 3
 
+    live_row = {"task_id": "fresh", "type": "llm_round", "source": "before-rotation"}
+    live = logs / "logs" / "events.jsonl"
+    with live.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(live_row) + "\n")
+    assert memory.read_task_recent("events.jsonl", "fresh", 200)[0] == [live_row]
+    assert len(listed) == 1  # the new live row did not change the archive listing
+
     archive = logs / "archive"
     before = archive.stat()
     _rotate(logs, "20261004T000000")
     os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))  # a coarse clock: only the live inode moved
-    after = memory.read_task_recent("events.jsonl", "fresh", 200)[1]
+    assert archive.stat().st_mtime_ns == before.st_mtime_ns
+    rows, after = memory.read_task_recent("events.jsonl", "fresh", 200)
+    assert rows == [live_row]  # now in the rotated segment
     assert len(listed) == 2 and after["archives_available"] == 4
     assert after["archive_sources"][0].endswith("events_20261004T000000.jsonl")
 
 
 def test_a_directory_changed_within_a_clock_tick_is_listed_again(logs, monkeypatch):
+    _directory_age(monkeypatch, logs, utils._RACY_NS)  # equality is still too recent to remember
     listed, memory = _listings(monkeypatch, logs), Memory(drive_root=logs)
 
     memory.read_task_recent("events.jsonl", "fresh", 200)
@@ -72,7 +89,7 @@ def test_a_directory_changed_within_a_clock_tick_is_listed_again(logs, monkeypat
 
 
 def test_a_callers_own_seams_keep_their_fresh_listing(logs, monkeypatch):
-    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    _directory_age(monkeypatch, logs, utils._RACY_NS + 1)
     listed, memory = _listings(monkeypatch, logs), Memory(drive_root=logs)
 
     for _ in range(2):
@@ -114,7 +131,6 @@ def test_an_archive_that_holds_the_task_or_was_replaced_is_parsed(logs, monkeypa
 
 
 def test_only_the_archives_a_read_can_consult_are_kept(logs, monkeypatch):
-    monkeypatch.setattr(utils, "_RACY_NS", 0)
     memory = Memory(drive_root=logs)
     for stamp in ("20261004T000000", "20261005T000000"):
         memory.read_task_recent("events.jsonl", "fresh", 200)
@@ -132,9 +148,9 @@ def test_the_boots_listing_spares_the_first_owner_turn_its_archive_listing(logs,
     the process's first owner turn then lists nothing, whichever spelling of the data root each of them uses."""
     from ouroboros import server_boot
 
-    monkeypatch.setattr(utils, "_RACY_NS", 0)
     _write(logs / "logs" / "tools.jsonl", [{"task_id": "other", "tool": "read_file"}])
     _write(logs / "archive" / "tools_20261001T000000.jsonl", [{"task_id": "other", "tool": "read_file"}])
+    _directory_age(monkeypatch, logs, utils._RACY_NS + 1)
     from ouroboros import dialogue_store
 
     dialogue_store.ensure(logs)  # an installed root: its dialogue imported, as the turns find it

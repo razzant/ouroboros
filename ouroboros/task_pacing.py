@@ -775,7 +775,7 @@ def wrapup_last_fit_text(deciding_usd: Optional[float], ceiling: CostCeiling, gl
 
 
 def main_loop_wire_options(
-    model: str, *, allow_server_web_search: bool, bypass_response_cache: bool = False,
+    model: str, *, allow_server_web_search: bool, bypass_response_cache: bool = False, use_local: bool = False,
 ) -> Dict[str, Any]:
     """The payload-shaping options EVERY main-loop send declares — one owner for the send and for its pricing.
 
@@ -788,10 +788,10 @@ def main_loop_wire_options(
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.provider_models import provider_for_model
 
-    remote = provider_for_model(model) != "claudexor"
+    remote = provider_for_model(model, use_local=use_local) not in ("local", "claudexor")
     return {
         "stream": True,
-        "cache_affinity": cache_key_for_model(model),
+        "cache_affinity": "" if use_local else cache_key_for_model(model),
         "allow_server_web_search": bool(allow_server_web_search) and remote,
         "bypass_response_cache": bool(bypass_response_cache) and remote,
     }
@@ -811,13 +811,14 @@ def prospective_wrapup_attempt_request(
     cache_affinity: Optional[str] = None,
     processing_preference: Optional[str] = None,
     task_id: str = "",
-    processing_connection: tuple[str, str] | None = None, work_role: str = "",
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: Any = bool,
 ) -> Any:
     """Build the conservative request facts from the prospective wire payload.
 
     ``model_turn_state`` is the caller's active-turn transport slot. A candidate
     that a forced send is admitted against must be priced from the SAME slot
-    value the send will carry, or the two payloads differ by that field alone.
+    value the send will carry, or the two payloads differ by that field alone; so must
+    ``tools_optional`` (``wrapup_model_options``), which native Ollama's copy prices alike.
     Under a bound Main clock (``send_clock``) the copy carries a line of its own
     sample, so its price is advice: the send seals a fresh line and is admitted
     again at its own price (``loop_forced_finalization._forced_admission_predicate``)."""
@@ -825,7 +826,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.llm_fallback import _wire_surface
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
-    from ouroboros.pricing import infer_provider_from_model
+    from ouroboros.provider_models import provider_for_model
     from ouroboros.send_clock import alternating_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
@@ -848,7 +849,7 @@ def prospective_wrapup_attempt_request(
             resolved = None
     if resolved is None:
         return _merge_scope(AttemptRequest(
-            model=model, provider=infer_provider_from_model(model),
+            model=model, provider=provider_for_model(model, use_local=False),
             prompt_tokens_estimate=prompt_tokens,
             max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
             processing_preference=processing_preference,
@@ -882,13 +883,14 @@ def prospective_wrapup_attempt_request(
             try:
                 native = prospective_request(target, llm._normalize_system_message_placement(messages),
                                              tools, reasoning_effort, MAIN_LOOP_MAX_TOKENS,
-                                             wire_options["stream"], requested=configured_window(target))
+                                             wire_options["stream"], requested=configured_window(target),
+                                             tools_optional=tools_optional())
             except OllamaRouteUnsettledError:
                 # Pricing is not generation: a metadata read that unsettles or withholds the send prices the
                 # wrap-up as an unknown reservation instead of failing it; the send itself re-decides its
                 # admission (withheld, an old Ollama, an unreadable store, a transient 429/5xx alike).
                 return _merge_scope(AttemptRequest(
-                    model=model, provider=infer_provider_from_model(model),
+                    model=model, provider=provider_for_model(model, use_local=False),
                     prompt_tokens_estimate=prompt_tokens,
                     max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
                     processing_preference=processing_preference,
@@ -922,7 +924,10 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
     role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
-    return {"model_role": role, "model_account_override": account,
+    # The forced call goes without the catalogue only where no other configured route could take the round
+    # (``loop_routes.catalogue_optional``): its send, each retry and its priced copy read it at that moment.
+    from ouroboros.loop_routes import catalogue_optional as leave
+    return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
             **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
                                       getattr(ctx, "active_use_local", False), role, overrides=overrides)}

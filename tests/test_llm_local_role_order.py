@@ -28,9 +28,10 @@ from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, TURN_BRIDGE, TURN_SEPARATOR, alternating_turns, own_lane_image_marker,
     split_local_system_prefix,
 )
-from ouroboros.local_model_server import input_fingerprint
+from ouroboros.local_model_server import TEMPLATE_REFUSED, input_fingerprint
 from tests._ollama import LlamaCppHTTP, OllamaHTTP, TOOLS, _chat_completion, _compatible_target, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
+from tests._native_model_testing import live_wait, main_call, setup  # noqa: F401 - fixtures
 from tests.test_llm_local_stable_prefix import SAID, STRICT, TEMPLATE, _turns
 from tests.test_nano_local_exact import _nano
 from tests.test_physical_candidate_capture import _Response, _scope, data_root as _data_root
@@ -2103,3 +2104,581 @@ def test_a_named_go_template_admits_one_form_in_the_forced_final(monkeypatch, tm
     assert not getattr(look, "alternate_clock_free_sha256", None)
     assert users == [["FIRST", "SECOND"]]
     assert any("forced_candidate_drift" in str(event) for event in events) is (change != "none")
+
+
+# What Settings › Models shows about such a route (``route_notes``), and a template that takes no tool exchange: S5.
+
+SETTINGS = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIBLE_BASE_URL": V1,
+            "OPENAI_COMPATIBLE_API_KEY": "test-only"}  # what ``_compatible_target`` saves for the /v1 lane
+# A template without a tool role refuses any tool row, in any turn order (lmstudio's Mistral Small 3.2 copy says so).
+TOOLLESS = {"error": {"code": 500, "message": "Only user, system and assistant roles are supported!",
+                      "type": "server_error"}}
+TYPED = {"error": {**TOOLLESS["error"], "code": 400, "type": "invalid_request_error"}}  # the same refusal as a 4xx
+ANSWERED = {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+EXCHANGE = [{"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
+            {"role": "tool", "tool_call_id": CALLS[0]["id"], "name": "get_value", "content": "42"}]
+
+
+def _saved_route():
+    """The saved /v1 route as the Models preview resolves it (``gateway.settings._active_main_route``)."""
+    from ouroboros.gateway.settings import _active_main_route
+
+    return _active_main_route(SETTINGS)
+
+
+def _seen(notes):
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    return [(note["fact"], note["path"], note.get("source")) for note in notes
+            if parse_deadline_ts(note["seen"]) is not None]
+
+
+def test_the_models_preview_and_the_send_name_one_route(monkeypatch):
+    """The send's route (``capability_route``) and the route the Models preview resolves from the same settings have
+    one key; another model or address is another route, and the built-in model is named by the file it serves."""
+    from ouroboros import local_model
+
+    target = _compatible_target(monkeypatch, V1)
+    route = _saved_route()
+    key = local_role_order.fact_key(target["capability_route"])
+    assert key and key == local_role_order.fact_key(route)
+    assert local_role_order.fact_key({**route, "model": "openai-compatible::another"}) != key
+    assert local_role_order.fact_key({**route, "base_url": "http://127.0.0.1:9/v1"}) != key
+    served = {"model_path": "/models/one.gguf", "port": 1}
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_artifact=lambda: dict(served)))
+    built_in = local_role_order.fact_key({"provider": "local", "use_local": True, "model": "any remote label"})
+    assert built_in and built_in == local_role_order.fact_key({"provider": "local"})
+    served["model_path"] = "/models/two.gguf"
+    assert local_role_order.fact_key({"provider": "local"}) not in {"", built_in}
+
+
+def test_a_rebuilt_route_keeps_a_dated_fact_until_its_ordinary_request_is_taken(tmp_path, monkeypatch, install_http,
+                                                                                data_root):  # noqa: F811
+    """The alternating copy's success leaves the saved route a dated fact (``turns``) that outlives the route's
+    record and a restart (a file, read again); an ordinary copy of the shape a strict template refuses, taken by the
+    route later, clears it; one without that shape proves nothing and leaves it. No send reads it."""
+    rows = _first_request(tmp_path, monkeypatch)
+    _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES) if n == 1 else None)
+    route = _saved_route()
+    _main_send(rows)
+    notes = local_role_order.route_notes(route)
+    assert _seen(notes) == [("turns", "server", None)]
+    local_role_order._records.clear()  # the ten minutes passed, or the app restarted
+    assert local_role_order.route_notes(route) == notes
+    assert local_role_order.route_notes({**route, "model": "openai-compatible::another"}) == []
+    posts = _strict_v1(install_http, monkeypatch, lambda n: None)  # the person served a template that takes it
+    with sc.MainSendClock(None).bound():
+        LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
+                         max_tokens=64, no_proxy=True)
+    assert len(posts) == 1 and local_role_order.route_notes(route) == notes  # one user turn: no proof either way
+    _main_send(rows)
+    assert len(posts) == 2 and local_role_order.route_notes(route) == [] and not local_role_order._records
+
+
+def test_a_rebuilt_route_keeps_its_fact_only_where_its_record_is_confirmed(tmp_path, monkeypatch, install_http,
+                                                                            data_root):  # noqa: F811
+    """The dated fact is written at the record's confirming transitions alone (``remember_alternating``): a 5xx the
+    alternating copy answered once leaves a provisional record and no fact; the same pair met again within its term
+    confirms the record, and the fact is written then. The fact never reads the record."""
+    rows = _first_request(tmp_path, monkeypatch)
+    refused = {"error": {"code": 500, "message": "conversation roles must alternate", "type": "server_error"}}
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (500, refused) if n in (1, 3) else None)
+    route = _saved_route()
+    _main_send(rows)
+    assert len(posts) == 2 and local_role_order.route_notes(route) == []
+    assert [confirmed for _expiry, confirmed in local_role_order._records.values()] == [False]
+    _main_send(rows)
+    assert len(posts) == 4 and _seen(local_role_order.route_notes(route)) == [("turns", "server", None)]
+    assert [confirmed for _expiry, confirmed in local_role_order._records.values()] == [True]
+
+
+@pytest.mark.parametrize("case", ["a tool exchange", "a tool exchange, 5xx", "no tool exchange", "an image",
+                                  "the copy past the window"])
+def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monkeypatch, install_http, data_root,
+                                                                  case):  # noqa: F811
+    """Both copies refused with a typed 4xx before generation while they carry a tool call and its result in text
+    only: the server's own first refusal goes out typed (``tool_exchange_refused``: not repeated, its words), and the
+    route keeps a dated ``tools`` fact a later taken exchange clears. A 5xx pair is ambiguous (a runner's crash answers
+    alike): it keeps its class and repeats, typed only where the call ends with it (``loop_llm_call``). Without a tool
+    exchange, with an image in the copy, or with the second refusal past the window, nothing is typed or kept and the
+    refusal goes out as before."""
+    import openai
+
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    rows = _first_request(tmp_path, monkeypatch) + (EXCHANGE if case != "no tool exchange" else [])
+    if case == "an image":
+        rows.append({"role": "user", "content": [{"type": "text", "text": WORDS}, IMAGE]})
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (400, SIZE) if case == "the copy past the window" and n > 1
+                       else (400, TYPED) if case == "a tool exchange" else (500, TOOLLESS))
+    with pytest.raises(openai.APIStatusError) as refused:
+        _main_send(rows)
+    typed = case == "a tool exchange"
+    assert len(posts) == 2 and bool(getattr(refused.value, "tool_exchange_refused", False)) is typed
+    assert _seen(local_role_order.route_notes(_saved_route())) == ([("tools", "server", "refusal")] if typed else [])
+    said = classify_llm_exception(refused.value)
+    if typed:
+        assert (said.kind, said.retry_same_request, said.provider_code) == ("bad_request", False, "tool_exchange_refused")
+        assert refused.value.status_code == 400 and "Only user" in str(refused.value)  # the server's own answer
+        _strict_v1(install_http, monkeypatch, lambda n: None)  # a build whose template takes the exchange
+        _main_send(rows)
+        assert local_role_order.route_notes(_saved_route()) == []
+    else:
+        assert said.provider_code != "tool_exchange_refused"
+        assert callable(getattr(refused.value, "tool_exchange_settle", None)) is (case == "a tool exchange, 5xx")
+        past = case == "the copy past the window"  # a 500 no cause names is repeated as before; a size refusal is not
+        assert (said.kind, said.retry_same_request) == (("context_overflow", False) if past else ("provider_transient", True))
+
+
+def test_native_ollama_types_a_refused_tool_exchange_and_names_its_kind_of_server(tmp_path, monkeypatch, install_http,
+                                                                                    data_root):  # noqa: F811
+    """Native Ollama serving a GGUF's Jinja template without a tool role refuses both copies once they carry a tool
+    call and its result: the refusal goes out typed, the route keeps ``tools`` named by its kind of server (Ollama's
+    own step differs: a model or tag whose capabilities include tools), and a later taken exchange clears it."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    takes = []
+
+    def reply(body):
+        if not takes and any(row.get("role") == "tool" for row in body["messages"]):
+            return httpx.Response(500, json={"error": TOOLLESS["error"]["message"]})
+        return completed()
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    route = {**_saved_route(), "base_url": OLLAMA}
+    rows = _first_request(tmp_path, monkeypatch) + EXCHANGE
+    with pytest.raises(Exception) as refused:
+        _main_send(rows)
+    assert len(server.posts) == 2 and not getattr(refused.value, "tool_exchange_refused", False)
+    assert classify_llm_exception(refused.value).retry_same_request and local_role_order.route_notes(route) == []
+    refused.value.tool_exchange_settle()  # the call ended with it standing (``loop_llm_call``)
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "ollama", "refusal")]
+    takes.append(True)
+    _main_send(rows)
+    assert len(server.posts) == 3 and local_role_order.route_notes(route) == []
+
+
+@pytest.mark.parametrize("answer", [
+    {"error": {"code": 429, "message": "busy", "type": "server_error"}},
+    {"id": "x", "object": "chat.completion", "created": 1, "model": "mock-model",
+     "choices": [{"index": 0, "finish_reason": "error", "message": {"role": "assistant", "content": ""}}]},
+], ids=["an error body", "an error finish"])
+def test_an_http_200_that_carries_an_error_clears_no_fact(tmp_path, monkeypatch, install_http, data_root,
+                                                          answer):  # noqa: F811
+    """Only an answer the body-error check accepts disproves a route's facts (``note_accepted``, as
+    ``ordinary_accepted``): an HTTP 200 whose body is an error, or whose finish is ``error``, read nothing."""
+    rows = _first_request(tmp_path, monkeypatch)
+    _strict_v1(install_http, monkeypatch, lambda n: (400, TYPED))
+    with pytest.raises(Exception):
+        _main_send(rows + EXCHANGE)  # both copies refused: the ``tools`` fact
+    _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES) if n == 1 else None)
+    _main_send(rows)  # the alternating copy taken: the ``turns`` fact
+    held = sorted(_seen(local_role_order.route_notes(_saved_route())))
+    assert held == [("tools", "server", "refusal"), ("turns", "server", None)]
+    local_role_order._records.clear()  # the ordinary copy goes first again
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (200, answer))
+    try:
+        _main_send(rows + EXCHANGE)
+    except Exception:
+        pass
+    assert posts and posts[0]["tools"] and sorted(_seen(local_role_order.route_notes(_saved_route()))) == held
+
+
+def _call_with_retry(tmp_path, data_root, rows):  # noqa: F811
+    """The round's own call with its retries (``loop_llm_call.call_llm_with_retry``): its answer and usage."""
+    import queue
+
+    from ouroboros import loop_llm_call
+
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    usage = {}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="t", root_task_id="t")):
+        message, _ = loop_llm_call.call_llm_with_retry(
+            LLMClient(api_key="unused"), copy.deepcopy(rows), "openai-compatible::mock-model", TOOLS, "high", 3,
+            tmp_path / "logs", "t", 1, queue.Queue(), usage, send_clock_policy=POLICY)
+    return message, usage
+
+
+def test_two_transient_5xx_of_a_tool_exchange_are_repeated_as_before(tmp_path, monkeypatch, install_http,
+                                                                     data_root):  # noqa: F811
+    """A request carrying a tool exchange meets 500, 500, then the runner answers: the call repeats as on the
+    development branch and gets its answer by the third POST; nothing is typed and no ``tools`` fact is kept."""
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    from tests._openai_sse import streamed_reply
+
+    crash, posts = {"error": {"code": 500, "type": "server_error", "message": "server runner has stopped"}}, []
+
+    def server(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            posts.append(json.loads(request.content))
+            return httpx.Response(500, json=crash) if len(posts) <= 2 else streamed_reply()
+        return LlamaCppHTTP()(request)
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    message, usage = _call_with_retry(tmp_path, data_root, _first_request(tmp_path, monkeypatch) + EXCHANGE)
+    assert len(posts) == 3 and posts[-1]["stream"] and message["content"]
+    assert usage.get("_last_llm_provider_code") != "tool_exchange_refused"
+    assert local_role_order.route_notes(_saved_route()) == []
+
+
+def test_a_route_that_keeps_refusing_a_tool_exchange_ends_in_its_words_once(tmp_path, monkeypatch, install_http,
+                                                                            data_root):  # noqa: F811
+    """The same 5xx pair standing at the call's end: its class and repeats as before, then the turn's words and the
+    route's ``tools`` fact, once."""
+    from ouroboros import loop_llm_call
+    from ouroboros.loop_transport import provider_recovery_hint
+
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (500, TOOLLESS))
+    message, usage = _call_with_retry(tmp_path, data_root, _first_request(tmp_path, monkeypatch) + EXCHANGE)
+    assert message is None and len(posts) > 2 and len(posts) % 2 == 0, "repeated as before, each time in both copies"
+    assert usage["_last_llm_error_kind"] == "provider_transient"
+    assert usage["_last_llm_provider_code"] == "tool_exchange_refused"
+    assert provider_recovery_hint(usage) == local_role_order.TOOL_EXCHANGE_WORDS
+    assert _seen(local_role_order.route_notes(_saved_route())) == [("tools", "server", "refusal")]
+
+
+@pytest.mark.parametrize("later", [None, 401])
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_turn_ended_by_a_refused_tool_exchange_quotes_the_server_and_then_explains(
+        tmp_path, monkeypatch, install_http, data_root, status, later):  # noqa: F811
+    """Astra (S5 r2, 3): a whole turn on a strict real template that refuses the conversation with its tool exchange
+    until the call ends: the reply and the terminal notice quote the server and then give the same explanation for
+    the final 5xx as for the 400; a later different cause (a 401 on the last sends) keeps its own words."""
+    import queue
+
+    from ouroboros import loop, loop_llm_call
+    from ouroboros.tools.registry import ToolRegistry
+
+    server = _V1(STRICT, status)
+    install_http(lambda request: (httpx.Response(later, json={"error": {"code": later, "message": "Invalid API key",
+                                                                        "type": "authentication_error"}})
+                                  if later and request.url.path == "/v1/chat/completions" and len(server.answers) >= 2
+                                  else server(request)))
+    _compatible_target(monkeypatch, V1)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai-compatible::mock-model")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx.is_direct_chat = registry._ctx.exact_model_route = True
+    registry._ctx.task_model_override = "openai-compatible::mock-model"
+    call = {"id": "work-1", "type": "function", "function": {"name": "get_value", "arguments": "{}"}}
+    rows = [{"role": "system", "content": "System"}, {"role": "user", "content": "First"},
+            {"role": "user", "content": "Continue"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "work-1", "name": "get_value", "content": "42"}]
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="t", root_task_id="t", global_limit_usd=100)):
+        answer, usage, _trace = loop.run_llm_loop(rows, registry, LLMClient(api_key="unused"), tmp_path,
+                                                  lambda *_a, **_kw: None, queue.Queue(), task_id="t",
+                                                  drive_root=tmp_path, event_queue=queue.Queue())
+    said, words = server.answers[0][1], local_role_order.TOOL_EXCHANGE_WORDS.strip()
+    for text in (answer, usage.get("terminal_provider_notice", "")):
+        if later:
+            assert words not in text and "Invalid API key" in text
+        else:
+            assert said in text and words in text and text.index(said) < text.index(words), text
+
+
+PAIRED = """{{ bos_token }}{{ tools|tojson }}
+{%- for m in messages if m.role == 'system' %}{{ m.content }}{% endfor -%}
+{%- for pair in messages|rejectattr('role','equalto','system')|batch(2) %}
+Question: {{ (pair|selectattr('role','equalto','user')|first).content }}
+Answer: {% if pair|length == 2 %}{{ (pair|selectattr('role','equalto','assistant')|first).content }}{% endif %}
+{% endfor %}"""  # Astra's (S5 r4, 5): two user turns side by side leave a pair without a question
+XMLATTR = """{%- for t in tools or [] -%}<tool name="{{ t.function.name }}"{{ t.function.parameters.properties|xmlattr }} />
+{%- endfor -%}{% for m in messages %}{{ m.role }} {{ m.content }}{% endfor %}"""  # Astra's (r4, 6): a filter's ValueError
+REFUSING = """{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('Only user, system and assistant roles are
+supported!') }}{% endif %}{{ m.role }} {{ m.content }}{% endfor %}"""
+
+
+@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the render, for a while", "the template, in both copies",
+                                     "the ordinary form, not the alternating one", "a filter's ValueError"])
+def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path, monkeypatch, data_root,
+                                                                       failing):  # noqa: F811
+    """Astra (S5 r2, 5; r3, 3.2; r4, 5 and 6), through the real ``measure_chat_input`` and real Jinja2 rendered as
+    llama-cpp-python 0.3.38's ``Jinja2ChatFormatter`` renders (its own ``raise_exception`` passed to the template): a
+    tokenizer, or the render itself, failing for a while (a ``MemoryError`` on both counts and the first send) keeps a
+    send error's ordinary handling (``[500, 200]``, as the development branch); an ordinary form the template cannot
+    render whose alternating form renders is sent alternating (#4770, as the development branch); a ``ValueError`` that
+    is not the template's raise (``xmlattr`` on a parameter name with a space) is not typed; a template that calls its
+    own ``raise_exception`` on both renderings is the refusal and is typed at once."""
+    import queue
+    import sys
+    from types import ModuleType
+
+    import openai
+
+    from ouroboros import local_model_server, loop_llm_call
+
+    def adapter(chat_formatter):  # the closure shape of llama-cpp-python's generic handler
+        def handler(**kwargs):
+            return chat_formatter(**kwargs)
+        return handler
+
+    form, package = ModuleType("llama_cpp.llama_chat_format"), ModuleType("llama_cpp")
+    form.chat_formatter_to_chat_completion_handler = adapter
+    package.__version__, package.llama_chat_format = "fixture", form
+    monkeypatch.setitem(sys.modules, "llama_cpp", package)
+    monkeypatch.setitem(sys.modules, form.__name__, form)
+    pressure, source = [True], {"the template,": REFUSING, "the ordinary": PAIRED, "a filter's": XMLATTR}.get(
+        " ".join(failing.split()[:2]))
+    sandbox = source and pytest.importorskip("jinja2.sandbox")  # the Jinja cases only; the two others need none
+    template = source and sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
+
+    def formatter(**kwargs):
+        def raise_exception(message):  # llama_chat_format.py:267, the callback the template itself calls
+            raise ValueError(message)
+        if template is not None:
+            return SimpleNamespace(prompt=template.render(messages=kwargs["messages"], tools=kwargs.get("tools"),
+                                                          bos_token="<s>", raise_exception=raise_exception), added_special=True)
+        if pressure[0] and failing.startswith("the render"):
+            raise MemoryError("temporary allocation failure while joining the rendered prompt")
+        return SimpleNamespace(prompt=json.dumps([kwargs.get("tools"), kwargs["messages"]]), added_special=True)
+
+    def tokenize(_text, **_kw):
+        if pressure[0] and failing.startswith("the tokenizer"):
+            raise MemoryError("temporary allocation failure in tokenizer")
+        return [1, 2, 3]
+
+    model = SimpleNamespace(chat_handler=None, chat_format="example", _chat_handlers={"example": adapter(formatter)},
+                            n_ctx=lambda: 65536, tokenize=tokenize)
+    evidence = lambda **_kw: {"context_window": 65536, "confirmed": True, "process_id": 123,  # noqa: E731
+                              "source": "published_server_arguments", "port": 1}
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
+        serving_context_evidence=evidence, serving_artifact=lambda: {"model_path": "/models/fixture.gguf", "port": 1},
+        measure_prepared_input=lambda payload, **_kw: {**local_model_server.measure_chat_input(model, payload),
+                                                       "process_id": 123}))
+    posts = []
+
+    def create(**payload):
+        try:
+            tokenize(formatter(messages=payload["messages"], tools=payload.get("tools")).prompt)
+        except Exception as error:  # the server answers any formatter failure with a 500
+            pressure[0] = False
+            posts.append(500)
+            response = httpx.Response(500, json={"error": {"code": 500, "message": str(error), "type": "server_error"}},
+                                      request=httpx.Request("POST", "http://127.0.0.1:1/v1/chat/completions"))
+            raise openai.InternalServerError(str(error), response=response, body=response.json()) from None
+        posts.append(200)
+        return _Response(text="recovered")
+
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
+        base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    (tmp_path / "logs").mkdir()
+    usage, rows = {}, [{"role": "system", "content": "System"}, {"role": "user", "content": "First"}, *EXCHANGE]
+    schemas = copy.deepcopy(TOOLS)
+    if failing.startswith("the ordinary"):
+        rows[2:] = [{"role": "user", "content": "Continue"}]
+    if failing.startswith("a filter"):
+        schemas[0]["function"]["parameters"] = {"type": "object", "properties": {"output path": {"type": "string"}}}
+    with ua.usage_scope(_scope(data_root)):
+        message, _cost = loop_llm_call.call_llm_with_retry(
+            client, rows, "local-model", schemas, "high", 3, tmp_path / "logs", "t", 1, queue.Queue(), usage,
+            use_local=True, send_clock_policy=POLICY, physical_context=_nano(65536), attempt_cap=2)
+    if failing.endswith("for a while"):
+        assert posts == [500, 200] and message["content"] == "recovered"
+    elif failing.startswith("the ordinary"):
+        assert posts == [200] and message["content"] == "recovered"
+    elif failing.startswith("a filter"):
+        assert posts == [500, 500] and message is None and usage.get("_last_llm_provider_code") != "tool_exchange_refused"
+    else:
+        assert posts == [500] and message is None and usage["_last_llm_provider_code"] == "tool_exchange_refused"
+
+
+def _answered(status, body, base_url=V1):
+    """The SDK's error for a server's own answer ``status`` with ``body``."""
+    import openai
+
+    request = httpx.Request("POST", base_url + "/chat/completions")
+    return openai.APIStatusError(json.dumps(body), response=httpx.Response(status, json=body, request=request), body=body)
+
+
+def _built_in_by(data_root, monkeypatch, refuses):  # noqa: F811
+    """The built-in model whose formatter refuses what ``refuses(messages)`` names, at its count and at its send
+    (a 500, as its server answers a formatter's exception), serving one file. ``(client, sent)``."""
+    from ouroboros.local_model_server import input_fingerprint as fingerprint
+
+    sent = []
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    evidence = lambda **_kw: {"context_window": 65_536, "confirmed": True, "process_id": 123,  # noqa: E731
+                              "source": "published_server_arguments", "port": 1}
+
+    def measure(payload, **_kw):
+        if refuses(payload["messages"]):  # the template's own raise, as ``measure_chat_input`` names it
+            return {"supported": False, "input_is_exact": False, "input_tokens": None, "reason": TEMPLATE_REFUSED}
+        return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 65_536,
+                "process_id": 123, "native_input_sha256": fingerprint(payload), "output_limit_enforced": True,
+                "reasoning_included_in_limit": True}
+
+    def create(**candidate):
+        if refuses(candidate["messages"]):
+            raise _answered(500, TOOLLESS, "http://127.0.0.1:1/v1")
+        sent.append(copy.deepcopy(candidate))
+        return _Response(text="local")
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
+        serving_context_evidence=evidence, measure_prepared_input=measure,
+        serving_artifact=lambda: {"model_path": "/models/fixture.gguf", "port": 1}))
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))))
+    return client, sent
+
+
+def _tool_row(messages):
+    return any(row.get("role") == "tool" for row in messages)
+
+
+def _users_in_a_row(messages):
+    roles = [row["role"] for row in messages if row["role"] == "user" or row["role"] == "assistant"
+             and not row.get("tool_calls")]
+    return any(a == b == "user" for a, b in zip(roles, roles[1:]))
+
+
+@pytest.mark.parametrize("case", ["no tool role", "strict turn order"])
+def test_the_built_in_model_types_a_refusal_only_after_both_its_counts_refused(tmp_path, monkeypatch, data_root, case):  # noqa: F811
+    """The built-in model's formatter refused both counts and then the send, which carried a tool call and its result:
+    the send's own refusal goes out typed and the file keeps the ``tools`` fact. A formatter that only refuses the turn
+    order counts the alternating copy, which is sent: nothing is typed and the file keeps the ``turns`` fact."""
+    import openai
+
+    refuses = _tool_row if case == "no tool role" else _users_in_a_row
+    client, sent = _built_in_by(data_root, monkeypatch, refuses)
+    rows = _first_request(tmp_path, monkeypatch) + EXCHANGE
+    with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+            sc.main_send_scope(POLICY, []):
+        if case == "no tool role":
+            with pytest.raises(openai.APIStatusError) as refused:
+                client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
+            assert refused.value.tool_exchange_refused is True and not sent
+        else:
+            client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
+            assert len(sent) == 1 and not _users_in_a_row(sent[0]["messages"])
+    facts = _seen(local_role_order.route_notes({"provider": "local", "use_local": True}))
+    assert facts == ([("tools", "built_in", "refusal")] if case == "no tool role" else [("turns", "built_in", None)])
+
+
+def test_the_display_facts_stay_bounded(data_root):  # noqa: F811
+    """One row per route: the newest 64 are kept, and a row whose facts are past the GC retention is neither shown nor
+    kept past the namespace's next write."""
+    from ouroboros import capability_evidence as ce
+
+    targets = [{"provider": "openai-compatible", "base_url": V1, "capability_route": {
+        "provider": "openai-compatible", "model": f"openai-compatible::m{n}", "base_url": V1}} for n in range(70)]
+    for target in targets:
+        local_role_order._keep_fact(target, "turns", {})
+    rows = ce._read(data_root)[local_role_order.ROUTE_FACTS]
+    keys = [local_role_order.fact_key(target["capability_route"]) for target in targets]
+    assert list(rows) == keys[-64:]
+    old = keys[-1]
+    with ce._store_transaction(data_root):
+        data = ce._load(data_root)
+        data[local_role_order.ROUTE_FACTS][old]["turns"]["seen"] = "2000-01-01T00:00:00+00:00"
+        ce._save(data_root, data)
+    assert local_role_order.route_notes(targets[-1]["capability_route"]) == []
+    local_role_order._keep_fact(targets[0], "turns", {})
+    assert old not in ce._read(data_root)[local_role_order.ROUTE_FACTS]
+
+
+# The council's round-1 corrections (C6): clearing follows the fact's source, no rewrite of a fresh identical fact.
+
+LOCAL_ROUTE = {"provider": "openai-compatible", "base_url": V1, "capability_route": {
+    "provider": "openai-compatible", "model": "openai-compatible::fixture", "base_url": V1}}
+
+
+@pytest.mark.parametrize("source", ["refusal", "server", "count"])
+def test_an_answered_tool_exchange_clears_only_a_fact_a_refusal_made(data_root, source):  # noqa: F811
+    """A `tools` fact a refusal made is disproved by the route answering a copy that carries the catalogue and a tool
+    exchange; one a server statement or a measurement made is not (a template that drops the catalogue answers such a
+    copy too): only its own kind of evidence or another served identity changes it. A copy whose catalogue was
+    withheld proves nothing of the template either way."""
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": source})
+    route = LOCAL_ROUTE["capability_route"]
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
+    rows = [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows}, ANSWERED)
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS}, ANSWERED)
+    assert _seen(local_role_order.route_notes(route)) == ([] if source == "refusal" else [("tools", "server", source)])
+
+
+def test_a_weaker_kind_of_evidence_never_erases_a_stronger_one_written_meanwhile(data_root, monkeypatch):  # noqa: F811
+    """Astra (S5 r1, 18): a task decides from its read that an answered exchange clears a ``tools`` fact a refusal
+    made; another writes the server's own statement before that write takes the lock. The statement stays: the source
+    is compared again under the same lock."""
+    route = LOCAL_ROUTE["capability_route"]
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    original = local_role_order._keep_fact
+
+    def meanwhile(target, fact, value=None, **only):
+        if fact == "tools" and value is None:
+            original(target, fact, {"source": "server", "identity": "newer-file"})
+        return original(target, fact, value, **only)
+
+    monkeypatch.setattr(local_role_order, "_keep_fact", meanwhile)
+    rows = [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS}, ANSWERED)
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+
+
+def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, monkeypatch):  # noqa: F811
+    """Seeing the same fact again (same kind of server, same source) while its date is fresh writes nothing and takes
+    no lock; a changed source, or the same fact past the refresh bound, is written."""
+    from ouroboros import capability_evidence as ce
+
+    taken, store = [], ce._store_transaction
+    monkeypatch.setattr(ce, "_store_transaction", lambda root: (taken.append(root), store(root))[1])
+    route = LOCAL_ROUTE["capability_route"]
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    first = local_role_order.route_notes(route)
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    assert len(taken) == 1 and local_role_order.route_notes(route) == first
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
+    assert len(taken) == 2 and _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+    from datetime import datetime, timedelta, timezone
+
+    older = (datetime.now(timezone.utc) - timedelta(hours=13)).isoformat()  # past the 12-hour refresh, inside retention
+    with store(data_root):
+        data = ce._load(data_root)
+        data[local_role_order.ROUTE_FACTS][local_role_order.fact_key(route)]["tools"]["seen"] = older
+        ce._save(data_root, data)
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
+    assert len(taken) == 3 and local_role_order.route_notes(route)[0]["seen"] > older
+
+
+@pytest.mark.parametrize("status", [500, 400, 422])
+def test_a_refused_tool_exchange_keeps_its_words_when_the_fallback_then_does_not_fit(main_call, monkeypatch,  # noqa: F811
+                                                                                     install_http, status):
+    """Astra (S5 r3, 3.3; r4, 9): Main is a local template that answers the conversation with its tool exchange, in both
+    copies, with a 500 until the call ends, or with a 400 or 422; the Fallback is then skipped because the request does
+    not fit its window. The reply and the terminal notice still quote the server and then explain, read from the
+    deciding call's own record."""
+    from dataclasses import replace
+
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from tests._native_model_testing import _bounded_creates, _capacity_main, _run_denial_loop
+
+    ctx, gateway, owner, events, *_ = main_call
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
+    local = "openai-compatible::mock-model"
+    for key, value in (("OUROBOROS_MODEL", local), ("OPENAI_COMPATIBLE_BASE_URL", V1),
+                       ("OPENAI_COMPATIBLE_API_KEY", "fixture-only")):
+        monkeypatch.setenv(key, value)
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, model=local, provider="openai-compatible", model_route={})
+    tools._ctx.context_fit_plan, tools._ctx.task_model_override = ctx.context_fit_plan, local
+    ctx.messages[:] = [*ctx.context_fit_plan.messages_for("max"), *copy.deepcopy(EXCHANGE)]
+    _bounded_creates(monkeypatch, gateway, 0)
+    server = install_http(_V1("{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant') }}",
+                              status))  # both copies refused, as a template that reads no tool exchange in either
+    text, usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert server.answers and (usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}).get("skipped"), "the Fallback did not fit"
+    said, words = server.answers[-1][1], local_role_order.TOOL_EXCHANGE_WORDS.strip()
+    for shown in (text, usage.get("terminal_provider_notice", "")):
+        assert said in shown and words in shown and shown.index(said) < shown.index(words), shown

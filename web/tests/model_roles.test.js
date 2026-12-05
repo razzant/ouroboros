@@ -1297,8 +1297,8 @@ test('no other role may hold Ultrafast, and the whole list of roles keeps each r
 
 // One role's model field typed into as the chooser receives inputs: each a text, or [text, the event's own fields] (a
 // pick's `detail`, a paste's `inputType`). Back come the role's value and account as its Save writes them.
-function typingInto(page) {
-    const field = page.host.querySelector('[data-model-role-model]'), doc = field.ownerDocument;
+function typingInto(page, read = () => [page.editor.entry().value, page.editor.entry().account]) {
+    const field = page.host.querySelector('[data-model-role-model]'), doc = field.ownerDocument;  // the whole list's first: Main's
     // Every input opens the chooser; this stub has no layout, so its popup gets the room a browser would give it.
     Object.assign(doc.getElementById(field.getAttribute('aria-controls')).closest('[data-model-popup]'),
         { offsetWidth: 240, offsetHeight: 120, style: { setProperty() {} } });
@@ -1310,7 +1310,7 @@ function typingInto(page) {
             await field.fire('input', { target: field, ...event });
         }
         await page.settle();
-        return [page.editor.entry().value, page.editor.entry().account];
+        return read();
     };
 }
 
@@ -1323,6 +1323,87 @@ test('a role keeps its own id whose head names a provider through edits, an empt
         ['claudexor::codex=openai::picked', 'work'], 'a new pick from the list is what the role holds');
     assert.deepEqual(await type(['anthropic::claude-fixture', { inputType: 'insertFromPaste' }]), ['anthropic::claude-fixture', ''],
         'a head the role never held, pasted over its id, names its own source');
+});
+
+test('a full route over a role\'s model leaves the account and window of the source it was on, and finds them again there', async (t) => {
+    const here = 'claudexor::codex=gpt-6-astra', there = 'claudexor@vps::codex=gpt-6-astra';
+    const page = await rolePage(t, 'main', { OUROBOROS_MODEL: here, OUROBOROS_MODEL_LIGHT: here,
+        OUROBOROS_MODEL_ACCOUNTS: { main: 'work', light: 'home' }, OUROBOROS_MODEL_CONTEXT_WINDOWS: { main: 100000, light: 50000 } });
+    const type = typingInto(page), paste = (route) => type([route, { inputType: 'insertFromPaste' }]);
+    const size = page.host.querySelector('[data-model-role-context]');
+    size.value = size.getAttribute('value');  // as a browser starts a field; the stub does not
+    const held = () => [page.editor.entry().context, String(size.value || '')];
+    const own = ['work', 100000, '100000'], none = ['', 0, ''];
+    // The same source: a typed id, a pasted route and one spelled by hand, letter by letter, keep what was chosen on it.
+    const spelled = 'claudexor::codex=gpt-6-sol';
+    for (const edit of [() => type('gpt-6-sol'), () => paste(spelled), () => type(...[...spelled].map((_, at) => spelled.slice(0, at + 1)))]) {
+        const [value, account] = await edit();
+        assert.deepEqual([value, account, ...held()], [spelled, ...own]);
+        await paste(here);
+    }
+    // Another computer's engine, another vendor here, a key: none of them has that account or that window.
+    for (const route of [there, 'claudexor::claude=claude-opus-5-5', 'openai::gpt-6-astra']) {
+        const [value, account] = await paste(route);
+        assert.deepEqual([value, account, ...held()], [route, ...none]);
+        const saved = page.editor.collect();
+        assert.deepEqual([saved.OUROBOROS_MODEL_ACCOUNTS, saved.OUROBOROS_MODEL_CONTEXT_WINDOWS],
+            [{ main: '', light: 'home' }, { main: 0, light: 50000 }], 'another role keeps its own');
+        assert.deepEqual([...await paste(here), ...held()], [here, ...own]);
+    }
+    // What is chosen on the new engine is its own, there and here.
+    await paste(there);
+    await page.account('remote-pin');
+    assert.deepEqual(await type('gpt-6-sol'), ['claudexor@vps::codex=gpt-6-sol', 'remote-pin']);
+    assert.deepEqual([...await paste(here), ...held()], [here, ...own]);
+    assert.deepEqual([...await paste(there), ...held()], [there, 'remote-pin', 0, '']);
+});
+
+test('an optional role emptied onto another source drops its own account and window; on the same one it keeps them', async (t) => {
+    for (const [main, kept] of [['claudexor::claude=claude-opus-5-5', false], ['claudexor::codex=gpt-6-sol', true]]) {
+        const page = await rolePage(t, 'light', { OUROBOROS_MODEL: main, OUROBOROS_MODEL_LIGHT: 'claudexor::codex=gpt-6-astra',
+            OUROBOROS_MODEL_ACCOUNTS: { light: 'work' }, OUROBOROS_MODEL_CONTEXT_WINDOWS: { light: 100000 } });
+        const type = typingInto(page);
+        assert.deepEqual([...await type(''), page.editor.entry().context], ['', kept ? 'work' : '', kept ? 100000 : 0], main);
+        assert.deepEqual([...await type('claudexor::codex=gpt-6-astra'), page.editor.entry().context],
+            ['claudexor::codex=gpt-6-astra', 'work', 100000], 'typed back whole, it is the role as it was');
+    }
+});
+
+// An empty role's account and window are facts of the source it follows: Main moved elsewhere leaves them there, an
+// unrelated role keeps its own, and they come back with the source (a same-spelled account elsewhere is another payer).
+const FOLLOWING = { OUROBOROS_MODEL: 'claudexor::claude=main-a', OUROBOROS_MODEL_VISION: 'claudexor::claude=own-vision',
+    OUROBOROS_MODEL_ACCOUNTS: { light: 'work', vision: 'own' }, OUROBOROS_MODEL_CONTEXT_WINDOWS: { light: 50000 } };
+const followed = (draft) => [draft.OUROBOROS_MODEL_ACCOUNTS.light, draft.OUROBOROS_MODEL_CONTEXT_WINDOWS.light, draft.OUROBOROS_MODEL_ACCOUNTS.vision];
+const KEPT = ['work', 50000, 'own'], LEFT = ['', 0, 'own'];
+
+test('a proposal moving the source empty roles follow leaves their accounts and windows on it, and tells the draft', () => {
+    const drafts = [];
+    const editor = createModelRolesEditor({ hostId: 'test', doc: () => null, onOptionsMoved: (draft) => drafts.push(draft) });
+    editor.load(FOLLOWING, contract);
+    const propose = (main) => { editor.adoptProposal({ OUROBOROS_MODEL: main }); return followed(editor.collect()); };
+    assert.deepEqual(propose('claudexor::claude=main-b'), KEPT, 'another model of the same source keeps them');
+    assert.equal(drafts.length, 0, 'nothing moved, nothing told');
+    for (const main of ['claudexor@studio::claude=main-b', 'claudexor::codex=main-b']) {  // another computer's engine; another vendor
+        assert.deepEqual(propose(main), LEFT, main);
+        assert.deepEqual(followed(drafts.at(-1)), LEFT, 'the host\'s draft holds what the roles hold');
+        assert.deepEqual(propose('claudexor::claude=main-a'), KEPT, 'back on their source they return');
+    }
+    editor.destroy();
+});
+
+test('Main typed or chosen onto another source leaves its empty roles\' accounts and windows on the old one', async (t) => {
+    const page = await readsPage(t, FOLLOWING, { only: false, answer: () => ({ items: [], model_sources: [], read_state: 'ok' }) });
+    const type = typingInto(page, () => followed(page.editor.collect()));
+    assert.deepEqual(await type('claudexor::claude=main-b'), KEPT, 'the same source keeps them');
+    assert.deepEqual(await type('claudexor@studio::claude=main-b'), LEFT, 'another computer\'s engine holds none of them');
+    assert.deepEqual(await type('claudexor::claude=main-b'), KEPT, 'they return with their source');
+    for (const [choice, expected] of [['subscription:codex', LEFT], ['subscription:claude', KEPT]]) {
+        const source = page.host.querySelector('[data-model-role-source]');  // Main's, drawn anew after each choice
+        source.value = choice;
+        await source.fire('change', { target: source });
+        await page.settle();
+        assert.deepEqual(followed(page.editor.collect()), expected, choice);
+    }
 });
 
 test('a remote role compares managed whitespace without rewriting its stored route', async (t) => {
@@ -1400,6 +1481,37 @@ test('a late local list redraws a role held on the local runtime that is not tic
     local.done({ items: [{ use_local: true, value: 'fixture.gguf', max_context_window: 32768 }], read_state: 'ok' });
     await page.settle();
     assert.equal(page.status(), 'Uses the local runtime. 33K window.');
+});
+
+test('a local fallback shows no subscription account but keeps its saved choice', async (t) => {
+    const page = await readsPage(t, { OUROBOROS_MODEL: 'claudexor@studio::codex=main', USE_LOCAL_FALLBACK: true,
+        OUROBOROS_MODEL_FALLBACKS: 'claudexor::codex=fixture', OUROBOROS_MODEL_ACCOUNTS: { fallback: ['work'] } },
+        { slot: 'fallback', answer: () => ({ items: [], model_sources: [], read_state: 'ok' }) });
+    for (const selector of ['[data-model-role-account]', '[data-model-role-account-field]']) {
+        assert.equal(page.host.querySelector(selector).hidden, true);
+    }
+    assert.match(page.status(), /Uses the local runtime/);
+    assert.equal(page.editor.entry().account, 'work');
+    assert.deepEqual(page.editor.collect().OUROBOROS_MODEL_ACCOUNTS.fallback, ['work']);
+});
+
+// Setup keeps Settings' local-only Fallback untouched until an edit of its route (onboarding_agents_step keptLocalFallback):
+// the editor tells each edit of a route, the very text shown typed again included, from an option changed beside it.
+test('an edit tells its host whether it edited a route: the text shown typed again does, an account does not', async (t) => {
+    for (const fallback of ['claudexor::codex=fixture-fallback', 'claudexor::codex=fixture-main (local)']) {
+        const edits = [];
+        const page = await readsPage(t, { OUROBOROS_MODEL: 'claudexor::codex=fixture-main', OUROBOROS_MODEL_FALLBACKS: fallback }, {
+            only: false, slots: ['main', 'fallback'], answer: () => ({ items: [], model_sources: [], read_state: 'ok' }),
+            onChange: (draft, { slot, route }) => edits.push([slot, route, draft.OUROBOROS_MODEL_FALLBACKS]) });
+        const group = (slot) => page.host.querySelector(`[data-model-role-group="${slot}"]`);
+        const edit = async (field, value, kind) => { field.value = value; await field.fire(kind, { target: field }); await page.settle(); return edits.at(-1); };
+        assert.deepEqual(await edit(group('main').querySelector('[data-model-role-account]'), 'work', 'change'), ['main', false, fallback]);
+        assert.deepEqual(await edit(group('fallback').querySelector('[data-model-role-account]'), 'work', 'change'), ['fallback', false, fallback]);
+        const model = group('fallback').querySelector('[data-model-role-model]');
+        model.disabled = true;  // no layout in this stub: a disabled field never opens the chooser's popup, the editor still reads it
+        assert.deepEqual(await edit(model, model.value ?? model.getAttribute('value'), 'input'), ['fallback', true, fallback], fallback);
+        page.close();
+    }
 });
 
 test('a role alone on its page says why its catalogue could not be read, and its Read again reads that again with the typed model kept', async (t) => {
@@ -1698,4 +1810,58 @@ test('in the whole list of roles a lone fallback keeps Remove alone; with two th
     const [up, down] = [fallbacks().querySelectorAll('[data-model-up]'), fallbacks().querySelectorAll('[data-model-down]')];
     assert.deepEqual([up.length, down.length], [2, 2]);
     assert.deepEqual([up[0].disabled, up[1].disabled, down[0].disabled, down[1].disabled], [true, false, false, true]);
+});
+
+test('only a ticked Local on the only, still empty fallback names the local lane on a subscription Main', async () => {
+    const { localFallbackValue, modelRoleRow } = await import('../modules/model_role_values.js');
+    const slots = { main: { slot: 'main' }, fallback: { slot: 'fallback', settingsToggleId: 's-local-fallback' } };
+    const rowsFor = (settings, fallbacks = ['']) => [modelRoleRow(settings, slots.main, settings.OUROBOROS_MODEL),
+        ...fallbacks.map((value, index) => modelRoleRow(settings, slots.fallback, value, index))];
+    const ticked = (rows) => { rows.filter((row) => row.slot.slot === 'fallback').forEach((row) => { row.local = true; row.localChosen = true; }); return rows; };
+    const subscription = { OUROBOROS_MODEL: 'claudexor::codex=gpt-test' };
+    const lane = (rows) => localFallbackValue(rows.at(-1), rows);
+    assert.equal(lane(ticked(rowsFor(subscription))), 'claudexor::codex=gpt-test (local)');
+    assert.equal(lane(rowsFor(subscription)), '', 'an unticked empty row is still a choice to make');
+    assert.equal(lane(rowsFor({ ...subscription, USE_LOCAL_FALLBACK: true })), '', 'a box read checked over a saved blank is no proposal');
+    assert.equal(lane(ticked(rowsFor(subscription, ['claudexor::codex=gpt-other', '']))), '', 'a second fallback stays unfinished');
+    const erased = ticked(rowsFor(subscription, ['claudexor::codex=gpt-other']));
+    Object.assign(erased.at(-1), { model: '', routeValue: '' });  // as typing the saved route away leaves the row
+    assert.equal(lane(erased), '', 'the only fallback, saved and its model erased, is no new one');
+    assert.equal(lane(ticked(rowsFor({ ...subscription, USE_LOCAL_MAIN: true }))), '', 'a local Main proposes nothing');
+    assert.equal(lane(ticked(rowsFor({ OUROBOROS_MODEL: 'openai::gpt-test' }))), '', 'a key Main proposes nothing');
+});
+
+test('a window being typed when the source it follows moves keeps its text, and the open edit stays with that source', async () => {
+    const { bindWindowField, followerOptions } = await import('../modules/model_role_values.js');
+    const row = { slot: { slot: 'light' }, source: 'inherit', account: '', context: 0 };
+    const heard = {}, edits = [];
+    const field = { value: '', addEventListener: (type, listener) => { heard[type] = listener; } };
+    const type = (value) => { field.value = value; heard.input(); };
+    let source = 'subscription:codex', active = field;
+    const move = (to) => {
+        const after = followerOptions([row], () => source, [], () => field, () => active);
+        source = to;
+        return after().length;
+    };
+    bindWindowField(row, field, () => edits.push(row.context));
+    type('6553');
+    assert.equal(move('remote:studio:codex'), 1);
+    assert.deepEqual([field.value, row.context], ['6553', 0], 'the field being typed in keeps its text; the new source has no window');
+    type('65536');
+    assert.deepEqual([row.context, row.bySource['subscription:codex'][1], edits], [0, '65536', ['6553', 0]],
+        'the next digit continues the number of the source it began on');
+    active = null;
+    heard.blur();
+    assert.deepEqual([field.value, row.context, row.typedFor], ['', 0, undefined], 'left, the field shows the new source\'s own');
+    assert.equal(move('subscription:codex'), 1);
+    assert.deepEqual([field.value, row.context], ['65536', '65536'], 'back on its source the whole number returns');
+    assert.equal(move('remote:studio:codex'), 1);
+    assert.deepEqual([field.value, row.context], ['', 0], 'and stays off the other one');
+    active = field;
+    type('1000');
+    assert.deepEqual([row.context, row.bySource['subscription:codex'][1]], ['1000', '65536'], 'a new edit is the current source\'s');
+    assert.equal(move('subscription:codex'), 1);
+    assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '65536', 'remote:studio:codex'], 'that edit stays its source\'s too');
+    assert.equal(move('remote:studio:codex'), 1);
+    assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '1000', undefined], 'back there it is the row\'s own again');
 });

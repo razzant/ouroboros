@@ -277,10 +277,10 @@ def _route_hash(provider, endpoint, model, headers, options) -> str:
 
 
 def _engine_route(model_id: Any) -> bool:
-    """A Claudexor engine route, on the owned engine or a named remote one."""
+    """A Claudexor engine route, on the owned engine or a named remote one, read as its send resolves it."""
     from ouroboros.provider_models import parse_model_route
 
-    return parse_model_route(model_id).kind == "claudexor"
+    return parse_model_route(model_id, use_local=False).kind == "claudexor"
 
 
 def model_account_options(model: str, *, role: str = "", settings: Any = None,
@@ -295,13 +295,13 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
-    if not parse_model_route(model).valid:  # an unreadable route is a typed refusal, never a crash of the reader
+    if not parse_model_route(model, use_local=False).valid:  # a typed refusal, never a crash of the reader
         from ouroboros.llm_attempt import ConnectionUnavailable
 
         raise ConnectionUnavailable(str(model)[:120], "invalid")
     source, native_model = parse_claudexor_model(model)
     pin = (credential_profile_id if credential_profile_id is not None else
-           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model))
+           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model, use_local=False))
     options = {"source_id": source, "credential_profile_id": str(pin or "")}
     observed = model_route if isinstance(model_route, dict) else {}
     if (observed.get("source") == source and observed.get("model") == native_model
@@ -325,8 +325,8 @@ def carried_model_route(plan: Any, model: str) -> Dict[str, str]:
     engine for its own (``{}``). A rebind holding an explicit receipt passes that instead and never asks here."""
     from ouroboros.provider_models import claudexor_engine
 
-    same_engine = claudexor_engine(str(getattr(plan, "model", "") or "")) == claudexor_engine(model)
-    return getattr(plan, "model_route", {}) if same_engine else {}
+    planned, sent = (claudexor_engine(route, use_local=False) for route in (getattr(plan, "model", ""), model))
+    return getattr(plan, "model_route", {}) if planned == sent else {}
 
 
 # --- Persistence ---------------------------------------------------------------
@@ -828,7 +828,8 @@ def route_receipts(drive_root: Any, route_fp: Any, views: Any, size: Optional[in
 def cold_family_density(model_id: Any) -> float:
     """The cold estimate of the tokenizer family ``model_id`` names (audit D8), never a per-model window table."""
     from ouroboros.provider_models import parse_model_route
-    return 4 / 2.7 if "claude" in parse_model_route(str(model_id).lower()).model else 1.0
+    native = parse_model_route(str(model_id).lower(), use_local=False).model
+    return 4 / 2.7 if "claude" in native else 1.0
 
 
 def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
@@ -1155,7 +1156,8 @@ def _provider_metadata_window(
             from ouroboros.llm import LLMClient
             from ouroboros.provider_models import parse_model_route
             # The catalog lists native ids; a route spelling (``openrouter[@name]::``) names the same model.
-            window = LLMClient.openrouter_context_length(parse_model_route(model).model, allow_fetch=allow_fetch)
+            native = parse_model_route(model, use_local=False).model
+            window = LLMClient.openrouter_context_length(native, allow_fetch=allow_fetch)
             return int(window or 0), LLMClient._CONTEXT_LENGTH_OBSERVED_AT
         except Exception:
             return 0, ""

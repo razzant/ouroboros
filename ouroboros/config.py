@@ -907,7 +907,7 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
     deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
-    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, propose_unauthored_model_slots
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
@@ -937,8 +937,9 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
             sources_out[key] = None  # its normalized value follows, read before the policy's overlay
     settings.update(normalize_effort_document({EFFORT_FORMAT_KEY: loaded.get(EFFORT_FORMAT_KEY),
         **{key: settings[key] for key in EFFORT_RANGE_KEYS if key in loaded or key in env_authored}}))
-    # Unauthored slots and the never-configured catalog follow the configured access.
+    # Unauthored slots and the never-configured catalog follow the configured access; a local-only Fallback names its lane.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
+    settings.update(local_fallback_only(loaded, settings))
     apply_at_read_seam(settings, merged=True)
     if sources_out is not None:
         sources_out.update({key: settings.get(key) for key in sources_out})

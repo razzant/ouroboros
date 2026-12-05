@@ -37,10 +37,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS
+from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
+
 ACTIVITY_ORDER = ("working", "queued", "waiting", "paused", "unknown")
 TRANSITIONS = ("none", "finalizing", "pausing")
-
-from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
 
 # One owner sentence per reason code (the TASK_CAUSE_PHRASES discipline): keyed on the code
 # only, a code with no sentence stays raw, and the raw code stays typed beside it.
@@ -83,6 +84,7 @@ REASON_TEXT = {
     # A live inline turn's recorded Stop, until its next stop check (the census work fact ``cancel_pending``).
     "stop_requested": "Stop requested: it ends at its next step",
 }
+PEER_ANSWER, PEER_ANSWER_FROM = "Waiting for the linked Ouroboros's answer", "Waiting for {name}'s answer"
 _TURN_STEPS = ("admitted", "started", "context_building", "context_built")
 _CALL_STEPS = ("requested", "dispatched")  # its Main call started (supervisor.active_activity.CALL_PHASES)
 
@@ -390,7 +392,7 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
             and peer.get("task_attempt") == int(row.get("task_attempt") or 1):
         pq = peer.get("peer_question") if isinstance(peer.get("peer_question"), Mapping) else {}
         sender = str(pq.get("sender") or "").strip()
-        text = f"Waiting for {sender}'s answer" if sender else "Waiting for the linked Ouroboros's answer"
+        text = PEER_ANSWER_FROM.format(name=sender) if sender else PEER_ANSWER
         state["activity"] = "waiting"
         state["reasons"].append({"code": "peer_answer", "text": text})
         return state
@@ -904,9 +906,62 @@ ACTIVITY_CHIP_KEYS = {"working": "task.chip.working", "finalizing": "task.chip.f
                       "unknown": "task.chip.activity_unconfirmed"}
 
 
-def said_works(state: Any) -> Optional[List[Dict[str, str]]]:
+# Sentences several of which share one catalogue code in the window (a Project hold's three labels,
+# ``project_admission.project_hold_fact``; a peer without a name): told apart by their exact text.
+_SHARED_CODE_TEXTS = {"project_admission": ("Waiting for Project verification", "Waiting for task scope verification",
+                                            "Waiting: previous run unconfirmed"), "peer_answer": (PEER_ANSWER,)}
+
+
+def _clause_parts(wake: Mapping[str, Any]) -> Any:
+    """One wake clause as ``_reason_parts`` says it; the chosen time is a value, not words."""
+    kind, phrase = wake["kind"], SLEEP_CLAUSES[wake["kind"]]
+    if kind == "time":
+        return wake["at"]
+    if isinstance(phrase, tuple):
+        phrase = phrase[0] if wake["count"] == 1 else phrase[1]
+    params = {"name": isolated(wake.get("name"))} if "{name}" in phrase else {"count": wake.get("count")}
+    return ({"text": phrase, "params": params} if "{" in phrase
+            else {"text": phrase, "code": "work.sleep." + {"tasks": "task", "runs": "run"}.get(kind, kind)})
+
+
+def _reason_parts(first: Mapping[str, Any]) -> Dict[str, Any]:
+    """How a reason is said in another language: ``text`` (the English to translate), its catalogue ``code`` in the
+    window, and the ``params`` put back locally, each a value or another such part. ``shared``: other sentences have
+    that code too, so it is never written for this one. ``{}``: these parts do not rebuild the server's exact sentence."""
+    code, text, count = str(first.get("code") or ""), str(first.get("text") or ""), first.get("count")
+    phrase = REASON_TEXT.get(code)
+    if code == "sleeping" and first.get("wake"):
+        try:
+            wake = first["wake"]
+            if text == "Sleeping until " + " or ".join(map(_clause, wake)):
+                what, *rest = map(_clause_parts, wake)
+                for clause in rest:
+                    what = {"text": "{a} or {b}", "params": {"a": what, "b": clause}}
+                return {"text": "Sleeping until {what}", "params": {"what": what}}
+        except (KeyError, TypeError):  # a clause of another version: the sentence stays whole
+            pass
+        return {}
+    if code == "queued" and isinstance(first.get("behind"), Mapping):
+        name = isolated(first["behind"].get("name"))
+        return {"text": QUEUED_BEHIND, "params": {"name": name}} if text == QUEUED_BEHIND.format(name=name) else {}
+    if text in _SHARED_CODE_TEXTS.get(code, ()):
+        return {"text": text, "code": f"work.because.{code}", "shared": True}
+    head, tail = PEER_ANSWER_FROM.split("{name}")
+    if code == "peer_answer" and text.startswith(head) and text.endswith(tail) and text[len(head):-len(tail)]:
+        return {"text": PEER_ANSWER_FROM, "params": {"name": text[len(head):-len(tail)]}}
+    if isinstance(phrase, tuple) and type(count) is int and count != 1:
+        return {"text": phrase[1], "params": {"count": count}} if text == phrase[1].format(count=count) else {}
+    if text and text == (phrase[0] if isinstance(phrase, tuple) else phrase):
+        return {"text": text, "code": f"work.because.{code}"}
+    if code == "deadline_expired" and text == "Deadline expired":
+        return {"text": text, "code": "task.status.deadline_expired"}
+    return {"text": text} if code == "technical_pause" and text in AUTHORITY_WAIT_TEXTS else {}  # the window's text key
+
+
+def said_works(state: Any) -> Optional[List[Dict[str, Any]]]:
     """The works of an ``/api/state`` body as a text surface lists them, in the server's order: ``name``, ``state``
-    (an ACTIVITY_WORDS key), ``word``, its catalogue ``chip_key``, ``reason`` and its catalogue ``reason_code`` (its first reason's sentence, ``""`` when none). ``None`` when the
+    (an ACTIVITY_WORDS key), ``word``, its catalogue ``chip_key``, ``reason`` (its first reason's sentence, ``""`` when
+    none), that sentence's own catalogue ``reason_code`` and its ``reason_parts`` (``_reason_parts``). ``None`` when the
     body is missing or its projection incomplete: said as unknown, never as an empty queue."""
     works = state.get("works") if isinstance(state, Mapping) else None
     if not isinstance(works, list) or state.get("works_complete") is not True:
@@ -927,12 +982,13 @@ def said_works(state: Any) -> Optional[List[Dict[str, str]]]:
         # Never the word again (the card's ``workLine``): an answer wait's own reason, compared by its code.
         if (key == "question" and first.get("code") == "owner_answer") or first.get("text") == ACTIVITY_WORDS[key]:
             first = {}
-        # The code rides when the text is the sentence the window says by ``work.because.<code>``: the code's own one,
-        # a counted reason's singular included; a plural count, a wake or a rewritten sentence goes by its text.
-        phrase = REASON_TEXT.get(first.get("code")) if first else None
-        own = phrase[0] if isinstance(phrase, tuple) and first.get("count") == 1 else phrase
-        code = str(first.get("code") or "") if first and first.get("text") == own else ""
+        parts = _reason_parts(first)
+        if not parts and first.get("code") in ("paused_by_owner", "paused_by_mind", "paused_unattributed", "technical_pause"):
+            first = reason(first["code"])  # a reworded Pause may hold someone's words: its own short sentence only
+            parts = _reason_parts(first)
+        own = not parts.get("shared") and parts.get("code") == f"work.because.{first.get('code')}"
         said.append({"name": str(work.get("name") or ""), "state": key, "word": ACTIVITY_WORDS[key],
-                     "chip_key": ACTIVITY_CHIP_KEYS[key], "reason": str(first.get("text") or ""), "reason_code": code,
-                     "place_turn": work.get("place_turn") is True})
+                     "chip_key": ACTIVITY_CHIP_KEYS[key], "reason": str(first.get("text") or ""),
+                     "reason_code": first["code"] if own else "",
+                     "reason_parts": parts, "place_turn": work.get("place_turn") is True})
     return said

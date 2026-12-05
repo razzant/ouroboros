@@ -116,13 +116,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list])
 
 
 def _resolver_route(model: str) -> RouteParts:
-    """The route the resolver reads; a `` (local)`` display spelling keeps the remote
-    head it always resolved to, its suffix staying part of the model id."""
-    text = str(model or "").strip()
-    if not text.endswith(" (local)"):
-        return parse_model_route(text)
-    inner = parse_model_route(text[:-len(" (local)")])
-    return RouteParts(inner.kind, inner.connection, inner.model + " (local)", valid=inner.valid)
+    """The route the resolver reads: always the network's, where a trailing `` (local)`` is part of the model id."""
+    return parse_model_route(model, use_local=False)
 
 
 def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
@@ -198,7 +193,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         snapshot["OPENAI_BASE_URL"] = copy.deepcopy(read("OPENAI_BASE_URL", ""))
     endpoint = target["base_url"]
     capability_endpoint = (openrouter_capability_base_url(endpoint) if provider == "openrouter"
-                           else capability_base_url(model, snapshot))
+                           else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint}
     if witnessed is not None:
@@ -494,6 +489,7 @@ class _ProviderRoutingMixin:
         model_account_override: str | None = None,
         model_turn_state: Any = None,
         stream: bool = False,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send remote chat; no_proxy uses a one-shot client and skips OS proxy lookup.
 
@@ -532,8 +528,9 @@ class _ProviderRoutingMixin:
         if is_ollama(target, no_proxy=no_proxy, before_send=True):
             try:
                 return chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                                   no_proxy=no_proxy, timeout=timeout, stream=stream,
-                                   response_format=response_format, model_role=model_role, window=configured_window(target))
+                                   no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
+                                   model_role=model_role, window=configured_window(target),
+                                   **({"tools_optional": tools_optional} if tools_optional else {}))
             except OllamaProgramChanged:
                 pass  # the confirmed replacement serves this request on /v1 below
 
@@ -565,7 +562,7 @@ class _ProviderRoutingMixin:
                     prompt_cache_ttl=prompt_cache_ttl,
                     wire_completion=resp,
                 )
-                result[1].update(route_notices(target))  # as the send's own last check left them
+                result[1].update(route_notices(target, tools))  # as the send's own last check left them
                 return result
             finally:
                 try:
@@ -601,7 +598,7 @@ class _ProviderRoutingMixin:
             prompt_cache_ttl=prompt_cache_ttl,
             wire_completion=resp,
         )
-        result[1].update(route_notices(target))
+        result[1].update(route_notices(target, tools))
         return result
 
     @staticmethod

@@ -792,8 +792,8 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
 
     seen_names = []
 
-    def slow_resolve(_ctx, _source, project_id, *, project_name="", admission_basis_out=None):
-        seen_names.append(project_name)
+    def slow_resolve(_ctx, _source, project_id, *, project_name="", admission_basis_out=None, initial_choice=None):
+        seen_names.append((project_name, initial_choice))
         started.set()
         assert release.wait(2)
         return "", "source checked", "", project_id, False
@@ -826,6 +826,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
         "objective": "Inspect source",
         "source": "https://github.com/example/project.git",
         "project_name": "Исходники проекта",
+        "metadata": {"room_choice": {"model_choice": {"kind": "model", "model": "vendor/one", "use_local": False}}},
         "chat_id": 1,
     }
 
@@ -845,6 +846,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
     assert load_task_result(tmp_path, "source-task")["promotion_admission"][
         "routing_token"
     ] == "source-token"
-    # The off-loop half registers the Project row first, so the model's display
-    # name has to reach it: the later named create finds the row and changes nothing.
-    assert seen_names == ["Исходники проекта"]
+    # The off-loop half registers the Project row first, so the model's display name and
+    # the room's first model have to reach it: the later create finds the row and changes nothing.
+    assert seen_names == [("Исходники проекта", event["metadata"]["room_choice"])]
+    assert "room_choice" not in pending[0].get("metadata", {}), "the room's, never the work's"

@@ -569,37 +569,41 @@ Enter as a line break.
 
 Each composer saves its room's **Model**, **Subagents**, **Context** and **Effort** through the owner endpoints,
 in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents, Effort
-and saved Context to new Projects; later changes stay in their room. Until a room chooses a Model it follows Main
-and says so (name `Main`, value Main's model); a Main chat that follows Main gives a new room no model.
+and saved Context to new Projects; later changes stay in their room. A new room's Model is concrete, the one its start
+gave it, else the one new work in the Main chat would run on then; one that follows Main says so (name `Main`, value
+Main's model).
 Readback comes from Main state or the named Project, never another room. Saves apply
 to new participants; running work retains its choices through Resume. A refusal
 keeps the saved value and says why. No scope selector or extra settings row.
 
 **Model is the model the next work here starts on, kept until its owner changes it** (owner 26.11). Its glyph is the
 mark of the source that model is reached through (its own known mark; a held record's program, an explicitly unbound
-record the generic harness mark — never a letter or an invented logo), lit only while the room chose its own; then the
+record the generic harness mark — never a letter or an invented logo), lit only while the room has its own; then the
 name is that source. Closed, it always shows the room's choice, never a running work's model, and wears no mark for one;
 a tier other than Standard follows the model in the accent's word (`gpt-6-astra · Fast`). The Main chat's capsule is a
-room's: its pick is what new work in Main starts on and what a new room copies. It moves no existing room, running
+room's: its pick is what new work in Main and a new room start on. It moves no existing room, running
 work, wake of consciousness or role: Main the role is Settings › Models' to change. One running work changes on its card; many, or Main's own model for new work again, by words to Ouroboros.
 
 **A pick of another model makes the next message a new task.** In the window that made it Send reads `New task` and the
 empty field `New task...` until that message goes: it starts its own work on it; no running work
-takes it. Back on the room's model, or after a tier alone, it is ordinary; a slash command and a Reply
-to a work's card or a row inside it go their own way and spend nothing. Any other Reply is the host's to place (its
-work takes it; a plain quote starts the task): Send stays `Send`, the field says both, and no Reply is held back. The
-message names the saved choice, never a model, and the host assigns from what is saved. Where another window changed
-the model first, nothing goes on either, the pick falls and the words stay in the field (a refusal
-returns plain ones there): the next Send is ordinary.
+takes it. Back on the room's model (for a follower Main's as it is now), or after a tier alone, it is ordinary; a
+slash command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
+the host's to place (its work takes it; a plain quote starts the task): Send stays `Send`, the field says both, and no
+Reply is held back. The message names the saved choice, never a model, and the host assigns from what is saved. Where
+another window changed the model first, nothing goes on either, the pick falls and the words stay in the field (a
+refusal returns plain ones there): the next Send is ordinary.
 
 **A press opens the Model sheet** (never hover), the one exception to inline capsules: a floating sheet above the row
 (a modal bottom sheet in the stack layout: its scrim's press or Back closes it first) that never moves the composer
 and leaves with its room. From the top: the field (`Model or source`), its help (the editable chooser's sentence: a
-model ID the source supports can be entered), while the room follows Main one line
-naming `Settings › Models`, Main's pin and a pick's effect (new tasks take it on Auto with its own window;
-running keep theirs), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
-offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph): one source's models at once, several under `All sources · Codex,
-OpenRouter + 7`. No row follows Main: every row is that route, Main's model included, and the one current now changes nothing.
+model ID the source supports can be entered), in a room `Main` (`Follows Settings › Models · gpt-6-astra`, Main's
+pinned account after it), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
+smaller than Main's; running keep theirs; the Main chat's, said while it follows Main, first names where that is set
+and pinned), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
+offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph):
+one source's models at once, several under `All sources · Codex, OpenRouter + 7`. Only `Main` follows Main, live; any
+other row is that route, so the model a following room runs on becomes its own when pressed. The choice current now
+changes nothing, but a server engine's, pressed again, asks for the confirmation it lacks here (§7).
 A row is one model through one source, however many accounts list it, never an account: the source, whether it is a
 subscription or paid by key (in its place the price a role's line says, §7, where the tier this pick
 would run on here is Standard: `OpenRouter · $4 in / $20 out`), its window when known, `Unavailable`
@@ -2780,7 +2784,7 @@ adds one.
 **A work's model on its card.** A root card's meta line begins with the model the work runs on, said from the
 server's published fact (`works[].lead`; a direct turn's from its activity row). It is the mark of its source and `Source · model`
 in a node of its own before the rest of the line, so a repaint of the line never re-creates it. Beside it, words
-say why the work is on that model unless it just follows Main: `this room's model`, `copied from Main`, `you chose it`,
+say why the work is on that model unless it just follows Main: `this room's model`, `this room's initial model`, `you chose it`,
 `you asked for it`, `you pressed this option`, `Ouroboros switched to it`, or the role it follows (`follows Light`).
 A follower says nothing more there; its popover's first line says `follows Main`. The popover quotes the
 published citation after its reason, `you asked for it` for the owner's words and `you pressed this option` for
@@ -2791,7 +2795,9 @@ by press or tap, and an excerpt marked by the server is labelled as an excerpt. 
 fact shows both, `gpt-6-astra → glm-5.3 at the next step` (`when it starts` for a queued work). Where offered,
 the model capsule opens the anchored sheet without moving the transcript: acting model first, then the field,
 list and tier for the next route and its account, if known. Only the Main row follows Main (`this work will follow Main`;
-`this work follows Main` on a follower). A pick or a tier is one act, and its answer says when it applies:
+`this work follows Main` on a follower). The route it is on is no move, but a server engine's is sent again: it asks
+for a confirmation this work lacks there (§7) and, like any pick, becomes its own choice. A pick or a tier is one act,
+and its answer says when it applies:
 `Switches at the next step; the running call finishes.` or, for a queued work, `Applies when it starts.`; a tier
 act moves nothing else (its fallback, wait, account and window stay); new subagents without a tier of their own take
 the tier the work runs on, Main's included, started ones keep theirs.
@@ -2808,8 +2814,8 @@ list; a pending line appears only when the published fact carries one.
 **A work on a fallback is amber until that is resolved**: its fact reads
 `fallback from Settings · claude-opus-5.5 · since 02:14`, then what it left (`left gpt-6-astra`), wrapping rather
 than cut, and its popover says when it left and why — in the wait card's own words where it has them for that
-condition (`Sign-in required`, `Waiting for quota`, `Key unavailable`), else the server's code as it is, never a
-sentence of the page's own — and offers the three exits: **Return** (back to the model it
+condition (`Sign-in required`, `Waiting for quota`, `Key unavailable`), where this computer refused to send
+`Sending to the server engine is not confirmed here`, else the server's code — and offers the three exits: **Return** (back to the model it
 left, at the next step), **Wait** (wait for that model, no paid calls until it answers) and **Keep** (the
 fallback becomes the work's own choice). Amber ends when the server's fact says so, never on a timer here;
 nothing about it is written to the Main chat; the amber line carries no money figure (one money line per card;
@@ -3157,12 +3163,13 @@ published price per 1M tokens where it states a whole one the role pays (not on 
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
 line says `Price unknown`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
-tokens · 1M window`): the one its route is sized with, else the catalog's, else none. In setup the catalog is the draft's own (a key typed
+tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt; a template without tools, as its server states it, as Ouroboros measured it or by a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). In setup the catalog is the draft's own (a key typed
 there lists and prices its models before any save); its limits step says Dashboard › Costs' one line:
 `Not counted: …`, then `Partly counted: …` with each group's condition. Nothing forecasts a call's tokens or cost. The account is a property of that role: Auto
 rotates compatible accounts and an explicit pin stays pinned. A model inherited
 from Main remains visibly inherited while its account can be pinned
-independently. Fallbacks use the same row in their saved order, with adjacent
+independently. A route typed or pasted into Model from another source starts without the previous
+account and window, as choosing that source does; back on the first one they return. Fallbacks use the same row in their saved order, with adjacent
 move/remove controls and the group's Add action.
 
 Accounts has one program row per family, regardless of account count. Installed and
@@ -3289,10 +3296,11 @@ contextual Retry that keeps the fields. Connected accounts the engine names as a
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
-cannot be read; an unknown source explains why not. New
-subscription-only installs clear only untouched shipped API suggestions without
-access, requiring Main while Light can inherit it and Fallback can stay empty.
-Stored or edited values remain intact.
+cannot be read; an unknown source explains why not. With a subscription Main,
+untouched Light follows Main or takes a model from that subscription's catalog,
+and a Vision only the key proposed leaves until Main is back on it; Safety
+inherits Light unless set separately. An API key alone adds no Fallback.
+Start keeps saved roles a client omits, including empty values.
 
 Review & start computes the skipped model and reviewer steps before showing
 Summary. An untouched role may take a proposal there; a role the owner keeps, a
@@ -3464,7 +3472,7 @@ missing, or unknown); a checker on a server stays only while its checks are conf
 Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
 changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
 server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other
-rooms stay where they are.`; its confirmation names that room alone.
+rooms stay where they are.`; its confirmation names that room alone, and a new room begins without one.
 
 **More and Advanced.** A page's rare rows fold under one `More` that names what it holds; what an install rarely
 changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal

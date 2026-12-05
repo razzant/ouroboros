@@ -238,11 +238,12 @@ def test_a_start_stamp_speaks_for_its_work_only_in_the_room_it_started_in(isolat
 
 
 def test_a_main_root_moved_into_a_room_keeps_mains_grant_only_where_that_room_follows_main(isolated_runtime):
-    from ouroboros.composer_cognition import _update_room
+    from ouroboros.composer_cognition import _update_room, update_project_model_choice
 
     _write(_settings(THERE, grants=[_grant("main"), _grant("light")]))
     for pid in ("follows-main", "own-model", "confirmed-room"):
         projects.create_project(isolated_runtime, pid, name=pid.replace("-", " ").title(), origin="owner_ui")
+    update_project_model_choice(isolated_runtime, "follows-main", {"kind": "main"})  # set to follow it: Main's grant is asked of it
     _update_room(isolated_runtime, "own-model", lambda row: row.update(
         {"model_choice": {"kind": "model", "model": HERE, "use_local": False}}))
     _update_room(isolated_runtime, "confirmed-room", lambda row: row.update(
@@ -266,11 +267,12 @@ def test_a_main_root_moved_into_a_room_keeps_mains_grant_only_where_that_room_fo
 
 
 def test_a_room_works_start_stamp_holds_there_after_the_room_picks_its_own_model(isolated_runtime, monkeypatch):
-    from ouroboros.composer_cognition import _update_room
+    from ouroboros.composer_cognition import _update_room, update_project_model_choice
 
     _write(_settings(THERE, grants=[_grant("main")]))
     for pid in ("garden", "atlas"):
         projects.create_project(isolated_runtime, pid, name=pid.title(), origin="owner_ui")
+        update_project_model_choice(isolated_runtime, pid, {"kind": "main"})
     started = {"id": "room-1", "project_id": "garden", "metadata": {}}
     garden = projects.get_reserved_project(isolated_runtime, "garden", strict=True)
     route_choice.capture_lead(started, isolated_runtime, project=garden, admitted=True)  # the room follows Main now

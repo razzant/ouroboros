@@ -120,7 +120,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": "{}",
     "OUROBOROS_PROCESSING_PREFERENCE": "",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "{}",
-    # The Main chat's own model and tier for new work there, which a new room copies once (composer_cognition).
+    # The Main chat's own model and tier for new work there, which a new room starts on once (composer_cognition).
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
     "OUROBOROS_MAIN_CHAT_MODEL": "",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "",

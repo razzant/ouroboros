@@ -790,7 +790,7 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     from ouroboros import config
     from ouroboros.gateway import settings
     from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS
-    from ouroboros.settings_scales import OWNER_CAP_KEY, setting_effect
+    from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY, OWNER_CAP_KEY, setting_effect
 
     # A future ordinary key and a new custom secret must not need a second metadata inventory.
     added, secret = "OUROBOROS_TEST_SETTING", "NEW_SERVICE_API_KEY"
@@ -805,7 +805,9 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     shown = response.json()
     meta = shown.pop("_meta")
     assert set(config.SETTINGS_DEFAULTS) <= shown.keys()
-    assert meta["effects"] == {key: setting_effect(key) for key in shown}
+    # And the local-only Fallback choice, which a Models Save may write before the document holds it.
+    assert meta["effects"] == {key: setting_effect(key) for key in (*shown, LOCAL_FALLBACK_ONLY_KEY)}
+    assert LOCAL_FALLBACK_ONLY_KEY not in shown and meta["effects"][LOCAL_FALLBACK_ONLY_KEY] == "next_call"
     assert set(meta["tokens"]) == shown.keys() - set(SECRET_SETTING_KEYS) - {secret}
     assert shown[added] == 7 and meta["effects"][added] == "next_task" and meta["tokens"][added]
     assert meta["effects"][OWNER_CAP_KEY] == "now" and meta["tokens"][OWNER_CAP_KEY]

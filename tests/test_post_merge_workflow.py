@@ -23,6 +23,13 @@ STEPS = {step.get("id") or step.get("uses") or step["name"]: step for step in JO
 LEGS = {leg["leg"]: leg for leg in JOB["strategy"]["matrix"]["include"]}
 BROWSER_TEXT = (ROOT / ".github/workflows/post-merge-browser.yml").read_text(encoding="utf-8")
 BROWSER = yaml.safe_load(BROWSER_TEXT)
+# GitHub's own limit on one job of a GitHub-hosted runner: six hours, after which it ends the job without a summary.
+HOSTED_JOB_MINUTES = 360
+# The whole default battery on one Windows runner with the leg's four workers, estimated from ci.yml's eight Windows
+# shards of full-test-runs: their parallel and serial passes took 214m54s + 29m37s together in run 47461787621
+# (5 December 2026), and a post-merge leg spends a few minutes more before its parallel pass starts. An estimate, not a
+# measurement of one unsharded leg, and not a policy: it grows with the battery.
+WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER = 245
 
 
 def test_it_runs_after_pushes_to_ouroboros_only_and_in_the_official_repository_only():
@@ -33,7 +40,7 @@ def test_it_runs_after_pushes_to_ouroboros_only_and_in_the_official_repository_o
     # the `browser-dispatch` job only starts.
     assert set(WORKFLOW["jobs"]) == {"window", "post-merge", "browser-dispatch"}
     assert WINDOW["if"] == JOB["if"] == "github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/ouroboros'"
-    assert JOB["runs-on"] == "${{ matrix.os }}" and JOB["timeout-minutes"] == 165
+    assert JOB["runs-on"] == "${{ matrix.os }}" and JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES
 
 
 def test_a_linux_and_a_windows_leg_run_the_journal_modes_fresh_and_updated_installs_run():
@@ -69,7 +76,7 @@ def test_the_windows_leg_is_set_up_as_ci_yml_sets_up_the_same_tests_on_windows()
     assert "runner.os == 'Windows'" in STEPS["posix_tools"]["if"]
     selected = STEPS["selected"]
     assert "steps.select_posix_tools.outcome == 'success'" in selected["if"] and "steps.setup_node.outcome" in selected["if"]
-    # One Windows runner cannot finish a full escalation, which ci.yml runs in eight shards.
+    # A full escalation on Windows is deferred to the release matrix, which ci.yml runs in eight shards.
     assert selected["env"]["DEFER_FULL"] == "${{ runner.os == 'Windows' && '--defer-full' || '' }}"
     assert "--keep-going $DEFER_FULL --evidence-dir" in selected["run"]
 
@@ -252,7 +259,23 @@ def test_the_steps_check_retry_attribute_hand_over_and_report_in_order():
     assert publish["run"].startswith("python scripts/post_merge_check.py summary ")
     assert publish["if"] == "${{ !cancelled() }}" and "continue-on-error" not in publish
     # Every step, the job timeout included, ends before GitHub would cancel the run.
-    assert sum(step.get("timeout-minutes", 0) for step in JOB["steps"]) < JOB["timeout-minutes"]
+    assert sum(step.get("timeout-minutes", 0) for step in JOB["steps"]) < JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES
+
+
+def test_one_leg_can_finish_the_widest_window_it_may_be_asked_to_measure():
+    """The base moves only after one attempt measured its window on both systems (scripts/post_merge_window.py), and
+    every merge the held window spans adds what it selects (--each-commit), up to the whole default battery. A test
+    step that cannot finish that battery on one runner therefore holds the base for good once a window outgrows it:
+    from 25 November 2026 nearly every Windows leg (98 of 103) stopped at its 95-minute limit partway through a window
+    that only grew (#4863). The step's limit covers the whole battery on one Windows runner, and the later steps keep
+    their own limits inside GitHub's cap on the job."""
+    selected = STEPS["selected"]
+    assert type(selected["timeout-minutes"]) is int and selected["timeout-minutes"] > WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER
+    later = [STEPS[name] for name in ("classify", "attribute", "route", "cost_contract")]
+    assert all(type(step["timeout-minutes"]) is int and step["timeout-minutes"] > 0 for step in later)
+    # One number for both legs: the Linux leg selects the whole battery too and also stopped at the old limit.
+    assert selected["timeout-minutes"] + sum(step["timeout-minutes"] for step in [STEPS["growth"], *later]) < (
+        JOB["timeout-minutes"]) <= HOSTED_JOB_MINUTES
 
 
 def test_the_system_independent_gates_and_the_cost_contract_run_on_the_linux_leg_only():

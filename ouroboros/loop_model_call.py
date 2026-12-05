@@ -101,7 +101,7 @@ def _run_cross_model_fallback_chain(
     from ouroboros import fallback_cooldown as _fcd
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence, received_terminal_failure, restorable_provider_failure)
-    from ouroboros.model_slots import task_model_binding, route_binding
+    from ouroboros.model_slots import local_lane_label, route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, _COOLDOWN_ERROR_KINDS as _cooldown_kinds
     from ouroboros.primary_route_observation import (failure_facts, fallback_adoption_text, fallback_route_words,
@@ -168,7 +168,7 @@ def _run_cross_model_fallback_chain(
         settle_copied_contributions(slot)  # the failed trial's copies go; the restored rows kept their notes
         output_recovery.trial_left()  # a trial's saved claim is replaced once by the view the walk returns to
 
-    def prepare(model, use_local, role, is_primary, predecessor, *, account=None, defer=True):
+    def prepare(model, use_local, role, is_primary, predecessor, *, account=None, defer=True, rest=()):
         basis, rows, schemas, mode = _fallback_rows(source, model, slot)
         trial = None
         if is_primary is not None:
@@ -194,7 +194,8 @@ def _run_cross_model_fallback_chain(
             defer_resource_wait=defer, output_recovery_fallback=recovering_output,
             fallback_is_primary=is_primary, fallback_source=source if is_primary is not None else None,
             fallback_trial=trial, fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
-            fallback_held_override=held_choices.get(role) if is_primary is not None else None)
+            fallback_held_override=held_choices.get(role) if is_primary is not None else None,
+            walk_rest=rest)  # ``loop_routes.catalogue_optional`` reads the leave from it at each send
 
     def adopt(call, mode, own_call, *, answered, fresh=True):
         from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice
@@ -232,7 +233,7 @@ def _run_cross_model_fallback_chain(
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         defer = recovering_output or task_type == "presence" or own_wait or _asks_owner() or _route_follows(rows[index + 1:])
-        candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer)
+        candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer, rest=rows[index + 1:])
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view()
             continue
@@ -288,7 +289,7 @@ def _run_cross_model_fallback_chain(
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
         _cooled(fallback_model, fallback_use_local, fallback_role)
     if tried and not adopted:  # before any wait or re-aim
-        route_name = f"{previous_model}{' (local)' if previous_use_local else ''}"
+        route_name = local_lane_label(previous_model, previous_use_local)
         if skip:
             why = " because it did not fit that context window" if skip.get("size") else ""
             emit_progress(f"⚡ Fallback: the request to {route_name} was not sent{why}.")
@@ -429,7 +430,7 @@ def _walk_fenced(tool_ctx: Any, usage: Dict[str, Any]) -> bool:
         kind == "provider_outcome_unknown" and not new_generation_after_unknown(tool_ctx, usage))
 
 
-from ouroboros.loop_routes import adopt_ordinary_first_contact, first_contact_guard, first_contact_route, refit_unsent_api  # noqa: E402
+from ouroboros.loop_routes import adopt_ordinary_first_contact, catalogue_optional, first_contact_guard, first_contact_route, priced_schemas, refit_unsent_api  # noqa: E402
 
 
 def _rebind_context_fit_plan(
@@ -657,37 +658,37 @@ class _RoundModelCallContext:
     fallback_predecessor: Optional[dict] = None
     fallback_entry_failure: Optional[dict] = None
     fallback_held_override: Any = None  # pre-card role override; a newer entry identity means this trial switched
+    walk_rest: Optional[list] = None  # a walk's rows after this candidate (``loop_routes.catalogue_optional``)
     refused_density: Optional[float] = None  # the size refusal in recovery: its own density, until the recovery sends
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
 
 
-def _route_follows(candidates: List[Tuple[str, str, bool, bool]]) -> bool:
+def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = ()) -> bool:
     from ouroboros import fallback_cooldown
-
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
 
     waiter = current_model_wait()
-    return any(not fallback_cooldown.is_cooling_down(*route_binding(
-        model, use_local, role, overrides=waiter.overrides if waiter else None))
-        for model, role, use_local, _primary in candidates)
+    bindings = [list(route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
+                for model, role, use_local, _primary in candidates]
+    return any(binding not in tried and not fallback_cooldown.is_cooling_down(*binding) for binding in bindings)
 
 
-def _fallback_route_follows(ctx: _RoundModelCallContext) -> bool:
-    """Whether this round's configured-route walk would still dial a route.
-
-    A declared wait on the primary keeps its resource refusal on the primary's own
-    visible wait instead of deferring it to paid alternatives.
-    """
+def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False, role: Optional[str] = None) -> bool:
+    """Whether this round's configured-route walk would still dial a route (``refused``: once the route refuses the
+    request, ``loop_routes.catalogue_optional``; ``role``: a forced rail's acting role). A declared wait on the primary
+    keeps its resource refusal on the primary's own visible wait instead of deferring it to paid alternatives; a
+    refused request still walks."""
     from ouroboros.model_wait import current_model_wait
 
-    tool_ctx = ctx.tools._ctx
-    if (bool(getattr(tool_ctx, "exact_model_route", False)) or getattr(tool_ctx, "route_wait_on_primary", False)
-            or isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    if (bool(getattr(tool_ctx, "exact_model_route", False)) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
+            or isinstance((getattr(ctx, "accumulated_usage", None) or {}).get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return False
     return _route_follows(_route_candidates(
-        tool_ctx, ctx.active_model, ctx.active_use_local,
-        str(getattr(ctx.context_fit_plan, "model_role", "") or ctx.model_role or ""), current_model_wait()))
+        tool_ctx, getattr(ctx, "active_model", ""), bool(getattr(ctx, "active_use_local", False)), role if role is not None
+        else str(getattr(getattr(ctx, "context_fit_plan", None), "model_role", "") or getattr(ctx, "model_role", "") or ""),
+        current_model_wait()))
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
@@ -748,7 +749,7 @@ def _measure_round_main_fit(
     disposition = measure_main_fit(
         plan,
         ctx.messages,
-        ctx.tool_schemas,
+        priced_schemas(ctx),  # as this call's send goes
         profile=_main_context_profile(plan, rendered_mode),
         rendered_mode=rendered_mode,
         round_id=_context_fit_round_id(ctx),
@@ -905,6 +906,7 @@ def _dispatch_round_model(
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
+                tools_optional=lambda: catalogue_optional(ctx),  # read at each physical attempt
                 **({"letter_send": letter} if letter is not None else {}),
             )
         except PhysicalAttemptPreconditionFailed as exc:
@@ -1034,7 +1036,8 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     _loop()._retire_main_reasoning(ctx)
     append_context_facts(ctx)
     disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
-    kwargs.update(tools=ctx.tool_schemas, max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
+    # The send's leave follows the route taken (a walk's candidate keeps its rest): the wire reads it after its waits
+    kwargs.update(tools=ctx.tool_schemas, tools_optional=lambda: catalogue_optional(ctx), max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
         max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS))
     from ouroboros.send_clock import MainSendClock
     from ouroboros.loop_llm_call import _main_schema_reader, _prepare_main_messages
@@ -1059,13 +1062,9 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         )
     if observe := getattr(physical_attempt_tracker(), "prepared_messages", None):
         observe(kwargs["messages"])
-    from ouroboros.llm_claudexor import cache_key_for_model
-    from ouroboros.provider_models import provider_for_model
-    kwargs["cache_affinity"] = "" if use_local else cache_key_for_model(model)
-    kwargs["allow_server_web_search"] = (_loop()._server_web_allowed_by_task(ctx.tools._ctx)
-                                         and not use_local and provider_for_model(model) != "claudexor")
-    if provider_for_model(model) == "claudexor":
-        kwargs["bypass_response_cache"] = False
+    kwargs.update(task_pacing.main_loop_wire_options(
+        model, use_local=use_local, allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
+        bypass_response_cache=bool(kwargs.get("bypass_response_cache"))))
     physical = with_attempt_prefix(_physical_context_for_fit(disposition, ctx.context_fit_plan), ctx.accumulated_usage) if disposition else None
     if physical is not None:
         physical = ctx.accumulated_usage[REBOUND_PHYSICAL_CONTEXT_KEY] = bind_contribution_input(physical, kwargs, ctx.messages, ctx.tools._ctx)

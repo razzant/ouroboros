@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import {
     apiConnections, apiProviderLabel, changeRouteChoice, composeModelSource, configuredApiProviders, connectionDefaults,
     decodeRouteChoice, encodeRouteChoice, parseModelSource, routeChoiceGroups, routeModelFields,
-    routeModelInputHtml, routeModelSuggestions, routeSupportsAccount, routeTargetFromModel, sourceIdentityLabel,
+    routeModelInputHtml, routeModelSuggestions, routeSupportsAccount, routeTargetFromModel, setupProviderProfile, sourceIdentityLabel,
+    subscriptionSlotDefaults,
 } from '../modules/route_editor_primitives.js';
 import { modelSourceGroups, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../modules/connection_labels.js';
@@ -321,6 +322,34 @@ test('a wizard draft lists named endpoints without saved metadata, keeping ident
     assert.equal(apiConnections({ OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:41001/v1',
         OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name: 'default', enabled: false }] })
         .find((entry) => entry.id === 'openai-compatible').enabled, false);
+});
+
+// The wizard's profile is the setup contract's (settings_setup_contract.derive_provider_profile): OpenRouter first, then a
+// compatible endpoint, several direct kinds, the one kind, a local model alone, else OpenRouter's shipped defaults.
+test('the setup profile follows the keys the draft holds', () => {
+    const keys = (...kinds) => ({ OUROBOROS_CONNECTIONS: kinds.map((kind, index) => ({ kind, name: `k${index}`, api_key: 'k' })) });
+    assert.equal(setupProviderProfile(keys('openai', 'openrouter')), 'openrouter');
+    assert.equal(setupProviderProfile({ ...keys('anthropic'), OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:41001/v1' }), 'openai-compatible');
+    assert.equal(setupProviderProfile(keys('openai', 'anthropic')), 'direct-multi');
+    assert.equal(setupProviderProfile(keys('openai', 'openai')), 'openai', 'two keys of one kind are that kind');
+    assert.equal(setupProviderProfile({}, {}, true), 'local');
+    assert.equal(setupProviderProfile({}), 'openrouter');
+});
+
+// A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
+// subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
+test('a subscription Main leaves Light and Fallback off any key', () => {
+    assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::claude=haiku'),
+        { light: 'claudexor::claude=haiku', fallback: '' }, 'the preset\'s Light on the same subscription stays');
+    assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::codex=gpt'), { light: '', fallback: '' });
+    assert.deepEqual(subscriptionSlotDefaults('claudexor@box::codex=gpt', 'openrouter::or/light'), { light: '', fallback: '' },
+        'a named engine\'s Main is a subscription too');
+    assert.equal(subscriptionSlotDefaults('claudexor::claude=opus', '', { localFallback: true }).fallback, 'claudexor::claude=opus (local)');
+    assert.equal(subscriptionSlotDefaults('claudexor::claude=opus (local)', '', { localFallback: true }).fallback,
+        'claudexor::claude=opus (local)', 'one label, never doubled');
+    for (const [main, options] of [['openrouter::or/main', {}], ['claudexor::claude=opus', { localMain: true }], [' ', {}]]) {
+        assert.equal(subscriptionSlotDefaults(main, '', options), null, `${main}: a key's, local or empty Main keeps the key defaults`);
+    }
 });
 
 // The defaults are the chosen key's own: an OpenAI key on Responses proposes that profile, a key that never chose the

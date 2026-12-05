@@ -50,6 +50,7 @@ OWNER = {
     GLOBAL: "economy",
 }
 CHOSEN = {"kind": "model", "model": ASTRA, "use_local": False}
+FIRST_LEAD = {"source": "room", "model": SOL, "use_local": False, "copied": True}  # a room made while Main is SOL
 ROOM_ECONOMY = {"source": "room", "tier": "economy"}
 DEFAULT = {"source": "default"}
 CHAT_PROCESSING, CHAT_MODEL = "/api/owner/chat-processing", "/api/owner/chat-model"
@@ -645,7 +646,7 @@ def test_a_new_room_never_copies_the_main_chats_ultrafast(room):
     root, client = room
     assert _chat_ultrafast(client).status_code == 200
     made = projects.create_project(root, "after-ultrafast", origin="owner_ui")
-    assert "processing_choice" not in made and "model_choice" not in made
+    assert "processing_choice" not in made and made["model_choice"] == {"kind": "model", "model": SOL, "use_local": False}
     assert client.post(CHAT_PROCESSING, json={"processing": "fast", **MAIN_CHAT}).status_code == 200
     assert projects.create_project(root, "after-fast", origin="owner_ui")["processing_choice"] == "fast"
 
@@ -957,17 +958,27 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
 
 
 def test_the_main_chat_follows_mains_destination_as_mains_own_rule_resolves_it(room):
-    """One resolver names Main's destination for both Ultrafast rules: a model the document labels local is local
-    whatever its box says, and the pinned account belongs to a subscription route alone."""
+    """One resolver names Main's destination for both Ultrafast rules: the old unheaded spelling of a local Main is
+    local whatever its box says; a headed id that ends in `` (local)`` (``kind::``, a named engine's) is a network id
+    under an unticked box, as Main's sends read it, and the local runtime under a ticked one; the pinned account
+    belongs to a subscription route alone, a named engine's too."""
     from ouroboros.gateway.owner_effort import _chat_destination, _main_destination
     from ouroboros.gateway.owner_settings import settings_in_place_of
 
+    remote = "claudexor@build-box::codex=gpt-6 (local)"
+    legacy = {"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": False}
     for values, expected in (
             ({}, [SOL, False, "acc-main"]),
-            ({"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": False}, ["qwen3 (local)", True, ""]),
+            (legacy, ["qwen3 (local)", True, ""]),
+            ({"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": True}, ["qwen3 (local)", True, ""]),
+            ({"OUROBOROS_MODEL": f"{SOL} (local)"}, [f"{SOL} (local)", False, "acc-main"]),
+            ({"OUROBOROS_MODEL": remote}, [remote, False, "acc-main"]),
+            ({"OUROBOROS_MODEL": remote, "USE_LOCAL_MAIN": True}, [remote, True, ""]),
             ({"OUROBOROS_MODEL": OPUS}, [OPUS, False, ""])):
         settings = settings_in_place_of({**_saved(), **values})
-        assert _main_destination(settings) == _chat_destination(settings) == expected
+        assert _main_destination(settings) == _chat_destination(settings) == expected, values
+        if values is not legacy:  # Main's send takes the box's lane for this old spelling too: not settled here
+            assert list(route_choice.following_route("main", read=settings.get)) == expected[:2], values
     own = settings_in_place_of({**_saved(), "OUROBOROS_MAIN_CHAT_MODEL": ASTRA})
     assert _chat_destination(own) == [ASTRA, False, ""] and _main_destination(own) == [SOL, False, "acc-main"]
 
@@ -1034,6 +1045,7 @@ def test_mains_own_ultrafast_never_moves_to_another_system_route_unconfirmed(roo
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route
 
     _, client = room
+    save_owner({**OWNER, "OUROBOROS_MODEL_LIGHT": LUNA})  # its own, so the Safety Supervisor does not move with Main
     assert _main_tier(client, "ultrafast", _binding()).status_code == 200
     before = config.SETTINGS_PATH.read_bytes()
     moved = _main_model(client, ASTRA)
@@ -1403,8 +1415,8 @@ def test_admission_stamps_the_rooms_tier_once_and_the_decided_default_otherwise(
     roomed, plain, main = {"id": "roomed", "project_id": "alpha"}, {"id": "plain", "project_id": "beta"}, {"id": "main"}
     for task in (roomed, plain, main):
         route_choice.capture_lead(task, root)
-    assert roomed["metadata"] == {"lead": {"source": "main"}, "processing": ROOM_ECONOMY}
-    assert plain["metadata"] == {"lead": {"source": "main"}, "processing": DEFAULT}
+    assert roomed["metadata"] == {"lead": FIRST_LEAD, "processing": ROOM_ECONOMY}
+    assert plain["metadata"] == {"lead": FIRST_LEAD, "processing": DEFAULT}
     assert main["metadata"] == {"lead": {"source": "main"}, "processing": DEFAULT}
     # Main's own tier is Main's role option, never a carrier: Main's work keeps the decided Default and pays it.
     assert _main_tier(client, "fast").status_code == 200
@@ -1459,7 +1471,7 @@ def test_a_root_that_already_carries_a_tier_is_never_restamped(room, carrier):
     route_choice.capture_lead(task, root)
     route_choice.capture_lead(task, root, admitted=True, project=projects.get_project(root, "alpha"))
     assert task["metadata"]["processing"] == carrier
-    assert task["metadata"]["lead"] == {"source": "main"}, "the lead is still stamped on its own"
+    assert task["metadata"]["lead"] == FIRST_LEAD, "the lead is still stamped on its own"
 
 
 @pytest.mark.parametrize("extra,stamp", [
@@ -1588,7 +1600,7 @@ def test_a_conversation_turn_takes_its_rooms_tier_and_its_row_learns_it_by_frame
     # chat has its own choice to drift to), so a step rebuilt from the row never reads either as new.
     assert [frame for frame in frames if "processing" in (frame.get("facts") or {})] == [{
         "type": "direct_turn_bound", "task_id": turn["id"], "task_attempt": 1,
-        "facts": {"lead": {"source": "main"}, "processing": expected}}]
+        "facts": {"lead": FIRST_LEAD if project_id else {"source": "main"}, "processing": expected}}]
 
 
 @pytest.mark.parametrize("project_id", ["alpha", ""])

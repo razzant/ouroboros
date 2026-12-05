@@ -4,6 +4,8 @@ import inspect
 import os
 import pathlib
 
+from tests._work_stop_helpers import owner_restart_generation  # noqa: F401 - fixture reuse
+
 REPO = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -183,7 +185,7 @@ def test_restart_watchdog_waits_for_uvicorn_exit():
     assert "_uvicorn_exited.set()" in source
 
 
-def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch):
+def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
     from types import SimpleNamespace
     import server
 
@@ -212,7 +214,10 @@ def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch
     def stopped(actual):
         assert actual is ctx
         from ouroboros.delegate_recovery import active_restart_transaction
-        assert active_restart_transaction(tmp_path)["door"] == "owner_restart"
+        transaction = active_restart_transaction(tmp_path)
+        assert transaction["door"] == "owner_restart"
+        assert server_restart._LAST_RETURN_TX["id"] == transaction["transaction_id"]
+        assert server_restart._OWNER_STOP_BEGAN.is_set()
         assert not (flags / "panic_stop.flag").exists()
         calls.append("stopped")
         return ["active-task"]
@@ -292,7 +297,7 @@ def test_auto_resume_skips_owner_restart_no_resume_flag(tmp_path, monkeypatch):
     assert not compat_flag.exists()
 
 
-def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch):
+def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
     """A worker shutdown that raises is a diagnostic, not a veto: the no-resume
     intent stays, the owner is told what the restart changes, and the process
     exits. Nothing is owned here, so the notice claims no stopped task: the
@@ -358,7 +363,7 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
     assert exits == [True]
 
 
-def test_only_an_owner_restart_asks_for_the_runtime_mode_to_be_re_read(tmp_path, monkeypatch):
+def test_only_an_owner_restart_asks_for_the_runtime_mode_to_be_re_read(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
     """The owner raises the mode in Settings, presses Restart, and the mode never changes.
 
     ``restart_current_process`` re-execs with ``os.environ.copy()``, so the ratchet
@@ -438,7 +443,6 @@ def _owner_restart_world(tmp_path, monkeypatch, stop):
 
     exits, notices = [], []
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
-    monkeypatch.setattr(server_restart, "_LAST_RETURNING", set())
     monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
     monkeypatch.setattr(server_restart, "_safe_restart_serialized", lambda *a, **k: (True, ""))
     monkeypatch.setattr(server_restart, "_stop_owned_work", stop)
@@ -449,7 +453,7 @@ def _owner_restart_world(tmp_path, monkeypatch, stop):
                            flag=tmp_path / "state" / "delegate_recovery_transactions" / "active.json")
 
 
-def test_a_raised_owner_stop_still_restarts_so_its_durable_flags_stay_true(tmp_path, monkeypatch):
+def test_a_raised_owner_stop_still_restarts_so_its_durable_flags_stay_true(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
     """W05-2 (PROV_W05_POOL): a stop that raised left this generation running with automatic
     admission closed. Reopening it instead would keep the generation running under the durable
     no-resume flags just written, which review operations and budget pauses read as a stop and
@@ -468,7 +472,7 @@ def test_a_raised_owner_stop_still_restarts_so_its_durable_flags_stay_true(tmp_p
     assert world.notices == ["New settings apply to the next message."], "no stopped task is claimed"
 
 
-def test_an_interrupted_owner_stop_reopens_admission_without_an_exit(tmp_path, monkeypatch):
+def test_an_interrupted_owner_stop_reopens_admission_without_an_exit(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
     """A BaseException (an interrupt) propagates; if this generation survives it, it keeps admitting."""
     import pytest
 

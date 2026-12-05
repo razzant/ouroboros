@@ -690,8 +690,8 @@ def test_a_terminal_names_its_rounds_last_sent_failure(rows, cause):
     assert terminal_display_cause(usage, 2) == cause
 
 
-def _record_display(monkeypatch, error):
-    events, usage = [], {"execution_id": "exec"}
+def _record_display(monkeypatch, error, usage=None):
+    events, usage = [], {"execution_id": "exec"} if usage is None else usage
     monkeypatch.setattr(loop_llm_call, "append_jsonl", lambda _, event, **kw: events.append(event) or True)
     monkeypatch.setattr(loop_llm_call, "has_log_sink", lambda: True)
     monkeypatch.setattr(loop_llm_call, "canonical_owner_root", lambda *args, **kw: Path(".").resolve())
@@ -987,3 +987,48 @@ def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked
     assert send_provider_death_notice(chat, 7, ctx.task_id, stored) is retained
     assert [(message, note["code"]) for message, note in incidents] == ([(words, code)] if retained else [])
     assert marker not in json.dumps([rows, usage["llm_call_refs"], primary, stored["terminal_provider_notice"], incidents])
+
+
+def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_words():
+    """A refusal ``local_role_order`` typed (both copies refused while they carried a tool call and its result): after
+    the server's own quoted sentence, the host's words say only what was observed (a template with working tools also
+    refuses an exchange it cannot read); any other rejected request keeps the generic sentence."""
+    import httpx
+    import openai
+
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.loop_transport import provider_terminal_fallback_text, stamp_owner_provider_message
+
+    flags = dict(is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
+    said = "Only user, system and assistant roles are supported!"
+    body = {"error": {"code": 500, "message": said, "type": "server_error"}}
+    request = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
+    error = openai.APIStatusError(json.dumps(body), response=httpx.Response(500, json=body, request=request), body=body)
+    error.tool_exchange_refused = True  # as ``local_role_order.exchange_refused`` types it
+    kind = classify_llm_exception(error)
+    usage = {"_last_llm_error_kind": kind.kind, "_last_llm_provider_code": kind.provider_code,
+             "_last_llm_attempt_custody": "settled"}
+    stamp_owner_provider_message(usage, error, kind)  # the loop's own stamp of the failure
+    text = provider_terminal_fallback_text(usage, **flags)
+    assert text.startswith("⚠️ The model provider returned no usable response.")
+    assert text.index(said) < text.index(TOOL_EXCHANGE_WORDS.strip()) and "rejected as invalid" not in text
+    assert TOOL_EXCHANGE_WORDS == (" This server refused the conversation with its previous tool exchange. Its chat "
+                                   "template may be unable to read these messages.") and "only converse" not in text
+    other = provider_terminal_fallback_text({**usage, "_last_llm_provider_code": "invalid_request_error"}, **flags)
+    assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other
+
+
+def test_a_later_refusal_without_a_code_keeps_no_earlier_code(monkeypatch):
+    """Neon (S5 r1): a typed tool-exchange refusal followed in the same task by an unrelated HTTP 400 that names no
+    code: the later failure's own class decides the words, never the earlier code."""
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+
+    first, second = RuntimeError("template refused"), RuntimeError("invalid request payload")
+    first.status_code = second.status_code = 400
+    first.tool_exchange_refused = True
+    usage, _ = _record_display(monkeypatch, first)
+    assert usage["_last_llm_provider_code"] == "tool_exchange_refused"
+    _record_display(monkeypatch, second, usage)
+    assert "_last_llm_provider_code" not in usage and usage["_last_llm_error_kind"] == "bad_request"
+    assert loop_transport.provider_recovery_hint(usage) != TOOL_EXCHANGE_WORDS

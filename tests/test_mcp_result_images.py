@@ -109,7 +109,7 @@ class Peer:
 
 
 @pytest.fixture
-def mcp(tmp_path, monkeypatch):
+def mcp(tmp_path, monkeypatch, request):
     from ouroboros import config, mcp_client
     from ouroboros.tools.registry import ToolRegistry
 
@@ -120,17 +120,24 @@ def mcp(tmp_path, monkeypatch):
     settings = {"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 10, "MCP_SERVERS": [{
         "id": "shots", "name": "Shots", "enabled": True, "transport": "streamable_http",
         "url": "https://example.com/mcp", "auth_header": "Authorization", "auth_token": SECRET, "allowed_tools": []}]}
-    monkeypatch.setattr(config, "load_settings", lambda: settings)
+    # A late-imported consumer can retain a substituted reader after monkeypatch has undone it.
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
     mcp_client.reset_manager_for_tests()
+    request.addfinalizer(mcp_client.reset_manager_for_tests)
     manager = mcp_client.get_manager()
     manager.reconfigure(settings)
     assert manager.refresh_server("shots")["ok"]
     (tmp_path / "repo").mkdir()
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == "shots"
     registry._ctx.task_id, registry._ctx.task_attempt, registry._ctx.messages = TASK, ATTEMPT, []
-    yield SimpleNamespace(peer=peer, registry=registry, ctx=registry._ctx, manager=manager, data=tmp_path / "data",
-                          repo=tmp_path / "repo", cfg=manager._servers["shots"].config)
-    mcp_client.reset_manager_for_tests()
+    return SimpleNamespace(peer=peer, registry=registry, ctx=registry._ctx, manager=manager, data=tmp_path / "data",
+                           repo=tmp_path / "repo", cfg=manager._servers["shots"].config)
 
 
 def _ordinary(env, raw):
@@ -957,6 +964,7 @@ def _with_secret(env, token):
 
     settings = config.load_settings()
     settings["MCP_SERVERS"][0]["auth_token"] = token
+    config.SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
     env.manager.reconfigure(settings)
     assert env.manager.refresh_server("shots")["ok"]
 

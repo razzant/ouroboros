@@ -25,38 +25,42 @@ LIGHT_ANSWER_CEILING_TOKENS = 16384
 
 
 def _consolidation_route() -> Tuple[str, bool]:
-    """Resolve summaries through the configured Light lane.
+    """The configured Light lane.
 
     Reuse the lane resolver, so the Light slot follows its one rule (an empty
-    slot is Main's route unless its own box sends it local). Remote routes
-    retain the provider-independence fallback; explicitly local routes must
-    never be rewritten to a remote credentialed model.
+    slot is Main's route unless its own box sends it local).
     """
-    from ouroboros.provider_models import resolve_credentialed_model
     from ouroboros.subagents import resolve_subagent_lane
 
     lane = resolve_subagent_lane("light")
-    if lane.use_local_model:
-        return lane.model, True
-    return resolve_credentialed_model(lane.model), False
+    return lane.model, lane.use_local_model
 
 
 def _light_dispatch_binding() -> Dict[str, Any]:
     """The EFFECTIVE Light binding a call dispatches on NOW, in dispatch's own field names.
 
-    The configured lane, then the Light account pin, then the live model-wait
-    override for the role — exactly what ``_call_consolidation_llm`` sends, so a
-    key derived here changes whenever the physical dispatch would."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    The live model-wait choice for the role, else the configured lane, else the
+    credentialed slot standing in for a network lane without credentials (an
+    explicitly local lane is never rewritten). The account is that one route's
+    (``model_slots.route_binding``): a stand-in runs on its own slot's account,
+    but a pin Light holds on the engine its route names is kept, so a stand-in
+    on another engine is refused typed before any send. This is exactly what
+    ``_call_consolidation_llm`` sends, so a key derived here changes whenever
+    the physical dispatch would."""
+    from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.provider_models import credentialed_slot
 
-    model, use_local = _consolidation_route()
-    binding: Dict[str, Any] = {"model": model, "use_local": use_local,
-                               "model_account_override": model_role_option(MODEL_ACCOUNTS_KEY, "light")}
     waiter = current_model_wait()
-    if waiter:
-        binding.update(waiter.overrides.get("light", {}))
-    return binding
+    chosen = waiter.overrides.get("light") if waiter else None
+    model, use_local = _consolidation_route()
+    role = "light"
+    if not (use_local or chosen):
+        pinned = route_binding(model, use_local, role)[2]
+        model, slot = credentialed_slot(model, role)
+        role = role if pinned else slot
+    model, use_local, account = route_binding(model, use_local, role, overrides={role: chosen})
+    return {"model": model, "use_local": use_local, "model_account_override": account}
 
 
 def _merge_consolidation_usage(*usages: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,7 +125,7 @@ def _call_consolidation_llm(
             # Local health and subscription catalogs establish identity without
             # a generation. Other providers keep their cache-only preparation.
             route, evidence = resolve_context_fit_route(
-                task, allow_fetch=values["use_local"] or provider_for_model(values["model"]) == "claudexor",
+                task, allow_fetch=provider_for_model(values["model"], use_local=values["use_local"]) in ("local", "claudexor"),
             )
         except Exception:
             log.debug("Consolidation capacity unavailable; retaining unknown capacity", exc_info=True)

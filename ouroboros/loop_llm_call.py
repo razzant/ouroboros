@@ -642,11 +642,8 @@ def _exception_status_code(exc: Exception) -> Optional[int]:
         value = getattr(exc, attr, None)
         if isinstance(value, int):
             return value
-        if isinstance(value, str) and value.isdigit():
-            try:
-                return int(value)
-            except ValueError:
-                pass
+        if isinstance(value, str) and value.isdecimal():  # int() reads every decimal digit, no other
+            return int(value)
     response = getattr(exc, "response", None)
     value = getattr(response, "status_code", None)
     if isinstance(value, int):
@@ -724,6 +721,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"): return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code)  # native Ollama verdicts (llm_ollama_wire) type their own repeat
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
+    if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
+        return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
     if codex_content_policy_denial(exc):
         return LlmErrorClassification(CODEX_CONTENT_POLICY_DENIED, False, _exception_status_code(exc), exc.code)
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one
@@ -945,6 +944,8 @@ def _record_llm_call_error(
                        ("_last_llm_provider_code", classification.provider_code)):
         if value:
             ctx.accumulated_usage[key] = value
+    if not classification.provider_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
+        ctx.accumulated_usage.pop("_last_llm_provider_code", None)
     stamp_substitutions(ctx.accumulated_usage, error)
     ctx.accumulated_usage.update(execution_status="infra_failed", reason_code="llm_api_error")
     if classification.kind == "context_overflow":
@@ -1290,12 +1291,13 @@ def call_llm_with_retry(
     send_clock_policy: Any = None, max_tokens: int = MAIN_LOOP_MAX_TOKENS, configured_api_child: bool = False,
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
-    processing_connection: tuple[str, str] | None = None, work_role: str = "",
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: Callable = bool,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
     ``max_tokens`` is the LOGICAL caller ceiling (the strict-shrink retry passes the failed
-    attempt's sent allowance); the sent value lives on the physical candidate."""
+    attempt's sent allowance); the sent value lives on the physical candidate. ``tools_optional``: every
+    send asks it whether it may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
     from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.physical_attempt_context import with_wire_admission
     from ouroboros.transport_custody import LegacyResumeSend, legacy_resume_send, legacy_resume_send_available
@@ -1326,6 +1328,7 @@ def call_llm_with_retry(
     response_cache_bypass_requested, send_messages = False, None
     from ouroboros.loop_transport import note_route_caution, note_withheld_route
     route_caution = (None, False, "")  # a failed send's caution, whether it was withheld and its route; noted when no answer came
+    exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
     for attempt in range(transient_budget):
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") or model_account_override) if letter else model_account_override
@@ -1379,11 +1382,12 @@ def call_llm_with_retry(
                 **({"work_role": work_role} if work_role else {}),
                 "reasoning_effort": effort,
                 "max_tokens": max_tokens,
-                **main_loop_wire_options(model, allow_server_web_search=allow_server_web_search,
+                **main_loop_wire_options(model, allow_server_web_search=allow_server_web_search, use_local=use_local,
                                          bypass_response_cache=response_cache_bypass_requested),
                 **main_deadline_kwargs(deadline_ts, transport_reserve_sec, letter),
                 "use_local": use_local,
-                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0),
+                "tools_optional": tools_optional,  # always the reader: the wire reads it after every wait
+                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0, use_local=use_local),
             }
             host_step("model_call")  # the round's own facts, fit and send copy, before its first record
             request_ref = record_main_request(
@@ -1529,6 +1533,7 @@ def call_llm_with_retry(
             if getattr(e, "route_caution", None):
                 route_caution = (e.route_caution, bool(getattr(e, "route_withheld", False)), getattr(e, "route_caution_key", ""))
             note_withheld_route(accumulated_usage, route_caution)
+            exchange = getattr(e, "tool_exchange_settle", None)
             if letter:
                 capture = _own_capture(physical_attempt_capture_from_exception(e), prior)
                 if letter.settle(capture) and not local_consideration:  # provably unsent: the plain request goes
@@ -1562,4 +1567,8 @@ def call_llm_with_retry(
             ):
                 break
     note_route_caution(accumulated_usage, route_caution[0], withheld=route_caution[1], route=route_caution[2])
+    if exchange is not None:
+        exchange()
+        accumulated_usage["_last_llm_provider_code"] = "tool_exchange_refused"  # its words (``loop_transport``)
+        (accumulated_usage.get("_last_llm_failure") or {})["tool_exchange_refused"] = True  # the ended call's own record
     return None, 0.0

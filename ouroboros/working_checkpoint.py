@@ -243,7 +243,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_trial_choice
+        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
 
         state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
         state["tool_schemas"] = list(model_call.tool_schemas or [])
@@ -253,9 +253,8 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
                               active_context_mode=model_call.active_context_mode, active_role_override=role)
         state["context_model_role"] = role
         if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
-            failure = model_call.fallback_entry_failure or {}
             state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
-                                  _lead_role=role, _lead_cause=failure.get("failure_code") or "configured fallback",
+                                  _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
                                   _lead_return_from=None, _lead_episode=None)
             if not primary:
                 state["route"]["route_wait_on_primary"] = False

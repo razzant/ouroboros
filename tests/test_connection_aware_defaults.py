@@ -168,6 +168,21 @@ def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
     assert [remote[row_id] for row_id in ids] == [f"openrouter@byok::{model}" for model in models]
 
 
+def test_no_row_stands_in_for_a_network_main_that_a_row_would_run_on_this_computer():
+    """An agent row has no local box, so its label is its lane. A network Main whose native id ends in that label gets
+    no row (the factory's, or the migration's stand-in for Light) even with a local model set up; the same text with
+    Main's box on, and any other network Main, keep theirs."""
+    from ouroboros.configured_subagents import resolve_configured_subagents
+
+    labelled, plain = "openai::fixture (local)", "openai::fixture"
+    for main, box, row in ((labelled, False, None), (labelled, True, labelled), (plain, False, plain)):
+        doc = {"OPENAI_API_KEY": "k", "LOCAL_MODEL_SOURCE": "/models/m.gguf", "OUROBOROS_MODEL": main,
+               "USE_LOCAL_MAIN": box, "OUROBOROS_MODEL_LIGHT": ""}
+        assert _actor_targets(doc).get("primary-builder") == row, (main, box)
+        migrated = resolve_configured_subagents({**doc, "OUROBOROS_SUBAGENT_HARNESS": "claude=claude-opus-5:high"}).config
+        assert {item.subagent_id: item.route.target_id for item in migrated.items}.get("fast-scout") == row, (main, box)
+
+
 def test_a_helper_on_mains_route_is_one_row_however_the_route_is_spelled():
     """Bare, ``openrouter::`` and ``openrouter@default::`` spell one route on the built-in key: Main keeps its saved
     spelling and the GLM helper adds no twin. A local lane, a processing preference or a named connection is another
@@ -723,3 +738,155 @@ def test_a_compatible_server_keeps_saved_values_operator_variables_and_local_lan
     assert provider_slot_proposals({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, CONNECTIONS_KEY: [COMPATIBLE_OFF],
                                     "ANTHROPIC_API_KEY": "k-a"})["OUROBOROS_MODEL_LIGHT"] == ANTHROPIC_DIRECT_DEFAULTS["light"]
     assert provider_slot_proposals({}) == {key: shipped[key] for key in MODEL_SLOTS}
+
+
+# --- a subscription Main keeps unauthored service roles off a paid key (#3766) ---
+
+SUB_MAIN = "claudexor::codex=fixture-main"
+
+
+def _resolved_routes(values, monkeypatch):
+    """(Light's route, Safety's route, the fallback chain) as the runtime reads ``values``."""
+    from ouroboros.model_slots import parse_fallback_chain
+    from ouroboros.route_choice import following_route
+
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", values.get)
+    return following_route("light", read=values.get), following_route("safety", read=values.get), parse_fallback_chain()
+
+
+@pytest.mark.parametrize("main", [SUB_MAIN, "claudexor@default::codex=fixture-main", "claudexor@studio::codex=fixture-main"],
+                         ids=["owned", "owned-default-spelling", "named-engine"])
+def test_an_old_documents_unauthored_roles_follow_the_subscription_not_a_paid_key(tmp_path, monkeypatch, main):
+    """Owned (``@default`` is the owned engine's long spelling) or on a named engine, an unwritten document's Light and
+    Safety follow Main and no fallback is recruited, though an unrelated API key is configured."""
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "fixture-only"})
+    assert _resolved_routes(body, monkeypatch) == ((main, False), (main, False), [])
+    assert body["OPENAI_API_KEY"]  # the key stays configured; the GET masks its text
+    proposals = provider_slot_proposals({"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "fixture-only"})
+    assert proposals["OUROBOROS_MODEL_LIGHT"] == "" and proposals["OUROBOROS_MODEL_FALLBACKS"] == ""
+
+
+def test_a_saved_blank_chain_disables_while_an_unauthored_lane_runs_only_local(tmp_path, monkeypatch):
+    _clear_provider_and_slot_env(monkeypatch)
+    base = {"OUROBOROS_MODEL": SUB_MAIN, "OPENAI_API_KEY": "fixture-only", "USE_LOCAL_FALLBACK": "true"}
+    saved_blank = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL_FALLBACKS": ""})
+    assert _resolved_routes(saved_blank, monkeypatch)[2] == []  # a saved blank chain is off (a7)
+    unauthored = settings_read(tmp_path, monkeypatch, dict(base))
+    assert _resolved_routes(unauthored, monkeypatch)[2] == [f"{SUB_MAIN} (local)"]
+
+
+def test_a_labelled_subscription_main_serves_claudexor_and_keeps_roles_off_the_paid_key(tmp_path, monkeypatch):
+    main = "claudexor::codex=demo (local)"  # the label keeps the remote head execution resolves (a7)
+    assert resolve_target(main)["provider"] == "claudexor"
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "fixture-only"})
+    assert _resolved_routes(body, monkeypatch) == ((main, False), (main, False), [])
+
+
+def test_use_local_light_takes_light_and_safety_local_beside_the_cloud_subscription(tmp_path, monkeypatch):
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, {"OUROBOROS_MODEL": SUB_MAIN, "OPENAI_API_KEY": "fixture-only",
+                                                "USE_LOCAL_LIGHT": "true"})
+    light, safety, _chain = _resolved_routes(body, monkeypatch)
+    assert light == safety == (SUB_MAIN, True)  # the empty slot keeps its own box (a7)
+
+
+def test_a_foreign_save_leaves_roles_unauthored_and_an_operator_variable_wins(monkeypatch):
+    from ouroboros.route_choice import following_route
+    from ouroboros.server_runtime import repropose_unedited_slots
+
+    _clear_provider_and_slot_env(monkeypatch)
+    document = {"OUROBOROS_MODEL": SUB_MAIN, "OPENAI_API_KEY": "fixture-only"}
+    settings = {**document, "OUROBOROS_MODEL_LIGHT": "openai::stale-projection", "OUROBOROS_MODEL_FALLBACKS": ""}
+    unauthored = repropose_unedited_slots(settings, document, written={"TOTAL_BUDGET": 30.0}, shown={})
+    assert unauthored == {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS",
+                         "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS"}
+    assert following_route("light", read=settings.get) == (SUB_MAIN, False)  # re-proposed, not the stale API id
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai@team::reserve")
+    settings = {**document}
+    repropose_unedited_slots(settings, document, written={}, shown={})
+    assert following_route("light", read=settings.get) == (SUB_MAIN, False)
+    assert settings["OUROBOROS_MODEL_FALLBACKS"] == "openai@team::reserve"  # the operator's variable acts (a7)
+
+
+# --- the wizard's offer map and Start's open slots (gateway/onboarding, G41's propose_models) ---
+
+_ROLES = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_VISION",
+          "OUROBOROS_MODEL_CONSCIOUSNESS", "OUROBOROS_MODEL_DEEP_SELF_REVIEW", "OUROBOROS_WEBSEARCH_MODEL",
+          "OUROBOROS_MODEL_FALLBACKS")
+
+
+def test_start_fills_only_what_a_body_leaves_open_and_never_an_authored_slot():
+    from ouroboros.gateway.onboarding import _start_leaves_open
+
+    wizard = {key: "" for key in _ROLES} | {"OUROBOROS_MODEL": SUB_MAIN}  # Start posts every slot it shows
+    assert _start_leaves_open(wizard, set()) == set()
+    partial = {"OUROBOROS_MODEL": SUB_MAIN}  # an older or headless body
+    assert _start_leaves_open(partial, set()) == set(_ROLES) - {"OUROBOROS_MODEL"}
+    assert "OUROBOROS_MODEL_LIGHT" not in _start_leaves_open(partial, {"OUROBOROS_MODEL_LIGHT"})  # saved or operator Light
+    first_run = {key: "" for key in _ROLES}  # an empty Main asks the first-run catalog, with the empties beside it
+    assert _start_leaves_open(first_run, set()) == {
+        "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS"}
+    assert "OUROBOROS_MODEL_VISION" not in _start_leaves_open(first_run, {"OUROBOROS_MODEL_VISION"})
+    chosen = first_run | {"OUROBOROS_MODEL_VISION": "openai::vision"}
+    assert "OUROBOROS_MODEL_VISION" not in _start_leaves_open(chosen, set())  # a sent value is the owner's
+
+
+@pytest.mark.parametrize("main", [SUB_MAIN, "claudexor@default::codex=fixture-main", "claudexor@studio::codex=fixture-main"],
+                         ids=["owned", "owned-default-spelling", "named-engine"])
+def test_the_offer_map_gives_a_subscription_main_no_paid_service_role(main):
+    from ouroboros.gateway.onboarding import _offered_models
+
+    held = {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "openai::paid-light",
+            "OUROBOROS_MODEL_FALLBACKS": "openai::paid-spare", "OPENAI_API_KEY": "fixture-only"}
+    service = {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"}
+    assert _offered_models({}, held, service) == {"OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""}
+    assert _offered_models({}, held, {"OUROBOROS_MODEL_FALLBACKS"}) == {"OUROBOROS_MODEL_FALLBACKS": ""}  # Light is not ours
+    assert _offered_models({}, {**held, "USE_LOCAL_FALLBACK": True}, service)["OUROBOROS_MODEL_FALLBACKS"] == f"{main} (local)"
+    same_source = {**held, "OUROBOROS_MODEL_LIGHT": main.replace("fixture-main", "fixture-mini")}
+    assert "OUROBOROS_MODEL_LIGHT" not in _offered_models({}, same_source, service)  # free on Main's own source
+    api_main = {**held, "OUROBOROS_MODEL": "openai::gpt-api"}
+    assert _offered_models({}, api_main, service) == {}
+
+
+def test_the_offer_map_keeps_the_catalogs_own_light_and_its_main():
+    from ouroboros.gateway.onboarding import _offered_models
+
+    found = {"OUROBOROS_MODEL": SUB_MAIN, "OUROBOROS_MODEL_LIGHT": "claudexor::codex=fixture-mini",
+             "OUROBOROS_MODEL_FALLBACKS": "", "OUROBOROS_MODEL_VISION": "claudexor::codex=fixture-eye"}
+    current = {"OUROBOROS_MODEL": "", "OUROBOROS_MODEL_LIGHT": "", "OPENAI_API_KEY": "fixture-only"}
+    everything = set(_ROLES)
+    assert _offered_models(found, current, everything) == found
+    assert _offered_models(found, current, set()) == {}  # propose_models: [] compiles the draft as sent
+
+
+# --- a labelled network id keeps its account; only the local lane drops it ---
+
+LABELLED = "claudexor::codex=gpt-main (local)"
+
+
+def test_a_labelled_network_id_keeps_its_pin_and_a_local_lane_names_none(monkeypatch):
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, route_binding
+
+    values = {"OUROBOROS_MODEL": LABELLED, "OUROBOROS_MODEL_LIGHT": "", MODEL_ACCOUNTS_KEY: {"main": "studio-01", "light": "studio-02"}}
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", lambda key, default="": values.get(key, default))
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", model=LABELLED, use_local=False) == "studio-01"
+    assert route_binding(LABELLED, False, "main") == (LABELLED, False, "studio-01")
+    assert route_binding("gpt-main", True, "light") == ("gpt-main", True, "")  # this computer's runtime has no account
+
+
+def test_keep_refuses_a_labelled_network_checker_with_its_reason():
+    from ouroboros.remote_recipients import _not_kept
+
+    why = _not_kept({}, {}, LABELLED, "", "unknown", True, local=False)
+    assert "ends in “ (local)”" in why and "Settings › Models" in why
+    assert "ends in" not in _not_kept({}, {}, "gpt-main", "", "configured", True, local=True)
+
+
+def test_a_labelled_subscription_main_is_configured_access_unless_main_runs_local():
+    """Startup readiness reads Main as a send does: `` (local)`` is part of a network id."""
+    from ouroboros.server_runtime import has_remote_provider, has_startup_ready_provider
+
+    assert has_remote_provider({"OUROBOROS_MODEL": LABELLED}) and has_startup_ready_provider({"OUROBOROS_MODEL": LABELLED})
+    assert not has_remote_provider({"OUROBOROS_MODEL": LABELLED, "USE_LOCAL_MAIN": True})

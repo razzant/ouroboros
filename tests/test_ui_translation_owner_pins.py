@@ -116,6 +116,16 @@ def test_search_finds_what_the_owner_sees_and_what_is_still_english(tmp_path, mo
     assert _json(reg.execute_result("search_ui_translations", {"query": "архив"}))["matches"][0]["key"] == "Archive"
 
 
+def test_search_never_calls_a_telegram_panels_own_request_queued_for_the_generator(tmp_path, monkeypatch):
+    """A panel's own row waits for that panel's next press (``i18n_memory.ordinary_row``): no ordinary run buys it."""
+    drive = _seed(tmp_path, monkeypatch)
+    words = "Words only a phone asked for"
+    memory.record_missing(drive, "ru", [{"key": words, "context": {"source": words, "role": "telegram", "params": []}}],
+                          panel=True)
+    found = _json(_registry(tmp_path).execute_result("search_ui_translations", {"query": words}))["matches"]
+    assert [(row["key"], row["note"]) for row in found] == [(words, "not translated yet")]
+
+
 def test_search_refuses_typed_and_reads_nothing_it_cannot(tmp_path, monkeypatch):
     drive = _seed(tmp_path, monkeypatch)
     reg = _registry(tmp_path)
@@ -161,6 +171,15 @@ def test_pin_replaces_a_generated_wording_and_hands_on_a_refresh(tmp_path, monke
     again = reg.execute_result("pin_ui_translation", {"action": "pin", "key": "Sections", "text": "Проекты"})
     assert _json(again)["reason"] == "already_pinned" and again.meta["operation_outcome"] == "completed_no_effect"
     assert _doc(drive)["revision"] == before + 1 and len(frames) == 1
+
+    # A frame of a later revision this loop already took covers a new pin: it sends nothing and says so.
+    from ouroboros import ui_translation as gen
+
+    monkeypatch.setattr(gen, "_WORKER", gen._Worker())
+    assert gen.announce(drive, "ru", before + 5, send=lambda frame: True) == "taken"  # a later writer's frame
+    late = _json(reg.execute_result("pin_ui_translation", {"action": "pin", "key": "Sections", "text": "Мои проекты"}))
+    assert late["revision"] == before + 2 and late["window_refresh"] == "not_sent" and len(frames) == 1
+    assert "already took one for revision" in late["window_refresh_note"]
 
 
 def test_owner_pins_keep_the_memory_precedence(tmp_path, monkeypatch, frames):
@@ -477,19 +496,26 @@ def test_a_pooled_worker_pin_reaches_an_open_window_through_its_host(tmp_path, m
     """A pooled worker owns no window: its pin goes on the worker's event queue, never to a
     loop in its own process; the supervisor's real dispatch hands it to the bridge
     (``_broadcast_fn = broadcast_ws_sync``, as ``server.py`` binds it), the open socket receives
-    the frame, and the read the SPA makes on it answers the pinned wording."""
+    the frame, and the read the SPA makes on it answers the pinned wording. The bridge's acceptance settles a
+    phone press's quiet write the pin covers, so no catch-up repeats it, and a late equal or older event is not
+    sent again."""
     import queue
     from types import SimpleNamespace
 
     from starlette.applications import Starlette
     from starlette.testclient import TestClient
 
+    from ouroboros import ui_translation as gen
     from ouroboros.gateway import ui_i18n, ws
     from ouroboros.gateway.router import collect_routes
     from supervisor.events import dispatch_event
     from supervisor.message_bus import LocalChatBridge
 
     drive = _seed(tmp_path, monkeypatch)
+    monkeypatch.setattr(gen, "_WORKER", gen._Worker())
+    caught_up = []
+    monkeypatch.setattr(gen, "_broadcast", lambda frame: caught_up.append(frame) or True)
+    gen._WORKER._quiet(drive, "ru", memory.load_memory(drive, "ru")["revision"])  # a phone press's quiet write
     monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
     monkeypatch.setattr(ws, "_ws_clients", [])
     monkeypatch.setattr(ws, "_event_loop", None)
@@ -517,5 +543,16 @@ def test_a_pooled_worker_pin_reaches_an_open_window_through_its_host(tmp_path, m
         assert event == frame and out_q.empty()
         dispatch_event(event, host)  # the supervisor's drain of the worker's queue
         assert socket.receive_json() == frame and calls == ["bridge"]
+        assert not gen._WORKER.quiet  # the loop took the pin's frame: it covers the press's write
+        gen._WORKER._told(drive, "ru", None)  # an ordinary run's end
+        assert caught_up == []
+        # A newer phone write, then the same pin and an older one drained late from the queue: neither is sent again,
+        # and the newer write stays owed until the next ordinary run tells it.
+        gen._WORKER._quiet(drive, "ru", receipt["revision"] + 1)
+        for late in (event, {**event, "revision": receipt["revision"] - 1}):
+            dispatch_event(late, host)
+        assert calls == ["bridge"] and list(gen._WORKER.quiet.values()) == [receipt["revision"] + 1]
+        gen._WORKER._told(drive, "ru", None)
+        assert caught_up == [{**frame, "revision": receipt["revision"] + 1, "applied": 0}]
         body = client.get("/api/ui/i18n").json()
     assert body["revision"] == receipt["revision"] and body["entries"]["Sections"]["text"] == "Проекты"
