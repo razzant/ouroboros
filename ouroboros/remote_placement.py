@@ -350,6 +350,7 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
     save never depends on a host answering."""
     from ouroboros.remote_engines import (ENGINE_CONNECTIONS_KEY, TRUST_KEY, bind_saved_trust,
                                           normalize_engine_connections)
+    from ouroboros.remote_session_policy import SESSION_POLICIES_KEY, prune_saved_session_policies
 
     if ENGINE_CONNECTIONS_KEY in body and (error := normalize_engine_connections(body[ENGINE_CONNECTIONS_KEY])[1]):
         return error, "engine_connections_invalid"
@@ -358,6 +359,14 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
         return said + " Nothing was saved.", "engine_trust_unproven"
     if trust is not None:
         body[TRUST_KEY] = trust
+    policy_input = ({**{key: value for key, value in restored.items()
+                        if key in (ENGINE_CONNECTIONS_KEY, TRUST_KEY)}, **body}
+                    if restored else body)
+    policies, policy_error = prune_saved_session_policies(policy_input, stored)
+    if policy_error:
+        return policy_error + " Nothing was saved.", "engine_session_policies_invalid"
+    if policies is not None and (SESSION_POLICIES_KEY in body or SESSION_POLICIES_KEY not in (restored or {})):
+        body[SESSION_POLICIES_KEY] = policies
     if error := remote_route_error({**body, **restored} if restored else body, stored):
         return error, "remote_route_role_invalid"
     if COMPUTERS_KEY in body:

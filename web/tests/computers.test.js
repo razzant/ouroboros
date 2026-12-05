@@ -297,6 +297,36 @@ test('a press keeps its own meaning: confirmed, not applied and why, sent and no
     const rows = sessionRows({ ...SESSION, change: sent }, { computers: computersOf(STATE), nowMs: at(18, 41) * 1000 });
     assert.match(rows[1][1], /aria-checked="true" data-remote-policy="stop">/, 'the choice shown is the one the engine confirmed');
     assert.match(rows[1][1], /data-tone="danger">Finish on its own until 23:30, sent at 18:40/);
+    const startup = sessionRows({ ...SESSION, confirmed: false, change: sent }, { nowMs: at(18, 41) * 1000 })[1][1];
+    assert.doesNotMatch(startup, /aria-checked="true"/, 'a requested first deadline is not a confirmed choice');
+    assert.doesNotMatch(startup, /class="ui-segment active"/, 'neither radio is active before a confirming snapshot');
+    assert.match(startup, /aria-checked="false" data-remote-policy="stop">/, 'the shorter permission can still be selected');
+    assert.match(startup, new RegExp(`data-until="${sent.finish_until}"`), 'show the time actually requested');
+    // An initial short request (no change object yet), or an unconfirmed session after a refused/unknown press,
+    // must ALSO leave neither radio selected before a confirming snapshot arrives.
+    for (const unconfirmed of [
+        { ...SESSION, confirmed: false, ends_at: null, policy: 'stop', change: null },
+        { ...SESSION, confirmed: false, ends_at: null, policy: 'stop', change: { ...sent, state: 'not_applied', code: 'refused' } },
+        { ...SESSION, confirmed: false, ends_at: null, policy: 'stop', change: { ...sent, state: 'unknown', code: 'moved' } },
+    ]) {
+        const html = sessionRows(unconfirmed, { nowMs: at(18, 41) * 1000 })[1][1];
+        assert.doesNotMatch(html, /aria-checked="true"/, 'never select either radio before a confirming snapshot');
+        assert.doesNotMatch(html, /class="ui-segment active"/, 'never mark either radio active before a confirming snapshot');
+    }
+    // Once a delayed confirmation proves the initial long duration and a later Stop press was refused,
+    // Finish on its own stays selected beside the refused change note and confirmed end.
+    const delayedRefused = sessionRows({
+        ...SESSION,
+        confirmed: true,
+        policy: 'finish_until',
+        finish_until: at(23, 30),
+        ends_at: at(23, 30),
+        change: { policy: 'stop', finish_until: null, state: 'not_applied', code: 'run_deadline_frozen', at: at(18, 41) },
+    }, { computers: computersOf(STATE), nowMs: at(18, 42) * 1000 });
+    assert.match(delayedRefused[1][1], /aria-checked="true" data-remote-policy="finish_until" data-until="\d+">Finish on its own until 23:30</);
+    assert.match(delayedRefused[1][1], /aria-checked="false" data-remote-policy="stop">/);
+    assert.match(delayedRefused[1][1], /permission ends at 23:30/i);
+    assert.match(delayedRefused[1][1], /Stop after 15 min, asked at 18:41: not applied there \(run_deadline_frozen\)\./);
     const waiting = sessionRows(SESSION, { computers: computersOf(STATE), asking: true })[1][1];
     assert.match(waiting, /aria-busy="true" disabled/);
     assert.match(waiting, /aria-live="polite">Applying…</);

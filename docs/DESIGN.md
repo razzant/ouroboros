@@ -1766,7 +1766,7 @@ reading` returns to the passage left, reading its page again if it was let go, o
 to the present the reader was following. Navigation never changes the next message's
 recipient, opens another pane or manufactures activity.
 
-**A session on another computer** keeps confirmed engine policy apart from the local return receipt. Without confirmed permission, its file receipt remains visible, without session controls. Once one of a card's runs is
+**A session on another computer** keeps a saved preference, the engine's confirmed deadline and the file return distinct. In Settings › Claudexor engines, choose a finite duration and Save for new ordinary helpers on that computer; the short renewable permission is the default. Existing sessions do not change. An unconfirmed first request selects neither radio. Once one of a card's runs is
 elsewhere, each delegated row names the computer its recorded run names (never this computer by absence). Each session has
 its own Details, kept once it ended: `Runs on` (the server glyph and the computer, `stops no later than 18:53:07`,
 `deadline not confirmed yet`, an unknown state or refusal by its word), `If MacBook Pro goes silent` (`Stop after 15

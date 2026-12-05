@@ -186,7 +186,10 @@ def _setting(settings: Optional[Mapping[str, Any]], key: str) -> Any:
 
 def engine_connection_rows(settings: Optional[Mapping[str, Any]] = None) -> List[dict]:
     """The saved rows of ``settings`` (else this process's runtime view); an unusable saved value names none. Each
-    trusted row carries, in memory only, what its trust is bound to (``trusted_store``, ``trusted_principal``)."""
+    trusted row carries, in memory only, what its trust is bound to (``trusted_store``, ``trusted_principal``), and
+    each row carries its saved startup session policy (``session_policy``)."""
+    from ouroboros.remote_session_policy import engine_session_policies, policy_for_row
+
     rows, error = normalize_engine_connections(_setting(settings, ENGINE_CONNECTIONS_KEY))
     if error:
         log.warning("Engine connections unreadable: %s", error)
@@ -194,8 +197,10 @@ def engine_connection_rows(settings: Optional[Mapping[str, Any]] = None) -> List
     trust, trust_error = normalize_engine_trust(_setting(settings, TRUST_KEY))
     if trust_error:
         log.warning("Engine trust unreadable, every engine reads as untrusted: %s", trust_error)
-    return [{**row, **({f"trusted_{key}": part for key, part in trust[row["name"]].items()}
-                       if row.get("trusted") is True and row["name"] in trust else {})} for row in rows]
+    policies = engine_session_policies(settings)
+    return [{**row, "session_policy": policy_for_row(row, trust, policies),
+             **({f"trusted_{key}": part for key, part in trust[row["name"]].items()}
+                if row.get("trusted") is True and row["name"] in trust else {})} for row in rows]
 
 
 def trust_store(row: Mapping[str, Any]) -> str:
@@ -205,11 +210,17 @@ def trust_store(row: Mapping[str, Any]) -> str:
 
 
 def _resolved(row: Mapping[str, Any]) -> dict:
+    from ouroboros.remote_session_policy import DEFAULT_STARTUP_POLICY
+
+    policy = dict(row.get("session_policy") or DEFAULT_STARTUP_POLICY)
+    if isinstance(policy.get("subject"), Mapping):
+        policy["subject"] = dict(policy["subject"])
     return {"name": str(row["name"]), "label": str(row.get("label") or "").strip(), "ssh_host": str(row["ssh_host"]),
             "engine_home": str(row.get("engine_home") or DEFAULT_ENGINE_HOME),
             "remote_root": str(row.get("remote_root") or ""), "workspaces": list(row.get("workspaces") or []),
             "enabled": row.get("enabled", True) is not False, "trusted": bool(trust_store(row)),
-            "trusted_store": trust_store(row), "trusted_principal": str(row.get("trusted_principal") or "")}
+            "trusted_store": trust_store(row), "trusted_principal": str(row.get("trusted_principal") or ""),
+            "session_policy": policy}
 
 
 def admit_new_work(name: str, proven_store: str, proven_principal: str, *, consent: Tuple[str, str] = ("", ""),
@@ -956,7 +967,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")))
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
-                  recovering: bool = False) -> Dict[str, Any]:
+                  recovering: bool = False, allow_silent_finish: bool = False,
+                  bound_at: Optional[float] = None) -> Dict[str, Any]:
         """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
         from ouroboros import remote_deadline
         from ouroboros.remote_workspace import remove_unstarted_folder
@@ -966,8 +978,16 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         entering_post = False
         try:
             # A continuation and a reviewer seat also need fresh authority for their first send.
-            self.admit_new()
-            remote_deadline.start_deadline(self, request, idempotency_key)
+            admitted = self.admit_new()
+            ordinary = bool(
+                allow_silent_finish and not recovering and not getattr(self, "consent", ("", ""))[0]
+                and request.get("mode") != "plan"
+                and not any(k in request for k in (
+                    "continueFrom", "continueCarrier", "threadId", "delegatedFromRunId", "kind", "_thread_id"))
+            )
+            remote_deadline.start_deadline(self, request, idempotency_key,
+                                           startup_policy=admitted.get("session_policy") if ordinary else None,
+                                           bound_at=bound_at)
             self._record_phase(idempotency_key, "staging")
             staged = self._prepare_start(request, idempotency_key)
             if staged.get("access") == "full":

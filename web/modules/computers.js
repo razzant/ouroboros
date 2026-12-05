@@ -29,6 +29,12 @@ export const computersLead = () => 'An engine runs Claude Code, Codex, Cursor an
 export const NEW_SESSIONS_KEY = 'OUROBOROS_NEW_SESSIONS_COMPUTER';
 export const AGENT_COMPUTERS_KEY = 'OUROBOROS_SUBAGENT_COMPUTERS';
 export const ENGINE_TRUST_KEY = 'OUROBOROS_ENGINE_TRUST';
+export const ENGINE_SESSION_POLICIES_KEY = 'OUROBOROS_ENGINE_SESSION_POLICIES';
+export const DEFAULT_ENGINE_HOME = '~/.claudexor/v3';
+export const FINISH_DURATION_MIN_SEC = 1800;
+export const FINISH_DURATION_MAX_SEC = 86400;
+export const FINISH_DURATION_DEFAULT_SEC = 7200;
+export const FINISH_DURATION_PRESETS_SEC = Object.freeze([1800, 3600, 7200, 14400, 28800, 43200, 86400]);
 
 export const isLocal = (name) => !name || name === LOCAL;
 
@@ -68,6 +74,87 @@ export function savedEngineTrust(settings, row) {
 
 export function savedEngineStore(settings, row) {
     return savedEngineTrust(settings, row)?.store || '';
+}
+
+const validFinishDuration = (value) => Number.isInteger(value) && value >= FINISH_DURATION_MIN_SEC && value <= FINISH_DURATION_MAX_SEC;
+const validTrustPart = (value) => typeof value === 'string' && value.length > 0 && value.length <= 200
+    && [...value].every((ch) => ch.charCodeAt(0) >= 33 && ch.charCodeAt(0) !== 127);
+const validSubjectPart = (value) => typeof value === 'string' && value.length > 0 && value === value.trim()
+    && [...value].every((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127);
+
+/** Exact persisted grant subject `{ ssh_host, engine_home, store, principal }`, or null when missing/invalid. */
+export function normalizeSessionPolicySubject(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const keys = Object.keys(raw);
+    if (keys.length !== 4 || keys.some((key) => !['ssh_host', 'engine_home', 'store', 'principal'].includes(key))) return null;
+    const { ssh_host: sshHost, engine_home: engineHome, store, principal } = raw;
+    if (!validSubjectPart(sshHost) || !validSubjectPart(engineHome) || !validTrustPart(store) || !validTrustPart(principal)) return null;
+    return { ssh_host: sshHost, engine_home: engineHome, store, principal };
+}
+
+/** Exact grant subject for a saved trusted engine connection row, or null when untrusted/incomplete. */
+export function enginePolicySubject(settings, row) {
+    if (!row || typeof row !== 'object' || !row.name) return null;
+    const trust = savedEngineTrust(settings, row);
+    if (!trust) return null;
+    return normalizeSessionPolicySubject({
+        ssh_host: String(row.ssh_host || ''),
+        engine_home: String(row.engine_home || DEFAULT_ENGINE_HOME),
+        store: trust.store,
+        principal: trust.principal,
+    });
+}
+
+export const sameSessionPolicySubject = (a, b) => Boolean(a && b
+    && a.ssh_host === b.ssh_host && a.engine_home === b.engine_home
+    && a.store === b.store && a.principal === b.principal);
+
+/** Parsed `OUROBOROS_ENGINE_SESSION_POLICIES` object, `{}` when absent/empty, or `null` when malformed. */
+export function engineSessionPoliciesMap(settings) {
+    const raw = settings?.[ENGINE_SESSION_POLICIES_KEY];
+    if (raw === undefined || raw === null || raw === '') return {};
+    let value = raw;
+    if (typeof value === 'string') {
+        try { value = JSON.parse(value.trim() || '{}'); } catch { return null; }
+    }
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/** One engine's saved startup preference for new ordinary remote agent sessions; fails closed to short `stop`
+ *  when unreadable, unbound (missing/invalid grant subject), untrusted, or mismatched against the saved recipient. */
+export function savedEngineSessionPolicy(settings, name, row = null) {
+    const map = engineSessionPoliciesMap(settings);
+    if (!map) return { policy: 'stop', duration_sec: null, unreadable: true };
+    if (!name || !Object.hasOwn(map, name)) return { policy: 'stop', duration_sec: null, unreadable: false };
+    const entry = map[name];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { policy: 'stop', duration_sec: null, unreadable: true };
+    if (Object.keys(entry).some((key) => key !== 'policy' && key !== 'duration_sec' && key !== 'subject')) {
+        return { policy: 'stop', duration_sec: null, unreadable: true };
+    }
+    if (entry.policy === 'stop' && entry.duration_sec == null && entry.subject == null) {
+        return { policy: 'stop', duration_sec: null, unreadable: false };
+    }
+    if (entry.policy === 'finish_until' && validFinishDuration(entry.duration_sec)) {
+        const subject = normalizeSessionPolicySubject(entry.subject);
+        if (!subject) return { policy: 'stop', duration_sec: null, unreadable: true, unbound: true };
+        const engineRow = row || savedRows(settings).find((each) => each.name === name) || null;
+        const current = enginePolicySubject(settings, engineRow);
+        if (!current || !sameSessionPolicySubject(subject, current)) {
+            return { policy: 'stop', duration_sec: null, unreadable: false, mismatched: true };
+        }
+        return { policy: 'finish_until', duration_sec: entry.duration_sec, subject, unreadable: false };
+    }
+    return { policy: 'stop', duration_sec: null, unreadable: true };
+}
+
+/** Human-readable finite duration for startup silence limits (e.g. `2 hours`, `90 min`, `1 hour 30 min`). */
+export function durationWords(seconds) {
+    const totalMin = Math.round(Number(seconds || 0) / 60);
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    const h = hours ? `${hours} ${hours === 1 ? 'hour' : 'hours'}` : '';
+    const m = mins ? `${mins} min` : '';
+    return [h, m].filter(Boolean).join(' ') || '0 min';
 }
 
 /** The same shape from a settings document (Settings pages read no `/api/state`). */

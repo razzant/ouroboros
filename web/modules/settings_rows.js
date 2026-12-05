@@ -513,6 +513,10 @@ export const HAND_WRITTEN = [
         aliases: ['Add engine', 'Computers', 'Remote engine', 'SSH', 'VPS', 'Server', 'Claudexor'], writer: 'generic' },
     { id: 'OUROBOROS_ENGINE_TRUST', keys: ['OUROBOROS_ENGINE_TRUST'], page: 'engines', name: 'Trusted engines',
         meta: 'The engine each trust was given to, as its check proved it', aliases: [], writer: 'generic' },
+    { id: 'OUROBOROS_ENGINE_SESSION_POLICIES', keys: ['OUROBOROS_ENGINE_SESSION_POLICIES'], page: 'engines',
+        name: 'If this computer goes silent',
+        meta: 'Per-engine startup limit for new remote agent sessions when this computer stops renewing them.',
+        aliases: ['Sleep', 'Finish on its own', 'Remote session deadline', 'Idle Mac'], writer: 'generic' },
     // Where new sessions start (remote_placement): the engines' default and each agent's own Engine field.
     { id: 'OUROBOROS_NEW_SESSIONS_COMPUTER', keys: ['OUROBOROS_NEW_SESSIONS_COMPUTER'], page: 'engines', name: 'Default engine for agents',
         meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.',

@@ -17,9 +17,8 @@ One record per invocation in ``state/remote_permissions``: ``_bound`` matches cu
 never a bare run id. ``live_records``/``current_sessions`` read the live index and custody, not history. An unreadable
 record may run with unknown end. ``_held`` serializes local writes, never network; a lockless live marker carries
 Stop/Panic into every read. ``renew_due`` is not behind file transfer; it never sets after Stop/Panic or beyond the bound.
-An owner click is recorded before connecting, separately from the confirmed policy. ``apply`` writes one ask before
-sending; reads prove landing at its exact next revision and end, non-landing at another next end or unknown once
-past it. A still-armed ask may go once more only under the same CAS, current authority and bound; else a later press,
+Record each press before connecting, apart from confirmed policy. ``apply`` records the ask before sending; readback of its
+next revision proves landing at the exact end, non-landing at another, else unknown. A still-armed ask may repeat only under the same CAS, authority and bound; else a later press,
 or once a renewal, takes its place at that revision under its own key (``_next_ask``). Legacy explicit asks without a
 proven press are read-only. Restart reads first; ``bind_found`` controls a recovered start without POST.
 """
@@ -36,6 +35,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+from ouroboros import remote_session_policy as _session_policy
 
 log = logging.getLogger(__name__)
 
@@ -351,6 +352,7 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
         row["asked"] = on_disk["asked"]  # never dropped by a copy: only an ask naming it as ``prior`` takes its place
     if _revision(on_disk) > _revision(row):
         row.update({key: on_disk[key] for key in _SNAPSHOT_KEYS if key in on_disk})
+    _session_policy.apply_startup_settlement(row, on_disk, record)
     row.pop("_intents_unknown", None)
     live, marker = row.get("state") != "terminal", _marker(root, path.stem)
     (marker.parent if live else path.parent).mkdir(parents=True, exist_ok=True)
@@ -613,14 +615,17 @@ def _start_at(clock: ServerClock, record: Mapping[str, Any], now: float) -> Tupl
 
 
 def start_deadline(gateway: Any, request: Mapping[str, Any], invocation_id: str, *, root: Any = None,
-                   now: Optional[float] = None) -> None:
-    """Save the original absolute bound before staging; the renewable period starts at note_posting."""
+                   now: Optional[float] = None, startup_policy: Optional[Mapping[str, Any]] = None,
+                   bound_at: Optional[float] = None) -> None:
+    """Freeze the admitted startup policy and original absolute bound before staging; stop periods start at note_posting."""
     from ouroboros.remote_identity import installation_id
 
-    clock = require(gateway)
-    now = time.time() if now is None else now
-    bound = int(request.get("maxSeconds") or 0)
+    clock, now = require(gateway), time.time() if now is None else now
     ref = dict(getattr(gateway, "engine_ref", None) or {})
+    connection = str((getattr(gateway, "tunnel", None) or {}).get("connection") or "")
+    effective_bound, requested = _session_policy.startup_plan(
+        startup_policy, request.get("maxSeconds"), bound_at=bound_at, now=now,
+        subject=_session_policy.subject_for_ref(ref) if proven_ref(ref) else None)
     try:
         with _held(root):
             record = _read_unposted(invocation_id, root)
@@ -631,12 +636,10 @@ def start_deadline(gateway: Any, request: Mapping[str, Any], invocation_id: str,
                     raise _unsent("remote_start_stopped", "This unsent start has been stopped.")
                 _start_at(clock, record, now)  # an unsent retry keeps its first bound and staging proof
                 return
-            record = {"invocation_id": str(invocation_id), "run_id": "",
-                      "connection": str((getattr(gateway, "tunnel", None) or {}).get("connection") or ""),
-                      "engine_ref": ref, "installation_id": installation_id(), "policy": POLICY_STOP,
-                      "finish_until": None, "period_sec": PERIOD_SEC, "bound_at": now + bound if bound > 0 else None,
-                      "confirmed": None, "state": "unconfirmed", "created": now,
-                      "boundary": str(getattr(gateway, "deadline_boundary", "") or "")}
+            record = {"invocation_id": str(invocation_id), "run_id": "", "connection": connection, "engine_ref": ref,
+                      "installation_id": installation_id(), "policy": POLICY_STOP, "finish_until": None, **requested,
+                      "period_sec": PERIOD_SEC, "bound_at": effective_bound, "confirmed": None, "state": "unconfirmed",
+                      "created": now, "boundary": str(getattr(gateway, "deadline_boundary", "") or "")}
             _start_at(clock, record, now)  # refuse a spent absolute bound without staging anything
             _write(record, root)
     except (RecordUnwritten, UnicodeError) as exc:  # ``UnicodeError``: a Panic input that is not text (``_stopped``)
@@ -764,6 +767,7 @@ def _confirm(record: dict, deadline: Any, clock: Any) -> None:
                            "read": time.time(), "margin": getattr(clock, "margin", None), "grace": record.get("grace")}
     if record.get("state") != "terminal":
         record["state"] = "confirmed"
+    _session_policy.settle_startup_confirmation(record, deadline, local, _epoch)
 
 
 def _whole(snapshot: Any) -> bool:
@@ -775,14 +779,8 @@ def _whole(snapshot: Any) -> bool:
 
 
 def earliest(record: Mapping[str, Any], now: float) -> float:
-    """The latest moment this record may ask for now: one period from now, or the owner's finish time (the end
-    promised to the owner: no renewal outgrows it), never past the session's own bound."""
-    if record.get("policy") == POLICY_FINISH and record.get("finish_until"):
-        wanted = float(record["finish_until"])
-    else:
-        wanted = now + float(record.get("period_sec") or PERIOD_SEC)
-    bound = record.get("bound_at")
-    return min(wanted, float(bound)) if bound else wanted
+    """Latest moment this record may ask for, never past the session's original bound."""
+    return _session_policy.earliest_target(record, now, PERIOD_SEC)
 
 
 def _contact(record: dict, gateway: Any) -> None:
@@ -828,13 +826,15 @@ def _record_set(record: dict, asked: Mapping[str, Any], outcome: Optional[str]) 
         record["change"] = {**change, "state": state, "code": code}
 
 
-def _drop_ask(record: dict, outcome: Optional[str] = None, *, unsent: Any = None) -> Any:
+def _drop_ask(record: dict, outcome: Optional[str] = None, *, unsent: Any = None, refusal: Any = None) -> Any:
     if unsent is not None and record.get("asked") != unsent:
         return False  # retiring an ask proven never sent or refused: only that very ask
     if isinstance(asked := record.pop("asked", None), Mapping):
         record.update(_settled=_ask_key(asked), _set_result=outcome)
-        if unsent is not None and isinstance(asked.get("prior"), Mapping):  # what it superseded may land as before
-            record["asked"] = dict(asked["prior"])
+        prior = asked.get("prior") if unsent is not None and isinstance(asked.get("prior"), Mapping) else None
+        if prior is not None:  # what it superseded may land as before
+            record["asked"] = dict(prior)
+        _session_policy.settle_press_refusal(record, asked, prior, refusal, _NOTHING_TO_RENEW)
 
 
 def _receipt(answer: Any, asked: Mapping[str, Any], *, require_state: bool = True) -> bool:
@@ -961,9 +961,11 @@ def _claim_ask(gateway: Any, record: dict, before: tuple, asked: dict, replay: b
         held = fresh.get("asked")
         if str(fresh.get("run_id") or "") != record["run_id"] or not bound_to(fresh, gateway.engine_ref):
             return "unbound"
+        settled = record.get("_startup_settled")
+        allowed_before = (before, (*settled, *before[2:])) if isinstance(settled, tuple) else (before,)
         word = ("terminal" if fresh.get("state") == "terminal" else "stopping" if _stopped(fresh, root) else
                 "conflict" if (_revision(fresh) > _revision(record) or fresh.get("press_id") != record.get("press_id")
-                               or tuple(fresh.get(k) for k in _POLICY_KEYS) != before
+                               or tuple(fresh.get(k) for k in _POLICY_KEYS) not in allowed_before
                                or (replay and not held)) else
                 "pending" if (held != record.get("asked") if replay else
                               _ask_key(held) not in ("", record.get("_settled"), _ask_key(asked.get("prior")))) else "")
@@ -1049,8 +1051,8 @@ def apply(gateway: Any, record: dict, *, now: Optional[float] = None, explicit: 
             if not (_unclear(exc) or (replay and exc.code in ("run_deadline_revision_conflict", "run_deadline_passed"))):
                 if replay:
                     return _refusal(record, exc, clock, root)
-                if _update(key, root, lambda row: _drop_ask(row, unsent=asked)):
-                    _drop_ask(record, unsent=asked)  # what it superseded is unsettled again, here as on disk
+                if _update(key, root, lambda row, reason=exc: _drop_ask(row, unsent=asked, refusal=reason)):
+                    _drop_ask(record, unsent=asked, refusal=exc)  # any superseded ask stays unsettled here as on disk
                     if exc.code == "run_deadline_revision_conflict" and not explicit and not policy:
                         continue
                     return _refusal(record, exc, clock, root)
@@ -1491,7 +1493,7 @@ def view(record: Mapping[str, Any]) -> Dict[str, Any]:
     code = str(record.get("unreachable_code") or "")
     pieces = tuple(confirmed.get(key) for key in ("local", "margin", "grace"))
     ends = None if None in pieces or isinstance(record.get("asked"), Mapping) else sum(float(x) for x in pieces)
-    change = record.get("change") if isinstance(record.get("change"), Mapping) else None
+    change = record.get("change") if isinstance(record.get("change"), Mapping) else _session_policy.pending_startup_change(record)
     return {"computer": str(record.get("connection") or ""), "policy": str(record.get("policy") or POLICY_STOP),
             "finish_until": record.get("finish_until"), "period_sec": int(record.get("period_sec") or PERIOD_SEC),
             "ends_at": ends, "boundary": str(record.get("boundary") or ""),
@@ -1590,10 +1592,9 @@ assert PERIOD_SEC >= 3 * RENEW_EVERY_SEC, "the period is at least three renewal 
 __all__ = ["ARMED", "BOUNDARIES", "CAPABILITY", "CLOSED", "DEADLINE_STATES", "ENFORCING", "EXPIRED", "PERIOD_SEC",
            "POLICY_FINISH", "POLICY_STOP", "RENEW_EVERY_SEC", "RecordUnwritten", "Renewer", "SLACK_SEC",
            "START_UNACCEPTED", "START_UNPROVEN", "ServerClock", "accepted_job", "apply", "bind_found", "bound_to",
-           "boundary", "change_policy", "check_start",
-           "current_sessions", "deadline_problem", "declares", "earliest", "end", "end_cause", "ensure_renewer",
-           "finish_time",
-           "live_records", "mark_owed", "maybe_running", "measure", "note_posting", "note_returned", "note_run_end",
-           "note_started", "note_unsent", "panic_summary", "promised_end", "proven_ref", "read", "note_stop_requested",
-           "read_after_start", "records", "renew_due", "require", "settled_problem", "snapshot", "start_deadline",
-           "start_proven_unrun", "start_refusal", "start_renewer", "stop_wanted", "unknown_session", "view"]
+           "boundary", "change_policy", "check_start", "current_sessions", "deadline_problem", "declares", "earliest",
+           "end", "end_cause", "ensure_renewer", "finish_time", "live_records", "mark_owed", "maybe_running", "measure",
+           "note_posting", "note_returned", "note_run_end", "note_started", "note_stop_requested", "note_unsent",
+           "panic_summary", "promised_end", "proven_ref", "read", "read_after_start", "records", "renew_due", "require",
+           "settled_problem", "snapshot", "start_deadline", "start_proven_unrun", "start_refusal", "start_renewer",
+           "stop_wanted", "unknown_session", "view"]

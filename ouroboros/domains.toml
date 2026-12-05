@@ -256,6 +256,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/remote_returns.py" = "D07"  # ignored outputs and large evidence coming home before a host copy may go
 "ouroboros/remote_collector.py" = "D07"  # the host-side plan for listing and collecting a staged copy
 "ouroboros/remote_deadline.py" = "D07"  # a remote session's engine-held deadline (run-deadline/1) and its renewal
+"ouroboros/remote_session_policy.py" = "D07"  # per-engine startup preference for new remote agent sessions
 "ouroboros/remote_identity.py" = "D07"  # which installation started remote work
 "ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"

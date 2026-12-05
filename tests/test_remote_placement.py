@@ -438,13 +438,16 @@ def test_a_row_saved_anew_while_installing_is_checked_only_by_the_owner(monkeypa
 def test_the_check_after_an_install_reads_the_snapshot_its_row_was_compared_in(monkeypatch):
     from ouroboros import remote_engines
     from ouroboros.gateway import engine_connections as ec
+    from ouroboros.remote_session_policy import SESSION_POLICIES_KEY
 
     row = {"name": "vps", "ssh_host": "build.invalid", "engine_home": "/srv/first"}
     installed = {"ok": True, "outcome": "installed", "destination": "build.invalid", "server": _SERVER_FACTS,
                  "runtime": _RUNTIME}
     _cli_answers(monkeypatch, ec, {"preflight": [json.loads(_empty())], "install": [installed]}, [row])
+    monkeypatch.setenv(SESSION_POLICIES_KEY, "{}")
 
     def _check(name, *, settings=None):
+        assert settings[SESSION_POLICIES_KEY] == "{}"  # same snapshot as the row, even for the short default
         monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps([{**row, "engine_home": "/srv/second"}]))
         assert remote_engines.engine_connection(name, settings, new_work=False)["engine_home"] == "/srv/first"
         return {"name": name, "ok": False, "code": "remote_engine_not_running", "target": _REACHED}

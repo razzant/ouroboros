@@ -422,14 +422,14 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     if argument_refusal:
         return _replace_tool_result(argument_refusal, meta_updates={"operation_outcome": "completed_no_effect"})
     retry_token = str(retry_of or "").strip()
-    recovering, seconds_basis = bool(retry_token), ""
+    recovering, seconds_basis, bound_at = bool(retry_token), "", None
     if not recovering:
         # Decided BEFORE the daemon is touched: a spent lifetime or a sub-second
         # deadline is a definite no-run, and the basis rides both custody rows.
         bound = bounded_max_seconds(ctx, max_seconds)
         if bound.refusal_code:
             return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
-        seconds, seconds_basis = bound.seconds, bound.basis
+        seconds, seconds_basis, bound_at = bound.seconds, bound.basis, (time.time() + bound.seconds if bound.seconds > 0 else None)
     drive = custody.custody_root(ctx)
     owned_project_id, project_persistent, readonly_root, registration_resolution = "", False, "", None
     invocation_id = snapshot_id = baseline_sha = target_root = authority_source = key = ""
@@ -648,8 +648,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         def submit():
             nonlocal start_attempted
             start_attempted = True  # The durable request is not physical submission.
-            return gateway.start_run(request_body, idempotency_key=invocation_id, **(
-                {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
+            remote = ({"recovering": True} if recovering else {"allow_silent_finish": not continuation_token, "bound_at": bound_at}) if getattr(gateway, "stages_workspace", False) else {}
+            return gateway.start_run(request_body, idempotency_key=invocation_id, **remote)
         handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit))
         run_id = str(handle.get("runId") or handle.get("jobId") or "")
         if not run_id:

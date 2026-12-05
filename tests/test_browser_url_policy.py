@@ -203,9 +203,12 @@ def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypa
     assert not reason("/api/engine-connections/orchard/preflight")
     assert not reason("/api/engine-connections/orchard/check")
     assert not reason("/api/engine-connections/orchard/catalog", method="GET")
-    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_SUBAGENT_COMPUTERS",
-                "OUROBOROS_NEW_SESSIONS_COMPUTER"):
+    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_ENGINE_SESSION_POLICIES",
+                "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER"):
         assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {key: ""})
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {"unset": [key]})
+    assert not reason("/api/settings", {"if_unchanged": {"OUROBOROS_ENGINE_SESSION_POLICIES": "test-token"}})
+    assert not reason("/api/settings", {"unset": ["TOTAL_BUDGET"]})
     paths = (("/api/settings", {}), ("/api/decisions", {"decision_id": "model_wait:fixture"}))
     for path, data in paths:
         assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path, {**data, "recipient_confirmation": {"fingerprint": "a" * 32}})

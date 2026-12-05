@@ -433,8 +433,14 @@ def _is_owner_settings_self_elevation_post(request: Any) -> bool:
             return True
         from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
         from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
+        from ouroboros.remote_session_policy import SESSION_POLICIES_KEY
 
-        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY} & proposed.keys()
+        # Removing a stored choice is a change too. Conditions on a key are only reads.
+        removed = proposed.get("unset", [])
+        if not isinstance(removed, list) or not all(isinstance(key, str) for key in removed):
+            return True
+        changed_keys = proposed.keys() | set(removed)
+        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, SESSION_POLICIES_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY} & changed_keys
                 or _has_recipient_answer(proposed)):
             return True
         from ouroboros.repo_remotes import settings_keep_code_local
