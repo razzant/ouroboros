@@ -314,7 +314,7 @@ def enqueue_task(
     t = dict(task)
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.server_restart import agent_restart_pending
-    from ouroboros.route_choice import capture_lead
+    from ouroboros.route_choice import capture_lead, start_refusal
     metadata = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
     metadata["work_kind"] = work_kind({"origin_message_ref": t.get("origin_message_ref"), **metadata})
     t["metadata"] = metadata
@@ -523,6 +523,12 @@ def enqueue_task(
                         from ouroboros.settings_integrity import record_subagents_admission
                         record_subagents_admission(t, DRIVE_ROOT, settings=subagents_settings, project=project)
                     if not restoring_snapshot:
+                        # An uncited start meets my human's choice for its room as committed now, whenever they made
+                        # it (``start_refusal``; the Main chat's is judged at the start alone). A refusal admits
+                        # nothing; the room and binding its promotion registered stay.
+                        if require_unique_id and t.get("source") == "promote_chat_to_task" and (
+                                refusal := start_refusal(t, project)):
+                            raise ProjectAdmissionError("project_routing_fence_changed", refusal)
                         capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
                     PENDING.append(t)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:

@@ -238,8 +238,8 @@ def _admit_project_scope(
 
         project = create_project(
             _pool().DRIVE_ROOT, pid, name=project_display_name, origin="promote_chat_to_task",
-            admission_basis=basis,
-        )
+            admission_basis=basis, initial_choice=(evt.get("metadata") or {}).get("room_choice"),
+        )  # what it registered never binds an uncited start; a choice there binds it at enqueue (``start_refusal``)
         task["_project_admission"] = (basis if "_project_admission" in evt else project_admission_basis(pid, project, frozen=frozen))
         touch_project(_pool().DRIVE_ROOT, pid)
         # Bind the task to its project (durable task->project map). Without this
@@ -602,7 +602,8 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     from ouroboros.route_choice import OWNER_LEAD_SOURCES, lead_snapshot
 
     chosen = lead_snapshot(model_metadata.get("lead"))
-    if chosen and chosen["source"] in OWNER_LEAD_SOURCES:
+    # A room's model its owner never chose there (``copied``) is no owner model act: it stays out of their recents.
+    if chosen and chosen["source"] in OWNER_LEAD_SOURCES and not chosen.get("copied"):
         from ouroboros.gateway.ui_preferences import record_model_recent
 
         try:

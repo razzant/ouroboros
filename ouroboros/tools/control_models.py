@@ -26,6 +26,14 @@ def cyber_pro(ctx) -> bool:
     return mode_has_unrestricted_agency(effective_runtime_mode(get_runtime_mode(), ctx.task_metadata or {}))
 
 
+def _local_model_name() -> str:
+    """The configured local model's own name, the one id with no route of its own (``""`` when none is set)."""
+    from ouroboros.settings_integrity import runtime_setting
+
+    local = runtime_setting("LOCAL_MODEL_FILENAME", "") or runtime_setting("LOCAL_MODEL_SOURCE", "")
+    return local.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
 def known_models() -> list[dict]:
     """Configured routes and dated host observations; no provider, engine or HTTP call."""
     from ouroboros.config import get_fallback_models
@@ -37,17 +45,29 @@ def known_models() -> list[dict]:
     from ouroboros.provider_models import route_on_connection
     from ouroboros.route_choice import box_checked, following_route
     from ouroboros.route_spec import ROUTE_KIND_API_MODEL
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
     from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings, runtime_setting
 
-    routes = [following_route(role) for role in MODEL_ROLE_SETTINGS if role != "fallback"]
+    # A role's Local box chooses that role's lane, never what its id names: the local lane runs the one configured
+    # model whatever id a role keeps. So a role's row is the route its id names (an id stored with its `` (local)``
+    # label keeps it, as catalog rows do, but under an unchecked box the label is a network id's own text), and the
+    # lane is the configured local model's own row, the one id with no route of its own. A slot without a box names
+    # its lane by its label; an empty one follows a role listed here. Rows suggest; which lane a typed id takes is
+    # ``resolve_model``'s rule.
     chain_local = box_checked(runtime_setting("USE_LOCAL_FALLBACK", ""), typed=True)
-    routes.extend((model.removesuffix(" (local)") if chain_local else model, chain_local)  # as a choice names it
-                  for model in get_fallback_models())
-    local = runtime_setting("LOCAL_MODEL_FILENAME", "") or runtime_setting("LOCAL_MODEL_SOURCE", "")
-    if local:
-        routes.append((local.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1], True))
-    rows = {(model, local): {"model": model, "use_local": local, "source": "local configuration"}
-            for model, local in routes if model}
+    texts = [following_route(role) if f"USE_LOCAL_{role.upper()}" in SETTINGS_DEFAULTS
+             else (runtime_setting(key, ""), True) for role, key in MODEL_ROLE_SETTINGS.items() if role != "fallback"]
+    rows = {}
+    for model, local in [*texts, *((model, chain_local) for model in get_fallback_models())]:
+        try:
+            choice = normalize_model_choice({"kind": "model", "model": model,
+                                             **({} if local else {"use_local": False})})
+        except ValueError:
+            continue
+        rows.setdefault((choice["model"], choice["use_local"]), {
+            "model": choice["model"], "use_local": choice["use_local"], "source": "local configuration"})
+    if name := _local_model_name():
+        rows.setdefault((name, True), {"model": name, "use_local": True, "source": "local configuration"})
     try:
         raw = runtime_catalog_settings().get(SUBAGENTS_SETTING)
         roster = parse_configured_subagents(raw) if raw else None
@@ -95,10 +115,18 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
         rows = known_models()
     except (OSError, ValueError, RuntimeError):
         rows = []
-    exact = next((row for row in rows if row["model"] == choice["model"]), None)
+    try:
+        lane = _local_model_name()
+    except (OSError, ValueError, RuntimeError):
+        lane = ""
+    # The local lane runs the one configured local model whatever id a row keeps on it, so only the caller's own
+    # `` (local)`` label or that model's own name chooses it. A catalog row's label (a role's Local box the factory and
+    # legacy rows write into its id, or a configured row's) is that row's lane, never the locality of the id named; a
+    # subscription with the label stays refused (``normalize_model_choice``).
+    exact = [row for row in rows if row["model"] == choice["model"]]
+    choice = normalize_model_choice({**choice, "use_local": choice["use_local"] or choice["model"] == lane})
     if exact:
-        return {**choice, "use_local": choice["use_local"] or exact["use_local"]}, (
-            f"Route found in {exact.get('source', 'local configuration')}; no live catalog check.")
+        return choice, f"Route found in {exact[0].get('source', 'local configuration')}; no live catalog check."
     words = model.lower().split()
     matches = [row for row in rows if all(word in (row["model"] + (" local" if row["use_local"] else "")).lower()
                                                 for word in words)]
@@ -106,8 +134,8 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
         matches.sort(key=lambda row: (
             not row["model"].rsplit("::", 1)[-1].rsplit("/", 1)[-1].lower().startswith(tuple(words)),
             row["model"].lower(), row["use_local"]))
-        candidates = [f"{local_lane_label(row['model'], row['use_local'])} [{row.get('source', 'local configuration')}]"
-                      for row in matches[:12]]
+        candidates = list(dict.fromkeys(f"{local_lane_label(row['model'], row['use_local'])} "
+                                        f"[{row.get('source', 'local configuration')}]" for row in matches[:12]))
         more = f"\n{len(matches) - 12} more matched; use a more specific name." if len(matches) > 12 else ""
         suggestions = "Matching known routes:\n- " + "\n- ".join(candidates) + more
         if model_as_typed:
@@ -121,9 +149,38 @@ def _cited_choice(basis):
     return {"source": "owner_press" if basis["source"] == "owner_press" else "owner_words", "cited": basis["cited"]}
 
 
+def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:
+    """``(event fields, reply words)`` for a room the start would register. It begins on the work's model, unless the
+    start keeps that to the work (``scope`` ``work``) or this caller may not set a room's model as
+    ``switch_model(scope="room")`` may. It is my human's choice there only where the start says the words it cites are
+    about the new room (``new_room``): words for the work choose nothing for later work in it."""
+    from ouroboros.consciousness_authority import observe_argument_refusal
+    from ouroboros.lead_fact import is_integrating_focus
+
+    ordinary = "a room this start creates begins on the model new rooms get."
+    if scope == "work":
+        return {}, f"Only this work takes this model: {ordinary}"
+    if not is_integrating_focus(ctx) or observe_argument_refusal(
+            getattr(ctx, "task_metadata", None) or {}, "switch_model", {"scope": "room"}):
+        return {}, f"Only this work takes this model: you may not set a room's model here, so {ordinary}"
+    chosen = cited and scope == "new_room"
+    return ({"room_choice": {"model_choice": choice, **({} if chosen else {"model_choice_copied": True})}},
+            "If this start creates the room, the room " + ("keeps this model as your human's choice" if chosen else
+                                                           "begins on this model, which your human has not chosen there")
+            + "; a room registered meanwhile keeps its own.")
+
+
 def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_as_typed: bool = False,
-                 private: bool = False, mine: bool = False, owner_basis: dict | None = None,
+                 model_scope: str = "", private: bool = False, mine: bool = False, owner_basis: dict | None = None,
                  presence_carrier: bool = False) -> tuple[dict, str]:
+    """``(the start's event metadata, reply words)`` of the model a start names for its destination ``project_id``: the
+    room it will live in, which may not exist yet (the start registers it then); ``ValueError`` refuses the start.
+    ``model_scope`` says what the model is for where the start creates that room (``_new_room_choice``); no start gives
+    a model to a room that exists. An inactive Project is no destination and no new room."""
+    if model_scope not in (None, "", "work", "new_room"):
+        raise ValueError("model_scope must be 'work', 'new_room' or empty. Nothing was scheduled.")
+    if model_scope and not model:
+        raise ValueError("model_scope says what the named model is for: name model too, or omit both. Nothing was scheduled.")
     # A start from a Presence carrier that is not the owner's private one speaks for that place: its conversation goes
     # with the work, so consciousness' consent must stand where it runs too, on a model of its own or on Main's.
     place = bool(presence_carrier) and not private
@@ -131,7 +188,7 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
         return {}, ""
     from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
     from ouroboros.remote_recipients import work_choice_refusal
-    from ouroboros.route_choice import following_route
+    from ouroboros.route_choice import BINDING_REFUSAL, following_route
     eff_pid = "" if presence_carrier and "capability_ceiling" in (getattr(ctx, "task_contract", {}) or {}) else project_id
     meta = getattr(ctx, "task_metadata", None) or {}
     caller_cons = is_consciousness_origin(meta) or meta.get("work_kind") == WORK_KIND_CONSCIOUSNESS
@@ -147,9 +204,22 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
                                       project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):
         raise ValueError(refusal)
+    lead = {**(_cited_choice(basis) if basis else {"source": "mind"}), "model": choice["model"], "use_local": choice["use_local"]}
+    try:  # the same room for binding as for consent; ``{}`` is one this start registers: nothing there binds yet
+        project = read_room(canonical_data_root(ctx), eff_pid, unregistered=True)
+    except OSError as exc:  # neither a room nor its absence is known
+        raise ValueError(f"The project registry cannot be read now ({type(exc).__name__}): whether room {eff_pid!r} "
+                         "exists is unknown. Nothing was scheduled.") from exc
+    if project is not None and not project:
+        room_choice, words = _new_room_choice(ctx, choice, model_scope, bool(basis))
+        return {"lead": lead, **room_choice}, f"{note} {words}"
+    if project is not None:
+        note += (f" Room {eff_pid!r} exists and its own choice stays, whatever this work takes: "
+                 f"switch_model(scope='room', project_id={eff_pid!r}) is what changes it.")
+    elif model_scope == "new_room":
+        note += " This start creates no room: the model is this work's alone."
     if basis:
-        return {"lead": {**_cited_choice(basis), "model": choice["model"], "use_local": choice["use_local"]}}, note
-    project = read_room(canonical_data_root(ctx), eff_pid)  # use the same admitted room for binding as for consent
+        return {"lead": lead}, note
     # Without a room the work starts in the Main chat. A model saved for that chat is my human's own choice there
     # (never a copy, and never Main the role's model): it binds like a room's. A Main chat that follows Main binds
     # nothing, as before.
@@ -158,10 +228,10 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     if room["kind"] == "model" and (room["model"], room["use_local"]) == (choice["model"], choice["use_local"]):
         return {"lead": {"source": "room", "model": room["model"], "use_local": room["use_local"],
                          **({} if chosen else {"copied": True})}}, note
-    if chosen:  # a model the room only copied at registration is not their choice for it
+    if chosen:  # a model the room only started with is not their choice for it
         where = "this room" if project is not None else "the Main chat"
-        raise ValueError(f"Your human's model choice for {where} binds. Cite their words to change it for this work.")
-    return {"lead": {"source": "mind", "model": choice["model"], "use_local": choice["use_local"]}}, note
+        raise ValueError(BINDING_REFUSAL.format(where=where))  # a room's again at admission, Main chat's here only
+    return {"lead": lead}, note
 
 
 def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
@@ -224,7 +294,7 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
                  model_as_typed: bool = False) -> str:
     """Only an integrating focus can carry the owner's room, new-work or Main choice.
 
-    ``new`` saves the model new work starts on in the Main chat, which a new room copies: the composer
+    ``new`` saves the model new work starts on in the Main chat, which a new room starts on: the composer
     capsule's own writer, so words about everything new and a pick there are one choice. ``main`` stays the
     separate, explicit write of Main the role. Presence is an integrating focus too: at Full autonomy its
     confirmed place-owner cite may choose any scope. Dispatch enforces the level before this handler.
