@@ -728,8 +728,8 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
     # The resource CHOICE (#1315), stamped where it is known so a follow-up carries it by
     # value: the room's default folder, an explicit folder, an explicit "no folder", or
     # ordinary self-work over the system repository.
-    explicit_root = bool(str(evt.get("workspace_root") or "").strip())
     opted_out = str(evt.get("workspace") or "").strip().lower() == WORKSPACE_NONE
+    explicit_root = not opted_out and bool(str(evt.get("workspace_root") or "").strip())  # the resolver's precedence
     if task.get("_project_admission") and (explicit_root or opted_out):
         task["_project_admission"]["frozen"] = True
     stamped = evt.get("resource_intent") if isinstance(evt.get("resource_intent"), dict) else {}
