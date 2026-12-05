@@ -114,6 +114,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/update/description",
     "POST /api/update/apply",
     "GET /api/cost-breakdown",
+    "GET /api/route-observation",
+    "DELETE /api/route-preferences",
     "GET /api/storage",
     "POST /api/storage/measure",
     "POST /api/storage/measure/cancel",
@@ -667,7 +669,17 @@ HTTP_SHAPES: dict[str, Shape] = {
                                      note="503: the ledger is unavailable (accounting.available false); spend is unknown, not zero; "
                                           "?period=24h|7d|30d adds a rolling view; project_days=main|unassigned|project:<id> "
                                           "adds a calendar view (days=7|30, default 7), or a selector-bound refusal even on 503; "
-                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too"),
+                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too; "
+                                          "route_preferences lists Ouroboros's saved per-route provider preferences even when spend is zero"),
+    "GET /api/route-observation": Shape("200:RouteObservationResponse 400,500:ErrorResponse",
+                                        query="route subagent_id role period refresh_catalog",
+                                        note="bounded read-only observation of active serving controls, OpenRouter endpoint claims, "
+                                             "usage ledger facts and conditional cold/warm arithmetic; refresh_catalog=true refreshes "
+                                             "OpenRouter endpoints only on OpenRouter routes"),
+    "DELETE /api/route-preferences": Shape("200:RoutePreferencesClearResponse 400,409,500:ErrorResponse",
+                                           query="route",
+                                           note="clears Ouroboros's saved standing provider preference for one route (?route=) or all routes "
+                                                "without changing owner Settings; 409 when OUROBOROS_SETTINGS_SHA256 pins the run"),
     "GET /api/storage": Shape("200:StorageResponse", query="count",
                               note="passive; ?count=<finished_at> omits a count the client already holds"),
     "POST /api/storage/measure": Shape("202:StorageResponse", note="starts one count in a child, or joins the running one"),

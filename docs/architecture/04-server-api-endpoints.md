@@ -202,7 +202,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
-| GET | `/api/cost-breakdown` | |
+| GET | `/api/cost-breakdown` | includes `route_preferences` (even on zero-spend/503), `period.models[].by_upstream`, `period.uncached_input` |
+| GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
+| DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
 | POST | `/api/storage/measure` | start/join child count |
 | POST | `/api/storage/measure/cancel` | stop child; saved count stays |

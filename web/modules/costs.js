@@ -302,6 +302,41 @@ const tableCardHtml = ([id, title, column, , note]) => `<section class="ui-card 
         <button type="button" class="btn btn-ghost btn-sm ui-list-more" data-costs-more hidden></button>
     </section>`;
 
+const formatPreferenceOptions = (options) => {
+    if (!options || typeof options !== 'object') return '';
+    return Object.entries(options).map(([key, value]) => {
+        if (Array.isArray(value)) return `${key}: ${value.join(', ')}`;
+        if (value && typeof value === 'object') return `${key}: ${Object.entries(value).map(([k, v]) => `${k}=${v}`).join(', ')}`;
+        return `${key}: ${String(value)}`;
+    }).join(' · ');
+};
+
+/** Pure projection for saved per-route provider preferences: empty list stays hidden on Costs. */
+export function routePreferencesPresentation(rows) {
+    if (!Array.isArray(rows) || !rows.length) return [];
+    return rows.filter((row) => row && typeof row.route === 'string' && row.route.trim()).map((row) => {
+        const byLabel = row.by === 'owner_words' ? 'From your instruction' : 'Saved by Ouroboros';
+        const updated = String(row.updated_at || '').slice(0, 10);
+        const meta = [byLabel, String(row.why || '').trim(), updated].filter(Boolean).join(' · ');
+        return {
+            route: row.route.trim(),
+            summary: formatPreferenceOptions(row.options),
+            meta,
+            byLabel,
+        };
+    });
+}
+
+const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-pref-route="${escapeHtmlAttr(item.route)}">
+        <div class="costs-pref-body">
+            <span class="costs-pref-route">${escapeHtmlAttr(item.route)}</span>
+            ${item.summary ? `<span class="costs-pref-summary">${escapeHtmlAttr(item.summary)}</span>` : ''}
+            ${item.meta ? `<span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>` : ''}
+            <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
+        </div>
+        <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
+    </li>`;
+
 export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
     // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
@@ -366,6 +401,14 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             <div data-costs-subscriptions><p class="dashboard-settings-lead">Reading…</p></div>
         </section>
         <div class="costs-widgets" data-costs-widgets></div>
+        <section class="ui-card costs-route-prefs" id="costs-route-prefs" aria-labelledby="costs-route-prefs-title" hidden>
+            <div class="costs-route-prefs-head">
+                <h3 class="dashboard-card-title" id="costs-route-prefs-title">Provider preferences</h3>
+                <button type="button" class="btn btn-ghost btn-sm costs-pref-settings" data-costs-open-settings="accounts">Settings</button>
+            </div>
+            <p class="costs-table-note">Saved per model route. Clearing one removes Ouroboros’s saved preference without changing your Settings.</p>
+            <ul class="costs-pref-list" data-costs-route-prefs></ul>
+        </section>
         <div id="costs-rooms"></div>
         <div id="costs-period"></div>
         <div class="costs-tables">${TABLES.map(tableCardHtml).join('')}</div>
@@ -513,6 +556,15 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         read.end();
     }
 
+    function renderRoutePreferences(rows) {
+        const card = page.querySelector('#costs-route-prefs');
+        const list = page.querySelector('[data-costs-route-prefs]');
+        if (!card || !list) return;
+        const items = routePreferencesPresentation(rows);
+        card.hidden = items.length === 0;
+        list.innerHTML = items.map(routePreferenceRowHtml).join('');
+    }
+
     async function loadCosts() {
         const read = startRead('totals');
         if (!read) return;
@@ -520,6 +572,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         try {
             const resp = await apiFetch('/api/cost-breakdown', { signal: read.signal });
             const d = await resp.json();
+            if (read.current() && Array.isArray(d?.route_preferences)) renderRoutePreferences(d.route_preferences);
             const presentation = costDashboardPresentation(d);
             if (!resp.ok || presentation.state !== 'available') throw new Error('accounting unavailable');
             if (!read.current()) return;  // a later read or the page's leaving owns the card
@@ -629,6 +682,27 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const key = TABLES.find(([tableId]) => tableId === id)?.[3];
         renderBreakdownTable(id, lastBreakdown?.[key] || {});
     });
+    page.querySelector('#costs-route-prefs')?.addEventListener('click', async (event) => {
+        const openBtn = event.target.closest?.('[data-costs-open-settings]');
+        if (openBtn) { void openSettings?.(openBtn.dataset.costsOpenSettings || 'accounts'); return; }
+        const clearBtn = event.target.closest?.('[data-clear-route]');
+        if (!clearBtn || clearBtn.disabled) return;
+        const route = clearBtn.dataset.clearRoute || '';
+        const rowEl = clearBtn.closest?.('[data-pref-route]');
+        const errEl = rowEl?.querySelector?.('.costs-pref-error');
+        if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+        clearBtn.disabled = true;
+        try {
+            const resp = await apiFetch(`/api/route-preferences?route=${encodeURIComponent(route)}`, { method: 'DELETE' });
+            const body = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(body?.error || `Could not clear preference (HTTP ${resp.status}).`);
+            if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences);
+            else loadCosts();
+        } catch (error) {
+            clearBtn.disabled = false;
+            if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }
+        }
+    });
 
     function refreshCostsPanel() {
         loadCosts();
@@ -682,7 +756,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // nothing for Costs. A read still out was asked on the connection that dropped and may never answer or answer for the
     // time before it; the new one replaces it (`startRead` ends it), so the visible limits are read once after every reconnect.
     const offReconnect = ws?.on?.('open', (event) => {
-        if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden) loadLimits();
+        if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden) { loadLimits(); loadCosts(); }
+    });
+    const offFinished = ws?.on?.('conversation_finished', () => {
+        if (pageDrawn() && !reads.has('totals')) loadCosts();
     });
     listen('ouro:language-changed', () => { paintGaps(); roomsCard.repaint(); });
     listen('ouro:settings-updated', (event) => {
@@ -693,5 +770,5 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (row === 'TOTAL_BUDGET') loadCosts();
         if (row === 'TOTAL_BUDGET' || row === ALLOWANCE_KEY) loadAllowance();
     });
-    return { destroy() { offReconnect?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
+    return { destroy() { offReconnect?.(); offFinished?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
 }
