@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import time
 
 import pytest
 
@@ -66,6 +67,65 @@ _PROCESSING = """(sel) => { const fact = [...document.querySelectorAll(sel + ' .
 _COMPOSER = """(prefix) => { const box = (sel) => { const r = document.querySelector(sel).getBoundingClientRect();
     return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
     return { area: box('#' + prefix + '-input-area'), field: box('#' + prefix + '-input') }; }"""
+
+# Diagnostics only (tier-click overlay, never asserted): the press's events as the document saw them, and what the
+# strip's own click listener left behind (a listener added after it on the same element runs after it). The event
+# listeners read attributes only; layout is read once, when the probe is armed before the press (each segment's box).
+# Observing still costs time, so the probe may shift the race it records: a pass under it does not show the race gone.
+_TIER_PROBE = """() => {
+    window.__tierProbe = [];
+    const name = (node) => (node instanceof Element ? node.tagName.toLowerCase() + (node.id ? '#' + node.id : '')
+        + [...node.classList].map((c) => '.' + c).join('') + (node.dataset.tier !== undefined ? `[data-tier="${node.dataset.tier}"]` : '')
+        : node ? String(node.nodeName) : null);
+    const segs = (boxes) => [...document.querySelectorAll('.ui-popup.model-sheet .model-tier-seg, .ui-popup.model-sheet .model-tier-default')]
+        .map((seg) => ({ tier: seg.dataset.tier, hidden: seg.hidden, disabled: seg.getAttribute('aria-disabled'),
+            checked: seg.getAttribute('aria-checked'), connected: seg.isConnected,
+            box: boxes ? (({ x, y, width, height }) => [x, y, width, height].map(Math.round))(seg.getBoundingClientRect()) : undefined }));
+    const note = (type, event) => window.__tierProbe.push({ type, t: Math.round(performance.now()),
+        trusted: event ? event.isTrusted : null, target: event ? name(event.target) : null,
+        at: event && 'clientX' in event ? [Math.round(event.clientX), Math.round(event.clientY)] : null,
+        sheet: Boolean(document.querySelector('.ui-popup.model-sheet')),
+        busy: document.querySelector('.ui-popup.model-sheet .model-tier')?.getAttribute('aria-busy') ?? null,
+        active: name(document.activeElement),
+        toasts: [...document.querySelectorAll('.toast')].map((toast) => toast.textContent.trim()).filter(Boolean),
+        segs: type === 'armed' || type === 'click' || type === 'strip-click-after' ? segs(type === 'armed') : undefined });
+    if (!window.__tierProbeBound) {
+        window.__tierProbeBound = true;
+        for (const type of ['pointerdown', 'mousedown', 'focusin', 'pointerup', 'mouseup', 'click'])
+            document.addEventListener(type, (event) => note(type, event), true);
+    }
+    document.querySelector('.ui-popup.model-sheet .model-tier')?.addEventListener('click', (event) => note('strip-click-after', event));
+    note('armed', null);
+}"""
+
+
+def _probe_events(page):
+    """Diagnostics only (tier-click overlay): the probe's record of the last press."""
+    try:
+        return page.evaluate("() => window.__tierProbe || null")
+    except Exception as exc:  # noqa: BLE001 - diagnostics only: the page may be gone
+        return [{"probe_unreadable": repr(exc)}]
+
+
+def _tier_click_evidence(page, evidence: pathlib.Path, engine: str, tier: str, tier_diag: dict, writes: list) -> None:
+    """Diagnostics only (tier-click overlay): what the page held when a tier press sent no request."""
+    found: dict = {"tier": tier, "writes": writes}
+    for key, read in (("events", lambda: page.evaluate("() => window.__tierProbe || null")),
+                      ("sheet", lambda: page.evaluate(_SHEET)),
+                      ("capsule", lambda: page.evaluate("(sel) => ({ ...(document.querySelector(sel)?.dataset || {}) })", MAIN_CAPSULE)),
+                      ("strip", lambda: page.evaluate("() => document.querySelector('.ui-popup.model-sheet .model-tier')?.outerHTML || null")),
+                      ("toasts", lambda: page.evaluate("() => [...document.querySelectorAll('.toast')].map((toast) => toast.innerText.trim())")),
+                      ("main_chat", lambda: _state(page).get("main_chat"))):
+        try:
+            found[key] = read()
+        except Exception as exc:  # noqa: BLE001 - diagnostics only
+            found[key] = {"unreadable": repr(exc)}
+    found.update(page=list(tier_diag["page"]), requests=list(tier_diag["requests"]), marks=list(tier_diag["marks"]))
+    (evidence / f"tier-click-{engine}.json").write_text(json.dumps(found, indent=1, default=str), encoding="utf-8")
+    try:
+        page.screenshot(path=str(evidence / f"tier-click-{engine}.png"))
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
 
 
 def _route(model: str) -> dict:
@@ -448,6 +508,21 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
     with sync_playwright() as pw:
         browser, page = _launch(pw, engine, viewport=DESK)
         writes = _record(page)
+        # Diagnostics only (tier-click overlay): never asserted. Requests are kept only while a tier press is armed.
+        tier_diag: dict = {"page": [], "probes": [], "requests": [], "marks": []}
+        recording = {"on": False}
+        page.on("pageerror", lambda error: tier_diag["page"].append({"pageerror": str(error)}))
+        page.on("console", lambda message: tier_diag["page"].append({"console": message.type, "text": message.text})
+                if message.type in ("error", "warning") else None)
+
+        def _heard(event: str, request, status=None) -> None:
+            if recording["on"]:
+                tier_diag["requests"].append({"t": round(time.monotonic(), 3), "event": event, "method": request.method,
+                                              "path": re.sub(r"^https?://[^/]+", "", request.url), "status": status,
+                                              "failure": request.failure if event == "failed" else None})
+        page.on("request", lambda request: _heard("request", request))
+        page.on("response", lambda response: _heard("response", response.request, response.status))
+        page.on("requestfailed", lambda request: _heard("failed", request))
         try:
             _legacy_catalog(page)
             _load(page, server["url"])
@@ -463,8 +538,20 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             for tier, word in (("fast", "Fast"), ("economy", "Flex"), ("", "")):
                 _open_sheet(page, MAIN_CAPSULE)
                 assert page.evaluate(_SHEET)["offered"] == _LEGACY_OFFERED
-                with page.expect_response(lambda r: r.url.endswith("/api/owner/chat-processing")) as reply:
-                    page.click(_SEG.format(tier) if tier else ".ui-popup.model-sheet .model-tier-default")
+                recording["on"] = True
+                tier_diag["marks"].append({"t": round(time.monotonic(), 3), "mark": f"armed {tier or 'default'}"})
+                page.evaluate(_TIER_PROBE)
+                try:
+                    with page.expect_response(lambda r: r.url.endswith("/api/owner/chat-processing")) as reply:
+                        page.click(_SEG.format(tier) if tier else ".ui-popup.model-sheet .model-tier-default")
+                        tier_diag["marks"].append({"t": round(time.monotonic(), 3), "mark": "click returned"})
+                except Exception:
+                    tier_diag["marks"].append({"t": round(time.monotonic(), 3), "mark": "no answer"})
+                    _tier_click_evidence(page, evidence, engine, tier, tier_diag, writes)
+                    raise
+                finally:
+                    tier_diag["probes"].append({"tier": tier, "events": _probe_events(page)})
+                    recording["on"] = False
                 answer = reply.value.json()
                 assert answer["ok"] is True and answer["project_id"] == "" and answer["processing_choice"] == tier, answer
                 page.wait_for_function("(tier) => (document.querySelector('.ui-popup.model-sheet .model-tier-seg[aria-checked=\"true\"]')?.dataset.tier || '') === tier",
@@ -685,6 +772,7 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
         finally:
             (evidence / f"keys-seen-{engine}.json").write_text(json.dumps(seen, indent=1, default=str), encoding="utf-8")
             (evidence / f"keys-writes-{engine}.json").write_text(json.dumps(writes, indent=1), encoding="utf-8")
+            (evidence / f"tier-probe-{engine}.json").write_text(json.dumps(tier_diag, indent=1, default=str), encoding="utf-8")
             browser.close()
 
 

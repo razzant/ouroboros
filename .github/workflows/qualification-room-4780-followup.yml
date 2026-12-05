@@ -1,0 +1,263 @@
+# One-off follow-up verification branch for #4780 / PR #4871 only; not part of the product PR.
+# It reruns only what the two failures of run 47454964125/1 need:
+#  - the failed Chromium case of tests/test_new_work_browser.py and every case that calls the changed shared helper
+#    `_idle` (tests/_model_choice_browser.py; only test_new_work_browser.py and test_chat_model_wire_browser.py import it);
+#  - the failed WebKit tier press of tests/test_model_sheet_browser.py once (TIER_REPEATS), under a diagnostics-only
+#    overlay that records the press's events, its requests and what the page held (no assertion, wait or timeout
+#    changes);
+#  - a small control of how this installation's wait_for_function reads an async predicate whose answer is false.
+# Of the 15 cases that passed in 47454964125/1, only the five that call `_idle` run again (listed in the idle step);
+# the other ten stay dated evidence. No Python, size or Node step is repeated: the product change is one test helper,
+# and the size lane leaves test modules out.
+# Before pushing, the integrator confirms PRODUCT_TREE (the product commit's tree; the value below is what a product
+# commit adding only the `_idle` fix to 9cef6c5b6d09 yields) and OVERLAY_BLOB. HEAD must be the product commit plus one
+# commit that adds WORKFLOW_FILE and changes only OVERLAY_FILE to the overlay's blob.
+name: Room model 4780 follow-up
+on:
+  push:
+    branches: ['verify/room-model-4780-followup']
+permissions:
+  contents: read
+env:
+  PRODUCT_TREE: '00be50158944f904f7361b4277e80f3b25fcff97'
+  BASE_SHA: 'e7b55849b97ed2523501c6fe0bfbe36dd304f3b3'
+  OVERLAY_FILE: tests/test_model_sheet_browser.py
+  OVERLAY_BLOB: '45128c6dc25064ed04b47f5955098ede70bc42cb'
+  WORKFLOW_FILE: .github/workflows/qualification-room-4780-followup.yml
+  TIER_REPEATS: '1'
+defaults:
+  run:
+    shell: bash
+jobs:
+  followup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: The tested tree is the product tree plus this file and the diagnostics overlay only
+        id: tree
+        run: |
+          set -euo pipefail
+          hex40='^[0-9a-f]{40}$'
+          for value in "$PRODUCT_TREE" "$BASE_SHA" "$OVERLAY_BLOB"; do
+            [[ "$value" =~ $hex40 ]] || { echo "::error::$value is not a 40-hex id"; exit 1; }
+          done
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || { echo "::error::HEAD must have one parent"; exit 1; }
+          changed="$(git diff --no-renames --name-status HEAD^ HEAD | sort)"
+          expected="$(printf 'A\t%s\nM\t%s\n' "$WORKFLOW_FILE" "$OVERLAY_FILE" | sort)"
+          if [ "$changed" != "$expected" ]; then
+            echo "::error::HEAD must add $WORKFLOW_FILE and change $OVERLAY_FILE only"; printf '%s\n' "$changed"; exit 1
+          fi
+          [ "$(git rev-parse "HEAD:$OVERLAY_FILE")" = "$OVERLAY_BLOB" ] || { echo "::error::$OVERLAY_FILE is not the overlay's blob"; exit 1; }
+          tested="$(git rev-parse 'HEAD^^{tree}')"
+          [ "$tested" = "$PRODUCT_TREE" ] || { echo "::error::HEAD^ tree $tested is not PRODUCT_TREE"; exit 1; }
+          git merge-base --is-ancestor "$BASE_SHA" HEAD^ || { echo "::error::BASE_SHA is not an ancestor of HEAD^"; exit 1; }
+          printf 'product tree %s\nproduct commit %s\nbase %s\noverlay %s %s\n' "$tested" "$(git rev-parse HEAD^)" \
+            "$BASE_SHA" "$OVERLAY_FILE" "$OVERLAY_BLOB" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      # The version this job runs and, read from its own driver, how wait_for_function settles a predicate's value.
+      - name: The Playwright this job runs
+        id: playwright
+        if: ${{ steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/room-4780-followup/proof/playwright"
+          mkdir -p "$out"
+          python - "$out/wait-for-function.txt" <<'PY'
+          import importlib.metadata, pathlib, sys
+          import playwright
+          lines = [f"playwright {importlib.metadata.version('playwright')}"]
+          root = pathlib.Path(playwright.__file__).parent / "driver" / "package" / "lib"
+          for path in sorted(root.rglob("*.js")):
+              text = path.read_text(encoding="utf-8", errors="replace")
+              at = text.find("fulfill(success)")
+              while at >= 0:
+                  lines += [f"--- {path.relative_to(root)} @{at}", text[max(0, at - 500):at + 120]]
+                  at = text.find("fulfill(success)", at + 1)
+          if len(lines) == 1:
+              lines.append("no 'fulfill(success)' in the driver: read its waitForFunction by hand")
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(lines[0])
+          PY
+          head -1 "$out/wait-for-function.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install locked browser toolchain
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      # As ui-browser.yml "Let Chromium's sandbox start on this runner".
+      - name: Let Chromium's sandbox start on this runner
+        id: chromium_sandbox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # The parent's control on this very installation: while the flag is false, does wait_for_function count an
+      # async predicate as reached? Each predicate ends reached (wait_for_function returned), timed_out (its
+      # TimeoutError: polled for 2 s and never counted as reached) or unknown (any other error, text kept; it shows
+      # neither answer). The verdict stays null unless the async row is reached or timed_out and the sync baseline on
+      # the same false flag timed out. Recorded for the diagnosis; the control's answer never fails the job.
+      - name: Async wait_for_function control on the installed Playwright
+        id: async_control
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' && steps.chromium_sandbox.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/room-4780-followup/proof/playwright"
+          mkdir -p "$out"
+          python - "$out/async-wait-control.json" <<'PY'
+          import importlib.metadata, json, pathlib, sys
+          from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
+          report = {"playwright": importlib.metadata.version("playwright"), "engines": {}}
+          with sync_playwright() as pw:
+              for engine in ("chromium", "webkit"):
+                  browser = getattr(pw, engine).launch(headless=True)
+                  page = browser.new_page()
+                  page.set_content("<p>control</p>")
+                  page.evaluate("() => { window.flag = false; }")
+                  rows = {}
+                  for kind, predicate in (("async", "async () => window.flag === true"),
+                                          ("sync", "() => window.flag === true")):
+                      try:
+                          handle = page.wait_for_function(predicate, timeout=2_000)
+                      except PlaywrightTimeoutError as exc:  # polled for 2 s and never counted as reached
+                          rows[kind] = {"outcome": "timed_out", "error": f"{type(exc).__name__}: {exc}"[:2000]}
+                          continue
+                      except Exception as exc:  # e.g. a closed target or a JS error: it shows neither answer
+                          rows[kind] = {"outcome": "unknown", "error": f"{type(exc).__name__}: {exc}"[:2000]}
+                          continue
+                      try:
+                          value = handle.json_value()
+                      except Exception as exc:  # counted as reached; only the value it settled on is unreadable
+                          value = {"unreadable": f"{type(exc).__name__}: {exc}"[:2000]}
+                      rows[kind] = {"outcome": "reached", "value": value}
+                  verdict = {"reached": True, "timed_out": False}.get(rows["async"]["outcome"])
+                  rows["async_counted_reached_while_false"] = verdict if rows["sync"]["outcome"] == "timed_out" else None
+                  report["engines"][engine] = rows
+                  browser.close()
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+          print(json.dumps(report, default=str))
+          PY
+          python - "$out/async-wait-control.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          for engine, rows in report["engines"].items():
+              verdict = rows["async_counted_reached_while_false"]
+              print(f"playwright {report['playwright']} {engine}: async {rows['async']['outcome']},"
+                    f" sync {rows['sync']['outcome']}, async counted reached while false:"
+                    f" {'unknown' if verdict is None else verdict}")
+          PY
+      # Failure 1 and its directly justified controls: every case that calls the shared `_idle`, which now waits.
+      - name: The failed Chromium case and every caller of the changed _idle, sequentially
+        id: idle
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' && steps.chromium_sandbox.outcome == 'success' }}
+        timeout-minutes: 45
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_UI_EVIDENCE_DIR: ${{ runner.temp }}/room-4780-followup/frames/idle
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/room-4780-followup"
+          mkdir -p "$out/private"
+          cat > "$out/private/idle-nodes.txt" <<'NODES'
+          tests/test_new_work_browser.py::test_a_pick_is_read_against_the_saved_model_and_plain_words_reach_the_running_work[chromium]
+          tests/test_new_work_browser.py::test_a_pick_is_read_against_the_saved_model_and_plain_words_reach_the_running_work[webkit]
+          tests/test_new_work_browser.py::test_a_room_keeps_its_first_model_until_it_follows_main[chromium]
+          tests/test_new_work_browser.py::test_a_room_keeps_its_first_model_until_it_follows_main[webkit]
+          tests/test_new_work_browser.py::test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stale_pick
+          tests/test_chat_model_wire_browser.py::test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider
+          NODES
+          mapfile -t nodes < "$out/private/idle-nodes.txt"
+          python -I -S scripts/safe_test.py --timeout 2400 --evidence-dir "$out/raw/idle" \
+            -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "${nodes[@]}" \
+            --junitxml="$out/private/idle.xml" --ci-evidence-dir="$out/proof/idle"
+      # Failure 2: the same WebKit case, each run with its own evidence folder (the overlay's files are per engine).
+      - name: The WebKit tier press under the diagnostics overlay (TIER_REPEATS runs)
+        id: tier
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 40
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/room-4780-followup"
+          mkdir -p "$out/private"
+          node='tests/test_model_sheet_browser.py::test_the_main_chat_a_finger_and_the_keyboard[webkit]'
+          status=0
+          for run in $(seq 1 "$TIER_REPEATS"); do
+            OUROBOROS_UI_EVIDENCE_DIR="$out/frames/tier-$run" \
+              python -I -S scripts/safe_test.py --timeout 1200 --evidence-dir "$out/raw/tier-$run" \
+              -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "$node" \
+              --junitxml="$out/private/tier-$run.xml" --ci-evidence-dir="$out/proof/tier-$run"
+            code=$?
+            echo "tier run $run: exit $code" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "$code" -eq 0 ] || status=1
+          done
+          exit "$status"
+      - name: Every listed case ran once per run; outcomes
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        env:
+          OUT: ${{ runner.temp }}/room-4780-followup
+        run: |
+          python - <<'PY'
+          import os, pathlib, xml.etree.ElementTree as ET
+          out = pathlib.Path(os.environ['OUT'])
+          rows, bad = [], []
+          def read(junit, expect):
+              cases = ET.parse(junit).getroot().findall('.//testcase')
+              seen = [(c.get('classname'), c.get('name')) for c in cases]
+              assert len(seen) == len(set(seen)) and set(seen) == expect, (junit.name, sorted(set(seen) ^ expect))
+              for case in cases:
+                  outcome = next((t for t in ('failure', 'error', 'skipped') if case.find(t) is not None), 'passed')
+                  rows.append((junit.name, case.get('name'), outcome))
+                  if outcome != 'passed':
+                      bad.append(rows[-1])
+          wanted = set()
+          for line in (out / 'private' / 'idle-nodes.txt').read_text(encoding='utf-8').splitlines():
+              if line.strip():
+                  path, name = line.strip().split('::', 1)
+                  wanted.add((path[:-3].replace('/', '.'), name))
+          read(out / 'private' / 'idle.xml', wanted)
+          tier = ('tests.test_model_sheet_browser', 'test_the_main_chat_a_finger_and_the_keyboard[webkit]')
+          for run in range(1, int(os.environ['TIER_REPEATS']) + 1):
+              read(out / 'private' / f'tier-{run}.xml', {tier})
+          for row in rows:
+              print(*row, sep='\t')
+          assert not bad, bad
+          print(f'All {len(rows)} listed runs executed and passed')
+          PY
+      - name: Export declared diagnostics only
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: >-
+          python -m ouroboros.test_evidence export-diagnostics
+          "${{ runner.temp }}/room-4780-followup/raw"
+          "${{ runner.temp }}/room-4780-followup/diagnostics"
+      - name: Upload proof, frames and the overlay's records
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: room-model-4780-followup-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/room-4780-followup/proof/
+            ${{ runner.temp }}/room-4780-followup/frames/
+            ${{ runner.temp }}/room-4780-followup/diagnostics/
+          retention-days: 30
+          if-no-files-found: error
