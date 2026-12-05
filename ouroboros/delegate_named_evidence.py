@@ -207,8 +207,11 @@ def _evidence_entries(area, declared, work):
         for folder, dirs, files in os.walk(declared, onerror=_raise, followlinks=False):
             for name in sorted(dirs + files):
                 path = pathlib.Path(folder) / name
-                kind = "link" if path.is_symlink() else "file" if path.is_file() else "dir" if name in dirs else "other"
+                is_link = path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+                kind = "link" if is_link else "file" if path.is_file() else "dir" if name in dirs else "other"
                 yield path.relative_to(area).as_posix(), kind
+            if hasattr(os.path, "isjunction"):
+                dirs[:] = [d for d in dirs if not os.path.isjunction(os.path.join(folder, d))]
 
 
 def named_evidence_witness(area):

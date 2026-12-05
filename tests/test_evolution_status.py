@@ -334,3 +334,17 @@ def test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_misma
     stale = {"limit_usd": 5.0, "remaining_known_usd": 4.25}
     assert state.budget_remaining({}, projection=stale) == 3.75
     assert calls == {"projection": 1}
+
+
+def test_budget_remaining_accepts_unrounded_nonterminating_projection_limit(monkeypatch):
+    """Non-terminating limits like 100 * (100 / 30) must not fail limit_usd equality (#4834)."""
+    from ouroboros import usage_accounting as ua
+    from supervisor import state
+
+    limit = 100.0 * (100.0 / 30.0)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", limit)
+    calls = {"projection": 0}
+    monkeypatch.setattr(ua, "usage_projection", lambda *_a, **_k: calls.__setitem__("projection", calls["projection"] + 1))
+
+    assert state.budget_remaining({}, projection={"limit_usd": limit, "remaining_known_usd": 12.5}) == 12.5
+    assert calls["projection"] == 0
