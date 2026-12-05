@@ -1,0 +1,47 @@
+# One-use check on a qualification branch. This file is not part of the product PR.
+name: GitHub code copy on Git for Windows
+on:
+  push:
+    branches: ['qual/1023-code-copy-windows']
+permissions:
+  contents: read
+jobs:
+  synthetic-git:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Native Git, application and independent synthetic credentials
+        shell: pwsh
+        env:
+          GIT_ALLOW_PROTOCOL: file
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git --version
+          python -c "import os; assert os.name == 'nt'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $py = (Get-Command python).Source
+          $report = Join-Path $env:RUNNER_TEMP 'code-copy-windows.xml'
+          $cases = @(
+            'tests/test_repo_remotes.py::test_the_credential_is_found_by_git_in_a_linked_worktree_under_a_spaced_path'
+            'tests/test_repo_remotes.py::test_selected_https_copy_preserves_other_entries_at_connect_rotate_and_clear'
+            'tests/test_repo_remotes.py::test_a_rotated_or_removed_token_touches_only_the_applications_matching_entry'
+            'tests/test_repo_remotes.py::test_windows_protects_both_git_stores_before_first_write'
+            'tests/test_repo_remotes.py::test_interrupted_app_writer_can_recover_and_busy_git_lock_stays'
+            'tests/test_repo_remotes.py::test_single_legacy_helper_survives_rotation_until_removal'
+            'tests/test_repo_remotes.py::test_confirmed_https_fetch_with_ssh_push_uses_only_fetch_credentials'
+          )
+          & $py -I -S scripts/safe_test.py --timeout 180 --evidence-dir (Join-Path $env:RUNNER_TEMP 'code-copy-run') -- $py -m pytest -o 'addopts=' -q --tb=short "--junitxml=$report" @cases
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$xml = Get-Content -LiteralPath $report -Raw
+          $rows = @($xml.SelectNodes('//testcase'))
+          foreach ($row in $rows) { Write-Output $row.name }
+          if ($rows.Count -ne 9 -or $xml.SelectNodes('//testcase/skipped | //testcase/error | //testcase/failure').Count -ne 0) { throw 'Expected all nine selected parameter cases to run and pass.' }
