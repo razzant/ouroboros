@@ -1094,9 +1094,9 @@ def _read_run(ctx: ToolContext, run_id: str, since_seq: Optional[int] = None, *,
     (``delegate_supervision._publish``): its retained or newly collected terminal, a new
     question set whole, else its present state past the wake's cursor ``since_seq``.
 
-    Borrow an already-open gateway or close our own. One deadline-bounded detail read;
-    the body follows speech and enforces recorded grants. Rows without a grant use the live
-    derivation here. An unanswered observation remains pending.
+    Borrow an already-open gateway or close our own. One deadline-bounded detail read, its rows' typed facts asked
+    for where the catalog announces them (``progress.timeline_facts_request``); the body follows speech and enforces
+    recorded grants. Rows without a grant use the live derivation here. An unanswered observation remains pending.
     """
     from ouroboros.deadline_utils import parse_deadline_ts, window_within_deadline
     from ouroboros.execution_domain import run_gateway
@@ -1136,7 +1136,8 @@ def _read_run(ctx: ToolContext, run_id: str, since_seq: Optional[int] = None, *,
             gateway = run_gateway(entry, ClaudexorGateway, timeout_sec=progress.poll_bound(bound()))  # its engine
         if not getattr(gateway, "engine_version", ""):
             gateway.handshake(timeout_sec=progress.poll_bound(bound()))
-        detail = progress.bounded_poll(gateway, rid, bound())
+        facts = progress.timeline_facts_request(gateway)
+        detail = progress.bounded_poll(gateway, rid, bound(), timeline_facts=facts == "requested")
         summary = custody.summary_of(detail)
         state = str(summary.get("state") or "")
         card(ctx, entry, detail=detail)
@@ -1167,17 +1168,17 @@ def _read_run(ctx: ToolContext, run_id: str, since_seq: Optional[int] = None, *,
                                             source_request=entry.work_order_source_request,
                                             source_verification=(custody.work_order_source_verification(entry)
                                                                  if entry.work_order_source_request else {}),
-                                            detail=detail)
+                                            detail=detail, facts=facts)
         # FACTS against premature cancels: how long the run has gone and its real cap, from the
         # durable start row; absent facts (an old row, an unknown run) stay null, never invented.
         started_ts, max_seconds = custody.run_timing(custody.custody_root(ctx), rid)
         started_at = parse_deadline_ts(started_ts)
         return json.dumps(progress.present_payload(
-            run_id=rid, state=state, last_seq=last_seq,
+            run_id=rid, state=state, last_seq=last_seq, facts=facts, stage=progress.activity_source(ctx, rid),
             moved=since_seq is not None and last_seq > int(since_seq),
             elapsed_seconds=None if started_at is None else max(0, int(
                 (_dt.datetime.now(tz=_dt.timezone.utc) - started_at).total_seconds())),
-            max_seconds=max_seconds or None,
+            max_seconds=max_seconds or None, source=progress.activity_source(ctx, rid, view=True),
             waiting_on_user=bool(summary.get("waitingOnUser")) or bool(pending),
             pending_interactions=_bounded_interactions(pending) if pending else None,
             detail=detail, budget=tool_result_limit("delegate_wait")), ensure_ascii=False, indent=2)
@@ -1430,7 +1431,7 @@ def get_tools() -> List[ToolEntry]:
                 "deadline or the one-shot checkpoint wakes you, and this wait's result is then owed to your next "
                 "model request: it arrives there as a host notice, with no further call. Each wake is delivered "
                 "once and counts as shown only when shown whole. There is no wait window: a wait_sec an old "
-                "transcript passes is accepted and sizes nothing. Without a continuation owner an omitted or in_slot mode waits in-process on the same sources, and warm or cold answers only what is already there. Context-only place arrivals stay unread until a genuine wake. "
+                "transcript passes is accepted and sizes nothing. A live run's answered read, a question's too, adds observed_activity: its snapshot's tool rows and completed compactions, counted; typed where a catalog already read announces it, else typed_fields says why. No count means unreported; unshown rows are counted, whole at tool_rows_source, or a state says where. A checkpoint keeps its read's facts (observed_status) or refusal whole (inspection_checkpoint). Without a continuation owner an omitted or in_slot mode waits in-process on the same sources, and warm or cold answers only what is already there. Context-only place arrivals stay unread until a genuine wake. "
                 "A host-confirmed retry successor may retrieve a predecessor's proven terminal result; live control stays with its starter. "
                 "Usable terminal output returns before pending host capture/accounting; "
                 "rereading it is immediate, not a wait for that preparation. A wake's leaf_live_input is the "
