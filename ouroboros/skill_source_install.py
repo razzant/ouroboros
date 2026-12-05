@@ -644,8 +644,8 @@ def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: 
                            install_record=record, registry_url=row.get("url") or None,
                            expected_digest=str(expected_digest or ""))
     if not result.ok:
-        code = result.error_code if result.error_code in {"name_taken", "landing_pending", "owner_uninstalled"} \
-            else "registry_install_failed"
+        codes = {"name_taken", "landing_pending", "owner_uninstalled", "uninstall_source_unknown"}
+        code = result.error_code if result.error_code in codes else "registry_install_failed"
         raise SkillInstallError(code, result.error or "install failed", int(result.error_status or 400))
     plan["name"] = result.sanitized_name  # the adapter decides the local name (it may avoid a clash)
     return read_install_record(pathlib.Path(drive_root), result.sanitized_name) or {}
@@ -867,12 +867,15 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
         return {**base, "name": plan["name"], "not_adopted": True, "basis": held["basis"]}
     if plan["already_installed"]:
         return {**base, "name": plan["name"], "already_installed": True, "version": item.get("version", "")}
-    from ouroboros.skill_uninstall_state import starter_folder_uninstalled
+    from ouroboros.skill_sources import source_key
+    from ouroboros.skill_uninstall_state import repository_key, starter_folder_uninstall_code
 
     bucket = BUCKETS.get(row["kind"], "")  # a registry folder is final only in its writer, which checks it there
-    if starter_reset_id and bucket and starter_folder_uninstalled(drive_root, bucket, plan["name"], starter_reset_id):
-        raise SkillInstallError("owner_uninstalled", "The owner uninstalled this skill; the Reset does not install "
-                                                     "it again.")  # by its folder: before anything lands
+    if starter_reset_id and bucket and (code := starter_folder_uninstall_code(
+            drive_root, bucket, plan["name"], starter_reset_id, source_key(row), plan["name"], repository_key(row))):
+        raise SkillInstallError(code, "The removed copy's source is unknown. To install this skill, use Extensions › "
+                                      "Skills." if code == "uninstall_source_unknown" else "The owner uninstalled "
+                                "this skill; the Reset does not install it again.")  # before anything lands
     from ouroboros.deployment_extensions import install_refusal
 
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
@@ -1111,7 +1114,7 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
     from ouroboros.deployment_extensions import change_refusal
     from ouroboros.marketplace.isolated_deps import DEPS_STATE_FILENAME
     from ouroboros.skill_loader import find_skill, skill_state_dir_path
-    from ouroboros.skill_uninstall_state import removal_action, write_uninstall_tombstone
+    from ouroboros.skill_uninstall_state import removal_action, removed_identity, write_uninstall_tombstone
 
     if managed := change_refusal(name, "uninstall"):  # before the unload and the removal
         raise SkillInstallError("managed_by_deployment", managed, 403)
@@ -1134,7 +1137,13 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
             raise SkillInstallError("uninstall_failed", result.error)
         return {"ok": True, "name": name, "source": "clawhub"}
     from ouroboros.extension_loader import unload_extension
+    from ouroboros.skill_starter import withdraw_before_uninstall
 
+    removed = removed_identity(pathlib.Path(drive_root), name, skill_dir, loaded.location)
+    starter_scope = withdraw_before_uninstall(pathlib.Path(drive_root), name, removed)
+    if starter_scope is None:  # no file goes before a known, durable decision
+        raise SkillInstallError("uninstall_failed", f"{name} was not removed: the setup's choice of it could not be "
+                                                    "withdrawn first. Try again.", 500)
     unload_extension(name)  # an explicit owner removal keeps ordinary cancellation
     shutil.rmtree(skill_dir)  # nothing seeds built-ins at startup, so a removed one stays removed
     discard_update_snapshot(pathlib.Path(drive_root), name)
@@ -1142,7 +1151,8 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
     source = str(((record or {}).get("source") or {}).get("id") or loaded.location)
     clear_install_record(pathlib.Path(drive_root), name)
     # The durable mark first, then the starter list's and the cards' note: newer than a Reset's unsettled choice.
-    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source, removed=record, bucket=loaded.location)
+    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source, removed=removed, bucket=loaded.location,
+                              starter_scope=starter_scope)
     return {"ok": True, "name": name, "source": source}
 
 

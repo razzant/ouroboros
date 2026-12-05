@@ -1172,8 +1172,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
             // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
             connectionsEditor.rebaseConsent(savedSettings);
-            // Show and Test must still
-            // use edited values locally rather than look up an unsaved row's key.
+            // Show and Test use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
                 const saved = (INITIAL_STATE.connections || []).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
                 row.querySelectorAll('[data-connection-field]').forEach((input) => {
@@ -1533,6 +1532,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
+        if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
         state.error = kept === earlier ? `${notice.text} — ${EARLIER_SAVE_KEPT_TEXT}` : notice.text;
         render();
     }

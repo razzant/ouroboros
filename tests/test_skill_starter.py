@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import skill_starter
+from ouroboros import skill_sources, skill_starter
 from ouroboros.skill_install_record import read_install_record
 from tests._shared import _finish_reset
 from tests._skill_source_fixtures import HubFixture, builtin_repo, join_source_refreshes
@@ -159,7 +159,9 @@ def test_offer_keeps_configured_id_visible_while_source_is_unavailable(setup, mo
     monkeypatch.setattr("ouroboros.skill_source_catalog.snapshot_for", lambda *a, **kw: (None, {"state": "error"}))
     offer = skill_starter.starter_groups(drive, rows=hub.rows(), repo_dir=repo)
     items = [item for group in offer["groups"] for item in group["items"]]
-    assert items == [{"id": "ouroboros-community/notes", "name": "notes", "title": "", "pitch": "", "needs": None, "mark": "",
+    community = next(row for row in hub.rows() if row["id"] == "ouroboros-community")
+    assert items == [{"id": "ouroboros-community/notes", "source_view": skill_sources.source_token(community),
+                      "name": "notes", "title": "", "pitch": "", "needs": None, "mark": "",
                       "description": "Source details are not available yet.", "icon": {}, "official": False,
                       "builtin": False, "recommended": True, "needs_keys": []}]
 
@@ -694,7 +696,7 @@ def test_an_unclassified_root_with_an_earlier_life_offers_no_choice(tmp_path, mo
     (tmp_path / "skills" / "native").mkdir(parents=True)
     (tmp_path / "skills" / "native" / ".bootstrap-seed-complete").write_text("done", encoding="utf-8")
     assert skill_starter.starter_choice_open(tmp_path, {}) is False
-    monkeypatch.setattr(skill_starter, "read_marker", lambda _root: (_ for _ in ()).throw(OSError("unreadable")))
+    monkeypatch.setattr(skill_starter, "strict_marker", lambda _root: (_ for _ in ()).throw(OSError("unreadable")))
     assert skill_starter.starter_choice_open(tmp_path / "other", {}) is False
 
 
@@ -1125,7 +1127,8 @@ def test_an_explicit_choice_keeps_the_source_view_it_was_made_in(setup, monkeypa
     rows = hub.rows()
     reset_id = _finish_reset(drive)
     selection = json.loads(skill_starter.reset_selection_for_completion(
-        drive, {}, ["ouroboros/duckduckgo"], settings={"OUROBOROS_SKILL_SOURCES": json.dumps(rows)}))
+        drive, {}, ["ouroboros/duckduckgo"], settings={"OUROBOROS_SKILL_SOURCES": json.dumps(rows)},
+        shown={"ouroboros/duckduckgo": skill_sources.source_token(rows[1])}))
     assert selection["sources"] == {"ouroboros": {"key": source_key(rows[1]), "part": "official"}}
     installs = []
     monkeypatch.setattr(skill_source_install, "run_in_lane", lambda _d, _k, _i, job, **_kw: job())
@@ -1159,3 +1162,37 @@ def test_the_default_run_reads_only_rows_that_can_give_a_default_or_hold_a_choic
     monkeypatch.setenv("OUROBOROS_STARTER_SKILLS", json.dumps(["team/notes"]))
     skill_starter.run_starter(drive, None, origin="first_start", repo_dir=repo)
     assert read == ["team"]
+
+
+@pytest.mark.parametrize("damage", ["{cut short", "[]", "directory"])
+def test_a_marker_that_stands_unread_is_never_replaced_or_reported_as_an_outcome(tmp_path, monkeypatch, damage):
+    """Inert files: every shared writer and the start leave what stands there as it is; only true absence is a new
+    root, and the owner's Reset mints its own marker over an empty one."""
+    path = skill_starter.marker_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    if damage == "directory":
+        path.mkdir()
+    else:
+        path.write_text(damage, encoding="utf-8")
+    monkeypatch.setattr("ouroboros.skill_install_record.convert_legacy_records", lambda *_: None)
+    monkeypatch.setattr("ouroboros.skill_source_install.settle_pending_updates_at_startup", lambda *_: None)
+    monkeypatch.setattr(skill_starter, "schedule_starter", lambda *a, **k: pytest.fail("nothing is scheduled"))
+    assert skill_starter.classify_first_start(tmp_path, {}) == "error"
+    assert skill_starter.at_startup(tmp_path, {}, provider_ready=True) == "error"
+    assert skill_starter.starter_choice_open(tmp_path, {}) is False
+    for write in (lambda: skill_starter.write_marker(tmp_path, state="done"),
+                  lambda: skill_starter.update_marker(tmp_path, lambda _m: {"state": "done"}),
+                  lambda: skill_starter.after_onboarding(tmp_path, []),
+                  lambda: skill_starter.after_onboarding(tmp_path, ["builtin/telegram"])):
+        with pytest.raises(skill_starter.MarkerUnreadable):
+            write()
+    assert path.is_dir() if damage == "directory" else path.read_text(encoding="utf-8") == damage
+
+
+def test_true_absence_and_an_explicit_reset_still_start_anew(tmp_path):
+    assert skill_starter.classify_first_start(tmp_path / "clean", {}) == "fresh"
+    root = tmp_path / "reset"
+    root.mkdir()
+    reset_id = _finish_reset(root)
+    marker = skill_starter.read_marker(root)
+    assert (marker["state"], marker["reset_id"]) == ("fresh", reset_id)

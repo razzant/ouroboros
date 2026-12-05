@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.3
+version: 1.6.4
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -48,7 +48,9 @@ companion_processes:
 One owner-only Telegram integration provides both the established bot bridge
 and the optional Mini App. Its card in the setup wizard shows a QR of a one-time link to the bot: while that link
 waits, only its own Start binds the owner chat and the bot answers Connected; where no link was shown, the first
-positive private Telegram chat binds as the sole owner. /panic from that chat stops Ouroboros in every command
+positive private Telegram chat binds as the sole owner. While the setup's record of that link exists but cannot be
+read, nobody binds, not even with a posted code: the bot answers that it waits, a chat already bound stays, and the
+owner chat can still be saved in the skill's settings. /panic from that chat stops Ouroboros in every command
 mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
 to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
