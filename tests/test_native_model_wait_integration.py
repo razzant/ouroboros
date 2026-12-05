@@ -102,6 +102,7 @@ def test_native_wait_controls_and_manual_restart_address_all_registered_actors(t
             from ouroboros.delegate_recovery import prepare_owner_restart
             transaction = prepare_owner_restart(tmp_path)
             monkeypatch.setattr(server_restart, "_LAST_RETURN_TX", {"id": transaction["transaction_id"]})
+            monkeypatch.setattr(server_restart, "_LAST_RETURNING", set())
             server_restart._stop_owned_work(context)
             assert len(cancelled) == 1 and cancelled[0]["reconcile_delegate_custody"] is False
             assert all(cancel_intents.cancel_pending(tmp_path, owner.task_id) for owner in controllers)

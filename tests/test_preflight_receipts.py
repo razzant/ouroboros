@@ -38,7 +38,8 @@ SECTION = "## Preflight test execution (host fact)"
 def gate_env(monkeypatch, receipt_python):
     monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "1")
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
-    monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "3")  # nested slots: receipts need two real workers; the workers case asks for three
+    # Real nested lanes keep their parent's allocation. A bare pytest child defaults to one slot.
+    monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", os.environ.get("OURO_TEST_WORKER_BUDGET", "1"))
     monkeypatch.setenv("OUROBOROS_AGENT_PYTHON", receipt_python)
     for key in ("OUROBOROS_PREFLIGHT_SERIAL", "OUROBOROS_PREFLIGHT_TIMEOUT_SEC"):
         monkeypatch.delenv(key, raising=False)
@@ -261,7 +262,11 @@ def test_a_new_process_reuses_a_complete_run_through_the_canonical_root_and_star
     [path] = _receipt_files(canonical)
     record = json.loads(path.read_text(encoding="utf-8"))
     assert path.stem == first["receipt"]["key"]
-    assert record["lanes"] == {"node": "passed", "parallel_workers": 2, "admitted_workers": 2, "serial": "passed"}
+    gate = json.loads((pathlib.Path(first["receipt"]["evidence"]) / "result.json").read_text(encoding="utf-8"))
+    admitted = gate["workers"]["workers"]
+    assert admitted in (1, 2)
+    assert record["lanes"] == {"node": "passed", "parallel_workers": admitted,
+                               "admitted_workers": admitted, "serial": "passed"}
     assert (record["authenticity"], record["task_id"], record["phase"]) == ("unsigned", "task-a", pr.PRE_COMMIT_PHASE)
 
     # Another life: another cwd, task drive, phase, launch descriptors and containment
@@ -611,6 +616,10 @@ def _fake_node(directory) -> str:
 def test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not(tmp_path, monkeypatch,
                                                                                 stubbed_lanes, change):
     receipts.capture_executing_source_baseline()
+    if change == "workers":
+        # Only the request identity changes (2 to 3); do not start warm shards on these synthetic slots.
+        monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "3")
+        monkeypatch.setattr(pr, "_warm_bytecode", lambda *_args: "")
     repo = _tiny_repo(tmp_path, web=change == "node")
     (repo / "untracked.txt").write_text("tested as an untracked file\n", encoding="utf-8")
     canonical = tmp_path / "canonical"
@@ -717,6 +726,7 @@ def test_a_red_hung_leaking_or_partial_run_never_mints(tmp_path, monkeypatch, ou
         # one observed worker is a loss even when the runner has room for only one.
         monkeypatch.setattr(test_parallelism, "admission", lambda *_a, **_kw:
                             test_parallelism.Admission(2, test_parallelism.HostRuns()))
+        monkeypatch.setattr(pr, "_warm_bytecode", lambda *_args: "")  # no real work on a synthetic admission
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *_a: {"gw0"} if outcome == "workers_lost" else {"gw0", "gw1"})
     ctx = _ctx(repo, canonical)
     temp_root = (tmp_path / "preflight-root").resolve()
@@ -753,7 +763,8 @@ _UNUSABLE = {
                          "the node lane does not match the recipe this candidate requires"),
     "node_lane_invented": (False, lambda text, doc: _replace(doc, lanes={**doc["lanes"], "node": "passed"}),
                            "the node lane does not match the recipe this candidate requires"),
-    "one_worker": (True, lambda text, doc: _replace(doc, lanes={**doc["lanes"], "parallel_workers": 1}),
+    "one_worker": (True, lambda text, doc: _replace(doc, lanes={**doc["lanes"], "parallel_workers": 1,
+                                                                "admitted_workers": 2}),
                    "the parallel/serial lane evidence is incomplete"),
     "no_admitted_worker": (True, lambda text, doc: _replace(doc, lanes={**doc["lanes"], "parallel_workers": 1,
                                                                         "admitted_workers": 0}),

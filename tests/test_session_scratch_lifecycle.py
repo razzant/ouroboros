@@ -150,20 +150,26 @@ def test_a_cache_that_lost_the_package_fails_the_reinstall_visibly(world):
     assert "No matching distribution" in failed.stderr or "Could not find a version" in failed.stderr
 
 
-def test_a_scratch_its_producer_retained_is_never_destroyed(world):
+def test_a_scratch_its_producer_retained_is_never_destroyed(world, request):
     _tmp_path, data, _copy, _cache = world
     _drives(data, [("held", "direct", "completed", OLD)])
     scratch = _scratch(world, "held")
     (scratch / "only-here.txt").write_text("unique input\n", encoding="utf-8")
     reason = "the producer could not prove its process ended"
     test_environment.retain_tree(scratch, reason)
+    # This test's own marker, retired whatever the test does: a failed assertion must not
+    # leave the synthetic retention behind holding the whole enclosing run (#3675).
+    request.addfinalizer(lambda: retire_synthetic_retention(scratch, reason))
     assert task_custody.settle_child_drive(data, "held", data / "task_drives" / "held",
                                            live=lambda _t: False)["status"] == "removed"
     # The custodied drive goes at once (#2586); the retained scratch keeps its record as a visible hold (#2708).
     report = task_custody.remove_custody_trash(data)
     assert (report["removed"], report["stuck"]) == (1, {})
+    # The engine cuts a hold's example at HOLD_EXAMPLE_CHARS, so a long temp root makes the
+    # uncut expectation differ from the record for no reason (#3675).
+    from ouroboros.maintenance_jobs import HOLD_EXAMPLE_CHARS
     assert [(hold["class"], hold["count"], hold["example"]) for hold in report["holds"]] == [
-        ("producer_retained", 1, f"{scratch.parent}: {reason}")]
+        ("producer_retained", 1, f"{scratch.parent}: {reason}"[:HOLD_EXAMPLE_CHARS])]
     assert task_custody.remove_custody_trash(data)["holds"] == report["holds"]  # the hold stands, unchanged
     assert (scratch / "only-here.txt").read_text(encoding="utf-8") == "unique input\n"
     assert retire_synthetic_retention(scratch, reason)

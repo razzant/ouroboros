@@ -128,6 +128,8 @@ class Player:
             seen = dict(self.stand.seen)
             problems = len(self.reader.problems)
             kind = next(iter(event))
+            entry = {'event': event, 'before': _brief(before), 'step': kind}
+            self.trace.append(entry)  # keep the attempted step even if an input/settle throws
             extra = getattr(self, f'_{kind}')(event)
             room = self.reader.room
             after = self.facts(room, (extra or {}).get('named', ''), photo)
@@ -139,22 +141,30 @@ class Player:
                 extra = {**(extra or {}), 'read': self.read(room, after)}
                 if room != 'main':
                     extra['marked'] = self.marked(room, not extra['read'])
+            if event.get('buried_unread'):
+                extra = {**(extra or {}), 'buried_revision': self.stand.revision(room)}
             # A reply in a Project room not shown marks its row; no receipt reaches it while it is away (below).
             away = event.get('arrive')
             if away and away not in (room, 'main') and event.get('role') != 'owner':
                 extra = {**(extra or {}), 'away': {'room': away, 'marked': self.marked(away, True)}}
-            # Every receipt that came during the event, with the room shown as it came: a late one is still held.
-            receipts = self.stand.receipts[self.receipted:]
-            self.receipted += len(receipts)
+            # Every received write keeps its own view at dispatch, independent of arrival order or navigation.
+            receipts = self._take_receipts()
             if receipts:
                 extra = {**(extra or {}), 'receipts': receipts}
             self.reader.check(event, before, after, extra)
-            self.trace.append({'event': event, 'extra': extra, 'before': _brief(before), 'after': _brief(after),
-                               'problems': self.reader.problems[problems:]})
-        late, problems = self.stand.receipts[self.receipted:], len(self.reader.problems)
-        if late:  # a receipt that came after the last event's checks
-            self.reader.receipts(late, None)
-            self.trace.append({'receipts': late, 'problems': self.reader.problems[problems:]})
+            entry.update(step='done', extra=extra, after=_brief(after), problems=self.reader.problems[problems:])
+
+    def _take_receipts(self):
+        receipts = self.stand.receipts_since(self.receipted)
+        self.receipted += len(receipts)
+        return receipts
+
+    def finish_receipts(self):
+        # The last screenshot can trigger a write. Observe the tail only after the stand joined its admitted handlers.
+        late, start = self._take_receipts(), len(self.reader.problems)
+        self.reader.receipts(late, None)
+        self.trace.append({'step': 'after browser and stand close', 'receipts': late,
+                           'problems': self.reader.problems[start:]})
 
     # -- events ------------------------------------------------------------------------------------------------
     def _open(self, event):
@@ -169,20 +179,33 @@ class Player:
                 if room != 'main':  # the app's start showed Main first: it was opened at its newest message
                     self.reader.room = 'main'
                     self.reader.check({'open': 'main'}, None, self.facts('main'))
-        self._show(room)
         if room == 'main':
             if self.reader.room and self.reader.room != 'main':
                 self.page.locator('#project-panel-close').click()
                 self.page.wait_for_function("() => !document.querySelector('#project-panel.open')")
         else:
             row = f'.nav-project-row[data-project-id="{self.stand.rooms[room]["project_id"]}"]'
+            hold = self.stand.hold('any', room) if event.get('hold_open_history') else None
             if self.phone:
-                self.page.locator('[data-mobile-nav-toggle]:visible').first.click()
+                # Playwright's :visible does not exclude Main lying underneath an open Project.
+                shown = '#project-panel.open' if self.reader.room not in ('', 'main') else '#page-chat'
+                toggle = f'{shown} .chat-toolbar-row [data-mobile-nav-toggle]:visible'
+                self.trace[-1]['step'] = f'open drawer via {toggle}'
+                self.page.locator(toggle).click()
+                self.trace[-1]['step'] = 'wait for drawer to open'
                 self.page.wait_for_function("() => window.__ouroLayers?.top() === 'drawer'")
+                self.trace[-1]['step'] = f'click drawer row {row}'
                 self.page.locator(row).click()
+                self.trace[-1]['step'] = 'wait for drawer to close'
                 wait_drawer_closed(self.page)
             else:
+                self.trace[-1]['step'] = f'open docked row {row}'
                 self.page.locator(row).evaluate('el => el.click()')
+            if hold:
+                self.trace[-1]['step'] = f'wait for {room} history request with its response held'
+                assert hold['started'].wait(5), f'{room} did not ask for its held opening history'
+                self.stand.release()
+            self.trace[-1]['step'] = f'wait for {room} history and outgoing room handover'
             self.page.locator(f'{self.feed(room)}[data-history-hydrated="true"]').wait_for(state='attached')
             self.page.wait_for_function("() => !document.querySelector('.chat-instance-panel[data-leaving]')")
         self.reader.room = room
@@ -190,19 +213,10 @@ class Player:
         # An unread room's opening lands on its newest arrival (DESIGN "Unread").
         return {'named': self.stand.newest_reply(room)} if self.session['rooms'][room].get('unread') else None
 
-    def _show(self, room: str):
-        """The page shows ``room`` from the moment the reader turns to it. The Project room left may still be read as
-        far as the newest reply it showed (a receipt in flight); a passage left unread, or a reply after, may not."""
-        left, keeps = self.reader.room, 0
-        if left and left not in ('main', room):
-            facts = self.facts(left)
-            if facts and (facts['replyShown'] or self.reader.following(facts)):
-                keeps = self.stand.revision(left)
-        self.stand.show(room, keeps)
-
     def _arrive(self, event):
         room = event['arrive']
-        frame = self.stand.arrive(room, count=event.get('words', 40), role=event.get('role', 'assistant'))
+        frame = self.stand.arrive(room, count=event.get('words', 40), role=event.get('role', 'assistant'),
+                                  before_publish=lambda target: self.page.evaluate('target => window.__feedExpect(target)', target))
         self.page.evaluate('frame => window.__feedPush(frame)', frame)
         self.page.evaluate("() => window.__feedPush({type: 'projects_changed'})")
         if room == self.reader.room:
@@ -354,7 +368,7 @@ def _brief(facts):
     if not facts:
         return None
     return {key: facts.get(key) for key in ('scrollTop', 'scrollHeight', 'clientHeight', 'gap', 'band', 'first',
-                                            'place', 'named', 'picture', 'newest', 'rows', 'latest', 'reads')}
+                                            'place', 'named', 'picture', 'replyView', 'newest', 'rows', 'latest', 'reads')}
 
 
 @pytest.mark.parametrize('engine', ENGINES)
@@ -366,6 +380,7 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
     data.mkdir()
     evidence = producer_evidence_dir(tmp_path / 'evidence', 'feed-sessions') / f'{name}-{engine}'
     stand = Stand(session, data)
+    player = None
     try:
         with playwright.sync_playwright() as pw:
             browser = getattr(pw, engine.split('-')[0]).launch(headless=True)
@@ -378,7 +393,9 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
                 page.set_default_timeout(15_000)
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)[:300]))
-                page.add_init_script(INIT)
+                targets = {project: {revision: ts} for project, revision, ts in
+                           (stand.receipt_target(room) for room in stand.rooms if room != 'main')}
+                page.add_init_script(f'{INIT}({json.dumps(targets)});')
                 if phone:
                     page.add_init_script(VIEWPORT)
                     # The stand-in viewport starts at the height of the laid-out page, not of the document's first
@@ -390,13 +407,14 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
                 try:
                     player.play()
                 finally:
-                    # Every event's facts and the last frame, kept beside the run (a green run's too).
-                    evidence.with_suffix('.json').write_text(json.dumps(player.trace, indent=1), encoding='utf-8')
                     page.screenshot(path=str(evidence.with_suffix('.png')))
             finally:
                 browser.close()
     finally:
         stand.close()
+        if player is not None:
+            player.finish_receipts()
+            evidence.with_suffix('.json').write_text(json.dumps(player.trace, indent=1), encoding='utf-8')
     assert not errors, errors
     assert not player.reader.problems, '\n'.join([f'{name} in {engine}: {len(player.reader.problems)} broken rules',
                                                   *player.reader.problems, f'trace: {evidence.with_suffix(".json")}'])
