@@ -628,6 +628,7 @@ def test_a_packed_task_reads_its_selected_sources_from_its_own_packs(evidence_co
     model_response(ctx, "after", "Recorded visible assessment")
     members = evidence_packs.loose_members(ctx.drive_root, ctx.task_id)
     pack, sidecar = evidence_packs.write_pack(ctx.drive_root, ctx.task_id, 1, members)
+    evidence_packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer (``index_upsert``)
     evidence_packs.index_upsert(ctx.drive_root, pack, sidecar)
     for member in members:
         member["source"].unlink()

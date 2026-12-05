@@ -82,7 +82,7 @@ def test_store_read_failure_defers_the_pass_and_recovers(root, monkeypatch):
     with monkeypatch.context() as patch:
         def unavailable(*args, **kwargs):
             raise store.StoreBusy("simulated unavailable facts", reason="contention")
-        patch.setattr(packer, "task_rows", unavailable)
+        patch.setattr(packer, "census_page", unavailable)
         with pytest.raises(store.StoreBusy):
             packer.run_pass(root)
         assert maintenance.run(root)["jobs"]["evidence_packing"] == {"state": "pending", "items": 0}

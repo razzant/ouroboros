@@ -609,7 +609,9 @@ def test_pack_sql_holds_the_index_owner_lock(ctx, monkeypatch, tier):
     if tier == own:
         assert answer["data"]["rows"] == [[2]], answer
     else:  # a cache of another tier is one the query may not use, and it rebuilds none
-        assert (answer["status"], answer["code"]) == ("unavailable", "evidence_unavailable"), answer
+        assert (answer["status"], answer["code"], answer["reason"]) == (
+            "unavailable", "evidence_unavailable", "tier_mismatch"), answer
+    assert not packs.index_owed(ctx.drive_root)  # the subprocess cannot poison a healthy index of another tier
     # Admission retains the owner's one lock through the read-only query scope.
     with sql._source(ctx.drive_root, "packs", sql._Budget(1)) as observed:
         assert observed == tier
@@ -650,3 +652,34 @@ def test_the_minds_sql_meeting_index_damage_marks_it_and_a_failed_statement_does
     assert mark.exists() and "evidence_packing" in maintenance.due(ctx.drive_root)
     assert maintenance.run_job(ctx.drive_root, "evidence_packing")["state"] == "done" and not mark.exists()
     assert run(ctx, query, db="packs", timeout_sec=60.0)["data"]["rows"] == [[6]]
+
+
+def test_damage_met_inside_the_sql_of_a_retained_child_enrolls_its_rebuild(tmp_path, monkeypatch):
+    """SQLite's verdict met by the statement itself (behind ``open_index``'s own checks) marks a retained child's
+    index and records the parent's debt for it once the index lock is released, as a damaged open does; a caller's
+    failed statement records nothing."""
+    from ouroboros import evidence_packer, evidence_packs as packs, obligations, store_import
+    from ouroboros.install_identity import acting_as
+    from tests.test_evidence_packs import _task
+
+    child, real_enroll, free = tmp_path / "state/headless_tasks/child/data", evidence_packer.enroll_observed_child, []
+
+    def enroll(drive, **kwargs):
+        with store.name_lock(drive, packs.INDEX_LOCK_NAME, timeout_sec=0):  # the SQL read let the index lock go
+            free.append(drive)
+        return real_enroll(drive, **kwargs)
+
+    monkeypatch.setattr(evidence_packer, "enroll_observed_child", enroll)
+    with acting_as(tmp_path):
+        for drive in (tmp_path, child):
+            store_import.ensure_current_store(drive, with_children=False)
+        _task(child, "packed", blobs=1)
+        packs.write_pack(child, "packed", 1, packs.loose_members(child, "packed"))
+        packs.ensure_index(child)
+        for cause, owed in ((sqlite3.OperationalError("no such column: nope"), False),
+                            (sqlite3.DatabaseError("database disk image is malformed"), True)):
+            with pytest.raises(ValueError):
+                with sql._source(child, "packs", sql._Budget(5)):
+                    raise ValueError("query failed") from cause
+            assert packs.index_owed(child) is owed and free == ([child] if owed else [])
+            assert bool(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) is owed

@@ -191,6 +191,7 @@ def test_real_http_packed_source_preserves_placement_index_authority(tmp_path):
         response = client.get(_url(Path(ref["path"]).name), params={"source": ref["path"]})
         assert (response.status_code, response.content) == (200, raw)
         assert not index.exists()  # the task's own sidecar answered; the shared index is the packer's to build
+        evidence_packs.ensure_index(data)  # the pass's one rebuild, before its writer (``index_upsert``)
         evidence_packs.index_upsert(data, pack, sidecar)  # as the packer does before it unlinks a loose handle
         # A warm placement remains usable if its sidecar is damaged.
         (index.parent / evidence_packs.sidecar_name(TASK, 1)).write_text("{")

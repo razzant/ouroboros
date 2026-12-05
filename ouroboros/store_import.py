@@ -154,10 +154,9 @@ def note_current_stamp(root: Any) -> None:
 
 def ensure_current_store(root: Any, *, with_children: bool = True, rederive: bool = False,
                          body_sha: Optional[str] = None, initialize_journal: bool = False) -> Dict[str, Any]:
-    """Open a published root in one read transaction. Import absent roots once.
-    ``body_sha`` runs the legacy detector; only ``initialize_journal`` authorizes the boot's journal
-    selection before producers start, including compatibility of existing child stores.
-    ``rederive`` is the explicit historical repair, never an ordinary startup."""
+    """Read published roots in one transaction; import absent roots once. Only ``initialize_journal`` chooses
+    journals at boot before producers, including existing child compatibility. ``body_sha`` runs legacy detection;
+    ``rederive`` is explicit historical repair, never ordinary startup."""
     root = pathlib.Path(root)
     path = store.store_path(root)
     started = time.monotonic()
@@ -165,8 +164,10 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
         report, quarantined = _ensure(root, path, rederive=rederive, body_sha=body_sha,
                                       initialize_journal=initialize_journal)
     report["opened_ms"] = round((time.monotonic() - started) * 1000, 3)
-    if initialize_journal and with_children:
-        store_journal.prepare_children(root)
+    if initialize_journal:
+        store_journal.prepare_archive(root)
+        if with_children:
+            store_journal.prepare_children(root)
     emit_quarantine_event(root, quarantined)
     report["drives"] = {}
     importing = report.pop("_import_job", {}) or {}
@@ -204,9 +205,9 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
 
 def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             body_sha: Optional[str] = None, initialize_journal: bool = False) -> Tuple[Dict[str, Any], list]:
+    from ouroboros.evidence_packer import packing_body_stamp
     from ouroboros.platform_layer import kernel_file_locks_enforced
     from ouroboros.startup_migrations import stamp
-
     state, header = store.probe(root)
     if state == "present":
         if header == TIER_NAME:
@@ -258,7 +259,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
                             report["results"] = len(txn.meta("baseline") or {})
                             txn.set_meta("legacy_results", report["results"])
                         if changed_body:
-                            txn.set_meta("last_store_body", {"sha": body_sha, "at": utc_now_iso()})
+                            txn.set_meta("last_store_body", packing_body_stamp(txn.meta("last_store_body"), body_sha))
                     if retiered:
                         store._TIERS[known] = tier
             if initialize_journal:  # explicit boot ownership, independent of legacy reconciliation
@@ -313,7 +314,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
     scheduled = body_sha is not None and _schedule_legacy(root, {}, {}, body_sha)
     if body_sha is not None:
         with store.open_store(root, write=True, service=True) as txn:
-            txn.set_meta("last_store_body", {"sha": body_sha, "at": utc_now_iso()})
+            txn.set_meta("last_store_body", packing_body_stamp(txn.meta("last_store_body"), body_sha))
     return {**report, "legacy_reconcile": "scheduled" if scheduled else "not_needed"}, quarantined
 
 
