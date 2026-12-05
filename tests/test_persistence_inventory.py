@@ -1062,7 +1062,12 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 532 -> 533: a Reset's built-in landing stamps its staged copy, ``skills/*/.staging/*-*/.seed-origin``
 # (``skill_source_install._land_release``), under the existing ``skills/<bucket>/.staging/<name>-<id>`` row.
 # 533 -> 534: name the routing journal's compaction hint at its writer.
-EXPECTED_SCAN_PATHS = 534
+# 534 -> 536: the packer's two existing name locks, now spelled where their holder is observed for a retry witness:
+# ``state/packs_index.lock`` (``evidence_packs``) and a retained child's ``state/packs_sweep.lock``
+# (``evidence_packer``); both already stand in the evidence-pack row.
+# 536 -> 538: ``state/evidence_enrollments/<hash>.json`` and its folder, a read's index enrollment the held parent
+# store refused, recorded and removed by the packing lane (``evidence_packer.drain_enrollments``; evidence-pack row).
+EXPECTED_SCAN_PATHS = 538
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

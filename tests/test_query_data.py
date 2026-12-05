@@ -689,6 +689,7 @@ def test_pack_index_sql_answers_the_cache_the_packing_pass_rebuilds(ctx, cache):
     raw = b'{"same": true}'
     _task(ctx.drive_root, "packed", blobs=1, payloads=[raw], handle=raw)
     pack_path, sidecar = packs.write_pack(ctx.drive_root, "packed", 1, packs.loose_members(ctx.drive_root, "packed"))
+    packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(ctx.drive_root, pack_path, sidecar)
     path = packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME
     authority = {p: p.read_bytes() for p in (pack_path, path.parent / "packed.members.json")}
@@ -1106,3 +1107,29 @@ def test_a_malformed_knowledge_history_line_is_a_named_gap_and_later_rows_still_
     assert result["source"]["gaps"] == {"malformed_lines": 1, "first_malformed_offset": len(head)}
     write(ctx, "memory/knowledge_history.jsonl", b"".join(json.dumps(r).encode() + b"\n" for r in rows))
     assert "gaps" not in call(ctx, op="jsonl", kind="knowledge_history", tail=10)["source"]
+
+
+def test_a_packed_blob_behind_an_index_of_another_lock_tier_answers_typed_until_its_rebuild(ctx, monkeypatch):
+    """After a move to another filesystem the packs index's header names the old lock tier: ``op=blob`` answers the
+    typed ``evidence_unavailable`` with reason ``tier_mismatch``, neither damage nor absence, and marks nothing; the
+    boot, the index's canonical writer, owes the rebuild, and the packing job's next run makes the same call return
+    the exact bytes."""
+    from ouroboros import evidence_packer, evidence_packs as packs, maintenance, store_journal
+    from tests.test_evidence_packs import _task
+
+    monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_ENFORCED)
+    raw = json.dumps({"message": {"content": "kept across the move"}}).encode()
+    refs, _ = _task(ctx.drive_root, "packed", blobs=1, payloads=[raw])
+    assert evidence_packer.run_pass(ctx.drive_root)["faults"] == 0
+    sha = refs[0]["sha256"]
+    assert not (ctx.drive_root / "observability" / "blobs").exists() or not any((ctx.drive_root / "observability" / "blobs").iterdir())
+    monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_NAME)  # the new filesystem's
+    moved = call(ctx, op="blob", sha256=sha, blob_kind="json")
+    assert (moved["status"], moved["code"], moved["reason"]) == ("unavailable", "evidence_unavailable", "tier_mismatch"), moved
+    assert not packs.index_owed(ctx.drive_root)
+    store_journal.prepare_archive(ctx.drive_root)
+    assert packs.index_owed(ctx.drive_root)
+    assert maintenance.run_job(ctx.drive_root, "evidence_packing")["state"] == "done"
+    answered = call(ctx, op="blob", sha256=sha, blob_kind="json", save_as="moved.json")
+    assert answered["status"] == "ok" and saved(ctx, answered) == raw, answered
+    assert store.header_tier(packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME, packs._APPLICATION_ID) == store.TIER_NAME
