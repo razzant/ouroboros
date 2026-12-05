@@ -173,6 +173,26 @@ def test_two_providers_on_one_engine_and_store_are_two_recipients_with_independe
     assert recipients.granted(grants, _who("nimbus"), "main") and not recipients.granted(grants, _who("cirrus"), "main")
 
 
+def test_a_role_sends_to_a_server_by_the_lane_it_runs_on_never_by_what_its_models_name_says():
+    """A server's native id may end in the words a local model is shown with. With Main's box off its followers, an
+    empty Vision included, send there and each still asks for its own consent; with the box on nothing leaves This Mac.
+    Vision's own slot has no box, so there the label is the lane. A choice for one work states its lane itself."""
+    labelled, everyone = THERE + " (local)", {"main", "vision", *FOLLOWERS}
+    before, held = _settings(OUROBOROS_MODEL_VISION=""), _settings(labelled, OUROBOROS_MODEL_VISION="")
+    assert _scopes(recipients.preview(before, held)) == everyone
+    granted = {**held, recipients.SCOPES_KEY: json.dumps([_grant("main")])}
+    assert _scopes(recipients.preview(granted, granted, engine=ENGINE)) == everyone - {"main"}, "one consent lends none"
+    assert recipients.routes({**held, "USE_LOCAL_MAIN": True}) == []
+    assert recipients.routes(_settings(OUROBOROS_MODEL_VISION=labelled)) == []
+    assert [row["role"] for row in recipients.routes(_settings(OUROBOROS_MODEL_VISION=THERE))] == ["vision"]
+    card = {"source": "owner", "model": labelled, "recipient": {**_who(), "purpose": "work"}}
+    for local, recipient in ((False, _who()), (True, None)):
+        assert recipients._card_recipient({**card, "use_local": local}) == recipient
+        waiter = types.SimpleNamespace(recipients={"main": {**_who(), "purpose": "work"}},
+                                       overrides={"main": {"model": labelled, "use_local": local}})
+        assert recipients._work_consent("main", _who(), waiter) is (recipient is not None)
+
+
 def test_only_what_starts_going_is_shown_and_an_unchanged_route_lends_nothing():
     grants = [_grant(scope) for scope in ("main", *FOLLOWERS)]
     before = _settings(THERE, grants=grants)
@@ -512,6 +532,21 @@ def test_main_role_send_is_saved_by_safetys_own_owner_operation_and_nothing_else
     with pytest.raises(recipients.RecipientsUnconfirmed):
         _change({"fingerprint": plain["fingerprint"], "checker": "send"}, OUROBOROS_MODEL=THERE)
     assert _disk() == before
+
+
+@pytest.mark.parametrize("own", ["", "fixture-dormant"])
+def test_keep_preserves_a_local_checkers_own_options_not_an_unused_main_account(composer, own):
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, normalize_model_role_options
+    from ouroboros.safety_config import safety_configuration, safety_configuration_requires_owner
+
+    accounts = {"main": "fixture-a", **({"safety": own} if own else {})}
+    before = _settings(**{"OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": True, MODEL_ACCOUNTS_KEY: accounts})
+    changed = {**before, MODEL_ACCOUNTS_KEY: {**accounts, "main": "fixture-b"}}
+    assert not safety_configuration_requires_owner(before, changed), "the local checker uses neither Main account"
+    assert recipients._keep_checker(changed, before, set())
+    saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, changed[MODEL_ACCOUNTS_KEY])
+    assert saved == {**accounts, "main": "fixture-b"}
+    assert safety_configuration(changed)[:3] == safety_configuration(before)[:3]
 
 
 def test_keeping_a_confirmed_server_checker_keeps_its_own_route_and_options(composer):

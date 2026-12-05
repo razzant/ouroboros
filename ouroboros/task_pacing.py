@@ -775,7 +775,7 @@ def wrapup_last_fit_text(deciding_usd: Optional[float], ceiling: CostCeiling, gl
 
 
 def main_loop_wire_options(
-    model: str, *, allow_server_web_search: bool, bypass_response_cache: bool = False,
+    model: str, *, allow_server_web_search: bool, bypass_response_cache: bool = False, use_local: bool = False,
 ) -> Dict[str, Any]:
     """The payload-shaping options EVERY main-loop send declares — one owner for the send and for its pricing.
 
@@ -788,10 +788,10 @@ def main_loop_wire_options(
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.provider_models import provider_for_model
 
-    remote = provider_for_model(model) != "claudexor"
+    remote = provider_for_model(model, use_local=use_local) not in ("local", "claudexor")
     return {
         "stream": True,
-        "cache_affinity": cache_key_for_model(model),
+        "cache_affinity": "" if use_local else cache_key_for_model(model),
         "allow_server_web_search": bool(allow_server_web_search) and remote,
         "bypass_response_cache": bool(bypass_response_cache) and remote,
     }
@@ -825,7 +825,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.llm_fallback import _wire_surface
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
-    from ouroboros.pricing import infer_provider_from_model
+    from ouroboros.provider_models import provider_for_model
     from ouroboros.send_clock import alternating_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
@@ -848,7 +848,7 @@ def prospective_wrapup_attempt_request(
             resolved = None
     if resolved is None:
         return _merge_scope(AttemptRequest(
-            model=model, provider=infer_provider_from_model(model),
+            model=model, provider=provider_for_model(model, use_local=False),
             prompt_tokens_estimate=prompt_tokens,
             max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
             processing_preference=processing_preference,
@@ -888,7 +888,7 @@ def prospective_wrapup_attempt_request(
                 # wrap-up as an unknown reservation instead of failing it; the send itself re-decides its
                 # admission (withheld, an old Ollama, an unreadable store, a transient 429/5xx alike).
                 return _merge_scope(AttemptRequest(
-                    model=model, provider=infer_provider_from_model(model),
+                    model=model, provider=provider_for_model(model, use_local=False),
                     prompt_tokens_estimate=prompt_tokens,
                     max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
                     processing_preference=processing_preference,

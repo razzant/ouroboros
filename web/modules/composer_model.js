@@ -36,6 +36,7 @@ import { modalNotice } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { computerMarkHtml, computersOf, connected, engineOf } from './computers.js';
+import { apiRouteParts } from './harness_presentation.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
     MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
@@ -128,16 +129,22 @@ export function createModelControl({
     const shown = () => routeOf(state.choice);
     // Whether new work starts on one model by either choice. A room's pin of the model it follows, or its return to
     // follow it, moves no model; the Main chat's sheet has no such move. Every local route is the one local lane, which
-    // runs the configured model whatever id the route keeps (`llm_local`; a trailing ` (local)` is that lane, as
-    // parse_model_route reads it): Main's route may keep another spelling, or a subscription's id, than a room's own.
-    const lane = (route) => (route?.use_local || route?.model.endsWith(' (local)') ? { model: '', use_local: true } : route);
+    // runs the configured model whatever id the route keeps (`llm_local`): Main's route may keep another spelling, or a
+    // subscription's id, than a room's own. A route's `use_local` is its lane, since a network id may itself end in
+    // ` (local)`; only Main's old unheaded spelling of a local Main (`qwen3 (local)`) keeps its label's lane under an
+    // unticked box, as the host reads it for a room it registers (`owner_effort._effective_main_route`).
+    const lane = (choice) => {
+        const route = routeOf(choice);
+        const legacy = choice.kind === 'main' && route?.model.endsWith(' (local)') && apiRouteParts(route.model).opaque;
+        return route?.use_local || legacy ? { model: '', use_local: true } : route;
+    };
     // The row for the model new work here runs on now. Following Main on the local lane it is the configured local
     // model by the catalog's id, as a new room's registration names it (`new_room_choice`), never Main's spelling of
     // the lane: a subscription's id with its Local box is a pair no choice or Pin can save. Null until the catalog lists
     // that model. A room's press on it pins it; the Main chat's is no move at all (`pick`).
-    const pickable = (route) => (follows() && lane(route)?.use_local
+    const pickable = (route) => (follows() && lane(state.choice)?.use_local
         ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
-    const sameModel = (one, other) => sameChoice(one, other) || (!isMain && sameRoute(lane(routeOf(one)), lane(routeOf(other))));
+    const sameModel = (one, other) => sameChoice(one, other) || (!isMain && sameRoute(lane(one), lane(other)));
     const tiers = () => store.tiers?.() || null;
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });

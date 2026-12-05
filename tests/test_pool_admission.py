@@ -1407,6 +1407,17 @@ def test_a_slots_wait_flag_counts_the_same_for_the_owner_and_child_caps(assignin
 _WORKERS, _PER_ROOT = "OUROBOROS_MAX_WORKERS", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
 
 
+@pytest.fixture
+def cap_settings_path(tmp_path, monkeypatch):
+    """The cap document and the migration receipts its save creates belong to this test."""
+    from ouroboros import config
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    return path
+
+
 @pytest.mark.parametrize(("key", "saved", "marked", "read"), [
     (_WORKERS, 10, False, None),  # the form's 10, saved on every save: no choice
     (_WORKERS, "10", False, None),
@@ -1425,7 +1436,7 @@ _WORKERS, _PER_ROOT = "OUROBOROS_MAX_WORKERS", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_P
     (_PER_ROOT, 0, False, 6),
     (_PER_ROOT, 6, True, 6),  # a 6 the new Settings saved carries the marker and is the owner's
 ])
-def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(tmp_path, monkeypatch, key, saved, marked,
+def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(cap_settings_path, monkeypatch, key, saved, marked,
                                                                          read):
     from ouroboros import config
     from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
@@ -1433,9 +1444,8 @@ def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(tmp_p
 
     marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
                       _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
-    path = tmp_path / "settings.json"
+    path = cap_settings_path
     path.write_text(json.dumps({key: saved, **({marker: 1} if marked else {})}), encoding="utf-8")
-    monkeypatch.setattr(config, "SETTINGS_PATH", path)
     monkeypatch.delenv(key, raising=False)
     loaded = config.load_settings()
     assert loaded[marker] == 1, "the view carries the marker into the next save"
@@ -1449,15 +1459,14 @@ def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(tmp_p
 
 
 @pytest.mark.parametrize("fixture", ["settings_v6.113.4.json", "settings_v6.87.5.json"])
-def test_an_earlier_release_document_reads_its_saved_six_as_no_number(tmp_path, monkeypatch, fixture):
+def test_an_earlier_release_document_reads_its_saved_six_as_no_number(cap_settings_path, monkeypatch, fixture):
     from ouroboros import config
     from ouroboros.settings_scales import SUBAGENT_CAP_FORMAT_KEY
 
     document = json.loads((pathlib.Path(__file__).parent / "fixtures" / "nminus1" / fixture).read_text(encoding="utf-8"))
     assert document[_PER_ROOT] == 6 and SUBAGENT_CAP_FORMAT_KEY not in document, "the release saved its default"
-    path = tmp_path / "settings.json"
+    path = cap_settings_path
     path.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(config, "SETTINGS_PATH", path)
     monkeypatch.delenv(_PER_ROOT, raising=False)
     loaded = config.load_settings()
     assert loaded[_PER_ROOT] == "" and loaded[SUBAGENT_CAP_FORMAT_KEY] == 1
@@ -1467,7 +1476,7 @@ def test_an_earlier_release_document_reads_its_saved_six_as_no_number(tmp_path, 
 
 @pytest.mark.parametrize("provenance", [False, True])
 @pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6)])
-def test_legacy_worker_cap_projection_does_not_undo_migration(tmp_path, monkeypatch, provenance, key, legacy):
+def test_legacy_worker_cap_projection_does_not_undo_migration(cap_settings_path, monkeypatch, provenance, key, legacy):
     from ouroboros import config
     from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
@@ -1475,9 +1484,8 @@ def test_legacy_worker_cap_projection_does_not_undo_migration(tmp_path, monkeypa
 
     marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
                       _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
-    path = tmp_path / "settings.json"
+    path = cap_settings_path
     path.write_text(json.dumps({key: legacy}), encoding="utf-8")
-    monkeypatch.setattr(config, "SETTINGS_PATH", path)
     inherited = {}
     config.apply_settings_to_env({**config.SETTINGS_DEFAULTS, key: legacy}, environ=inherited)
     monkeypatch.setenv(key, inherited[key])
@@ -1496,18 +1504,24 @@ def test_legacy_worker_cap_projection_does_not_undo_migration(tmp_path, monkeypa
     assert config.load_settings()[key] == legacy, "after migration, a chosen legacy number stays chosen"
 
 
-def test_the_environment_configures_only_an_unauthored_worker_cap(tmp_path, monkeypatch):
+def test_the_environment_configures_only_an_unauthored_worker_cap(cap_settings_path, monkeypatch):
     from ouroboros import config
     from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.review_pool_receipts import outcome_decides_document, outcome_from_snapshot, read_snapshots
 
-    path = tmp_path / "settings.json"
+    path = cap_settings_path
     path.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(config, "SETTINGS_PATH", path)
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "40")
     loaded = config.load_settings()
     assert loaded["OUROBOROS_MAX_WORKERS"] == 40
+    assert not read_snapshots(path.parent)
     config.save_settings(loaded)
-    assert "OUROBOROS_MAX_WORKERS" not in json.loads(path.read_text(encoding="utf-8"))
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert "OUROBOROS_MAX_WORKERS" not in stored
+    # An empty file's effective pool is minted after defaults are merged, not from the raw {} digest.
+    assert any(outcome_decides_document(outcome_from_snapshot(snapshot), stored)
+               for _, snapshot in read_snapshots(path.parent).values()), (
+        "the writer's receipt belongs beside its own settings document")
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "20")
     assert config.load_settings()["OUROBOROS_MAX_WORKERS"] == 20
     _owner_update_settings(fields_on_saved_document({"OUROBOROS_MAX_WORKERS": ""}),

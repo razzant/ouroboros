@@ -9,6 +9,7 @@ import uuid
 from ouroboros.composer_cognition import (
     main_chat_choice, model_choice_binds, normalize_model_choice, project_model_choice, read_room,
 )
+from ouroboros.model_slots import local_lane_label
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.tool_result import ToolResult, publish_no_effect, _publish_tool_result
 
@@ -42,18 +43,25 @@ def known_models() -> list[dict]:
     from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
     from ouroboros.provider_connections import configured_connections
     from ouroboros.provider_models import route_on_connection
-    from ouroboros.route_choice import following_route
+    from ouroboros.route_choice import box_checked, following_route
     from ouroboros.route_spec import ROUTE_KIND_API_MODEL
-    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings, runtime_setting
 
     # A role's Local box chooses that role's lane, never what its id names: the local lane runs the one configured
     # model whatever id a role keeps. So a role's row is the route its id names (an id stored with its `` (local)``
-    # label keeps it, as catalog rows do), and the lane is the configured local model's own row, the one id with no
-    # route of its own. Rows suggest; which lane a typed id takes is ``resolve_model``'s rule.
+    # label keeps it, as catalog rows do, but under an unchecked box the label is a network id's own text), and the
+    # lane is the configured local model's own row, the one id with no route of its own. A slot without a box names
+    # its lane by its label; an empty one follows a role listed here. Rows suggest; which lane a typed id takes is
+    # ``resolve_model``'s rule.
+    chain_local = box_checked(runtime_setting("USE_LOCAL_FALLBACK", ""), typed=True)
+    texts = [following_route(role) if f"USE_LOCAL_{role.upper()}" in SETTINGS_DEFAULTS
+             else (runtime_setting(key, ""), True) for role, key in MODEL_ROLE_SETTINGS.items() if role != "fallback"]
     rows = {}
-    for model in [*(following_route(role)[0] for role in MODEL_ROLE_SETTINGS if role != "fallback"), *get_fallback_models()]:
+    for model, local in [*texts, *((model, chain_local) for model in get_fallback_models())]:
         try:
-            choice = normalize_model_choice({"kind": "model", "model": model})
+            choice = normalize_model_choice({"kind": "model", "model": model,
+                                             **({} if local else {"use_local": False})})
         except ValueError:
             continue
         rows.setdefault((choice["model"], choice["use_local"]), {
@@ -99,8 +107,6 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
     if model.lower() in {"main", "light"}:
         from ouroboros.route_choice import following_route
 
-        from ouroboros.model_slots import local_lane_label
-
         routes = [f"{role.title()}: {local_lane_label(*following_route(role))}" for role in ("main", "light")]
         raise ValueError("Main and Light are roles, not model ids. " + "; ".join(routes)
                          + ". Moving this task between their current routes needs no cite: pass the route to switch_model without owner_words.")
@@ -128,8 +134,8 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
         matches.sort(key=lambda row: (
             not row["model"].rsplit("::", 1)[-1].rsplit("/", 1)[-1].lower().startswith(tuple(words)),
             row["model"].lower(), row["use_local"]))
-        candidates = list(dict.fromkeys(row["model"] + (" (local)" if row["use_local"] else "")
-                                        + f" [{row.get('source', 'local configuration')}]" for row in matches[:12]))
+        candidates = list(dict.fromkeys(f"{local_lane_label(row['model'], row['use_local'])} "
+                                        f"[{row.get('source', 'local configuration')}]" for row in matches[:12]))
         more = f"\n{len(matches) - 12} more matched; use a more specific name." if len(matches) > 12 else ""
         suggestions = "Matching known routes:\n- " + "\n- ".join(candidates) + more
         if model_as_typed:
@@ -303,6 +309,7 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
+    from ouroboros.safety_config import SupervisorOwnerRefusal
 
     if scope in {"room", "new", "main"} and not is_integrating_focus(ctx):
         return refuse(ctx, "Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
@@ -363,6 +370,9 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
     except RecipientsUnconfirmed as exc:  # cited words never confirm what goes to a server engine
         return refuse(ctx, f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
                            "sheet, or Settings for Main the role; a request in chat cannot confirm it.")
+    except SupervisorOwnerRefusal:  # an empty Light leaves the checker on Main, so it would move with Main
+        return refuse(ctx, "The Safety Supervisor follows Main here, and words in chat cannot change who checks; nothing "
+                           "was saved. Your human changes Main in Settings → Models.")
     except DeploymentPolicyRefusal:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
             text="Model write refused by deployment policy; nothing was saved."))

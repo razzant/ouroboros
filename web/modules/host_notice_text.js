@@ -38,6 +38,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     model_cap_notice: ['⚙️ "Requests at once per model" held 3 '],
     subagent_cap_notice: ['⚙️ "At once, for one task" held 6 '],
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
+    subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     budget_notice: ['🚫 Model budget reached. '],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
     initialization_notice: ['⚠️ System is still initializing.', '⚠️ The data store is still being prepared ',

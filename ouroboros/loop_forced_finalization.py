@@ -507,10 +507,9 @@ def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext, effort: Optional[
     """Whether Main's plan names the forced call's role, model, locality and current API."""
     from ouroboros.loop_routes import request_fit_current
     from ouroboros.model_slots import acting_model_role
-    from ouroboros.provider_models import provider_for_model
 
     model = str(getattr(ctx, "active_model", "") or "")
-    local = bool(getattr(ctx, "active_use_local", False)) or provider_for_model(model) == "local"
+    local = bool(getattr(ctx, "active_use_local", False))
     owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
     role = acting_model_role(owner, model_role=getattr(ctx, "model_role", ""))
     return (plan is not None and str(getattr(plan, "model", "") or "") == model

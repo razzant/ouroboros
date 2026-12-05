@@ -189,7 +189,7 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
                                          session("old", "remote-a", engine="test-box")]}
     current = {NEW_SESSIONS_KEY: "test-box", COMPUTERS_KEY: json.dumps({"home": "local", "leftover": "other-box"}),
                "OUROBOROS_PROCESSING_PREFERENCE": "fast"}
-    monkeypatch.setattr(gw_onboarding, "_prepared_settings", lambda _body, _read: (current, current, ""))
+    monkeypatch.setattr(gw_onboarding, "_prepared_settings", lambda _body, _read, _stored: (current, current, set(), {}, ""))
     monkeypatch.setattr(gw_onboarding, "install_catalog_kept", lambda _document: True)
 
     async def no_live_discovery(_settings, **_kwargs):
@@ -1975,8 +1975,8 @@ def test_a_concurrent_owner_write_is_refused_and_survives(onboarding, monkeypatc
     # request read the document, before it takes the lock.
     real_prepared = gw_onboarding._prepared_settings
 
-    def _prepared_then_interfere(body, read):
-        result = real_prepared(body, read)
+    def _prepared_then_interfere(body, read, stored):
+        result = real_prepared(body, read, stored)
         _write_concurrently(onboarding.settings_path, **{_WATCHED: "false"})
         return result
 
@@ -2006,8 +2006,8 @@ def test_the_advised_retry_actually_succeeds(onboarding, monkeypatch):
     real_prepared = gw_onboarding._prepared_settings
     interfered = {"done": False}
 
-    def _interfere_once(body, read):
-        result = real_prepared(body, read)
+    def _interfere_once(body, read, stored):
+        result = real_prepared(body, read, stored)
         if not interfered["done"]:
             interfered["done"] = True
             _write_concurrently(onboarding.settings_path, **{_WATCHED: "false"})

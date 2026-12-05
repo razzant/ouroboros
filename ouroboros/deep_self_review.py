@@ -177,7 +177,7 @@ def _api_route_model(row: ConfiguredReviewerSlot) -> Tuple[str, Optional[str]]:
     from ouroboros.provider_models import model_has_credentials
 
     configured = str(row.target_id)
-    if row.use_local is True or model_has_credentials(configured):
+    if model_has_credentials(configured, use_local=row.use_local):
         return "", configured
     if configured.startswith("openai/"):
         if provider_has_credentials("openai") and not legacy_openai_base():
@@ -187,7 +187,7 @@ def _api_route_model(row: ConfiguredReviewerSlot) -> Tuple[str, Optional[str]]:
             return "", (direct_provider_defaults("openai")["deep_self_review"] if slug.endswith("-pro")
                         else "openai::" + slug)
         return f"no OpenRouter or direct OpenAI credentials for {configured}", None
-    return f"no {provider_for_model(configured)} credentials for {configured}", None
+    return f"no {provider_for_model(configured, use_local=row.use_local)} credentials for {configured}", None
 
 
 def _session_route_reason(row: ConfiguredReviewerSlot) -> str:

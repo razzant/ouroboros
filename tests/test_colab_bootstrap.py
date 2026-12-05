@@ -1424,3 +1424,116 @@ def test_ensure_native_telegram_ends_on_a_failed_boot_or_a_dead_server(monkeypat
     assert status["ok"] is False and "exited" in status["error"]
     assert wait_for_dialogue(lambda *a, **k: (503, {}), timeout=0.0)["error"] == "server did not become ready", \
         "a caller's own bound still ends the wait"
+
+
+@pytest.mark.parametrize("existing", [None, True], ids=["fresh-drive", "drive-document"])
+@pytest.mark.parametrize("roles", [{}, {
+    "OUROBOROS_MODEL_LIGHT": "openai::author-light",
+    "OUROBOROS_MODEL_SAFETY": "openai::author-checker",
+    "OUROBOROS_MODEL_FALLBACKS": "openai::author-fallback",
+}])
+def test_colab_subscription_does_not_propose_api_service_roles_at_any_age(existing, roles, monkeypatch):
+    """A key added for one purpose never fills an unauthored service role, whether the
+    Drive document is being created or already exists without
+    those slots; a slot the document authors, blank or named, keeps its value. An unset Light
+    and Fallbacks stay unsaved, and the server's read of the written document proposes them."""
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.config import settings_of_document
+    from ouroboros.model_slots import parse_fallback_chain
+    from ouroboros.route_choice import following_route
+    from ouroboros.settings_integrity import settings_read_environ
+
+    main = "claudexor::codex=fixture-main"
+    if existing is None:
+        values = build_colab_settings({"OPENAI_API_KEY": "fixture-only"},
+                                      models={"OUROBOROS_MODEL": main, **roles})
+    else:
+        values = build_colab_settings({}, existing={"OUROBOROS_MODEL": main,
+                                                    "OPENAI_API_KEY": "fixture-only", **roles},
+                                      drive_document_present=True)
+    assert ("OUROBOROS_MODEL_LIGHT" in values) is ("OUROBOROS_MODEL_FALLBACKS" in values) is bool(roles)
+    with settings_read_environ({}):
+        read = settings_of_document(values)
+    light = roles.get("OUROBOROS_MODEL_LIGHT", main)
+    safety = roles.get("OUROBOROS_MODEL_SAFETY", light)
+    assert following_route("light", read=read.get) == (light, False)
+    assert following_route("safety", read=read.get) == (safety, False)
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", read.get)
+    assert parse_fallback_chain() == ([roles["OUROBOROS_MODEL_FALLBACKS"]] if roles else [])
+    assert values["OPENAI_API_KEY"] == "fixture-only"
+
+
+ROLE_KEYS = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "OUROBOROS_MODEL_VISION",
+             "OUROBOROS_MODEL_CONSCIOUSNESS")
+
+
+@pytest.mark.parametrize("source", ["operator", "echo", "mirror"])
+@pytest.mark.parametrize("existing", [None, {"OPENAI_API_KEY": "fixture-only"}], ids=["fresh-drive", "drive-document"])
+def test_colab_writes_the_operators_models_for_slots_drive_leaves_unset_never_our_copies(monkeypatch, existing, source):
+    """The document this write makes authors every key it holds, so an operator's variable it left out would be lost
+    for good: Main alone already decides what the rest take. A value this app projected into the environment is no
+    choice. An unset Fallbacks stays unsaved and follows the access."""
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, _value_digest
+
+    main, light, vision = "claudexor::codex=operator-main", "openai::operator-light", "openai::operator-eye"
+    models = dict(zip(ROLE_KEYS, (main, light, None, vision, None)))
+    for key, value in models.items():
+        monkeypatch.delenv(key, raising=False) if value is None else monkeypatch.setenv(key, value)
+    own = {key: value for key, value in models.items() if value}
+    monkeypatch.setenv(PROJECTED_PROPOSALS_ENV, json.dumps(own if source == "echo" else {}))
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, json.dumps(
+        {key: _value_digest(value) for key, value in own.items()} if source == "mirror" else {}))
+    built = build_colab_settings({"OPENAI_API_KEY": "fixture-only"}, existing=existing)
+    if source == "operator":
+        assert [built.get(key) for key in ROLE_KEYS] == [main, light, None, vision, ""]
+    else:
+        assert built["OUROBOROS_MODEL"].startswith("openai::") and not set(own.values()) & {built.get(key) for key in ROLE_KEYS}
+
+
+def test_colab_keeps_the_roles_drive_authors_over_the_operators_variables(monkeypatch):
+    from ouroboros.colab_bootstrap import build_colab_settings
+
+    for key in ROLE_KEYS:
+        monkeypatch.setenv(key, "openai::operator-model")
+    saved = {"OUROBOROS_MODEL": "claudexor::codex=saved-main", "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_VISION": ""}
+    built = build_colab_settings({"OPENAI_API_KEY": "fixture-only"}, existing=saved)
+    assert {key: built[key] for key in saved} == saved
+    assert built["OUROBOROS_MODEL_FALLBACKS"] == built["OUROBOROS_MODEL_CONSCIOUSNESS"] == "openai::operator-model"
+
+
+@pytest.mark.parametrize("existing", [None, {"OPENAI_API_KEY": "fixture-only"}], ids=["fresh-drive", "drive-document"])
+def test_colab_carries_the_operators_account_and_local_lane_beside_their_roles(monkeypatch, existing):
+    """An operator's Main arrives with the account and the local Fallback lane the operator set beside it, as the
+    server's read takes them, and the written document reads the same with no environment at all; a saved account,
+    lane or blank chain beats those variables, and the local runtime chosen alone beside a saved blank stays the
+    fallback. No other variable joins the document this way."""
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.config import settings_of_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, settings_read_environ
+
+    main = "claudexor::codex=operator-main"
+    for key in (*ROLE_KEYS, "USE_LOCAL_MAIN", PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OUROBOROS_MODEL", main)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "fixture-work"}))
+    monkeypatch.setenv("USE_LOCAL_FALLBACK", "true")
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_BACKEND", "fixture-backend")
+    built = build_colab_settings({"OPENAI_API_KEY": "fixture-only"}, existing=existing)
+    with settings_read_environ({}):
+        read = settings_of_document(built)
+    assert (read["OUROBOROS_MODEL"], read["USE_LOCAL_FALLBACK"]) == (main, True)
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=read) == "fixture-work"
+    assert read["OUROBOROS_MODEL_FALLBACKS"] == f"{main} (local)" and "OUROBOROS_MODEL_FALLBACKS" not in built
+    assert built.get("OUROBOROS_WEBSEARCH_BACKEND") != "fixture-backend"
+    kept = build_colab_settings({"OPENAI_API_KEY": "fixture-only"}, existing={
+        **(existing or {}), MODEL_ACCOUNTS_KEY: "{}", "USE_LOCAL_FALLBACK": False, "OUROBOROS_MODEL_FALLBACKS": ""})
+    assert (kept["USE_LOCAL_FALLBACK"], kept["OUROBOROS_MODEL_FALLBACKS"]) == (False, "")
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=kept) == ""
+    chosen = build_colab_settings({"OPENAI_API_KEY": "fixture-only"}, existing={
+        **(existing or {}), "USE_LOCAL_FALLBACK": True, "OUROBOROS_MODEL_FALLBACKS": "", "_local_fallback_only": True})
+    with settings_read_environ({}):
+        read = settings_of_document(chosen)
+    assert (chosen["OUROBOROS_MODEL_FALLBACKS"], chosen["_local_fallback_only"]) == ("", True)
+    assert read["OUROBOROS_MODEL_FALLBACKS"] == f"{main} (local)"

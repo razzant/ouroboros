@@ -78,10 +78,19 @@ def test_the_choice_is_checked_by_the_route_grammar_never_by_a_catalog():
                   "vendor/model"):
         assert normalize_model_choice({"kind": "model", "model": f" {model} "}) == {"kind": "model", "model": model, "use_local": False}
     assert normalize_model_choice({"kind": "model", "model": "qwen3 (local)"}) == {"kind": "model", "model": "qwen3", "use_local": True}
+    # A choice that states the network lane keeps a trailing label as its id's own text; one stating the local lane,
+    # or no lane, reads it as that lane.
+    for model in ("openai-compatible@work::my/model (local)", "claudexor@x::codex=m (local)"):
+        assert normalize_model_choice({"kind": "model", "model": model, "use_local": False}) == {
+            "kind": "model", "model": model, "use_local": False}
+    assert normalize_model_choice({"kind": "model", "model": "qwen3 (local)", "use_local": True})["model"] == "qwen3"
+    # A subscription's id is never local, labelled or not: refused on its first reading, never stored for the next.
+    labelled = [{"kind": "model", "model": f"{model} (local)", **lane} for model in (ASTRA, "claudexor@x::codex=m")
+                for lane in ({}, {"use_local": True})]
     for bad in ({"kind": "fallback"}, {"kind": "pin"}, {"kind": "model", "model": ""}, {"kind": "model", "model": "claudexor::codex"},
                 {"kind": "model", "model": "claudexor@X Y::codex=m"}, {"kind": "model", "model": "a\nb"},
                 {"kind": "model", "model": ASTRA, "use_local": True}, {"kind": "model", "model": ASTRA, "use_local": "yes"},
-                "not json", [CHOSEN]):
+                *labelled, "not json", [CHOSEN]):
         with pytest.raises(ValueError):
             normalize_model_choice(bad)
 
@@ -124,6 +133,28 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
         assert _saved()["OUROBOROS_MAIN_CHAT_MODEL"] == f"{name} (local)"
         assert main_chat_choice()["model_choice"] == local, len(name)
         assert saved_choice(root)["choice_token"] == reply.json()["choice_token"]
+
+
+@pytest.mark.parametrize("network", ["m (local)", "openai-compatible@work::m (local)"])
+def test_the_main_chats_text_refuses_a_network_id_ending_in_its_local_label_and_a_room_keeps_it(room, network):
+    """The Main chat keeps its model as text whose `` (local)`` label is the lane (``main_chat_route_setting``): a
+    network id that itself ends so is refused before anything is written, never answered as saved nor kept as a blank
+    that follows Main, so the chat keeps its choice and token. A room keeps the pair; the chat's other routes save."""
+    root, client = room
+    local = {"kind": "model", "model": "m", "use_local": True}
+    first = client.post("/api/owner/chat-model", json={**local, **MAIN_CHAT})
+    assert first.status_code == 200, first.text
+    before, pair = _saved(), {"kind": "model", "model": network, "use_local": False}
+    reply = client.post("/api/owner/chat-model", json={**pair, **MAIN_CHAT})
+    assert reply.status_code == 400, reply.text
+    assert (reply.json()["saved"], reply.json()["code"]) == (False, "chat_model_invalid")
+    assert _saved() == before and main_chat_choice()["model_choice"] == local
+    assert saved_choice(root)["choice_token"] == first.json()["choice_token"]
+    reply = client.post("/api/owner/chat-model", json={**pair, "project_id": "alpha"})
+    assert reply.status_code == 200 and _registry_row(root, "alpha")["model_choice"] == pair, reply.text
+    api = {"kind": "model", "model": network.removesuffix(" (local)"), "use_local": False}
+    reply = client.post("/api/owner/chat-model", json={**api, **MAIN_CHAT})
+    assert reply.status_code == 200 and main_chat_choice()["model_choice"] == api, reply.text
 
 
 def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
@@ -231,13 +262,21 @@ def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_foll
     ({"OUROBOROS_MODEL": "claudexor@x::codex=m"}, "claudexor@x::codex=m"),
     ({"OUROBOROS_MODEL": "qwen3", "USE_LOCAL_MAIN": True}, ("qwen3", True)),
     ({"OUROBOROS_MODEL": "qwen3 (local)"}, ("qwen3", True)),
+    # Under an unchecked box a headed id that itself ends in the label is a network id (``parse_model_route``).
+    ({"OUROBOROS_MODEL": "openai-compatible@work::my/model (local)"}, "openai-compatible@work::my/model (local)"),
+    ({"OUROBOROS_MODEL": "claudexor@x::codex=m (local)"}, "claudexor@x::codex=m (local)"),
     ({"OUROBOROS_MODEL": "openai/gpt-6.1", "OPENAI_API_KEY": "sk-test-not-a-real-key"}, "openai::gpt-6.1"),
     ({"OUROBOROS_MODEL": ""}, config.SETTINGS_DEFAULTS["OUROBOROS_MODEL"]),
     ({"OUROBOROS_MODEL": LONG_ROUTE}, LONG_ROUTE),
 ])
 def test_a_new_room_names_mains_effective_route(room, main, choice):
     """The resolver every route consumer shares names it: a named connection, the local lane, the one provider a key
-    reaches, the shipped default. Settings bounds no route's length, so neither does a room or a lead."""
+    reaches, the shipped default. Settings bounds no route's length, so neither does a room or a lead. The lane it
+    states is kept beside the model through the room's row to the first work's binding, never read again from the
+    text: on its own Auto account."""
+    from ouroboros.model_slots import route_binding
+    from ouroboros.provider_models import provider_for_model
+
     root, _client = room
     save_owner({**{key: value for key, value in OWNER.items() if key != "OUROBOROS_MODEL"}, **main})
     projects.create_project(root, "orchard", origin="owner_ui")
@@ -247,6 +286,9 @@ def test_a_new_room_names_mains_effective_route(room, main, choice):
     work = {"id": "work", "project_id": "orchard"}
     route_choice.capture_lead(work, root)
     assert work["metadata"]["lead"] == {"source": "room", "model": model, "use_local": use_local, "copied": True}
+    assert task_model_binding({"task_metadata": work["metadata"]}) == ("lead", "")
+    assert route_binding(model, use_local, "lead") == (model, use_local, "")
+    assert (provider_for_model(model, use_local=use_local) == "local") is use_local
 
 
 @pytest.mark.parametrize("model", ["claudexor::codex", "vendor/a\nb"])
@@ -424,6 +466,7 @@ def test_a_row_that_exists_never_takes_a_starts_model(room):
     (OPUS, False, "none", "", True),
     ("local-model", True, "none", "", True),
     (SOL, False, "kept", "acc-main", False),
+    (f"{ASTRA} (local)", False, "kept", "acc-main", True),  # off its local lane an id keeps its ending and its source
 ])
 def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_only_changed_model(
         room, model, local, account, pin, reset):
@@ -440,18 +483,37 @@ def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_on
     assert saved.get("OUROBOROS_MAIN_CHAT_MODEL", "") == ""  # the role's write names no chat's model
 
 
+@pytest.mark.parametrize("main", ["claudexor@vps::codex=gpt-6.1-sol", "claudexor@vps::codex=gpt-6.1-sol (local)"])
 @pytest.mark.parametrize("model,account,pin", [
     ("claudexor@vps::codex=gpt-6-astra", "kept", "vps-acc"),  # same source and engine: its account stays
     (ASTRA, "auto", ""),  # the owned engine never receives a server's pin
     ("claudexor@lab::codex=gpt-6-astra", "auto", ""),
 ])
-def test_a_remote_mains_pin_stays_on_its_engine(room, model, account, pin):
-    save_owner({**OWNER, "OUROBOROS_MODEL": "claudexor@vps::codex=gpt-6.1-sol",
+def test_a_remote_mains_pin_stays_on_its_engine(room, main, model, account, pin):
+    save_owner({**OWNER, "OUROBOROS_MODEL": main,
                 "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "vps-acc"})})
     result = _write_main_route(None, {"kind": "model", "model": model, "use_local": False}, origin=TOOL)
     assert result["account"] == account
     assert json.loads(_saved()["OUROBOROS_MODEL_ACCOUNTS"])["main"] == pin
     assert not _saved().get("OUROBOROS_MAIN_CHAT_MODEL")
+
+
+def test_mains_role_writer_never_moves_a_supervisor_that_follows_main(room):
+    """On a subscription Main a Light nobody chose stays empty, so Light and the Safety Supervisor are Main's own route.
+    A cited change of Main is then the owner's to make in Settings, exactly as with a Light saved blank; a Light of
+    its own frees it. Nothing is saved by the refused write."""
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    write = {"kind": "model", "model": ASTRA, "use_local": False}
+    unset = {key: value for key, value in OWNER.items() if key != "OUROBOROS_MODEL_LIGHT"}
+    for document in (unset, {**unset, "OUROBOROS_MODEL_LIGHT": ""}):
+        save_owner(document)
+        before = config.SETTINGS_PATH.read_bytes()
+        with pytest.raises(SupervisorOwnerRefusal):
+            _write_main_route(None, write, origin=TOOL)
+        assert config.SETTINGS_PATH.read_bytes() == before
+    save_owner(OWNER)
+    assert _write_main_route(None, write, origin=TOOL)["main_route"]["model"] == _saved()["OUROBOROS_MODEL"] == ASTRA
 
 
 def test_mains_role_writer_keeps_the_manual_window_on_a_locality_change_and_records_its_receipt(room, monkeypatch):
@@ -505,6 +567,7 @@ def test_main_writer_refusals_pass_through_without_recording_a_recent(room, monk
     ({"kind": "model", "model": ASTRA, "if_unchanged": {"OUROBOROS_MODEL": "token"}}, 400, "chat_model_invalid"),
     ({"kind": "fallback", "project_id": "alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": "claudexor::codex"}, 400, "chat_model_invalid"),
+    ({"kind": "model", "model": f"{ASTRA} (local)", "project_id": "alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": ASTRA, "project_id": "../alpha"}, 400, "chat_model_invalid"),
     ({"kind": "model", "model": ASTRA, "project_id": "nowhere"}, 404, "project_unavailable"),
 ])
@@ -710,7 +773,8 @@ def test_main_reference_resolves_from_live_settings(room):
     assert route_choice.configured_references() == {"main": {"model": ASTRA, "use_local": False}}
 
 
-@pytest.mark.parametrize("value", [{"kind": "fallback"}, "garbage", {"kind": "pin"}])
+@pytest.mark.parametrize("value", [{"kind": "fallback"}, "garbage", {"kind": "pin"},
+                                   {"kind": "model", "model": ASTRA, "use_local": True}])  # an older write of `` (local)``
 def test_stored_invalid_room_choice_reads_as_main_with_warning(value, caplog):
     from ouroboros.composer_cognition import project_model_choice
 
@@ -1133,6 +1197,27 @@ def test_a_start_runs_on_the_model_it_names_whatever_local_box_a_role_keeps_it_u
         "source": "room", **pair}
     with pytest.raises(ValueError, match="never runs on the local lane"):
         resolve_model(f"{SOL} (local)")
+
+
+def test_suggested_routes_keep_the_lane_each_slot_states_and_no_box_relabels_an_id(room, monkeypatch):
+    """A role's suggested row is the route its id names: under an unchecked box a trailing label is a network id's own
+    text, a checked box leaves the id the route it names (the configured local model is the lane's own row), and a slot
+    without a box states its lane by its label. A typed id states no lane, so its label still names the local lane."""
+    from ouroboros.tools.control_models import known_models, resolve_model
+
+    named = "claudexor@x::codex=m (local)"
+    configured = {"LOCAL_MODEL_SOURCE": "Qwen/Qwen3-8B-GGUF", "LOCAL_MODEL_FILENAME": "qwen3-8b-q4_k_m.gguf"}
+    for key, value in configured.items():
+        monkeypatch.setenv(key, value)
+    save_owner({**OWNER, **configured, "OUROBOROS_MODEL": named, "USE_LOCAL_LIGHT": True,
+                "OUROBOROS_MODEL_VISION": "fixture-gguf (local)"})
+    assert {(row["model"], row["use_local"]) for row in known_models() if row["source"] == "local configuration"} == {
+        (named, False), ("openai::light-model", False), ("fixture-gguf", True), (LUNA, False),
+        ("qwen3-8b-q4_k_m.gguf", True)}
+    with pytest.raises(ValueError, match="never runs on the local lane"):
+        resolve_model(named)
+    with pytest.raises(ValueError, match=r"\n- fixture-gguf \(local\) \[local configuration\]"):
+        resolve_model("fixture")
 
 
 def test_a_minds_primary_uses_the_same_carrier_and_cannot_be_recaptured(room):

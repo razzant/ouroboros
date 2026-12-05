@@ -169,8 +169,8 @@ def test_subscription_safety_uses_safety_pin_and_existing_text_verdict_parser(su
 
     root, gateway, _ = subscription_transport
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"safety": "account-b"}))
-    monkeypatch.setattr(safety, "get_safety_model", lambda: MODEL)
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "safety_route", lambda: (MODEL, False))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     gateway.results = [result(cash=0, knowledge="exact") for _ in texts]
     gateway.dispatch = ["response_received"] * len(texts)
     for reply, text in zip(gateway.results, texts):
@@ -188,8 +188,8 @@ def test_subscription_safety_transient_429_keeps_one_retry_and_unavailable_outco
     import ouroboros.safety as safety
 
     root, gateway, _ = subscription_transport
-    monkeypatch.setattr(safety, "get_safety_model", lambda: MODEL)
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "safety_route", lambda: (MODEL, False))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     gateway.results = [result(outcome="failed", cash=0, knowledge="exact", problem={
         "code": "rate_limited", "message": "Request rate limit", "context": {"httpStatus": 429},
     }) for _ in range(2)]
@@ -206,8 +206,8 @@ def test_subscription_safety_preserves_resource_and_owner_control(subscription_t
     from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
 
     root, gateway, _ = subscription_transport
-    monkeypatch.setattr(safety, "get_safety_model", lambda: MODEL)
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "safety_route", lambda: (MODEL, False))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     ctx = _DriveCtx(root)
     if cause == "quota":
         gateway.results = [result(outcome="failed", problem={"code": "subscription_window_exhausted", "message": "Quota"})]

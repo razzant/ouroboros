@@ -58,7 +58,8 @@ def normalize_model_choice(raw: Any) -> dict:
     A route is checked against the one route grammar only: the catalog suggests, it never admits, so an
     unknown or unlisted model stays the owner's choice, and a route Settings holds for Main, however long,
     is the same route in a room that begins on it and in the leads it gives. Locality is its own field (a
-    `` (local)`` label becomes it); a subscription route is never local."""
+    `` (local)`` label becomes it, except where the choice states the network lane: a network id may itself end
+    so, ``parse_model_route``); a subscription route is never local."""
     if raw is None or raw == "":
         return dict(MAIN_REFERENCE)
     if isinstance(raw, str):
@@ -80,9 +81,12 @@ def normalize_model_choice(raw: Any) -> dict:
         raise ValueError("A chosen model is a route of printable characters")
     if not isinstance(use_local, bool):
         raise ValueError("use_local must be true or false")
-    parts = parse_model_route(model)
+    # Only a stated network lane is passed on: on a stated local one the parser names any text local, which would
+    # skip the refusal of a local subscription below. A removed label leaves the route it labelled, read as written.
+    parts = parse_model_route(model, use_local=False if raw.get("use_local") is False else None)
     if parts.local:
         model, use_local = parts.model.strip(), True
+        parts = parse_model_route(model, use_local=False)
     elif not parts.valid or not parts.model.strip():
         raise ValueError(f"{model.strip()!r} is not a model route")
     model = model.strip()
@@ -180,10 +184,17 @@ def chat_consent_word(destination: list, connection: str = "") -> str:
 
 
 def main_chat_route_setting(choice: Mapping[str, Any]) -> str:
-    """A normalized choice as ``MAIN_CHAT_MODEL_KEY`` stores it: its route labelled local, blank for Main's reference."""
-    from ouroboros.model_slots import local_lane_label
+    """A normalized choice as ``MAIN_CHAT_MODEL_KEY`` stores it: its route labelled local, blank for Main's reference.
+    That label is the lane there (``main_chat_saved``), so a network id that itself ends in it is ``ValueError``,
+    before anything is written: never a blank, which would follow Main. A room's row keeps that pair."""
+    from ouroboros.model_slots import own_lane_text
 
-    return local_lane_label(choice["model"], choice["use_local"]) if choice.get("kind") == "model" else ""
+    if choice.get("kind") != "model":
+        return ""
+    if text := own_lane_text(choice["model"], choice["use_local"]):
+        return text
+    raise ValueError(f"{choice['model']!r} ends in “ (local)”, which the Main chat's model reads as this computer's "
+                     "runtime; nothing was saved. A room can keep it as its own model.")
 
 
 def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping[str, Any] | None = None) -> dict:

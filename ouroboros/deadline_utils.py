@@ -517,15 +517,15 @@ def review_operation_timeout_sec(
 
 
 def main_transport_timeout_sec(
-    model: str, deadline_ts: Optional[float], *, reserve_sec: Optional[float] = None,
+    model: str, deadline_ts: Optional[float], *, reserve_sec: Optional[float] = None, use_local: Optional[bool] = None,
 ) -> float:
-    """Main's transport projection lives beside the corresponding review policy."""
+    """Main's transport projection lives beside the corresponding review policy. ``use_local``: the lane the send takes."""
     from ouroboros.provider_models import provider_for_model
 
     # Preserve the native Anthropic default while narrowing every route to an
     # owner deadline. Other routes use the shared dead-socket bound; local models
     # receive the same explicit bound their client already supports.
-    explicit = 120 if provider_for_model(model) == "anthropic" else None
+    explicit = 120 if provider_for_model(model, use_local=use_local) == "anthropic" else None
     # ``None`` is the low-level raw-deadline contract. The production round
     # dispatcher passes the finalization reserve explicitly; keeping this
     # default raw prevents admission from accepting a call and then shrinking
@@ -536,12 +536,13 @@ def main_transport_timeout_sec(
     )
 
 
-def review_transport_timeout(model: Any, explicit: Any = None, deadline_at: Any = None) -> Optional[float]:
+def review_transport_timeout(model: Any, explicit: Any = None, deadline_at: Any = None,
+                             use_local: Optional[bool] = None) -> Optional[float]:
     """Resolve one review route's physical timeout without hiding an owner deadline."""
     from ouroboros.config import get_finalization_grace_sec
     from ouroboros.provider_models import provider_for_model
 
-    provider = provider_for_model(model)
+    provider = provider_for_model(model, use_local=use_local)
     deadline = str(deadline_at or "").strip()
     if explicit is None and provider == "anthropic" and not deadline:
         return None

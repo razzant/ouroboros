@@ -103,7 +103,18 @@ def test_pyproject_declares_pytest_as_runtime_dependency():
 
 
 def test_pyproject_declares_pip_as_runtime_dependency():
-    """uv environments must preserve the runtime's ``python -m pip`` contract."""
+    """uv environments must preserve the runtime's ``python -m pip`` contract, with a pip at or above the floor whose
+    CA bundle no longer carries the withdrawn emSign ECC Root CA - G3, in the metadata, in both lock projections and
+    in the installer that refuses an older service pip; a later release keeps the floor without editing this test."""
+    import re
+
+    from packaging.version import Version
+
+    from ouroboros.marketplace.isolated_deps import _PIP_FLOOR
+
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"pip"' in pyproject
+    assert re.findall(r'"pip(?:[<>=!~][^"]*)?"', pyproject) == [f'"pip>={_PIP_FLOOR}"']
+    for lock, pattern in (("uv.lock", r'^name = "pip"\nversion = "([^"]+)"$'), ("requirements-runtime.lock", r"^pip==(\S+)$")):
+        locked = re.findall(pattern, (repo_root / lock).read_text(encoding="utf-8"), re.M)
+        assert len(locked) == 1 and Version(locked[0]) >= Version(_PIP_FLOOR), (lock, locked)

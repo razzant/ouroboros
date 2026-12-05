@@ -15,7 +15,9 @@ hears once that the setting is gone and what still holds. An empty Light model f
 for every call since the owner's decision of 15 Nov 2026: an install whose box is ticked under a cloud
 Main hears once which calls moved to its local model. The limit of requests at once per model
 became the owner's own number: an install whose document still shows the 3 earlier releases saved by
-themselves hears once that it now reads as not set. (Which reviewers run is no longer a notice
+themselves hears once that it now reads as not set. A role nobody set no longer takes an API key's defaults
+beside a subscription Main: an install whose Light or Fallback models ran on a key that way hears once where they
+run now. (Which reviewers run is no longer a notice
 of this module: the review lanes became rows of the subagent catalog, and the
 migration's own one-time report — ``server_maintenance._startup_review_pool_notice``
 — says which rows run now.)
@@ -25,8 +27,8 @@ show — a key absent from the document, an invalid value, a saved value, an
 environment variable, the imported legacy sections. A saved value is never
 presented as proof of a manual choice. Delivery follows the existing
 retired-settings notice (``server_maintenance``): nothing is sent while no owner
-chat is bound, and nothing is marked then but the Light rule's notice (judged at the
-first start of its version: ``light_local_notice``); ``state.json`` records each notice only after
+chat is bound, and nothing is marked then but the notices judged at the first start of their
+version (``light_local_notice``, ``subscription_roles_notice``); ``state.json`` records each notice only after
 it was handed to the owner-chat writer, so a failed write is retried at a later
 boot rather than claimed as published.
 
@@ -54,7 +56,8 @@ REVIEW_ENFORCEMENT_NOTICE_KEY = "review_enforcement_notified"
 LIGHT_LOCAL_NOTICE_KEY = "light_local_box_notified"
 MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
-BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY)
+SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
+BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
                                SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY)
 _CALL_CEILING_KEY = "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC"
@@ -207,6 +210,43 @@ def light_local_notice(settings: Mapping[str, Any]) -> str:
     return said + " Untick the box under Light in Settings › Models to keep them on Main."
 
 
+def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
+    """The owner-facing sentence that roles nobody set now stay on a subscription Main (owner: after an update the
+    old automatic assignments go too, for a role set nowhere), owed once to an older install this moves: an unset
+    Light or Fallback chain whose earlier proposal a key here served (``server_runtime.provider_slot_proposals`` by
+    the key alone; an entry no key serves ran there before too). A role saved, blank included, set by an operator's
+    variable or run locally by its box moves nothing. Judged once at the first start of this version, like
+    ``light_local_notice``; a fresh install is born with it marked. It names routes, never a price."""
+    from ouroboros.config import _parse_model_list
+    from ouroboros.deployment_policy import checker
+    from ouroboros.provider_models import model_has_credentials_in_settings
+    from ouroboros.route_choice import box_checked
+    from ouroboros.server_runtime import provider_slot_proposals, subscription_slot_defaults
+    from ouroboros.settings_integrity import operator_variables
+    from ouroboros.settings_scales import normalize_safety_mode
+
+    view = dict(settings)
+    if not subscription_slot_defaults(view):
+        return ""
+    held = set(document or {}) | set(operator_variables(os.environ, ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS")))
+    before = provider_slot_proposals(view, by_key_only=True)
+
+    def keyed(key: str, box: str) -> List[str]:  # the entries of its earlier proposal a key here served
+        return [] if key in held or box_checked(view.get(box)) else [
+            model for model in _parse_model_list(before.get(key, ""))
+            if model_has_credentials_in_settings(model, view, use_local=False)]
+
+    light, chain = keyed("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT"), keyed("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK")
+    checks = checker() is None and not str(view.get("OUROBOROS_MODEL_SAFETY") or "").strip() and any(
+        normalize_safety_mode(view.get(key)) != "off"
+        for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
+    who = "Light and the Safety checks that follow it now run" if checks else "Light now runs"
+    moved = ([f"{who} on Main instead of {light[0]}"] if light else []) + (
+        [f"the Fallback models {', '.join(chain)} are no longer tried"] if chain else [])
+    return ("⚙️ Main runs on a subscription here, so roles you have not set no longer run on an API key by default: "
+            + "; ".join(moved) + ". To put a role on a key again, choose its model in Settings › Models.") if moved else ""
+
+
 def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
     """The owner-facing sentence that a saved 3 in "Requests at once per model" reads as not set (owner 13.11, 6A).
 
@@ -329,8 +369,12 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             # Display-only backup values never authorize delivery. The Light rule is judged at the first start of
             # this version: an upgraded install with no owner to tell yet (a first state is born with it marked) ran
             # no work under the old rule, so it is marked now and a box it has or gets is never told as news.
-            if known and not state.get(LIGHT_LOCAL_NOTICE_KEY):  # an unconfirmed state (a recovery, a stale read) leaves it owed
-                update_state(lambda st: st.setdefault(LIGHT_LOCAL_NOTICE_KEY, utc_now_iso()))
+            def judged(st: dict) -> None:  # the subscription roles' rule too: judged at the same first start
+                for marker in (LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY):
+                    st.setdefault(marker, utc_now_iso())
+
+            if known and not (state.get(LIGHT_LOCAL_NOTICE_KEY) and state.get(SUBSCRIPTION_ROLES_NOTICE_KEY)):
+                update_state(judged)  # an unconfirmed state (a recovery, a stale read) leaves them owed
             return
         owner_chat = int(owner_chat)
         owed = []
@@ -364,6 +408,9 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
                 owed.append((LEGACY_MEMORY_NOTICE_KEY, text, "legacy_memory_notice"))
         if not state.get(LIGHT_LOCAL_NOTICE_KEY):  # judged once: an install it does not move is marked unsent
             owed.append((LIGHT_LOCAL_NOTICE_KEY, light_local_notice(settings or {}), "light_local_box_notice"))
+        if not state.get(SUBSCRIPTION_ROLES_NOTICE_KEY):  # judged once, as the Light rule is
+            owed.append((SUBSCRIPTION_ROLES_NOTICE_KEY, subscription_roles_notice(_raw_settings_document(), settings or {}),
+                         "subscription_roles_notice"))
         for key, text, system_type in owed:
             # require_write: a chat row that could not be written raises, so the
             # notice stays owed instead of being marked as published.

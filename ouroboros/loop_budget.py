@@ -65,7 +65,7 @@ def _next_round_pays(ctx: Any) -> bool:
     from ouroboros.provider_models import provider_for_model
     from ouroboros.usage_accounting import paid_admission
 
-    return paid_admission("local" if ctx.active_use_local else provider_for_model(str(ctx.active_model or "")), None)
+    return paid_admission(provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)), None)
 
 
 def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:

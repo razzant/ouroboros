@@ -389,8 +389,10 @@ def model_role_slot_override(task_metadata: Mapping, read: Callable[[str], Any] 
     if role == "safety" and not str(read(key) or "").strip():
         role, key = "light", MODEL_ROLE_SETTINGS["light"]  # the Supervisor has no box: an empty slot checks on Light's route
     model = str(read(key) or "").strip()
-    box = f"USE_LOCAL_{role.upper()}"  # Vision, the Supervisor's own slot and the helper roles have none
-    use_local = box in SETTINGS_DEFAULTS and box_checked(read(box), typed=_typed(read))
+    box = f"USE_LOCAL_{role.upper()}"
+    if box not in SETTINGS_DEFAULTS:  # Vision, the Supervisor's own slot and the helper roles: the label is their lane
+        return (model.removesuffix(" (local)"), model.endswith(" (local)")) if model else None
+    use_local = box_checked(read(box), typed=_typed(read))
     if not model:
         if not use_local or box_checked(read("USE_LOCAL_MAIN"), typed=_typed(read)):
             return None

@@ -116,13 +116,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list])
 
 
 def _resolver_route(model: str) -> RouteParts:
-    """The route the resolver reads; a `` (local)`` display spelling keeps the remote
-    head it always resolved to, its suffix staying part of the model id."""
-    text = str(model or "").strip()
-    if not text.endswith(" (local)"):
-        return parse_model_route(text)
-    inner = parse_model_route(text[:-len(" (local)")])
-    return RouteParts(inner.kind, inner.connection, inner.model + " (local)", valid=inner.valid)
+    """The route the resolver reads: always the network's, where a trailing `` (local)`` is part of the model id."""
+    return parse_model_route(model, use_local=False)
 
 
 def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
@@ -198,7 +193,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         snapshot["OPENAI_BASE_URL"] = copy.deepcopy(read("OPENAI_BASE_URL", ""))
     endpoint = target["base_url"]
     capability_endpoint = (openrouter_capability_base_url(endpoint) if provider == "openrouter"
-                           else capability_base_url(model, snapshot))
+                           else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint}
     if witnessed is not None:

@@ -958,17 +958,27 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
 
 
 def test_the_main_chat_follows_mains_destination_as_mains_own_rule_resolves_it(room):
-    """One resolver names Main's destination for both Ultrafast rules: a model the document labels local is local
-    whatever its box says, and the pinned account belongs to a subscription route alone."""
+    """One resolver names Main's destination for both Ultrafast rules: the old unheaded spelling of a local Main is
+    local whatever its box says; a headed id that ends in `` (local)`` (``kind::``, a named engine's) is a network id
+    under an unticked box, as Main's sends read it, and the local runtime under a ticked one; the pinned account
+    belongs to a subscription route alone, a named engine's too."""
     from ouroboros.gateway.owner_effort import _chat_destination, _main_destination
     from ouroboros.gateway.owner_settings import settings_in_place_of
 
+    remote = "claudexor@build-box::codex=gpt-6 (local)"
+    legacy = {"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": False}
     for values, expected in (
             ({}, [SOL, False, "acc-main"]),
-            ({"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": False}, ["qwen3 (local)", True, ""]),
+            (legacy, ["qwen3 (local)", True, ""]),
+            ({"OUROBOROS_MODEL": "qwen3 (local)", "USE_LOCAL_MAIN": True}, ["qwen3 (local)", True, ""]),
+            ({"OUROBOROS_MODEL": f"{SOL} (local)"}, [f"{SOL} (local)", False, "acc-main"]),
+            ({"OUROBOROS_MODEL": remote}, [remote, False, "acc-main"]),
+            ({"OUROBOROS_MODEL": remote, "USE_LOCAL_MAIN": True}, [remote, True, ""]),
             ({"OUROBOROS_MODEL": OPUS}, [OPUS, False, ""])):
         settings = settings_in_place_of({**_saved(), **values})
-        assert _main_destination(settings) == _chat_destination(settings) == expected
+        assert _main_destination(settings) == _chat_destination(settings) == expected, values
+        if values is not legacy:  # Main's send takes the box's lane for this old spelling too: not settled here
+            assert list(route_choice.following_route("main", read=settings.get)) == expected[:2], values
     own = settings_in_place_of({**_saved(), "OUROBOROS_MAIN_CHAT_MODEL": ASTRA})
     assert _chat_destination(own) == [ASTRA, False, ""] and _main_destination(own) == [SOL, False, "acc-main"]
 
@@ -1035,6 +1045,7 @@ def test_mains_own_ultrafast_never_moves_to_another_system_route_unconfirmed(roo
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route
 
     _, client = room
+    save_owner({**OWNER, "OUROBOROS_MODEL_LIGHT": LUNA})  # its own, so the Safety Supervisor does not move with Main
     assert _main_tier(client, "ultrafast", _binding()).status_code == 200
     before = config.SETTINGS_PATH.read_bytes()
     moved = _main_model(client, ASTRA)

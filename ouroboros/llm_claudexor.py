@@ -448,7 +448,7 @@ def cache_key_for_model(model: str) -> str:
     """
     from ouroboros.provider_models import provider_for_model
 
-    if provider_for_model(model) != "claudexor":
+    if provider_for_model(model, use_local=False) != "claudexor":  # the key of a network send; a local one has none
         return ""
     label = re.sub(r"[^A-Za-z0-9._-]+", "-", str(model).rsplit("=", 1)[-1]).strip("-")[:40] or "model"
     digest = hashlib.sha256(f"{config.DATA_DIR}\0{model}".encode("utf-8")).hexdigest()[:16]

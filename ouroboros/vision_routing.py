@@ -46,9 +46,10 @@ import threading
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
-from ouroboros.config import get_image_input_mode, get_vision_caption_timeout_sec, get_vision_model, resolve_effort
+from ouroboros.config import get_image_input_mode, get_vision_caption_timeout_sec, resolve_effort
 from ouroboros.context_assembly_trace import note_image_projection
 from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout_with_deadline
+from ouroboros.model_slots import local_lane_label
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.provider_models import image_input_from_modalities, provider_for_model, supports_vision
 from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso
@@ -93,7 +94,7 @@ class VisionRoutingContext:
     drive_root: pathlib.Path | None = None
     task_id: str = ""
     event_queue: Any = None
-    use_local: bool = False
+    use_local: Optional[bool] = None
     task_attempt: Any = None
     deadline_ts: Any = None
     model_role: str = "main"
@@ -219,10 +220,10 @@ def route_image_input(model: str) -> ImageInputEvidence:
     The route resolves from current settings, as every send's ``LLMClient()`` does. Reads the
     shared store on every call and never fetches, so a worker or a cold VLM child sees what any
     process recorded under the canonical root. Claudexor routes answer from their account
-    catalog instead; a local lane has no catalog.
+    catalog instead; a local lane has no catalog and is not asked.
     """
     name = str(model or "").strip()
-    if not name or provider_for_model(name) in {"local", "claudexor"}:
+    if not name or provider_for_model(name, use_local=False) == "claudexor":
         return ImageInputEvidence()
     try:
         from ouroboros import capability_evidence as evidence
@@ -244,20 +245,20 @@ def route_image_input(model: str) -> ImageInputEvidence:
         return ImageInputEvidence()
 
 
-def own_lane_without_images(model: str, *, use_local: bool = False) -> str:
+def own_lane_without_images(model: str, *, use_local: Optional[bool] = None) -> str:
     """Our own lane that cannot carry image bytes, named; "" when the transport carries them.
 
     Decided by the resolved lane (``use_local``, our own provider namespace), never
     by what a model is called: the limit is ours, not evidence about the model.
     """
-    return _OWN_LANES_WITHOUT_IMAGES.get("local" if use_local else provider_for_model(model), "")
+    return _OWN_LANES_WITHOUT_IMAGES.get(provider_for_model(model, use_local=use_local), "")
 
 
 def _metadata_says_no(model: str) -> str:
     fact = route_image_input(model)
     if fact.verdict is False and fact.source:
         return f"{fact.source}, observed {fact.observed_at[:10]} UTC, lists no image input for this model"
-    if provider_for_model(model) == "claudexor":
+    if provider_for_model(model, use_local=False) == "claudexor":
         return "the Claudexor model catalog of this account lists no image input for this model"
     return "this route's model metadata lists no image input for this model"
 
@@ -278,16 +279,42 @@ def _image_input_verdict(model: str, **binding: Any) -> Optional[bool]:
         return None
 
 
-def _unique(models: Iterable[Any], seen: set) -> List[str]:
-    texts = [str(model or "").strip() for model in models]
-    return [text for text in texts if text and not (text in seen or seen.add(text))]  # order kept, first wins
+def candidate_routes(candidates: Iterable[Any], seen: set) -> List[Tuple[str, bool]]:
+    """Each candidate's ``(model, use_local)``, order kept, first wins. A bare id's label is its lane."""
+    routes = []
+    for candidate in candidates:
+        model, use_local = candidate if isinstance(candidate, tuple) else (candidate, None)
+        text = str(model or "").strip()
+        if use_local is None:
+            text, use_local = text.removesuffix(" (local)"), text.endswith(" (local)")
+        if text and (text, use_local) not in seen:
+            seen.add((text, use_local))
+            routes.append((text, use_local))
+    return routes
+
+
+def acting_candidate(ctx: Any) -> Tuple[str, Optional[bool]]:
+    """The route a task acts on now, as an image candidate."""
+    model = getattr(ctx, "active_model", "")
+    return (model, getattr(ctx, "active_use_local", None)) if model else (
+        getattr(ctx, "task_model_override", ""), getattr(ctx, "task_use_local_override", None))
+
+
+def chain_candidates() -> List[Tuple[str, bool]]:
+    """The fallback chain's models, each on the chain's one lane."""
+    from ouroboros.config import parse_fallback_chain
+    from ouroboros.route_choice import box_checked
+
+    use_local = box_checked(runtime_setting("USE_LOCAL_FALLBACK", ""), typed=True)
+    return [(model, use_local) for model in parse_fallback_chain()]
 
 
 def choose_image_model(explicit: Iterable[Any], automatic: Iterable[Any], *,
                        refused: Optional[Callable[[str], str]] = None) -> Tuple[str, List[Tuple[str, str]]]:
     """Pick the model that receives an image for a VLM or caption call.
 
-    Returns ``(model, passed_over)``: ``model`` is "" when nothing can take the
+    A candidate is its ``(model, use_local)`` pair, or a bare id. Returns
+    ``(model, passed_over)``: ``model`` is "" when nothing can take the
     image, and ``passed_over`` pairs each skipped candidate with why. An explicit
     model (an owner-switched vision route, ``vlm_query model=``, the vision slot)
     is called even when its metadata says no; only our own lane's limit, or its
@@ -297,20 +324,20 @@ def choose_image_model(explicit: Iterable[Any], automatic: Iterable[Any], *,
     """
     passed_over: List[Tuple[str, str]] = []
     seen: set = set()
-    for model in _unique(explicit, seen):
-        lane = own_lane_without_images(model)
+    for model, use_local in candidate_routes(explicit, seen):
+        lane = own_lane_without_images(model, use_local=use_local)
         why = f"our {lane} transport lane cannot carry images" if lane else (refused(model) if refused else "")
         if not why:
             return model, passed_over
-        passed_over.append((model, why))
+        passed_over.append((local_lane_label(model, use_local), why))
     unknown = ""
-    for model in _unique(automatic, seen):
-        lane = own_lane_without_images(model)
+    for model, use_local in candidate_routes(automatic, seen):
+        lane = own_lane_without_images(model, use_local=use_local)
         why = f"our {lane} transport lane cannot carry images" if lane else (refused(model) if refused else "")
         if why:
-            passed_over.append((model, why))
+            passed_over.append((local_lane_label(model, use_local), why))
             continue
-        verdict = _image_input_verdict(model, model_role="vision")
+        verdict = _image_input_verdict(model, model_role="vision", use_local=False)
         if verdict is True:
             return model, passed_over
         if verdict is None:
@@ -341,32 +368,20 @@ def resolve_vision_caption_model(ctx: Any, llm: Any, *, use_local: bool = False,
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None
     if override:
-        return "" if override.get("use_local") else choose_image_model([override["model"]], (), refused=refused)[0]
-    explicit = str(runtime_setting("OUROBOROS_MODEL_VISION", "") or "").strip()
-    if use_local and not explicit:
+        return "" if override.get("use_local") else choose_image_model([(override["model"], False)], (), refused=refused)[0]
+    from ouroboros.route_choice import following_route, model_role_slot_override
+
+    explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
+    if use_local and explicit is None:
         return ""
-    from ouroboros.model_slots import local_lane_label, slot_lane_label
-
-    # Each candidate as it routes: a slot on our local lane is passed over by name.
-    automatic = [
-        slot_lane_label("vision", get_vision_model()),
-        local_lane_label(getattr(ctx, "model", ""), bool(getattr(ctx, "use_local", False))),
-        local_lane_label(getattr(ctx, "active_model", "") or getattr(ctx, "task_model_override", ""),
-                         bool(getattr(ctx, "active_use_local", False))),
-    ]
+    # Each candidate as it routes: one on our local lane is passed over by name.
+    automatic = [following_route("vision"), (getattr(ctx, "model", ""), getattr(ctx, "use_local", None)),
+                 acting_candidate(ctx), following_route("light"), *chain_candidates()]
     try:
-        from ouroboros.config import parse_fallback_chain
-        from ouroboros.route_choice import following_route
-
-        automatic.append(local_lane_label(*following_route("light")))
-        automatic.extend(slot_lane_label("fallback", model) for model in parse_fallback_chain())
+        automatic.append(following_route("main", llm))
     except Exception:
         pass
-    try:
-        automatic.append(slot_lane_label("main", llm.default_model()))
-    except Exception:
-        pass
-    return choose_image_model([explicit], automatic, refused=refused)[0]
+    return choose_image_model([explicit or ""], automatic, refused=refused)[0]
 
 
 # --- The projection policy ---------------------------------------------------
@@ -508,10 +523,10 @@ def image_route_key(model: str, role: str = "vision", pin: Optional[str] = None)
     Another model, provider, endpoint, routing option, API key or account is another route: a
     fallback never inherits a refusal (OpenRouter's public catalog scope included), and equal model
     strings with different accounts are different routes (``model_slots.route_binding``: ``role``'s
-    account unless ``pin`` names one; Auto and API routes have none). "" for our local lane.
+    account unless ``pin`` names one; Auto and API routes have none). Our local lane carries no image and is not asked.
     """
     name = str(model or "").strip()
-    if not name or provider_for_model(name) == "local":
+    if not name:
         return ""
     try:
         from ouroboros.llm import LLMClient
@@ -838,7 +853,7 @@ def _project(messages: List[Dict[str, Any]], routing: VisionRoutingContext, purp
         return _rewrite(messages, lambda block: (text, 'refusal_marker') if (text := _refused_marker(block, refused))
                         is not None else None) if refused else messages
     if mode == "auto" and not lane:
-        verdict = _image_input_verdict(routing.model, model_role=routing.model_role,
+        verdict = _image_input_verdict(routing.model, model_role=routing.model_role, use_local=routing.use_local,
                                        model_account_override=routing.model_account_override)
         if verdict is not False:
             messages = prepare_route_images(messages, routing.model)

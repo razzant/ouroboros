@@ -18,7 +18,7 @@ from ouroboros.config import (
     SETTINGS_DEFAULTS, defaults_for_settings_document, normalize_settings_raw, serialize_settings,
 )
 from ouroboros.settings_scales import (
-    EFFORT_FORMAT_KEY, LOCAL_GPU_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY,
+    EFFORT_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, LOCAL_GPU_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY,
     SUBAGENT_CAP_FORMAT_KEY,
     document_optional_value, normalize_effort_document, optional_bound_value,
 )
@@ -180,11 +180,11 @@ def build_colab_settings(
     # review-lane migration) runs BEFORE the defaults are merged — after the merge the
     # renamed key is already present as its default and the customization under the
     # former key is lost, then written back to Drive as the owner's choice. Private
-    # sentinel keys stay out of the document.
+    # sentinel keys stay out of the document; its format markers and local-only Fallback stay in.
     loaded = {k: v for k, v in normalize_settings_raw(document).items()
               if not str(k).startswith("_") or k in (EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, MODEL_CAP_FORMAT_KEY,
                                                       SUBAGENT_CAP_FORMAT_KEY,
-                                                      LOCAL_GPU_FORMAT_KEY)} if document else {}
+                                                      LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY)} if document else {}
     if OWNER_CAP_FORMAT_KEY not in document and optional_bound_value(OWNER_CAP_KEY, document.get(OWNER_CAP_KEY)) == 1:
         loaded[OWNER_CAP_KEY] = ""  # Colab's own first-launch 1, read once as blank (migration A)
     settings.update(normalize_effort_document(loaded))
@@ -208,18 +208,35 @@ def build_colab_settings(
     )
     if network_password:
         settings["OUROBOROS_NETWORK_PASSWORD"] = network_password
-    # Slots the document does not author take the configured provider's proposals (the
-    # loader's rule): an OpenAI-only Colab gets OpenAI's ids, while saved values and the
-    # explicit model overrides above stay. The freshly collected secrets are in the
-    # document, so a first launch's factory catalog (never-configured cell) is minted from
-    # the provider it holds credentials for and pinned on Drive by this very write.
+    # This write authors every key it holds. A model role, its local lane and its account the document leaves
+    # unset are taken as the server's read of this document takes them (``config.settings_of_document``: a saved
+    # value beats the environment, blank included; an operator's own variable stands in, never our mirror of one),
+    # so a role and the account and lane beside it arrive together. An unset Light or Fallbacks stays unsaved and
+    # follows the configured access, as an untouched Settings proposal does: an OpenAI-only Colab gets OpenAI's
+    # ids, a subscription Main no paid service role, a local Fallback box ticked later the local chain. Saved values
+    # and the explicit model overrides above stay. The freshly collected secrets are in the document, so a first
+    # launch's factory catalog (never-configured cell) is minted from the provider it holds credentials for and
+    # pinned on Drive by this very write.
+    from ouroboros.config import settings_of_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.review_pool_migration import apply_at_read_seam
     from ouroboros.server_runtime import (
-        apply_runtime_provider_defaults, authored_model_slots, propose_unauthored_model_slots,
+        MODEL_SLOT_KEYS, SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, propose_unauthored_model_slots,
     )
-    propose_unauthored_model_slots(settings, authored_model_slots(loaded))
+    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+
+    routes = {*SAVED_MODEL_ROLE_KEYS, MODEL_ACCOUNTS_KEY,
+              *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_"))}
+    stood_in: Dict[str, Any] = {}
+    with settings_read_environ(skill_environ()):
+        settings_of_document(document, present=present, sources_out=stood_in)
+    settings.update({key: value for key, value in stood_in.items() if key in routes})
+    following = set(MODEL_SLOT_KEYS) - loaded.keys() - stood_in.keys()
+    propose_unauthored_model_slots(settings, set(MODEL_SLOT_KEYS) - following)
     settings, _changed, _changed_keys = apply_runtime_provider_defaults(settings)
     apply_at_read_seam(settings, merged=True)
+    for key in following & {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"}:
+        settings.pop(key, None)
     return settings
 
 

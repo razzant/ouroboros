@@ -492,19 +492,38 @@ def _held_popen(monkeypatch, marker, hold, seen):
 @pytest.mark.parametrize("producer", ["run_command", "skill_exec", "extension"])
 def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registry, monkeypatch, producer):
     runner = extension_process_runner
+    module = {"run_command": shell_process, "skill_exec": skill_exec, "extension": runner}[producer]
     marker = f"ob1656-{producer}"
     cmd = [sys.executable, "-c", "import time; time.sleep(60)", marker]
-    hold, seen, results = threading.Event(), [], []
-    _held_popen(monkeypatch, marker, hold, seen)
-    if producer == "extension":  # only the runner's own child argv becomes the sleeper; its owner code is real
-        popen = subprocess.Popen
-
-        def runner_child(argv, **kwargs):  # the stdlib class through the producers' own door, born contained
-            return (shell_process.contained_popen(popen, cmd, **kwargs)
-                    if "ouroboros.extension_process_runner" in argv else popen(argv, **kwargs))
-
-        monkeypatch.setattr(runner.subprocess, "Popen", runner_child)
+    hold, commands_done = threading.Event(), threading.Event()
+    phases, results, command_owners = {}, [], []
     data = registry.data
+    spawn, retire = module.contained_popen, module.retire_tracked
+    wait = shell_process._start_settled.wait
+    kill, end_tree = shell_process._kill_process_group, shell_process._end_tree
+    exit_observed, start_step = shell_process._exit_observed, owned_shutdown._start
+    child = deadline = None
+
+    def reap_own(proc):
+        if not vars(proc).get("_ouroboros_tree_settled"):
+            end_tree(proc)
+            proc.wait(timeout=5)
+            _wait(lambda: retire(proc), why=lambda: f"tree of {proc.pid} still runs")
+
+    def hold_own_start(popen_cls, argv, **kwargs):
+        if threading.current_thread() is not thread:
+            return spawn(popen_cls, argv, **kwargs)
+        if producer == "extension":
+            assert list(argv[1:3]) == ["-m", "ouroboros.extension_process_runner"], argv
+            argv = cmd  # only this test's extension invocation gets the sleeper
+        else:
+            assert list(argv) == cmd, argv
+        proc = spawn(popen_cls, argv, **kwargs)
+        registry.started.append(proc)  # own the handle before any wait or publication
+        if hold.wait(30) and "pending" in phases:
+            return proc
+        reap_own(proc)  # a start finishing after the initial wait still must not escape
+        raise RuntimeError("publication released without reaching the command owner's wait")
 
     def produce():
         try:
@@ -521,26 +540,106 @@ def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registr
             results.append(exc)
 
     thread = threading.Thread(target=produce, name=f"real-{producer}", daemon=True)
-    thread.start()
-    _wait(lambda: seen and shell_process._spawning_subprocesses == 1, why=lambda: (results, seen))
-    child = seen[0]
-    registry.started.append(child)
-    owned_shutdown.begin_owned_stop(data)
-    outcome = {}
-    stop = threading.Thread(target=lambda: outcome.update(owned_shutdown.stop_owned_work(data)))
-    stop.start()
-    time.sleep(0.3)
-    assert stop.is_alive() and child.poll() is None
-    hold.set()
-    stop.join(15)
-    thread.join(15)
-    assert not stop.is_alive() and not thread.is_alive()
-    assert _stopped(child), "published into the begun stop: the producer's own start ended it"
-    assert outcome["memory_unconfirmed"].get("commands") is None, "the stop confirmed the late child's exit"
-    if producer == "extension":
-        assert isinstance(results[0], BaseException) and runner.extension_child_was_spawned(results[0]) is True
-    joined = owned_shutdown.stop_owned_work(data)  # after the producer settled: nothing in memory is owed
-    assert joined.get("memory_unconfirmed", {}).get("commands") is None
+
+    def from_starter(proc):
+        return proc is child and threading.current_thread() is thread
+
+    def release_on_wait(timeout=None):
+        # The command owner took its first snapshot and its real wait_for predicate was false.
+        if not hold.is_set():
+            phases["pending"] = (shell_process._spawning_subprocesses, child in shell_process._active_subprocesses)
+            phases["release_left_s"] = deadline - time.monotonic()
+            hold.set()
+        return wait(timeout)
+
+    def observe_starter(proc):
+        if not from_starter(proc) or "starter" in phases:
+            return kill(proc)
+        phases["starter"] = (proc in shell_process._active_subprocesses,
+                             shell_process._spawning_subprocesses, proc.poll())
+        kill(proc)
+        # tracked_start has not released its publication count. A later sweep or the
+        # producer's retirement cannot be the proof of this first request.
+        phases["starter_exit"] = (
+            phases["starter"] == (True, 1, None) and time.monotonic() < deadline
+            and "stop_sweep" not in phases and exit_observed(proc, deadline)
+            and time.monotonic() <= deadline and "stop_sweep" not in phases
+        )
+
+    def mark_stop_sweep(proc):
+        if proc is child:
+            phases["stop_sweep"] = True
+        return end_tree(proc)
+
+    def remember_step(name, fn, results=None):
+        if name != "owned-stop-commands":
+            return start_step(name, fn, results)
+
+        def run():
+            try:
+                return fn()
+            finally:
+                commands_done.set()
+
+        worker = start_step(name, run, results)
+        command_owners.append(worker)
+        return worker
+
+    def retire_after_command_owner(proc, **kwargs):
+        # Choose the order after publication without stubbing either observation or retirement.
+        if from_starter(proc) and "pending" in phases and not commands_done.wait(15):
+            phases["retire_wait_timed_out"] = True
+        return retire(proc, **kwargs)
+
+    monkeypatch.setattr(module, "contained_popen", hold_own_start)
+    monkeypatch.setattr(module, "retire_tracked", retire_after_command_owner)
+    monkeypatch.setattr(shell_process._start_settled, "wait", release_on_wait)
+    monkeypatch.setattr(shell_process, "_kill_process_group", observe_starter)
+    monkeypatch.setattr(shell_process, "_end_tree", mark_stop_sweep)
+    monkeypatch.setattr(owned_shutdown, "_start", remember_step)
+    try:
+        try:
+            thread.start()
+            _wait(lambda: registry.started and shell_process._spawning_subprocesses == 1,
+                  why=lambda: (results, registry.started))
+            [child] = registry.started
+            phases["child_pid"] = child.pid
+            owned_shutdown.begin_owned_stop(data)
+            deadline = owned_shutdown.stop_deadline()
+            assert deadline is not None
+            outcome = owned_shutdown.stop_owned_work(data)
+        finally:
+            hold.set()
+            for worker in command_owners:
+                worker.join(15)  # the outer stop can return at its deadline before its command owner
+            commands_done.set()
+            if thread.ident is not None:
+                thread.join(15)
+        assert len(command_owners) == 1 and not any(w.is_alive() for w in (thread, *command_owners)), phases
+        assert "retire_wait_timed_out" not in phases, phases
+        assert phases.get("pending") == (1, False) and phases["release_left_s"] > 0, phases
+        assert phases.get("starter") == (True, 1, None), phases
+        assert phases.get("starter_exit") is True, ("first stop did not prove root and tree exit", phases)
+        assert child.poll() is not None and child not in shell_process._active_subprocesses, phases
+        assert shell_process._spawning_subprocesses == 0, phases
+        assert outcome["memory_unconfirmed"].get("commands") is None, (phases, outcome)
+        [result] = results
+        if producer == "extension":
+            # This stand-in never writes an extension protocol result.
+            message = "exited abnormally" if child.returncode else "did not write protocol result"
+            assert isinstance(result, runner.ExtensionProcessError) and message in str(result), result
+            assert runner.extension_child_was_spawned(result) is True
+        else:
+            if isinstance(result, BaseException):
+                raise result
+            assert (result.returncode if producer == "run_command" else result[0]) == child.returncode
+        joined = owned_shutdown.stop_owned_work(data)
+        assert joined.get("memory_unconfirmed", {}).get("commands") is None
+    finally:
+        for proc in tuple(registry.started):
+            reap_own(proc)  # failure cleanup never contributes to the assertions above
+        if thread.is_alive():
+            thread.join(15)
 
 
 POSIX_WITNESS = pytest.mark.skipif(os.name == "nt", reason="the retained POSIX group witness and its lock; a Windows Job has neither")
@@ -839,7 +938,6 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
         witness.leave()
 
 
-@POSIX_WITNESS
 @pytest.mark.parametrize("left_by_the_owner, retired", [(None, True), (False, False)], ids=["a measured retirement", "a lost witness"])
 def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(monkeypatch, left_by_the_owner, retired):
     """A wait for the handle's other owner that ran the deadline out: no new sample is taken, and only the proof a
@@ -861,6 +959,7 @@ def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(mon
     assert samples == ["read"], "nothing is measured once the deadline came"
 
 
+@POSIX_WITNESS
 @pytest.mark.parametrize("unknown", ["reaped unseen", "reaped after its exit was seen", "birth unread at creation"])
 def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, unknown):
     """Not contention: the leader was reaped by someone else (before its Popen saw the exit, so the witness field is

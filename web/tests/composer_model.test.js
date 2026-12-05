@@ -1564,6 +1564,47 @@ test('a room following a Main on a subscription with its Local box pins the conf
     chat.controls.destroy();
 });
 
+// Main's published route states its lane (`main_route.use_local`, its Local box), and a network id may itself end in
+// ` (local)`: under an unticked box such a headed id runs on the network, never on the configured local model.
+const LABELLED_NETWORK = 'openai-compatible@work::my/model (local)';
+const LOCAL_GGUF = 'qwen3-8b-q4_k_m.gguf';
+const WITH_LOCAL = { ...CATALOG, items: [...CATALOG.items,
+    { provider_id: 'local', provider: 'Local', id: LOCAL_GGUF, name: LOCAL_GGUF, value: LOCAL_GGUF, use_local: true }] };
+
+test('a room following a Main on a network id that ends in ` (local)` stands on that route, and pinning it moves no model', async () => {
+    const r = room({ main: LABELLED_NETWORK, storeOptions: { catalog: WITH_LOCAL } });
+    await r.open();
+    assert.equal(r.rows()[1].key, `route|${LABELLED_NETWORK}`, 'Recent names the model the room runs on now');
+    await r.take(`route|${LABELLED_NETWORK}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()],
+        [[{ kind: 'model', model: LABELLED_NETWORK, use_local: false, project_id: 'p7' }], null], 'Main\'s pair, kept: no new work');
+    r.controls.destroy();
+});
+
+test('from a Main on such a network id the configured local model is another model: picking it makes the next message a new task', async () => {
+    const r = room({ main: LABELLED_NETWORK, storeOptions: { catalog: WITH_LOCAL, recents: [route(LOCAL_GGUF, true)] } });
+    await r.open();
+    await r.take(`local|${LOCAL_GGUF}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()?.token],
+        [[{ kind: 'model', model: LOCAL_GGUF, use_local: true, project_id: 'p7' }], tokenOf('p7', LOCAL_GGUF)]);
+    r.controls.destroy();
+});
+
+test('the old unheaded spelling of a local Main keeps its label\'s lane under an unticked box: a follower stands on the local model', async () => {
+    // `qwen3 (local)` saved before Main had its Local box, as the host still reads it for a room it registers
+    // (`owner_effort._effective_main_route`); only a headed id ending so is a network id.
+    const r = room({ main: 'qwen3 (local)', storeOptions: { catalog: WITH_LOCAL } });
+    await r.open();
+    assert.equal(r.rows()[1].key, `local|${LOCAL_GGUF}`);
+    await r.take(`local|${LOCAL_GGUF}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()],
+        [[{ kind: 'model', model: LOCAL_GGUF, use_local: true, project_id: 'p7' }], null], 'the lane it ran on: no new work');
+    r.controls.destroy();
+});
+
 test('back on the model the room had, the next message is an ordinary one again', async () => {
     const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(GLM), route(SOL)] } });
     await r.open();
