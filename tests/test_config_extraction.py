@@ -128,6 +128,10 @@ _ADDED_OWNERS = {
     # stays the environment's, and a merged write does not author it (config read and persist seams).
     "SAVED_CHOICE_SETTINGS": settings_defaults,
     "unauthored_saved_choices": settings_defaults,
+    # The explicitly chosen GitHub code copy: the marker of a saved choice and the older whole-form blank it tells
+    # apart (config read and persist seams, the GitHub origin endpoint).
+    "GITHUB_LOCAL_REVISION": settings_defaults,
+    "legacy_github_blank": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
     "get_promote_confirm_wait_sec": runtime_limits,
