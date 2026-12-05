@@ -592,10 +592,15 @@ def test_frozen_history_page_refreshes_receipt_without_changing_positions(world,
 
     before = bounded_receipt_history(world, monkeypatch)
     endpoint = make_chat_history_endpoint(world.root)
-    # A newer canonical revision, stored as such: the receipt lock derives a merged receipt's coverage itself.
+    # A newer canonical revision, stored as such: the receipt lock derives a merged receipt's coverage itself. Its
+    # facts must change what the owner reads: readers project coverage from the receipt's facts, so a gap list alone
+    # cannot (a declaration without a host record reads so whatever codes ride beside it). Here the declared head's
+    # tree is another tree than the merged one, with the gap the lock writes for it.
     record = read_result(world.root, "merge-task")
     (current,) = record["merge_receipts"]
-    current["coverage"]["gaps"], current["revision"] = ["head_tree_unavailable"], 4
+    differs = "merged_tree_differs_from_reviewed_head"
+    current["coverage"].update(reviewed_head_tree="e" * 40, gaps=[*current["coverage"]["gaps"], differs])
+    current["revision"] = 4
     seed_result(world.root, "merge-task", record)
     assert _receipts(world) == [current]
     # No new delivery: re-reading a physically frozen page must still obtain current truth.
@@ -609,7 +614,7 @@ def test_frozen_history_page_refreshes_receipt_without_changing_positions(world,
     (earlier,) = [r for r in before["messages"] if r.get("card_row_id")]
     # The page says the current receipt in words; its code stays in the receipt (and the PR body, the tool result).
     assert row["card_row_revision"] == 4 and row["text"] == merge_receipts.card_row_text(current) != earlier["text"]
-    assert "head_tree_unavailable" not in row["text"] and current["coverage"]["gaps"] == ["head_tree_unavailable"]
+    assert differs not in row["text"] and differs in current["coverage"]["gaps"]
 
 
 # --- a named host review record (review_record_id) supplies the reviewed subject ---------
