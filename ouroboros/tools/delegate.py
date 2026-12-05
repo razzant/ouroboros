@@ -36,6 +36,7 @@ from ouroboros.subagent_work_order import (  # noqa: F401 - compatibility re-exp
     assignment_instructions as _assignment_instructions,
     session_design_navigation,
     session_host_references,
+    start_assignment, start_owner_evidence,
 )
 from ouroboros.subagent_work_order import (
     in_place_scratch, knowledge_notes_parameter, session_host_sources, session_service_directories,
@@ -471,11 +472,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     if not recovering:
         if mode is not None:
             authority = delegated_run_shape(not authority.investigation, authority.access, mode)
-        assignment = "" if bool(actor.get("compiled_work_order")) else _assignment_instructions(ctx)
         payload_skill = (payload_auth or {}).get("resource_ref", {}).get("skill_name", "") if ceiling_authority.access != "readonly" and authority.mode != "ask" else ""
-        instructions = _host_instructions(
-            authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context,
-        )
     start_attempted, requested = recovering, False  # Recovery may already own a physical run.
     registry_preparation = ExitStack()
     try:  # a retry or continuation keeps its recorded engine; a fresh start the domain's (``execution_domain``)
@@ -528,6 +525,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                     override_plan_readiness=override_plan_readiness, plan_answers=_plan_answers)
                 if refusal:
                     return refusal
+            assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows)
+            instructions = _host_instructions(
+                authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
             inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")))
             if refusal:
                 return refusal
@@ -595,9 +595,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if authority.access == "full":
                 gateway.ensure_full_access(scope_root)
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
-            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_body=None if continuation_token else f"{text}\n{instructions}", named_notes="" if continuation_token else _named_notes[0])
+            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0])
             held = getattr(ctx, "_session_held_heads", None)
-            request_body = _start_request(ctx, route, authority, scope_root, continuation.prompt or text,
+            request_body = _start_request(ctx, route, authority, scope_root, continuation.prompt if continuation.facts else text,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))
             request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
@@ -634,7 +634,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             **actor_facts,
             processing=processing_info, **({"row_processing": row_processing} if isinstance(row_processing, str) else {}),
             prompt_cache_ttl=ttl_info, **documents.custody, **inputs.custody, **({"held_heads": held} if held else {}), **({"named_notes": named} if named else {}),
-        )
+            **start_owner_evidence(None if recovering else continuation.owner_rows if continuation_token else start_rows))
         registry_preparation.close()  # A landed START_REQUESTED takes over the preparation's hold.
         if not requested or claim_refusal:
             reason, detail, facts = claim_refusal_fields(claim_refusal, invocation_id if recovering else "")

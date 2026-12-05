@@ -827,8 +827,15 @@ def quiz_states(drive_root: Any, task_id: str) -> Dict[str, Dict[str, Any]]:
     return {str(k): dict(v) for k, v in quizzes.items() if isinstance(v, dict)}
 
 
+# What an answer's frame says in place of the owner's words when the same message has just quoted them whole under
+# its own line (``quiz_answer_frame(words_above=True)``): the host's pointer, never the owner's words.
+ANSWER_WORDS_ABOVE = ("[Host reference: those words are the owner's words quoted verbatim above, under this message's "
+                      "own line; the host does not repeat them here.]")
+
+
 def quiz_answer_frame(
     block: Dict[str, Any], option_index: Optional[int], comment: str, *, asker: str = "", reader: str = "",
+    words_above: bool = False,
 ) -> str:
     """Host-authored structural frame around the owner's VERBATIM answer.
 
@@ -843,6 +850,9 @@ def quiz_answer_frame(
     owner never stated, so the model never reads the free answer as a gloss on
     a chosen option. A press is the owner's act on the label task ``asker`` wrote
     (``answer_facts.option_answer``: "your text" only when ``reader`` is the asker).
+    ``words_above``: the message carrying this frame has just quoted ``comment`` whole under its own line (a helper's
+    live frame, ``owner_relay._quote_body``): the frame keeps the question, the act, the route, the times, the files and
+    the assumption, and names those words by the host's pointer (``ANSWER_WORDS_ABOVE``) instead of printing them twice.
     A saved secret request has no owner words at all: its frame is the
     host's metadata-only ``secret_filled``/``secret_replaced`` message."""
     if secret_outcome_block(block) is block:
@@ -854,17 +864,24 @@ def quiz_answer_frame(
         f"answered {block.get('answered_at')}.",
         f"Question was: {block.get('question')}",
     ]
-    from ouroboros.delegate_reply import reply_instruction
-
-    if block.get("reply_to"):
-        lines.append(reply_instruction(block["reply_to"]))
+    route, source_context = quiz_answer_route(block)
+    if route:
+        lines.append(route)
+    above = words_above and bool(str(comment or "").strip())
     if option_index is None and not comment and block.get("attachments"):
         lines.append("The owner answered with an attachment and no words, without choosing an offered option.")
     elif option_index is None:
         lines.append(
             "The owner answered in their own words without choosing an offered "
-            f"option. Verbatim: {comment}"
+            + (f"option. {ANSWER_WORDS_ABOVE}" if above else f"option. Verbatim: {comment}")
         )
+    elif above:
+        from ouroboros.answer_facts import text_owner
+
+        options = block.get("options") if isinstance(block.get("options"), list) else []
+        label = (f" («{options[option_index]}», {text_owner(asker, reader)})" if 0 <= option_index < len(options)
+                 else ", whose label is not recorded,")
+        lines.append(f"The owner pressed option {option_index + 1}{label} and wrote words beside it. {ANSWER_WORDS_ABOVE}")
     else:
         from ouroboros.answer_facts import option_answer
 
@@ -872,25 +889,56 @@ def quiz_answer_frame(
     from ouroboros.chat_uploads import retained_attachments_note  # the host names the files, never in owner words
 
     lines += [note] if (note := retained_attachments_note(block.get("attachments"))) else []
-    ended_at_terminal = bool(block.get("wait_ended_at")) and (
-        block.get("wait_ended_at") == block.get("reconciled_at")
-    )
-    if (str(block.get("assumption") or "") and not block.get("wait_for_answer")
-            and not ended_at_terminal):
+    if _continued_under_assumption(block):
         lines.append(
             f"You continued under the assumption: {block.get('assumption')} — "
             "judge yourself whether work has moved past the answered fork."
         )
+    return "\n".join(lines) + source_context
+
+
+def _continued_under_assumption(block: Dict[str, Any]) -> bool:
+    """Whether the asking task went on under the card's assumption instead of waiting (a wait that ended only at its
+    terminal reconciliation did not go on)."""
+    ended_at_terminal = bool(block.get("wait_ended_at")) and block.get("wait_ended_at") == block.get("reconciled_at")
+    return bool(str(block.get("assumption") or "")) and not block.get("wait_for_answer") and not ended_at_terminal
+
+
+def answer_card_facts(block: Any, asker: str) -> str:
+    """What an answer's frame (``quiz_answer_frame``) gives beyond its card (``answer_facts.answered_card_reply``) and
+    words, for a reader of the card alone: the host's record of when it was asked and answered, the address the answer
+    returns to (a session's question, ``quiz_answer_route``), that the asking task ``asker`` went on under the card's
+    assumption, and an outside contact's linked work; "" when the block records none. The address grants no permission."""
+    block = block if isinstance(block, dict) else {}
+    route, source_context = quiz_answer_route(block)
+    continued = _continued_under_assumption(block)
+    times = ", ".join(f"{word} {block[key]}" for word, key in (("asked", "asked_at"), ("answered", "answered_at"))
+                      if str(block.get(key) or "").strip())
+    lines = [f"(host record: {times})"] if times else []
+    lines += [route] if route else []
+    lines += [f"(host record: task {asker} did not wait for this answer: it went on under the assumption above; judge "
+              "whether its work has moved past the answered fork)"] if continued else []
+    return "\n".join(lines) + source_context
+
+
+def quiz_answer_route(block: Any) -> tuple[str, str]:
+    """What an answer's frame says beyond its card and words (``answer_facts.answered_card_reply``): the address the
+    answer returns to (a session's question its starter raised) and the source work of an outside contact; "" for each
+    the block has not."""
+    from ouroboros.delegate_reply import reply_instruction
     from ouroboros.presence_owner_contact import answer_source_context
-    return "\n".join(lines) + answer_source_context(block)
+
+    block = block if isinstance(block, dict) else {}
+    return reply_instruction(block.get("reply_to") or None), answer_source_context(block)
 
 
-def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "") -> str:
-    """The frame of an ANSWERED block, read from what the projection recorded (``asker``/``reader``: whose label)."""
+def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "", words_above: bool = False) -> str:
+    """The frame of an ANSWERED block, read from what the projection recorded (``asker``/``reader``: whose label;
+    ``words_above``: its comment is quoted whole just above, ``quiz_answer_frame``)."""
     index = block.get("answered_index")
     return quiz_answer_frame(
         block, index if isinstance(index, int) and not isinstance(index, bool) else None,
-        str(block.get("comment") or ""), asker=asker, reader=reader,
+        str(block.get("comment") or ""), asker=asker, reader=reader, words_above=words_above,
     )
 
 

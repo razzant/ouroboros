@@ -334,14 +334,17 @@ def _parsed_view(text: str) -> MemoryViewSnapshot:
     return MemoryViewSnapshot(**data)
 
 
-def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: Any = None, sources: Any = None) -> str:
+def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: Any = None, sources: Any = None,
+                       rendered: Any = None) -> str:
     """A helper's birth set (``owner_relay.task_words_text``): its field, then its room's rows read once here; the
     files the rows carry are staged on the helper's own drive and named by the path it opens them with. ``marks``:
     the acting marks the view's capture holds, so the marked rows are cut from them and the chronicle is not
-    entered again; None (a declared start outside a capture) lets the set read them itself."""
+    entered again; None (a declared start outside a capture) lets the set read them itself. ``rendered`` receives
+    the rows the block printed."""
     from ouroboros.owner_relay import task_words_text  # D03->D01 is lazy-only
 
-    return task_words_text(drive_root, task, indent=INDENT, stage=True, marks=marks, source_metadata=sources)
+    return task_words_text(drive_root, task, indent=INDENT, stage=True, marks=marks, source_metadata=sources,
+                           rendered=rendered)
 
 
 def _activation(store: ChronicleStore) -> Dict[str, Any]:
@@ -919,16 +922,19 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     return room, groups, _capture_marks(store, spec, label, marks), waiting, marks, registry
 
 
-def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec) -> MemoryViewSnapshot:
+def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec, *,
+                        rendered: Optional[list] = None) -> MemoryViewSnapshot:
     """The facts of one request's view, read once; the chronicle is activated exactly once here. Until the import
     completes (another importer holds the legacy lock, the import was refused, the journal cannot be opened) the snapshot
     holds only the reason and room id: no story, lanes or other conversations, no chain read; the owner-words block still
     reads the bound room (``owner_relay.task_words_text``). On an active chronicle that block is drawn after the capture
-    over the acting marks it read: a helper's birth enters the chronicle no more often than its view does."""
+    over the acting marks it read: a helper's birth enters the chronicle no more often than its view does. ``rendered``
+    receives the rows the snapshot's block printed, for the same request's brief (``context._capture_context_core``)."""
     root = pathlib.Path(drive_root)
     word_sources: Dict[str, Any] = {}
     def words(marks: Any = None) -> str:
-        return _owner_words_block(task, root, marks=marks, sources=word_sources) if spec.owner_words else ""
+        return _owner_words_block(task, root, marks=marks, sources=word_sources,
+                                  rendered=rendered) if spec.owner_words else ""
 
     status = _activation(ChronicleStore(root))
     label = room_labeler(root)

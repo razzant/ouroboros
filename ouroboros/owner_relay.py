@@ -7,8 +7,8 @@ How a member comes to hold my human's rows lives here too: the host's carriage o
 work's rows down its tree at receipt (``carry_at_receipt``) and each drain's catch-up
 (``carry_to_members``), its birth set from its record and room (``task_words_text``, files
 staged by ``stage_birth_files``), and the identity read of a text already sent
-(``stamped_refs`` for native placement; an ordinary helper's typed first-input
-anchor for in-process carriage), which lets the host render a row once without guessing.
+(``words_unseen_in`` for a review's brief; an ordinary
+helper's typed first-input anchor for in-process carriage), which lets the host render a row once without guessing.
 """
 from __future__ import annotations
 
@@ -499,10 +499,60 @@ def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="")
     return "[" + "; ".join(part for part in [*parts, f"handle {address}"] if part) + "]"
 
 
-def _quote_body(row: dict, line: str, living: dict | None = None, root=None) -> str:
+# The typed fact a Reply target read for its source carries (``owner_words.reply_target(with_source=True)``): True when
+# the physical source was read (an empty one, or files alone, included) or held whole by value, False when it was not.
+SOURCE_AVAILABLE = "source_available"
+
+
+def reply_source_available(row: dict):
+    """True | False | None: what ``row``'s reference says of the source of the passage or message it replies to, as the
+    host read it (``with_reply_source``); ``None`` where no read stands beside it (an older structure, a locator alone)."""
+    target = row.get("_owner_reply_target") if isinstance(row, dict) else None
+    fact = target.get(SOURCE_AVAILABLE) if isinstance(target, dict) else None
+    return fact if isinstance(fact, bool) else None
+
+
+def with_reply_source(row: dict, root=None, *, again: bool = False, whole: bool = False) -> dict:
+    """``row`` with the whole source of what it replies to (words and files) beside its reference, under the typed fact
+    of that read (``SOURCE_AVAILABLE``): a passage's; for a live frame (``whole``) also the message an ordinary Reply
+    answers, unless its reference holds that body by value. A reference with the fact stays (one placement reads once;
+    ``again``: an unavailable one is read anew); any other is read now (``owner_words.reply_target``), never judged
+    by the text it holds. An unavailable source keeps its reference, passage and preview and claims no words. A row
+    replying to nothing, or to a locator alone (a work card's, a late result's), is as it was. An ordinary Reply its
+    acceptance could not read (``unresolved``) is read anew only ``again`` and only at an exact row address: once read,
+    it stands as any read one, under the author that read names where it kept none."""
+    from ouroboros.chat_references import exact_row_address, has_source
+    from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.owner_words import reply_target
+
+    reply, root = row.get("_owner_reply_target") or row.get("reply_to"), row.get("_owner_source_root") or root
+    if root is None or not isinstance(reply, dict) or not (excerpt_citation(reply) or whole and (
+            SOURCE_AVAILABLE in reply or not has_source(reply))):  # an ordinary Reply: a live frame's, no body held
+        return row
+    if reply.get(SOURCE_AVAILABLE) is True or reply.get(SOURCE_AVAILABLE) is False and not again:
+        return row
+    reference = {key: value for key, value in reply.items() if key != SOURCE_AVAILABLE}
+    if again and reply.get("unresolved") and not reply.get("excerpt") and exact_row_address(reply.get("address")):
+        del reference["unresolved"]  # read anew; without an exact address (or a root, above) it stays unread
+    target = reply_target(root, reference, with_source=True)
+    available = target.get(SOURCE_AVAILABLE) if isinstance(target, dict) else None
+    if not isinstance(available, bool):
+        return row
+    held = {key: value for key, value in reply.items() if key not in ("text", "attachments", SOURCE_AVAILABLE)}
+    if available:
+        if held.pop("unresolved", None) and not (held.get("author") or held.get("author_label")) and target.get("author"):
+            held["author"] = target["author"]
+        held.update(text=str(target.get("text") or ""), **({"attachments": target["attachments"]}
+                                                           if target.get("attachments") else {}))
+    return {**row, "_owner_reply_target": {**held, SOURCE_AVAILABLE: available}}
+
+
+def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, once: bool = False) -> str:
     """The quoted row under its line: its words whole (a press without words: the host's record of the act) and the
     fields a form was submitted with, by name; then the message it replies to, the card it answers and the files it
-    carries, each as a host frame beside my human's words."""
+    carries, each as a host frame beside my human's words. ``once`` (a helper's live frame): where the words above are
+    exactly the answer's comment, the card's frame names them by the host's pointer (``owner_quiz.ANSWER_WORDS_ABOVE``)
+    instead of repeating them, keeping the question, the act, the route, the times, the files and the assumption."""
     from ouroboros.answer_facts import (card_input, card_reference_view, press_record, row_words,
                                         submitted_fields_line, unrecorded_entry_input)
     from ouroboros.dialogue_provenance import excerpt_citation
@@ -528,18 +578,10 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None) -> 
         body += "\n" + fields
     reply = row.get("_owner_reply_target") or row.get("reply_to")
     if isinstance(reply, dict) and reply:
-        source = {key: value for key, value in reply.items() if key != "excerpt"}
-        citation = excerpt_citation(reply)
-        if citation and root is not None and "text" not in source:
-            from ouroboros.owner_words import reply_target
-
-            target = reply_target(root, reply)
-            source["text"] = target.get("text") or "(source unavailable)"
-            if target.get("attachments"):
-                source["attachments"] = target["attachments"]
+        reply = with_reply_source(row, root).get("_owner_reply_target") or reply  # a passage's whole source beside it
         body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words]\n"
-                 + json.dumps(source, ensure_ascii=False))
-        if citation:
+                 + json.dumps({key: value for key, value in reply.items() if key != "excerpt"}, ensure_ascii=False))
+        if citation := excerpt_citation(reply):
             body += "\n" + citation
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"
@@ -548,7 +590,8 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None) -> 
     answered, asker = answered_card_source(row, root)
     if isinstance(answered, dict):  # the question it answers, for the model too, under the asking task's name
         from ouroboros.owner_quiz import recorded_answer_frame
-        body += "\n[Host question frame]\n" + recorded_answer_frame(answered, asker=str(asker or ""))
+        above = once and bool(text.strip()) and str(answered.get("comment") or "") == text  # the words stand above, whole
+        body += "\n[Host question frame]\n" + recorded_answer_frame(answered, asker=str(asker or ""), words_above=above)
     if row.get("attachments"):
         body += "\n[Host-retained attachments]\n" + json.dumps(row["attachments"], ensure_ascii=False)
     return body
@@ -877,7 +920,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
             line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
-            body = _quote_body(row, line, living, source_root)
+            body = _quote_body(row, line, living, source_root, once=helper)
             loop._append_or_merge_user_message(messages, body if passive_mail(entry) else quote_content(ctx, entry, row, body),
                                                slot=ctx, kind=OWNER_WORDS_KIND)
             owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here)
@@ -910,15 +953,19 @@ def stage_quoted(ctx, entry, row) -> list:
 
 
 def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", indent: str = "",
-                    stage: bool = False, marks: Any = None, source_metadata: dict | None = None) -> str:
+                    stage: bool = False, marks: Any = None, source_metadata: dict | None = None,
+                    rendered: list | None = None) -> str:
     """A task's set rendered from its record at its start (a helper's birth), ``owner_words``'s set in its rendering:
     the field it was scheduled with and the rows its record holds, then the live rows of its room, read once here;
     without ``drive_root`` the record alone. ``stage`` (a birth): the files the rows carry are staged on the task's
     own drive and named by path.
-    ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``)."""
+    ``marks``: the acting marks the caller's capture holds, so the marked rows are cut from them (``_live_words``).
+    ``rendered`` receives the rows this rendering printed, as ``project_rows`` takes them: a brief of the same request
+    points at a body one of them prints (``main_context_authority.project_main_task_authority``); never stored."""
     from ouroboros.owner_words import (_deduped, _held_words, _live_words, _mapping, _room_of, owner_place_accounts,
                                        render_owner_words, render_schedule_text, task_governing_words,
                                        task_schedule_items)
+    from ouroboros.delegated_owner_projection import WORK_ORDER_PROJECTION, project_rows, with_card_facts
 
     record = _mapping(task)
     meta = _mapping(record.get("metadata"))
@@ -954,7 +1001,13 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
         rows = _deduped(rows, addressed=addressed)
         if stage and task_id:
             stage_birth_files(drive_root, record, task_id, rows)
-    words = render_owner_words(rows, absent, audience=audience, root_task_id=root_id, indent=indent, gaps=gaps)
+    compressed = audience == "child" and (record.get(WORK_ORDER_PROJECTION) is True or meta.get(WORK_ORDER_PROJECTION) is True)
+    rows = with_card_facts(rows, drive_root) if compressed else rows  # an answered card closes with what its answer's frame gives
+    shown = project_rows(rows) if compressed else rows
+    if rendered is not None:
+        rendered[:] = rows
+    words = render_owner_words(shown, absent, audience=audience,
+                               root_task_id=root_id, indent=indent, gaps=gaps)
     items = task_schedule_items(record)
     if source_metadata is not None:
         # Observe the very rows being rendered, never re-read their current stores
@@ -963,7 +1016,8 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
         # address keeps where it was written, which is navigation, not a reader.
         source_metadata.update(rows=[{**{key: row[key] for key in (
             "ref", "address", "room_id", "origin_ref", "source", "carrier", "task_id", "ts", "author") if key in row},
-            **({"row_sha256": row["_capture_row_sha256"]} if row.get("_capture_row_sha256") else {})} for row in rows],
+            **({"row_sha256": row["_capture_row_sha256"]} if row["text"] == shown[i]["text"] and row.get("_capture_row_sha256") else {})}
+            for i, row in enumerate(rows)],
             gaps=list(gaps), absence=absent, schedules=[{key: item[key] for key in (
                 "source", "schedule_id", "field", "supplier", "supplier_task_id", "supplied_at") if key in item} for item in items])
     schedule = render_schedule_text(items, audience=audience, indent=indent)
@@ -1165,13 +1219,15 @@ def _words_identity(row: dict) -> Any:
 
 def _member_identity(row: dict) -> tuple[str, str]:
     """An exact physical identity, or a legacy by-value row (never a physical row's alias). A writer's kind shown beside
-    a row (``mail_kind``) is no part of it: a field written before rows carried one keeps its identity's bytes."""
+    a row (``mail_kind``), an input's shared body (``COPY_EVENT``) and what it keeps of the message it answers (``REPLY_FACTS``)
+    are no part of it: a field written before rows carried one keeps its identity's bytes."""
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, REPLY_FACTS
     from ouroboros.project_dialogue import _text_sha256
 
     digest = row.get("row_sha256")
     if isinstance(digest, str) and _FULL_DIGEST.fullmatch(digest):
         return "row_sha256", digest
-    by_value = {key: value for key, value in row.items() if key != "mail_kind"}
+    by_value = {key: value for key, value in row.items() if key not in ("mail_kind", COPY_EVENT, COPY_WORDS, *REPLY_FACTS)}
     return "governing_word", _text_sha256(json.dumps(by_value, sort_keys=True, ensure_ascii=False))
 
 
@@ -1205,8 +1261,11 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     its field kept it. A field with the recorded kind (``form``, including unknown) or ``entered_fields`` can carry
     form facts even without that body, including an empty ``{}`` or ``[]``. An earlier field omits empty facts and does
     not create a missing reply body: its stored reading keeps the same address. Known submission facts left out by
-    that older representation ride beside the row as a passive card reference, never in its hashed answer."""
+    that older representation ride beside the row as a passive card reference, never in its hashed answer. A whole
+    message the row replies to (``REPLY_ADDRESS``) rides beside it too, by that address with its body where this set
+    holds one: what it answers, never part of its address nor any authority."""
     from ouroboros.answer_facts import card_reference
+    from ouroboros.delegated_owner_projection import REPLY_ADDRESS
     from ouroboros.owner_words import _carried_selection, _reply_body_key
 
     ref, client = str(row.get("ref") or ""), ""
@@ -1222,6 +1281,10 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     if selection := _carried_selection(citation := row.get("reply_citation"), targets or {}, attachments=True):
         pristine["reply_to"] = {**selection, "author_label": selection["author"],
                                 **({"role": citation["role"]} if citation.get("role") else {})}
+    elif (whole := row.get(REPLY_ADDRESS)) and "answer_input" not in row:
+        body = (targets or {}).get(_reply_body_key(whole)) or {}
+        pristine["_owner_reply_target"] = {"address": whole, **{key: copy.deepcopy(body[key]) for key in (
+            "author", "text", "attachments") if body.get(key)}}
     if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input"):
         fact = row.get("answer_input") or {}
         address = fact.get("reply_address")
@@ -1248,7 +1311,11 @@ def _rows_to_carry(ctx, root) -> list:
     the tree's rows and those it holds as context (``owner_words``), never a reply target (another author's words ride
     in its row's quote) nor another work's context it only watches. ``went_to`` and the passive fact: its carriage
     (``owner_mailbox.member_carriage``); quote: built from the chat row held (carriage stripped), else its recorded form;
-    identities: a physical row's digest, else its address and printed references (now and before its room rode with it)."""
+    identities: a physical row's digest, else its address and printed references (now and before its room rode with it).
+    A later delivery that copies another row's source event (``COPY_EVENT``) is a row of its own: the event names no
+    delivery here; its recorded form keeps that event beside it (``_owner_corpus_copy``), for a frame naming the words
+    the session's START showed (``delegated_owner_projection.started_words``)."""
+    from ouroboros.delegated_owner_projection import copy_facts
     from ouroboros.owner_mailbox import member_carriage
     from ouroboros.owner_words import (REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs,
                                       _held_words, _reply_bodies, _tree_words)
@@ -1288,6 +1355,8 @@ def _rows_to_carry(ctx, root) -> list:
             else:
                 address, pristine = _pristine_form(ctx, row, targets)
                 pristine["_owner_corpus_rebuilt"] = True  # words and card facts, not a recorded chat row
+                if copied := copy_facts(row):
+                    pristine["_owner_corpus_copy"] = copied  # presentation only, no part of its address
                 went, promoted, quiet = "", "", {}
         pristine = _with_captured_reply(pristine, row.get("reply_citation"), targets)
         before = row["ref"] if promoted else earlier.get(row["ref"], "")
@@ -1327,8 +1396,8 @@ def _carry_to_member(root, drive, task_id: str, member: dict, rows: list, teller
             before.startswith("msg ") and before in field)
         # Only the source moves, never the standing or the words; birth citations need no earlier mail.
         mailed = [entry for entry in (carried, context) if entry in ids]
-        row = quote["owner_row"]
-        enrich = bool(held and source not in ids and has_source(row.get("_owner_reply_target"))
+        row, cited = quote["owner_row"], (quote["owner_row"].get("_owner_reply_target") or {}).get("excerpt")
+        enrich = bool(held and source not in ids and cited and has_source(row.get("_owner_reply_target"))
                       and (not any(ids[entry] for entry in mailed) if mailed
                            else _inherited_selection(field, address, row, earlier_ref=before)))
         if held and not enrich:

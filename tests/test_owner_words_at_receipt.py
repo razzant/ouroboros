@@ -19,7 +19,7 @@ from ouroboros import dialogue_store
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.owner_mailbox import drain_owner_entries
 from ouroboros.task_results import write_task_result
-from tests.test_delegate_message import _Stub, _ctx, _install, _row
+from tests._delegate_start_shared import _Stub, _ctx, _install, _open_run, _row
 
 
 @pytest.fixture(autouse=True)
@@ -29,19 +29,6 @@ def _fresh_custody_memo():
     custody._CUSTODY.clear()
     yield
     custody._CUSTODY.clear()
-
-
-def _open_run(tmp_path, run_id, *, task_id="t-nanny", root_task_id="t-root", route_id="some-route", source=""):
-    """One run with a durable start, open (the census reads the held rows, never the memo)."""
-    from ouroboros import delegate_custody as custody
-
-    entry = custody.RunCustody(run_id=run_id, task_id=task_id, route_id=route_id, model="m", root_task_id=root_task_id,
-                               project_id="prj", project_owned=False, source=source)
-    assert custody.record_started(tmp_path, entry, shape={
-        "access": "readonly", "mode": "ask", "isolation": "", "delegated": False, "root": "/r",
-        "max_seconds": 90, "max_seconds_basis": "requested"})
-    custody._CUSTODY.clear()
-    return entry
 
 
 def _tree(tmp_path):
@@ -242,9 +229,8 @@ def test_delivery_unknown_replays_the_same_frame_bytes_whoever_places_next(tmp_p
 
 def test_a_route_without_live_input_hears_the_row_with_its_next_continuation(tmp_path, monkeypatch):
     """The session whose route takes no live input gets no POST at receipt (``unsupported``, ended); once the nanny
-    holds the carried row, the continuation it starts carries the row's words whole, while a START body that already
-    holds the row's stamp carries nothing of it."""
-    from ouroboros import delegate_continuation
+    holds the carried row, the continuation it starts carries the row's words whole and records it for its START, and
+    the next one carries it whole again: the engine may continue in a fresh session that reads only that prompt."""
     from ouroboros.delegate_continuation import continuation_words
 
     row, address = _tree(tmp_path)
@@ -254,12 +240,10 @@ def test_a_route_without_live_input_hears_the_row_with_its_next_continuation(tmp
     assert "run-deaf" not in {run for run, *_rest in _posts(stub)}
     nanny = _nanny(tmp_path)
     _round_top(nanny, [{"role": "user", "content": "your assignment"}])
-    monkeypatch.setattr(delegate_continuation, "line_start_bodies", lambda _root, _run: ["OBJECTIVE\nthe report"])
-    tail = continuation_words(nanny, tmp_path, "run-deaf")
-    assert f"\n{row['text']}\n" in tail and "chat 1 / m-1]" in tail
-    monkeypatch.setattr(delegate_continuation, "line_start_bodies", lambda _root, _run: [
-        f"OBJECTIVE\nthe report\n[{row['ts']} · owner · owner_mailbox of task t-root · chat 1 / m-1]\n{row['text']}"])
-    assert row["text"] not in continuation_words(nanny, tmp_path, "run-deaf")
+    printed = {}
+    tail = continuation_words(nanny, printed)
+    assert f"\n{row['text']}\n" in tail and "chat 1 / m-1]" in tail and printed["keys"]
+    assert continuation_words(nanny) == tail
 
 
 def test_place_frame_chooses_one_frame_per_row_and_run_for_every_placer(tmp_path):
@@ -558,9 +542,9 @@ def test_an_open_session_reads_a_direct_reply_with_its_next_continuation_never_a
     assert "carried to this work by the host (went to t-root)" in _said(messages) and "Only for the root" in _said(messages)
     assert {addr for _run, _key, addr, _text in _posts(stub)} == {address}, "the ordinary row alone is a frame"
     assert reply_address not in {addr for _run, _key, addr, _text in _posts(stub)}
-    tail = continuation_words(nanny, tmp_path, "run-live")
+    tail = continuation_words(nanny)
     assert "Only for the root" in tail and "went to t-root" in tail and "chat 1 / m-2" in tail
-    assert "Only for the root" in continuation_words(root, tmp_path, "run-root"), "the root's own session reads it as well"
+    assert "Only for the root" in continuation_words(root), "the root's own session reads it as well"
 
 
 @pytest.mark.parametrize("passive", [{"context_only": True}, {"handled_by_source_room": True}])

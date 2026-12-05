@@ -237,7 +237,8 @@ def _record_owner_directive(
     author's words beside them, carried with the row, never counted as my human's.
     ``carried``: words that reached this run unaddressed (a relayed quote, a drafted objective's
     corpus, a place event), kept but owing no reply. One source is one row (the same id or owner
-    message); my human's direct delivery of words first carried makes that row owed.
+    message); my human's direct delivery of words first carried makes that row owed, and the row
+    keeps where a later copy's source proved its words end (``proved_words``).
     """
     if ctx is None:
         return
@@ -262,6 +263,8 @@ def _record_owner_directive(
                 known.pop("carried", None)
                 if direct_kind and known.get("source") == "owner_mailbox":
                     known["mail_kind"] = direct_kind
+            from ouroboros.delegated_owner_projection import proved_words
+            known.update(proved_words(known, words if isinstance(words, str) else content, origin or {}))
             return
         if isinstance(known, dict) and ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
                 client and str(known.get("client_message_id") or "") == client
@@ -380,6 +383,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
     from ouroboros.owner_continue import ROW_IDS, verified_delivery
@@ -407,7 +411,11 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
     # the host's; the owner's exact words ride ``owner_corpus``).
     if isinstance(author, dict) and author.get("kind") in {"task", "continuation"}:
         from ouroboros.safety_evidence import trusted_mail_kind
-        for index, row in enumerate(metadata.get("owner_corpus") or []):
+        from ouroboros.delegated_owner_projection import continuation_line, with_cited_events
+        records = (metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", None)
+                   or getattr(ctx, "drive_root", None))
+        for index, row in enumerate(with_cited_events(metadata.get("owner_corpus") or [],
+                                                      continuation_line(records, metadata))):
             if isinstance(row, dict) and (row.get("source") in OWNER_SOURCES or row.get("source") in {PLACE_CONFIRMED, SCHEDULE_TEXT}):
                 # Continue seeded its original in slot zero, with the address on the task: named by its source as
                 # recorded, then read as the host reads it (a form whose typing went unrecorded is data).
@@ -420,7 +428,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, "ts", "received", "basis", "cited") if row.get(key)},
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited") if row.get(key)},
                             **({"mail_kind": mail_kind} if mail_kind else {}),
                             **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
@@ -463,19 +471,23 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                 content = ""
             elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
                 content = metadata["origin_message_text"]
-            _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text",
-                                            content=content,
-                                            origin=({"row_sha256": metadata["origin_message_ref"]["row_sha256"]}
-                                                    if stamped and (metadata.get("origin_message_ref") or {}).get("row_sha256") else None),
+            door = metadata.get("origin_message_ref") or {}  # its hash proves where my human's words end in the content
+            _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
+                                            origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
+                                            if stamped and door.get("row_sha256") else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
 
 
 def owner_source_sha256(ctx: Any) -> str:
-    """Address the retained exact owner corpus, independently of its meaning."""
+    """Address the retained exact owner corpus, independently of its meaning and of how a work order shows a copy."""
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS
+
     rows = getattr(ctx, "_owner_directives", [])
-    return hashlib.sha256(json.dumps(rows if isinstance(rows, list) else [], ensure_ascii=False, sort_keys=True,
+    rows = [{k: v for k, v in row.items() if k not in (COPY_EVENT, COPY_WORDS)} if isinstance(row, dict) else row
+            for row in (rows if isinstance(rows, list) else [])]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 

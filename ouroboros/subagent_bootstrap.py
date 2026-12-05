@@ -733,7 +733,8 @@ def _prepare_actor_first_bootstrap(
     """Freeze exact actor authority while keeping a new physical start pending."""
     snapshot = task.get("configured_subagent") if isinstance(task.get("configured_subagent"), dict) else {}
     route = snapshot.get("route") if isinstance(snapshot.get("route"), dict) else {}
-    versions = dict(work_order_versions(task))
+    start_rows: dict = {}
+    versions = dict(work_order_versions(task, start_rows=start_rows))
     work_order_fingerprint = next(iter(versions))
     work_order = versions.pop(work_order_fingerprint)
     work_order_chars = len(work_order)
@@ -747,6 +748,7 @@ def _prepare_actor_first_bootstrap(
         "config_fingerprint": str(snapshot.get("config_fingerprint") or ""),
         "canonical_work_order": work_order,
         "work_order_fingerprint": work_order_fingerprint,
+        "start_owner_rows": start_rows,
         # A read-only alternate fingerprint for an older model-issued start, never the next request body.
         "legacy_work_order_fingerprint": next(iter(versions), ""),
         "work_order_chars": work_order_chars,

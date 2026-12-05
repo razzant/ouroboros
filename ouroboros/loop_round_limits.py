@@ -394,7 +394,8 @@ def _drain_incoming_messages(
             owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
                                            attachment_facts=attachment_facts)
             from ouroboros.answer_facts import row_source
-            from ouroboros.owner_words import OWNER_PRESS, answered_card_reply, answered_card_source, reply_target
+            from ouroboros.delegated_owner_projection import copy_fields
+            from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
 
             held = _stamp_row(owner_ctx, entry)  # the chat row is held first: its corpus row names the same room and time
             source = living.get("source") or row_source(entry, "owner_mailbox", chats)
@@ -411,16 +412,15 @@ def _drain_incoming_messages(
 
             fact = "" if card_files else attachment_delivery_block(entry.get("attachment_manifest"))  # its frame names them
             _loop()._record_owner_directive(
-                owner_ctx,
-                source=source,
+                owner_ctx, source=source,
                 content=living["content"] if living else dmsg if fact else _owner_content(entry, drive_root, task_id),
                 words=None if living else dmsg,
                 msg_id=str(entry.get("msg_id") or ""),
                 # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
                 origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
                         "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
-                        "mail_kind": mailbox_mail_kind(entry, living, source=source)},
-                reply_to=target or None,
+                        "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
+                reply_to=target or (None if held else accepted_work_card(entry.get("reply_reference"))) or None,  # no row: its card
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
@@ -489,7 +489,7 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
 
 def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     """Record the live answer and its card before delivery; return its input type and held source, if any."""
-    from ouroboros.answer_facts import answer_source
+    from ouroboros.answer_facts import answer_source, bound_card_facts
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import retain_owner_message
     from ouroboros.owner_words import answered_card_reply
@@ -503,8 +503,8 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     source = answer_source(answer)
     _loop()._record_owner_directive(
         ctx, source=source, content=text, msg_id=str(entry.get("msg_id") or ""),
-        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),
-                **_arrival(held, entry.get("ts"), held=True)},
+        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),  # no held row: its snapshot's facts
+                **_arrival(held, entry.get("ts"), held=True), **({} if held else bound_card_facts(answer, delivery.get("task_id")))},
         reply_to=answered_card_reply(answer, delivery.get("task_id")),
         attachments=answer.get("attachments") if isinstance(answer, dict) else None,  # a Reply's file, words or none
     )

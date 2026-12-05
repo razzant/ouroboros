@@ -643,6 +643,18 @@ def answered_card_reply(block: Any, task_id: Any) -> dict[str, str]:
             "text": "\n".join(lines)}
 
 
+def bound_card_facts(block: Any, asker: Any) -> dict[str, str]:
+    """What an answer's own bound snapshot ``block`` gives beyond its card (``owner_quiz.answer_card_facts``: its times,
+    return route and whether ``asker`` went on), under ``CARD_FACTS`` for its corpus row to keep beside the card it
+    answers, never inside that row's ``reply_to``: a reader with neither the answer's chat row nor the asker's table
+    still tells them. {} when the block is no card or gives none."""
+    from ouroboros.delegated_owner_projection import CARD_FACTS
+    from ouroboros.owner_quiz import answer_card_facts
+
+    facts = answer_card_facts(block, str(asker or "")) if isinstance(block, dict) and answered_card_reply(block, asker) else ""
+    return {CARD_FACTS: facts} if facts else {}
+
+
 def is_answered_card(reply: Any) -> bool:
     """Whether a corpus row's ``reply_to`` is a card my human answered (``answered_card_reply``), not a chat message."""
     return isinstance(reply, Mapping) and str(reply.get("address") or "").startswith("quiz ")

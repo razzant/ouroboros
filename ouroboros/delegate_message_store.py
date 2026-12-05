@@ -224,8 +224,8 @@ def place_frame(ctx: Any, entry: Any, text: str, owner_words: dict, *, host: boo
     """``(row, prior)``: the frame my human's row ``owner_words["address"]`` takes into ``entry``'s run as its
     starter's, chosen and written in ONE transaction, so two placers (the host at receipt, the starter's round top)
     never send one row twice: the run's last frame of that row when it may already be delivered
-    (``PLACEMENT_REPLAYS``: its id and bytes again), ``None`` when that frame ended the row (``PLACEMENT_ENDED``),
-    else a new frame. ``prior``: that last frame's outcome ("" for none). ``host``: a frame the host sends at receipt
+    (``PLACEMENT_REPLAYS``: its id and bytes again), ``None`` when that frame ended the row (``PLACEMENT_ENDED``)
+    and this one does not complete it (``completing``), else a new frame. ``prior``: that last frame's outcome ("" for none). ``host``: a frame the host sends at receipt
     is ``untold`` until its starter's context holds its fact (``mark_told``)."""
     root = custody_root(ctx)
     require_owned_root(root)
@@ -236,7 +236,7 @@ def place_frame(ctx: Any, entry: Any, text: str, owner_words: dict, *, host: boo
                 and words.get("address") == owner_words["address"]]
         last = max(rows, key=lambda row: str(row["frame"].get("ts") or ""), default=None)
         prior = str((last or {}).get("outcome") or "")
-        if prior in PLACEMENT_ENDED:
+        if prior in PLACEMENT_ENDED and owner_words.get("completes") != last["frame"]["message_id"]:
             return None, prior
         replay = last is not None and prior in PLACEMENT_REPLAYS
         row = last if replay else _new_row(ctx, entry, "starter", text, None, owner_words, facts)
@@ -245,6 +245,47 @@ def place_frame(ctx: Any, entry: Any, text: str, owner_words: dict, *, host: boo
         if host or not replay:
             txn.put_row(_set(entry.run_id), row["frame"]["message_id"], row)
     return row, prior
+
+
+_PLACED_ATTACHMENTS = ("[Host fact: the attachments named above are retained by the host; the task that started "
+                       "this session holds them and can be asked for them.]")
+
+
+def placement_text(quote: dict, address: str, went: str) -> tuple:
+    """``(text, owner_words)`` of one row's frame: its words whole under the carried line (``_quote_body``), the
+    attachments' host fact when it carries files, and the frame's marker of the row (address, room, time): ``unread`` when
+    the read of the source its words reply to found it unavailable (``owner_relay.reply_source_available``: the typed
+    fact, never its text), ``completes`` the frame this one gives that source for."""
+    from ouroboros.owner_relay import _quote_body, carried_quote_line, reply_source_available, with_reply_source
+
+    row = with_reply_source(quote["owner_row"], whole=True)  # read once: the body below shows this very read
+    text = _quote_body(row, carried_quote_line(quote, address=address, fact={"went_to": went}), once=True)
+    text += f"\n{_PLACED_ATTACHMENTS}" if quote.get("attachments") else ""
+    more = {"unread": reply_source_available(row) is False, "completes": quote.get("completes")}
+    return text, {"address": address, "chat_id": quote["source"]["chat_id"], "ts": quote["source"]["ts"],
+                  **{key: value for key, value in more.items() if value}}
+
+
+def completing(last: dict, quote: dict, root: Any) -> dict | None:
+    """The quote of the one frame that may follow a frame a session took (``delivered``, ``accepted``: taken, not proven
+    read) while the source its words reply to (a passage's, or an ordinary Reply's whole message) was unavailable (its
+    marker's ``unread``, the typed fact of that read): that source alone, once a new read finds it available
+    (``owner_relay.reply_source_available``; never its text), under the same row's handle; one the run was not there to
+    take is made again. A completion that may already be delivered (``PLACEMENT_REPLAYS``) stays owed whatever a read
+    finds now: ``place_frame`` replays its own id and bytes. ``None`` for any other ended frame: declined, unsupported, a
+    completion that ended, or nothing newly available."""
+    from ouroboros.owner_relay import reply_source_available, with_reply_source
+
+    marker, outcome = last["frame"]["owner_words"], str(last.get("outcome") or "")
+    pending = outcome in PLACEMENT_REPLAYS and bool(marker.get("completes"))
+    taken = outcome in ("delivered", "accepted") and marker.get("unread") and last["frame"]["message_id"]
+    completes = taken or outcome not in PLACEMENT_ENDED and marker.get("completes")
+    row = with_reply_source(quote["owner_row"], root, again=True, whole=True) if completes else {}
+    if not completes or not pending and reply_source_available(row) is not True:
+        return None
+    return {**quote, "attachments": [], "completes": completes, "owner_row": {
+        **row, "attachments": [], "text": "(Host: these words reached you in an earlier frame; the message they reply to, "
+                                          "which could not be read then, is below.)"}}
 
 
 def mark_told(ctx: Any, run_id: str, message_ids: list) -> None:

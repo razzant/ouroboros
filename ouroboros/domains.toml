@@ -902,6 +902,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/subagent_runtime.py" = "D07"
 "ouroboros/supervisor_route.py" = "D07"
 "ouroboros/subagent_work_order.py" = "D07"
+"ouroboros/delegated_owner_projection.py" = "D07"
 "ouroboros/subagent_worktrees.py" = "D07"
 "ouroboros/worktree_removal.py" = "D07"  # checkout deletion failure evidence and process-local retries
 "ouroboros/private_copy_read.py" = "D07"  # passive private-copy record reads: no import, no event row

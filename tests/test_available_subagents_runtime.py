@@ -9,22 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import delegate_result
-
-
-def _settings(*rows):
-    return {
-        "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": list(rows)}),
-    }
-
-
-def _api_row(row_id="api-builder", model="openai/gpt-5.6-sol", effort="high"):
-    return {
-        "subagent_id": row_id,
-        "name": "API builder",
-        "recommended_use": "Exact recursive API actor.",
-        "route": {"kind": "api_model", "target_id": model},
-        "effort": effort,
-    }
+from tests._helper_owner_words_shared import _api_row, _settings
 
 
 def _session_row(row_id="session-builder", target="codex=gpt-5.6-sol", effort="high"):
