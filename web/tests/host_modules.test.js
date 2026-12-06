@@ -154,6 +154,24 @@ test('held-module facts expose one owner recovery path', async () => {
     h.runtime.destroy();
 });
 
+test('Start it starts only what is held now: a second press while the first start is in flight keeps its ledger entry', async () => {
+    const item = hostItem('demo:voice', { runtime: 'client', provides: 'tts' });
+    const local = seeded({ [`module:${item.key}`]: { reason: 'start', rev: 'r1', at: 1 } });
+    // The import never answers within this test: the start is in flight when the other surface is pressed.
+    const h = await setup({ items: [item], local, modules: { [item.render.url]: () => new Promise(() => {}) } });
+    const [notice] = h.notices;
+    assert.equal(h.runtime.startHeldModule(item.key, 'r1'), true, 'started from Settings or Skills');
+    assert.equal(ledger(h.local)[`module:${item.key}`]?.reason, 'start', 'its start stands in the ledger');
+    notice.action.run();  // the notice still shows its Start it
+    // The page dies before the start settles: the next load finds the hold and does not run the module by itself.
+    const next = await setup({ items: [item], local: seeded(ledger(h.local)), modules: { [item.render.url]: { mount: () => ({ dispose() {} }) } } });
+    assert.deepEqual(next.imported, [], 'the next load still holds the module');
+    assert.equal(next.runtime.pageModuleFacts().held[0]?.key, item.key);
+    assert.equal(h.runtime.startHeldModule(item.key, 'r1'), false, 'a module no longer held starts nothing');
+    next.runtime.destroy();
+    h.runtime.destroy();
+});
+
 test('held recovery refuses after the page has stopped', async () => {
     const item = hostItem('demo:voice', { runtime: 'client', provides: 'tts' });
     const local = seeded({ [`module:${item.key}`]: { reason: 'start', rev: 'r1', at: 1 } });

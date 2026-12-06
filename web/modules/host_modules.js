@@ -217,10 +217,12 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         }
     }
 
-    // Starts the held module `key`; a `revision` the store has since replaced starts nothing (a stale button).
+    // Starts the held module `key` while it is held now: a `revision` the store has since replaced, or a module already
+    // started from another place (its start in flight keeps its ledger entry), starts nothing (a stale button).
     function startHeldModule(key, revision = undefined) {
         const item = store.byKey(key);
-        if (!item || mode !== 'running' || (revision !== undefined && item.revision !== revision)) return false;
+        if (!item || mode !== 'running' || (revision !== undefined && item.revision !== revision)
+            || !holds.reason(moduleHoldKey(item), item.revision)) return false;
         holds.release(moduleHoldKey(item));
         sync();
         return true;
