@@ -472,6 +472,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
     from supervisor.park_confirmation import confirmed_during_resume_observation
+    from supervisor.restart_retention import RETAIN_OWNER_PAUSE, RETAIN_SLEEP, park_saved_pause, pause_retention, settling_pause
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -489,6 +490,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, located, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if settling_pause(located):  # its source is still being saved: nothing to grant until it is
+            return {"ok": False, "error": "pause_source_settling"}
     if located is None:
         # A member parked WARM under the owner's Pause (its stack retained while a
         # started critic finishes) wakes on the fence; the owner's own Resume and
@@ -521,8 +524,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             if refusal := repark_after_active_start(q, located):
                 return refusal
         if located is not None and not located.get("_budget_pause"):
-            from supervisor.restart_retention import pause_retention, park_saved_pause, RETAIN_SLEEP, RETAIN_OWNER_PAUSE
-
             retention_root = pathlib.Path(located.get("budget_drive_root") or q.DRIVE_ROOT)
             attempt = int(located.get("_attempt") or 1)
             if pause_retention(retention_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:

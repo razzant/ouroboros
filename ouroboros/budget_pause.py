@@ -391,23 +391,20 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
                      expected_pause_id: Optional[str] = None, *,
                      expected_state: Any = None,
                      expected_grant_id: Optional[str] = None,
+                     expected_request: Optional[dict] = None,
                      expected_owner_wait: Optional[Dict[str, Any]] = None, row_update: Any = None) -> Dict[str, Any]:
     """CAS the pause; optional warm-sleep retention transfers its exact wait.
 
-    ``expected_owner_wait`` matches the owner-wait row and marks it ``retained`` atomically;
-    ``row_update`` rewrites the task's row in the same write. Compare-and-set checks
-    ``expected_pause_id``, ``expected_state``, and ``expected_grant_id`` under the lock,
-    raising ``BudgetPauseSuperseded`` on mismatch (#1196). Empty ``expected_grant_id`` means
-    "no grant"; ``None`` skips that comparison. Direct-turn ``park_task`` is stored as a
-    sibling top-level field outside ``budget_pause`` and cleared on resume/abandon."""
+    ``expected_owner_wait`` matches the full wait, retaining it without moving its source. ``row_update`` shares the write.
+    Pause, state, grant and request compare under lock; mismatch raises ``BudgetPauseSuperseded`` (#1196).
+    ``None`` skips a comparison; an empty grant id means no grant. Direct ``park_task`` stays a sibling until resume or abandon."""
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, require_writable_task_result_schema, stamp_task_result_schema,
     )
-    expected_states = None
-    if expected_state is not None:
-        expected_states = {expected_state} if isinstance(expected_state, str) else set(expected_state)
-    park_task = row.get("park_task") if isinstance(row.get("park_task"), dict) else None
-    pause_row = {k: v for k, v in row.items() if k != "park_task"} if "park_task" in row else dict(row)
+    expected_states = ({expected_state} if isinstance(expected_state, str) else set(expected_state)
+                       if expected_state is not None else None)
+    pause_row = dict(row)
+    park_task = pause_row.pop("park_task", None)
 
     def update(current: dict) -> dict:
         require_writable_task_result_schema(current)
@@ -418,6 +415,9 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
         if expected_owner_wait is not None and current.get("owner_wait") != expected_owner_wait:
             raise BudgetPauseSuperseded("sleep checkpoint changed before retention")
         old = current.get("budget_pause") or {}
+        if expected_request is not None and (current.get("status") == "cancel_requested" or
+                any(old.get(k) != expected_request.get(k) for k in ("pause_id", "task_attempt", "state", "source_ref"))):
+            raise BudgetPauseSuperseded("pause request changed during checkpoint recovery")
         if expected_pause_id is not None and str(old.get("pause_id") or "") != expected_pause_id:
             raise BudgetPauseSuperseded("budget pause identity changed")
         if expected_states is not None and str(old.get("state") or "") not in expected_states:
@@ -431,11 +431,13 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
                   if pause_row.get("state") == STATE_PAUSED and pause_row.get("reason") in {"budget", REASON_AUTHORITY}
                   and (old.get("state") != STATE_PAUSED or old.get("pause_id") != pause_row.get("pause_id")) else {})
         from ouroboros.model_detach import detached_fields
-        updated = {**current, **retained_wait, **notice, **detached_fields(current, pause_row), "budget_pause": dict(pause_row)}
+        park = {"park_task": park_task} if isinstance(park_task, dict) else {}
+        updated = {**current, **retained_wait, **notice, **detached_fields(current, pause_row), **park, "budget_pause": dict(pause_row)}
         if pause_row.get("state") in {STATE_RESUMED, STATE_ABANDONED}:
             updated.pop("park_task", None)
-        elif park_task is not None:
-            updated["park_task"] = park_task
+        if expected_request is not None:
+            from ouroboros.task_custody import fence_publication
+            fence_publication()
         return stamp_task_result_schema(row_update(updated) if row_update else updated)
 
     from ouroboros.task_store import patch_document
@@ -799,11 +801,9 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
             try:
                 from ouroboros.owner_pause import launch_lock
 
-                # Close durable cold-tree admission before proving quiescence.
-                # The lock ends before any process/remote observation or wait.
+                # Close durable cold-tree admission before quiescence, releasing the lock before observation or wait.
                 with launch_lock(root, root_task_id), observe_pause_save(fault, "pause_row_write"):
-                    set_budget_pause(root, task_id, seed,
-                                     row_update=(lambda doc: {**doc, "park_task": park_task}) if park_task else None)
+                    set_budget_pause(root, task_id, {**seed, "park_task": park_task})
                 opened = True
             except Exception as exc:
                 save_error = exc

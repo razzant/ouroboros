@@ -97,13 +97,22 @@ def init(drive_root: pathlib.Path) -> None:
     global DRIVE_ROOT, FINALIZATION_GRACE_SEC, INITIALIZED, OWNER_PID, QUEUE_SNAPSHOT_PATH, QUEUE_PUBLICATION
     from supervisor.queue_publication import reset as reset_publication
 
+    same_queue = owns_live_queue(drive_root)  # read before this call rebinds the queue
     QUEUE_PUBLICATION = None
     reset_publication()  # nothing marked or published by this generation, no tick publisher yet
-    DRIVE_ROOT = drive_root
-    INITIALIZED, OWNER_PID = True, os.getpid()
-    QUEUE_SNAPSHOT_PATH = drive_root / "state" / "queue_snapshot.json"
+    with _queue_lock:
+        if same_queue and PENDING:
+            # Restore returns early over a live PENDING and never rereads the saved latches, so this
+            # process's own latches and its debt to reread unreadable saved pauses stay as they are.
+            for key in PRIOR_DIRECT_ROOTS.keys() - {"retry_pausing_envelopes"}:
+                del PRIOR_DIRECT_ROOTS[key]
+        else:
+            BUDGET_ROOT_FENCES.clear()
+            PRIOR_DIRECT_ROOTS.clear()
+        DRIVE_ROOT = drive_root
+        INITIALIZED, OWNER_PID = True, os.getpid()
+        QUEUE_SNAPSHOT_PATH = drive_root / "state" / "queue_snapshot.json"
     FINALIZATION_GRACE_SEC = get_finalization_grace_sec()
-    BUDGET_ROOT_FENCES.clear()
     # A previous process's direct-chat turns must not outlive it in the roster,
     # and this clear is the last moment their ids exist: the roster is taken over
     # here and handed to snapshot restore below, which fences them like any other
@@ -112,8 +121,9 @@ def init(drive_root: pathlib.Path) -> None:
     # same handover, so no direct result outlives the process that ran it.
     from supervisor.direct_roots import adopt_orphaned_direct_results, take_direct_roots
 
-    PRIOR_DIRECT_ROOTS.clear()
-    PRIOR_DIRECT_ROOTS.update(adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root)))
+    adopted = adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root))
+    with _queue_lock:
+        PRIOR_DIRECT_ROOTS.update(adopted)
 
 
 def refresh_timeouts_from_settings(settings: dict) -> None:

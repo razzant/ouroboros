@@ -97,6 +97,23 @@ def contention(error: Optional[BaseException]) -> bool:
     return False
 
 
+def unanswered_read(error: Optional[BaseException]) -> bool:
+    """A read that gave no answer yet (I/O, a busy store, contention), also when a reader wrapped it; bytes read as
+    missing, corrupt or refused are an answer."""
+    from gzip import BadGzipFile
+    from ouroboros.evidence_packs import SidecarCorrupt
+    from ouroboros.store import StoreBusy
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if contention(error) or isinstance(error, StoreBusy) or (
+                isinstance(error, OSError) and not isinstance(error, (FileNotFoundError, BadGzipFile, SidecarCorrupt))):
+            return True
+        error = error.__cause__
+    return False
+
+
 def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -> str:
     """What the owner/agent authored for this row; extra fields bind a separate use without changing claim hashes."""
     body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
@@ -1312,9 +1329,10 @@ def own_receipt(task: Dict[str, Any], existing: Any) -> Dict[str, Any]:
                          and isinstance(frozen, dict) and frozen.get("id") == task.get("id")) else {}
 
 
-def restore_verdict(task: Dict[str, Any]) -> str:
-    """Snapshot restore's reading of one schedule-born pending row (``_restore_reading``)."""
-    return _restore_reading(task)[0]
+def restore_verdict(task: Dict[str, Any], *, waits_on: Any = None) -> str:
+    """Snapshot restore's reading of one schedule-born pending row (``_restore_reading``). ``waits_on`` names the read
+    failures that answer ``busy`` (read again) rather than ``unknown``; the archive duty adds unanswered I/O."""
+    return _restore_reading(task, waits_on)[0]
 
 
 def schedule_refusal_basis(verdict: str) -> str:
@@ -1323,7 +1341,7 @@ def schedule_refusal_basis(verdict: str) -> str:
             "busy": "schedule_receipt_busy"}.get(verdict, "schedule_receipt_unverified")
 
 
-def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
+def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, Dict[str, Any]]:
     """``replay``: the receipt is readable, ours, still ``scheduled`` and never marked
     dispatchable. ``possible``: the receipt or row positively says a handoff may have
     happened and the task has not settled — restore holds it visibly, never replays
@@ -1332,6 +1350,7 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     ``settled`` (it ran) and ``unknown`` (missing, unreadable, foreign) are not
     replayed: custody owns a started run, and the scheduler's reconcile holds an
     unprovable one. A row without an occurrence replays unless it names a schedule."""
+    waits_on = waits_on or contention
     occ = _occurrence_of(task)
     if occ is None:
         return ("unknown" if (task.get("metadata") or {}).get("schedule_id") else "replay"), {}
@@ -1340,7 +1359,7 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     try:
         existing = load_task_result(_queue().DRIVE_ROOT, str(task.get("id") or ""), strict=True) or {}
     except Exception as exc:
-        return ("busy" if contention(exc) else "unknown"), {}
+        return ("busy" if waits_on(exc) else "unknown"), {}
     admission = own_receipt(task, existing)
     if not admission:
         return "unknown", existing
@@ -1357,7 +1376,7 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
 
         rows = load_schedule_store(_queue().DRIVE_ROOT).get("tasks") or []
     except Exception as exc:
-        return ("busy" if contention(exc) else "unknown"), existing
+        return ("busy" if waits_on(exc) else "unknown"), existing
     if any((r.get("occurrence") or {}).get("token") == occ.get("token") and
            (r.get("occurrence") or {}).get("dispatch") == "possible" for r in rows):
         return "possible", existing

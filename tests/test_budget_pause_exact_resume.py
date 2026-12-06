@@ -1317,3 +1317,19 @@ def test_exact_resume_observes_a_known_sleep_and_decides_on_the_same_facts(tmp_p
     assert facts["sleep"] == facts["budget"] == {
         "custody_read": "ok", "runs": [start], "resume_fence_id": "",
         "start_money_refusal": {"ok": False, "error": "root_budget"}}
+
+
+def test_archive_locator_needs_freshness_and_durable_dispatch():
+    """A stale archive locator cannot override a running mirror, and a fresh one still
+    supersedes the dead predecessor's mirror; only the current attempt's durable
+    dispatch evidence makes the running result win."""
+    from ouroboros.task_status import _merge_queue_status
+
+    row = {"id": "t", "_attempt": 2,
+           "_working_recovery": {"unavailable_rolling_sha256": "abc"}}
+    assert _merge_queue_status("running", "scheduled", row,
+                               queue_fresh=False, current_task={}) == "running"
+    assert _merge_queue_status("running", "scheduled", row, queue_fresh=True,
+                               current_task={"task_attempt": 1, "admitted_dispatch_attempt": 1}) == "scheduled"
+    assert _merge_queue_status("running", "scheduled", row, queue_fresh=True,
+                               current_task={"task_attempt": 2, "admitted_dispatch_attempt": 2}) == "running"

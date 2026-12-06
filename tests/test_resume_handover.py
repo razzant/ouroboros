@@ -610,6 +610,81 @@ def test_an_unwritable_handover_holds_the_unconsumed_grant_then_consumes_once(tm
     assert not acked and len(ctx._pending_content_acks) == 1, "the handover acknowledges no mail"
 
 
+@pytest.mark.parametrize(("keep", "contended"), [(True, False), (True, True), (False, True)])
+def test_exact_resume_preserves_kept_rolling_bytes(tmp_path, monkeypatch, keep, contended):
+    from contextlib import nullcontext
+    from hashlib import sha256
+
+    from ouroboros import owner_keep, subagent_worktrees
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(subagent_worktrees, "_resolve_root", lambda *_a, **_k: tmp_path / "copies")
+    task_id = "handover-keep"
+    ctx, state_blob, _row = _granted(tmp_path, monkeypatch, task_id)
+    handoff = ctx.budget_pause_resume
+    # Seed the parked attempt's last rolling file beside the real pause and grant.
+    _old_ctx, old = _loop_ctx(tmp_path, task_id)
+    old.messages = [{"role": "user", "content": "An earlier checkpoint"}]
+    assert wc.save_round(old, "ready")
+    live = wc.checkpoint_path(tmp_path, task_id, 1)
+    first = live.read_bytes()
+    if keep:
+        decision = owner_keep.set_owner_keep(tmp_path, task_id, keep=True, source={"basis": "test"})
+        assert decision["keep"] and f"saved_states:{live.parent}" in decision["retained"]
+    old.messages.append({"role": "user", "content": "Last rolling state before retirement"})
+    assert wc.save_round(old, "post_batch")
+    prior = live.read_bytes()
+    pins = [p for p in live.parent.glob("retired-*.json")]
+    assert [p.read_bytes() for p in pins] == ([first] if keep else []), "an ordinary save still rolls the same point"
+
+    blocked, holds, gate = contended, [], owner_keep.gate
+
+    def observed_gate(*args, **kwargs):
+        return nullcontext("busy") if blocked else gate(*args, **kwargs)
+
+    def published_hold(_ctx, hold):
+        nonlocal blocked
+        assert blocked and hold["hold_reason"] == wc.HOLD_UNWRITABLE
+        current = budget_pause.budget_pause_row(tmp_path, task_id)
+        assert current["state"] == budget_pause.STATE_RESUME_GRANTED and not current["grant"].get("consumed_at")
+        assert live.read_bytes() == prior
+        holds.append(hold["hold_reason"])
+        blocked = False
+
+    monkeypatch.setattr(owner_keep, "gate", observed_gate)
+    monkeypatch.setattr(budget_pause, "_publish_hold", published_hold)
+    monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0)
+    wc.discard(tmp_path, task_id)
+    if contended:
+        assert live.read_bytes() == prior
+        assert not wc.prepare_recovery(tmp_path, task_id, from_attempt=1, cause="worker_crash")
+    else:
+        assert wc.read_working(tmp_path, task_id, 1) == (b"", {})
+
+    messages, usage = [], {}
+    budget_pause.resume_paused_loop(SimpleNamespace(_ctx=ctx), state_blob, messages, {}, usage, set(),
+                                    budget_remaining_usd=5.0)
+    assert holds == ([wc.HOLD_UNWRITABLE] if contended else [])
+    assert wc.read_working(tmp_path, task_id, 1)[1]["messages"] == messages != old.messages
+    with pytest.raises(ValueError, match="no live single-use grant"):
+        budget_pause.load_budget_pause(ctx, handoff)
+    retired = list(live.parent.glob("retired-*.json"))
+    if not keep:
+        assert not retired
+        return
+    assert first != prior and any(p.read_bytes() == first for p in retired)
+    saved, = [p for p in retired if p.read_bytes() == prior]
+    ref = {"kind": "task_source", "root": "artifact_store", "path": f"source_handles/working/{saved.name}",
+           "size": len(prior), "sha256": sha256(prior).hexdigest()}
+    raw = read_actor_source_bytes(tmp_path, task_id, ref, retained=False)
+    assert raw == prior
+    decoded = json.loads(raw)
+    if decoded.get("format") == wc.WORKING_SHARED_FORMAT:
+        decoded = wc.expand_working(tmp_path, decoded, task_id)
+    assert decoded["messages"] == old.messages
+
+
 @pytest.mark.parametrize("control", ["cancelled", "deadline"])
 def test_a_handover_hold_ended_by_control_consumes_and_starts_nothing(tmp_path, monkeypatch, control):
     from ouroboros.model_wait import ModelWaitInterrupted

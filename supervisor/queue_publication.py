@@ -560,6 +560,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                                                         # #939: the execution budget and its carried clock offset travel with the row.
                                                         'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
                                                         '_execution_owner',  # its carrier: a returned turn keeps its lane
+                                                        '_archive_refusal_unsaid',  # restart_retention.REFUSAL_UNSAID
                                                         ) if key in t}}),
             **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
         })

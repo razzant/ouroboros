@@ -322,6 +322,136 @@ def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(t
     assert _source_sha(tmp_path, before) == before["source_ref"]["sha256"]
 
 
+def test_archive_source_custody_is_not_a_running_attempt(tmp_path, monkeypatch):
+    """#3814: while the archive that holds its saved work cannot answer, the queue owns a successor row and waits for
+    the bytes: custody, not a running attempt, a stop or an orphan. A read decided against it holds the same row,
+    typed; with no row nobody owns it. Each reads as its own state beside the stale ``running`` mirror, and an
+    older real stop keeps its own words. Fictional rows, the ordinary readers; no worker, Resume or reaper runs."""
+    import time
+
+    from ouroboros.task_custody import attempt_basis
+    from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
+    from ouroboros.task_status import _still_orphan_at_write, task_has_live_queue_ownership
+    from ouroboros.tools.control_task_results import _get_task_result
+    from ouroboros.work_stop import stop_presentation
+    from supervisor.restart_retention import settling_row
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    write_task_result(tmp_path, "archive-job", STATUS_RUNNING, chat_id=42)  # what the earlier attempt left behind
+    mirror = load_task_result(tmp_path, "archive-job")
+    reader = _ctx(tmp_path, "peer-root", root="peer-root")
+    base = {"id": "archive-job", "type": "task", "root_task_id": "archive-job", "chat_id": 42}
+    digest = "a" * 64
+    pause = {"pause_id": "p1", "task_attempt": 1, "state": "pausing", "reason": "budget", "source_ref": None}
+    settling = settling_row(base, 1, pause, pause_source="restart_during_pausing", observed_at=time.time())
+    successor = {**base, "_attempt": 2, "_working_recovery": {"pending_rolling_sha256": digest}}
+    refused = {**base, "_attempt": 2, "_working_recovery": {"unavailable_rolling_sha256": digest, "refusal": {
+        "reason": "dispatch_outcome_unknown", "refusal_basis": "saved_work_unverified"}}}
+
+    def custody(observed):
+        return tuple(observed.get(key) for key in ("kind", "state", "reason", "dispatch"))
+
+    def read(*rows):
+        """The effective result and the mind's short ``get_task_result`` over one fresh queue snapshot."""
+        workers.PENDING[:] = list(rows)
+        assert queue.persist_queue_snapshot(reason="archive-custody")
+        effective = _read(tmp_path, "archive-job")
+        short = json.loads(_get_task_result(reader, "archive-job", view="summary"))
+        assert custody(short["execution_observation"]) == custody(effective["execution_observation"])
+        assert short.get("current_stop", {}) == (effective.get("current_stop") or {})
+        return effective
+
+    def orphan_write():
+        """The reaper's terminal write, decided before this snapshot, asked again under the row lock."""
+        applied, fields = [], {"reason_code": "orphaned_running_after_worker_restart"}
+        basis = (attempt_basis(mirror), mirror.get("updated_at"))
+        return _still_orphan_at_write(tmp_path, "archive-job", basis, applied, mirror, fields), applied
+
+    for row, code in ((settling, "pause_source_settling"), (successor, "archive_recovery")):
+        waiting = read(row)  # the queue owns the row and waits for its saved work: custody, with nobody executing it
+        assert waiting["status"] == "scheduled" and waiting["current_stop"] == {}, "waiting is not a stop"
+        assert custody(waiting["execution_observation"]) == ("pooled", "waiting", "archive_recovery", "waiting")
+        assert task_has_live_queue_ownership(tmp_path, "archive-job") is False, "custody is not a RUNNING attempt"
+        assert orphan_write() == (None, []), "a fresh PENDING row keeps the stale mirror from being finished"
+        view = stop_presentation(row)
+        assert (view["reason"]["code"], view["waiting"], view["release"], view["resumable"]) == (
+            code, True, "none", False), "no Resume is offered before the source is read"
+
+    # An independent Project hold still bars dispatch while the same row waits for its archive.
+    both = read({**successor, "_project_admission_restore_hold": {"reason": "project_dispatch_unconfirmed"}})
+    assert both["project_admission_hold"]["reason"] == "project_dispatch_unconfirmed"
+    assert custody(both["execution_observation"]) == ("pooled", "waiting", "archive_recovery", "held")
+
+    held = read(refused)  # the owed read ended without a source: one typed hold, said by the existing stop reader
+    assert held["status"] == "scheduled"
+    assert custody(held["execution_observation"]) == ("pooled", "held", "archive_recovery_held", "held")
+    assert (held["current_stop"]["state"], held["current_stop"]["code"], held["current_stop"]["release"]) == (
+        "held", "saved_work_unverified", "mind")
+    assert orphan_write() == (None, []), "held custody is still the queue's"
+    view = stop_presentation(refused)
+    assert (view["reason"]["code"], view["waiting"], view["release"]) == ("saved_work_unverified", False, "resume")
+
+    # R5: a frozen source whose verification finally refused it, as the duty holds it (``freeze_pending_checkpoints``):
+    # the request says the same held custody the work list says, never an active queue ownership.
+    from supervisor.events_budget import hold_budget_row
+    verified = {**base, "_attempt": 2, "_working_recovery": {"source_kind": "working", "source_task_id": "archive-job",
+                                                             "from_attempt": 1, "source_ref": {"sha256": digest}}}
+    hold_budget_row(verified, reason="dispatch_outcome_unknown", extra={"refusal_basis": "resume_evidence_unavailable"})
+    frozen = read(verified)
+    assert frozen["status"] == "scheduled"
+    assert custody(frozen["execution_observation"]) == ("pooled", "held", "archive_recovery_held", "held")
+    assert orphan_write() == (None, []), "held custody is still the queue's"
+
+    # An older real stop keeps its reason, author and release rule over the owed read.
+    panic = stop_presentation({**successor, "_budget_pause_hold": {
+        "reason": "panic_hold", "release": "owner", "held_at": "2026-10-29T15:00:00Z"}})
+    assert (panic["reason"]["code"], panic["waiting"], panic["release"]) == ("after_panic", False, "owner")
+
+    gone = read()  # no row: nobody owns it, and nothing says it waits or is held
+    observed = gone["execution_observation"]
+    assert observed["state"] == "unknown" and "dispatch" not in observed
+    assert not str(observed.get("reason", "")).startswith("archive_recovery")
+    assert task_has_live_queue_ownership(tmp_path, "archive-job") is False
+
+
+@pytest.mark.parametrize("reason", ["budget", "owner"])
+@pytest.mark.parametrize("settled", [False, True])
+def test_root_pause_displays_its_archive_state_without_releasing_the_fence(reason, settled):
+    from ouroboros.budget_pause import exact_pause_marker
+    from ouroboros.gateway.work_status import classify_member
+    from ouroboros.work_stop import current_stop, stop_presentation, stop_view
+
+    marker = exact_pause_marker({"scope": "root", "root_task_id": "r", "pause_id": "p",
+                                 "task_attempt": 1, "reason": reason})
+    code = "pause_source_missing" if settled else "pause_source_settling"
+    marker.update(fence_id="f", refusal={"reason": "restore_refused:" + code if settled else code})
+    marker["settled" if settled else "settling"] = {"pause_id": "p", "task_attempt": 1}
+    task = {"id": "r", "root_task_id": "r", "_attempt": 1, "_budget_pause": marker,
+            "budget_pause": {"state": "pausing", "pause_id": "p", "reason": reason}}
+    fences = ({"budget": {"r": {"scope": "root", "root_task_id": "r", "status": "paused", "fence_id": "f"}}}
+              if reason == "budget" else {"owner": {"state": "requested", "fence_id": "f", "by": {"actor": "owner"}}})
+    view = stop_presentation(task, fences)
+    assert view["stop"] == stop_view(current_stop(task, fences))
+    assert (view["stop"]["scope"], view["stop"]["fence_id"]) == ("tree", "f")
+    if reason == "owner":
+        assert view["reason"]["by"]["actor"] == "owner"
+    assert (view["reason"]["code"], view["waiting"], view["resumable"]) == (code, not settled, settled)
+    # Shape emitted by _activity: closed stop/refusal on the row, raw queue locator beside it.
+    row = {"activity_id": "r", "phase": "budget_paused", "can_resume": settled,
+           "stop": view["stop"], "refusal": view["refusal"]}
+    activity = classify_member(row, {"_budget_pause": marker, "root_task_id": "r"})
+    assert activity["activity"] == ("paused" if settled else "waiting")
+    assert activity["resumable"] is settled and activity["reasons"][0]["code"] == code
+    assert activity["stop"] == view["stop"]
+    # An independent member hold must still outrank an old archive locator.
+    panic = stop_presentation({**task, "_budget_pause_hold": {"reason": "panic_hold", "release": "owner"}}, fences)
+    assert panic["stop"]["member_stop"]["cause"] == "panic"
+    assert panic["release"] == "owner" and not panic["waiting"] and panic["reason"]["code"] != code
+    # A newer fence is shown as a separate decision even if the old archive record is still present.
+    other = {"owner": {"state": "paused", "fence_id": "new", "by": {"actor": "owner"}}}
+    assert stop_presentation(task, other)["reason"]["code"] == "paused_by_owner"
+
+
 def test_the_selected_child_loses_its_stop_and_the_same_id_dispatches_with_its_saved_work(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.cost_projection import cost_projection
@@ -991,3 +1121,67 @@ def test_a_child_only_a_project_hold_keeps_is_held_for_its_parent_beside_that_ho
         assert compact["project_admission_hold"] == summary["project_admission_hold"] == hold
     assert _compact_child_projection("both", both, None)["current_stop"] == stop
     assert "current_stop" not in json.loads(_subtask_outcome_summary(project))
+
+
+def test_archive_refusal_outlives_its_source_but_not_a_stronger_carrier():
+    from ouroboros.work_stop import archive_source_state
+
+    refused = {"_working_recovery": {"refusal": {"reason": "restore_refused:saved_work_unverified"}}}
+    assert archive_source_state(refused) == "held"
+    assert archive_source_state({
+        "_working_recovery": {**refused["_working_recovery"], "source_ref": {"path": "kept"}}
+    }) == "held"
+    for carrier in ("_budget_pause", "_budget_pause_resume", "_owner_wait_resume"):
+        assert archive_source_state({**refused, carrier: {"id": "owner"}}) == ""
+    assert archive_source_state({**refused, "_budget_pause_hold": {"reason": "panic_hold"}}) == ""
+
+
+def test_a_verified_timeout_retry_root_actor_keeps_the_archive_refusal_reason(tmp_path, monkeypatch):
+    from ouroboros import owner_pause
+    from ouroboros.budget_pause import exact_pause_marker
+    from ouroboros.gateway.state import _raw_work_facts
+    from ouroboros.gateway.work_status import classify_member
+    from ouroboros.work_stop import parked_stop_view, stop_presentation
+
+    marker = exact_pause_marker({"scope": "root", "root_task_id": "r", "pause_id": "p",
+                                 "task_attempt": 1, "reason": "owner"})
+    marker.update(fence_id="f", refusal={"reason": "restore_refused:saved_work_unverified"},
+                  settled={"pause_id": "p", "task_attempt": 1})
+    task = {"id": "r-retry", "root_task_id": "r", "_attempt": 2, "_budget_pause": marker,
+            "_working_recovery": {"refusal": {"reason": "restore_refused:saved_work_unverified"}}}
+    fences = {"owner": {"state": "requested", "fence_id": "f", "by": {"actor": "owner"}}}
+    assert stop_presentation(task, fences)["reason"]["code"] == "paused_by_owner"
+    view = stop_presentation(task, fences, root_actor=True)
+    assert view["reason"]["code"] == "saved_work_unverified"
+    assert view["stop"]["scope"] == "tree"
+    newer = {"owner": {"state": "paused", "fence_id": "new", "by": {"actor": "owner"}}}
+    assert stop_presentation(task, newer, root_actor=True)["reason"]["code"] == "paused_by_owner"
+    # The second census pass receives the first pass's checked fact privately; the public stop stays closed.
+    monkeypatch.setattr(owner_pause, "member_fence", lambda _ctx: fences["owner"])
+    monkeypatch.setattr(owner_pause, "root_actor", lambda _root, logical, physical: (logical, physical) == ("r", "r-retry"))
+    first = parked_stop_view(tmp_path, task, task["id"], {})
+    row = {"activity_id": task["id"], "phase": "budget_paused", "stop": first["stop"], "refusal": first["refusal"]}
+    second = classify_member(row, _raw_work_facts(task, pending=True, view=first))
+    assert second["reasons"][0]["code"] == first["reason"]["code"] == "saved_work_unverified"
+    assert second["stop"] == first["stop"]
+
+
+def test_execution_observation_uses_the_same_dispatch_priority(tmp_path):
+    from ouroboros.task_status import task_execution_observation
+    from ouroboros.utils import utc_now_iso
+
+    refusal = {"reason": "restore_refused:saved_work_unverified"}
+
+    def snapshot(task):
+        return {"generation": "g", "_queue_alive": {"generation": "g", "ts": utc_now_iso()},
+                "pending": [{"id": "t", "task": task}], "running": []}
+
+    row = {"id": "t", "_attempt": 2, "_working_recovery": {"refusal": refusal}}
+    result = {"task_id": "t", "status": "running", "task_attempt": 1, "admitted_dispatch_attempt": 1}
+    observed = task_execution_observation(tmp_path, result, queue_snapshot=snapshot(row))
+    assert (observed["state"], observed["reason"]) == ("held", "archive_recovery_held")
+    result["admitted_dispatch_attempt"] = 2
+    assert task_execution_observation(tmp_path, result, queue_snapshot=snapshot(row))["state"] == "held"
+    result["task_attempt"] = 2
+    observed = task_execution_observation(tmp_path, result, queue_snapshot=snapshot(row))
+    assert (observed["state"], observed["status"]) == ("active", "running")

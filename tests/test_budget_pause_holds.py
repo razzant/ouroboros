@@ -821,3 +821,42 @@ def test_restart_finds_source_backed_direct_park_without_queue_or_handover(tmp_p
     assert (row["pause_source"], row["state"], row["source_ref"]) == (
         "restart_during_pausing", "paused", saved.value.pause["source_ref"])
     assert row["cause"] == workers.PENDING[0]["_budget_pause"]["cause"]
+
+
+def test_same_process_queue_init_preserves_the_saved_root_fence(tmp_path, monkeypatch):
+    """Re-initializing the same live, non-empty queue (same root, same process) keeps the root latch this process
+    holds and its owed reread of unreadable saved pauses: restore returns early over a live PENDING and never rereads
+    the saved latches, so a cleared map would publish the pause away. A new binding carries nothing over."""
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue as queue_module
+    from supervisor import task_lifecycle
+    from supervisor.events_budget import _set_root_budget_pause_locked
+
+    fences = {}  # one isolated map behind both names, as the queue re-exports task_lifecycle's
+    monkeypatch.setattr(queue_module, "BUDGET_ROOT_FENCES", fences)
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", fences)
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    with queue._queue_lock:
+        member = _fenced_member(workers, "m-reinit", "root-reinit")
+        before = dict(_set_root_budget_pause_locked("root-reinit", {"reason": "owner"}))
+    assert before["cause"] == "owner_pause" and before["fence_id"] and before["paused_at"]
+    assert queue.publish_queue_snapshot("before_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    queue.init(tmp_path)
+    assert queue.restore_pending_from_snapshot() == 0 and workers.PENDING == [member]
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+    assert queue.publish_queue_snapshot("after_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    # The owed reread itself, apart from any publication (none runs its handler here): kept by the same queue.
+    owed = {"door": "app_stop", "fences": (set(), False, False)}
+    queue.PRIOR_DIRECT_ROOTS["retry_pausing_envelopes"] = owed
+    queue.init(tmp_path)
+    assert queue.PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes") is owed
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+
+    other = tmp_path / "other"
+    other.mkdir()
+    queue.init(other)
+    assert queue.BUDGET_ROOT_FENCES == {} and "retry_pausing_envelopes" not in queue.PRIOR_DIRECT_ROOTS
