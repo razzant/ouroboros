@@ -718,10 +718,12 @@ class LLMClient(
                 # the last one before the tag does, so two readings at most, whatever the reply holds. A block that
                 # holds, after the tag and before its own end, a ``<tool_call>`` opening a line is one the thought left
                 # unfinished: it swallowed the thought's end and the reply's real call, so there the tag does close.
+                # That stretch is read as the visible text after the tag will be: its reasoning wrappers taken away.
                 last, block_end = at, content.find("</tool_call>", thought[1])
                 for call, first, _last in outside_code(content[:thought[1]], _CALL_MARKER):
                     last = call.start() if first == call.start() else last
-                if (_first_call_line(content[thought[1]:max(block_end, thought[1])]) < 0
+                after = LLMClient._strip_reasoning_wrappers(content[thought[1]:max(block_end, thought[1])], None)[0]
+                if (_first_call_line(after) < 0
                         and (ending is not None or (last != at and package(content, last) is not None))):
                     thought = None
             if thought is None and (whole or think_opened is True):

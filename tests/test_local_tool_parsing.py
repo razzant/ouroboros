@@ -2693,6 +2693,20 @@ THOUGHT_AND_CODE = {
         (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
     "an-unfinished-xml-block-in-the-replys-own-thought-then-the-real-call": (
         "<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML, (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL]), None),
+    # Review nv-r19, Astra 1: the real call may share its line with a reasoning wrapper, which the reader takes away
+    # before it looks for the call line; the check reads the stretch after the tag the same way.
+    **{f"an-unfinished-xml-block-in-the-thought-then-{name}-and-the-real-call-on-one-line": (
+        "I might write\n" + _UNFINISHED + "</think>\n" + wrapper + _REAL_XML,
+        (None, "\n\n".join(("I might write\n" + _UNFINISHED.strip(), *inner)), [_REAL]), None)
+       for name, wrapper, inner in (("an-empty-think-pair", "<think></think>", ()),
+                                    ("a-think-pair", "<think>Ready.</think>", ("Ready.",)),
+                                    ("a-reasoning-pair", "<reasoning>Ready.</reasoning>", ("Ready.",)),
+                                    ("a-think-pair-on-the-line-before", "<think>Ready.</think>\n", ("Ready.",)))},
+    "an-unfinished-xml-block-in-the-replys-own-thought-then-a-think-pair-and-the-real-call-on-one-line": (
+        "<think>I might write\n" + _UNFINISHED + "</think>\n<think>Ready.</think>" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip() + "\n\nReady.", [_REAL]), None),
+    "a-closing-line-then-a-think-pair-and-the-real-call-on-one-line": (
+        "I might write\n</think>\n<think>Ready.</think>" + _REAL_XML, (None, "I might write\n\nReady.", [_REAL]), None),
     # Pinned as they are (known limit): with no words before it the unfinished block is the reply's first call.
     "only-an-unfinished-xml-block-swallowing-the-real-call": (
         _UNFINISHED + "</think>\n" + _REAL_XML,
