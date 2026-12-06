@@ -56,6 +56,7 @@ import hashlib
 import json
 import logging
 import pathlib
+import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
@@ -614,16 +615,44 @@ def _origin_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional
     return None  # Main addressing and missing workspace never establish resource intent.
 
 
+_MINTED_FOLLOWUP_ID = re.compile(r"followup-.+-[0-9a-f]{6}")  # the follow-up writer's only id: task id, 6 hex
+
+
+def _owner_door_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The owner's Schedules door stamped no intent through v7.5.1; such a row takes that door's rule.
+    Proof is the stored row itself: the task template that door always wrote, and ``source=owner`` or no
+    source and ``legacy_unrecorded``, with no other producer's origin, skill or continuation, no template
+    source but ``owner`` and no id a follow-up (``followup-<task>-<6 hex>``) or skill (``skill-``) writer
+    minted. That door kept any id and template metadata it was sent, so the owner's own name proves nothing.
+    Stricter than ``relation_kind`` on purpose: a relationship does not establish a resource. A row another
+    producer could have left (a stripped follow-up) waits visibly instead of running in a guessed folder.
+    A chat address or a later writer proves nothing."""
+    from ouroboros.schedule_contract import owner_door_intent
+    from supervisor.followup_policy import legacy_unrecorded
+
+    meta = template.get("metadata") if isinstance(template.get("metadata"), dict) else {}
+    source, schedule_id = record.get("source"), str(record.get("id") or "")
+    if not template or not (source == "owner" or (not source and legacy_unrecorded(record))):
+        return None
+    if (any(record.get(key) for key in ("followup_origin", "origin_task_id", "skill", "continuation_of"))
+            or any(meta.get(key) for key in ("origin_task_id", "origin_root_task_id"))
+            or meta.get("source") not in (None, "", "owner")
+            or _MINTED_FOLLOWUP_ID.fullmatch(schedule_id) or schedule_id.startswith("skill-")):
+        return None
+    return {**owner_door_intent(template.get("project_id")), "recovered_from": "owner_door"}
+
+
 def resolve_resource(task: Dict[str, Any], record: Dict[str, Any]) -> tuple[Optional[tuple], Optional[str]]:
-    """Bind the occurrence's resource from its producer-stamped INTENT.
+    """Bind the occurrence's resource from its producer-stamped INTENT, else one recovered from the
+    origin's record or the owner door's rule; recovered intent rides this task, never the row.
 
     ``room_default``: the room's CURRENT folder (a folderless room stays folderless:
     task scratch is only its default cwd). ``explicit_resource``: the recorded folder,
     revalidated. A known folder that is merely absent now is still bound: the ordinary
     occurrence starts with that address and its availability fact (#1799, owner choice
     A), so another folder is never substituted; a broken or forbidden address waits.
-    ``explicit_none``: folderless even if the room has a folder now. ``system_repo``
-    and owner/skill templates: unchanged. Returns ``(hold, binding_basis)``."""
+    ``explicit_none``: folderless even if the room has a folder now. ``system_repo``:
+    unchanged. Returns ``(hold, binding_basis)``."""
     from ouroboros.dialogue_provenance import presence_metadata_binding
     from ouroboros.workspace_admission import resolve_room_workspace, unavailable_workspace_address
     from supervisor import workers
@@ -640,10 +669,11 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any]) -> tuple[Opti
     if presence_metadata_binding(meta) is not None:
         return None, None  # Presence keeps its frozen binding (queue_schedules)
     intent = template.get("metadata", {}).get("resource_intent") if isinstance(template.get("metadata"), dict) else None
-    intent = dict(intent) if isinstance(intent, dict) and intent.get("kind") else _origin_intent(template, record)
+    intent = (dict(intent) if isinstance(intent, dict) and intent.get("kind")
+              else _origin_intent(template, record) or _owner_door_intent(template, record))
     if intent is None:
-        return ("resource_intent_unknown", "the follow-up carries no recorded resource intent and its "
-                "origin record does not prove one; reschedule it from the work it continues"), None
+        return ("resource_intent_unknown", "this schedule does not record which folder it runs in; create it "
+                "again, or for a follow-up, ask its task to schedule it again"), None
     meta["resource_intent"] = intent
     kind = str(intent.get("kind") or "")
     from ouroboros.projects_registry import project_admission_view, task_project_membership
