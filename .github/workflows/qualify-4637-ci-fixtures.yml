@@ -1,0 +1,52 @@
+name: Supervisor fixture checks on Windows
+on:
+  push:
+    branches: ['qualification/4637-ci-fixtures-1788e959d2b9']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the PR commit, without this workflow
+        shell: pwsh
+        run: |
+          git switch --detach 'HEAD^1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne '1788e959d2b996c3215084985da3284b27ae6b61') { throw 'Unexpected commit' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -ne '2ed24e06c0f46e7cb9e4dfafe210513c5cb9d7ad') { throw 'Unexpected tree' }
+          Write-Output "Testing $commit (tree $tree)"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+      - name: Exercise the editor, prompt, service and skill fixtures
+        shell: pwsh
+        run: |
+          $python = (Get-Command python).Source
+          $cases = @(
+            'tests/test_safety_gates.py::test_editor_dispatch_preserves_the_role_of_a_normalized_entry'
+            'tests/test_review_prompt_caching.py::test_safety_supervisor_prompt_text_is_unchanged_by_the_cache_block_shape'
+            'tests/test_services_tool_v2.py::test_start_service_direct_handler_refuses_with_the_same_predicate'
+            'tests/test_skill_exec.py::test_selected_skill_writes_its_payload'
+            'tests/test_skill_exec.py::test_selected_hub_skill_writes_its_payload'
+            'tests/test_skill_exec.py::test_selected_skill_blocks_marketplace_sidecar_writes'
+            'tests/test_skill_exec.py::test_selected_skill_blocks_self_authored_marker_write'
+            'tests/test_task_constraint_tools.py::test_cross_skill_writer_uses_payload_refusal_and_keeps_selected_write'
+            'tests/test_task_constraint_tools.py::test_light_mode_allows_constrained_str_replace_editor_payload_edit'
+            'tests/test_task_constraint_tools.py::test_light_mode_allows_normal_skill_str_replace_without_repair_constraint'
+            'tests/test_task_constraint_tools.py::test_light_mode_allows_repair_edit_text_with_skill_payload_root'
+            'tests/test_task_constraint_tools.py::test_light_mode_allows_skill_payload_write_file'
+            'tests/test_task_constraint_tools.py::test_light_mode_blocks_normal_skill_sidecar_str_replace'
+            'tests/test_task_constraint_tools.py::test_review_excluded_skill_dirs_stay_blocked_in_light_mode'
+            'tests/test_skill_create_golden.py::test_short_form_create_marks_new_skill_self_authored'
+            'tests/test_authoring_handover_loop.py::test_selected_handover_keeps_the_real_skill_readiness_nudge'
+          )
+          & $python -I -S scripts/safe_test.py --timeout 180 --temp-parent $env:RUNNER_TEMP --evidence-dir "$env:RUNNER_TEMP/supervisor-checks" -- $python -B -m pytest -v -o addopts= -p no:xdist @cases
+          exit $LASTEXITCODE
