@@ -751,6 +751,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 }
 .resource-age {
     font-size: var(--type-meta);
+    line-height: inherit;
     color: var(--text-meta);
 }
 .resource-columns {
@@ -930,6 +931,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 .resource-provenance {
     margin-top: var(--space-4);
     font-size: var(--type-meta);
+    line-height: inherit;
     color: var(--text-meta);
 }
 .resource-provenance summary {
@@ -1124,7 +1126,7 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 .settings-head-glyph > img { margin: 0; border-radius: 3px; object-fit: contain; }
 .settings-head-glyph .harness-identity-label { display: none; }
 /* A fallback's place in the order stands where a mark would. */
-.settings-head-order { width: 22px; height: 22px; background: var(--status-neutral-bg); color: var(--status-neutral-fg); font-size: var(--type-meta); font-weight: 600; font-variant-numeric: tabular-nums; }
+.settings-head-order { width: 22px; height: 22px; background: var(--status-neutral-bg); color: var(--status-neutral-fg); font-size: var(--type-meta); line-height: inherit; font-weight: 600; font-variant-numeric: tabular-nums; }
 .settings-head-open {
     grid-area: words;
     display: flex;
