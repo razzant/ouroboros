@@ -278,7 +278,7 @@ function advisoryProceduralRefusal(record) {
 export function terminalDeliveryClause(delivery) {
     const state = String(delivery?.state || '');
     if (state === 'unknown' && delivery.registry === 'unreadable') {
-        return tr('task.cause.terminal_delivery_unknown', 'The delivery registry could not be read. The result is in task details.');
+        return tr('task.cause.terminal_delivery_unknown', 'Delivery of the final answer could not be confirmed because the delivery registry could not be read. The result is in task details.');
     }
     if (state === 'exhausted' && delivery.scope === 'task') {
         return tr('task.delivery.unidentified', 'Delivery attempts ran out for a terminal message from this task. The affected answer is unknown.');

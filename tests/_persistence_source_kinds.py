@@ -724,7 +724,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "{*,review-letter}-*.txt": "tools.review_brief_coupling._history_reader.reader",
         "review-ledger-*-*-{failure,pending,response}{,-*}-*.txt":
             "review_ledger.build_wave_record review_ledger.settle_from_collected._mutate",
-        "review-ledger-*-*-response-intention-*.txt": "tools.plan_ask.record_reply",
         "review-ledger-*-*-response-report-*.txt": "tools.review_change._as_report",
         "review-ledger-*-author-author_decision-*.txt": "review_history.retain_author_decision",
         "review-ledger-{*,preparation}-author-rebuttal-*.txt": "review_history.prepare_history",

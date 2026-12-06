@@ -325,14 +325,14 @@ def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(t
 def test_the_selected_child_loses_its_stop_and_the_same_id_dispatches_with_its_saved_work(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.cost_projection import cost_projection
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
 
     tree = _held_tree(tmp_path, monkeypatch)
     parked = budget_pause.budget_pause_row(tmp_path, "child-run")
     cost_before = cost_projection(_read(tmp_path, "child-run"))
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     reply = join_ledger._resume_child_task(_root_ctx(tmp_path), "child-run", reason="still needed")
     assert "A grant removes the child's current_stop" in reply and "from paused to scheduled" not in reply
@@ -386,7 +386,7 @@ def test_roster_reads_a_legacy_resume_handoff(stamps, reason, still_paused):
 
 def test_a_new_pause_during_selection_holds_the_child_again_under_its_tree(tmp_path, monkeypatch):
     from ouroboros.model_sleep import unshown_holds
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
     from supervisor.owner_pause_control import request_owner_pause
 
@@ -395,7 +395,7 @@ def test_a_new_pause_during_selection_holds_the_child_again_under_its_tree(tmp_p
     root = _root_ctx(tmp_path)
     root._held_dependencies_seen = {"child-run": first["identity"]}
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "child-run")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
@@ -534,7 +534,7 @@ def _money_cycle(tree, tmp_path, monkeypatch):
 def test_a_root_money_pause_cycle_shows_each_held_child_again_and_its_selection_still_grants(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.cost_projection import cost_projection
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from ouroboros.tools.control_task_results import _await_messages
     from supervisor.events_budget import _handle_budget_resume_child
 
@@ -564,7 +564,7 @@ def test_a_root_money_pause_cycle_shows_each_held_child_again_and_its_selection_
     assert budget_pause.budget_pause_row(tmp_path, "child-run") == parked, "the child's saved point is untouched"
 
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "child-run", reason="still needed")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
@@ -651,7 +651,7 @@ def test_helpers_held_since_an_app_stop_let_the_owner_pause_of_their_sleeping_ro
     admitted launch claim as dispatchable work, the root's Resume refused ``owner_pause_effects_unsettled`` and a
     helper's own Resume ``selection_owner_held``."""
     from ouroboros import budget_pause, owner_pause
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from ouroboros.tools.control_task_results import _wait_for_tasks
     from supervisor.events_budget import HOLD_SAVED_WORK, _handle_budget_resume_child, budget_hold_fact
     from supervisor.owner_pause_control import request_owner_pause
@@ -674,7 +674,7 @@ def test_helpers_held_since_an_app_stop_let_the_owner_pause_of_their_sleeping_ro
     assert {row["task_id"]: row["door"] for row in waited["early_return"]["held"]} == {
         task_id: "resume_child_task" for task_id in HELPERS}
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "helper-a", reason="still needed")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))

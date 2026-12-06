@@ -846,6 +846,10 @@ def _cause_phrase(code: str, undescribed: Optional[List[str]] = None) -> str:
     return TASK_CAUSE_PHRASES["reason_undescribed"]
 
 
+TERMINAL_DELIVERY_REGISTRY_UNREADABLE = ("Delivery of the final answer could not be confirmed because the delivery "
+                                         "registry could not be read. The result is in task details.")
+
+
 def terminal_delivery_clause(delivery: dict) -> str:
     """The card's one sentence about a delivery the host could not confirm (exhausted / unknown).
 
@@ -854,7 +858,7 @@ def terminal_delivery_clause(delivery: dict) -> str:
     """
     state = delivery.get("state")
     if state == "unknown" and delivery.get("registry") == "unreadable":
-        return "The delivery registry could not be read. The result is in task details."
+        return TERMINAL_DELIVERY_REGISTRY_UNREADABLE
     if state == "exhausted" and delivery.get("scope") == "task":
         return "Delivery attempts ran out for a terminal message from this task. The affected answer is unknown."
     sentence = TASK_CAUSE_PHRASES.get(f"terminal_delivery_{state}", "")

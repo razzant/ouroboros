@@ -394,7 +394,10 @@ def test_main_mirror_qualifies_source_delivery_without_mutating_result_axes(tmp_
     assert mirror["progress_meta"]["completion_answer"] == answer
     reason = mirror["progress_meta"]["completion_reason"]
     assert reason.count("Source Project:") == 1
-    assert "could not be confirmed" in reason if state == "unknown" else "attempts ran out" in reason
+    if state == "unknown":
+        assert "could not be confirmed" in reason and "delivery registry could not be read" in reason
+    else:
+        assert "attempts ran out" in reason
     if path:
         assert path in reason
     elif state == "exhausted":

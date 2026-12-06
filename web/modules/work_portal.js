@@ -268,14 +268,14 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
                 const barrier = record.readEpoch ?? 0;
                 record.portalProof = { ...record.portalProof, epoch: barrier };
                 card.missing(record.groupId);  // join its ordinary GET, but commit the matched receipt independently
-                const confirm = (again) => readCardDetail(record, { after: barrier }).then((detail) => {
+                const confirmReceiptRead = (again) => readCardDetail(record, { after: barrier }).then((detail) => {
                     if (!stillCurrent()) return;
                     // A superseding read may already have answered; keep the existing one-read retry, never a poll.
-                    if (detail === undefined && again) return confirm(false);
+                    if (detail === undefined && again) return confirmReceiptRead(false);
                     const epoch = detail?.[READ_EPOCH];
                     if (epoch > barrier && epoch === record.answeredEpoch && holdsReceipt(detail, data, recovery)) paint(attempt);
                 }, () => {});
-                void confirm(true);
+                void confirmReceiptRead(true);
                 return false;
             });
         }
