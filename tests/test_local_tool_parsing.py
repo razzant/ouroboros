@@ -720,20 +720,32 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             def __call__(self, *, messages, **kwargs):
                 return messages
 
+        class RouteErrorHandler:
+            def error_message_wrapper(self, error, body=None):
+                return 500, {"message": str(error)}
+
         served = []
         package, chat_format = types.ModuleType("llama_cpp"), types.ModuleType("llama_cpp.llama_chat_format")
         server_package, server_main = types.ModuleType("llama_cpp.server"), types.ModuleType("llama_cpp.server.__main__")
+        server_errors, fastapi = types.ModuleType("llama_cpp.server.errors"), types.ModuleType("fastapi")
+        exceptions = types.ModuleType("fastapi.exceptions")
         chat_format.Jinja2ChatFormatter, package.llama_chat_format = Formatter, chat_format
         chat_format.chat_formatter_to_chat_completion_handler = lambda chat_formatter: chat_formatter
+        server_errors.RouteErrorHandler, server_package.errors = RouteErrorHandler, server_errors
+        exceptions.RequestValidationError, fastapi.exceptions = type("RequestValidationError", (Exception,), {}), exceptions
         server_main.create_app = lambda *a, **k: None
-        server_main.main = lambda: served.append(getattr(Formatter.__call__, "_ouroboros_served_call", False))
+        server_main.main = lambda: served.append((getattr(Formatter.__call__, "_ouroboros_served_call", False), getattr(
+            RouteErrorHandler.error_message_wrapper, "_ouroboros_validation_refusal", False)))
         package.server, server_package.__main__ = server_package, server_main
-        names = ("llama_cpp", "llama_cpp.llama_chat_format", "llama_cpp.server", "llama_cpp.server.__main__")
+        names = ("llama_cpp", "llama_cpp.llama_chat_format", "llama_cpp.server", "llama_cpp.server.__main__",
+                 "llama_cpp.server.errors", "fastapi", "fastapi.exceptions")
         saved = {name: sys.modules.get(name) for name in names}
-        sys.modules.update(dict(zip(names, (package, chat_format, server_package, server_main))))
+        sys.modules.update(dict(zip(names, (package, chat_format, server_package, server_main, server_errors, fastapi,
+                                            exceptions))))
         try:
             local_model_server.main()
-            self.assertEqual(served, [True], "the vendor server starts with the retry already in place")
+            self.assertEqual(served, [(True, True)],
+                             "the vendor server starts with the retry and the validation refusal already in place")
         finally:
             for name, value in saved.items():
                 if value is None:
@@ -2261,3 +2273,153 @@ def test_the_vendors_request_model_takes_the_next_request_it_refused(tmp_path, m
         request = types.CreateChatCompletionRequest(**{key: value for key, value in payload.items() if key != "extra_body"})
         assert [message["role"] for message in request.messages][-2:] == ["assistant", "tool"]
         assert request.messages[-2]["tool_calls"][0]["function"]["name"] == "list_files"
+
+
+# A file's words that read as a size refusal (the stand's own refusal sentence, c3 events.jsonl), as a refused row's content.
+_SIZE_WORDS = "This model's maximum context length is 80128 tokens."
+
+
+def _vendor_error_modules(monkeypatch):
+    """Stand-ins for what ``install_validation_refusal`` patches, as llama-cpp-python 0.3.38 and FastAPI have them:
+    ``RouteErrorHandler.error_message_wrapper`` answers an exception it does not recognize with a 500 that quotes it (a
+    request it can read again meets the vendor's own patterns first, here one 400 answer), and FastAPI's
+    ``RequestValidationError`` prints and returns its error rows. ``(RequestValidationError, RouteErrorHandler)``."""
+    import types
+
+    class RequestValidationError(Exception):
+        def __init__(self, errors):
+            super().__init__(errors)
+            self._errors = list(errors)
+
+        def errors(self):
+            return self._errors
+
+        def __str__(self):
+            return f"{len(self._errors)} validation errors:\n" + "\n".join(f"  {row}" for row in self._errors)
+
+    class RouteErrorHandler:
+        def error_message_wrapper(self, error, body=None):
+            if body is not None:  # the vendor's own patterns (a context length, a model path) answer first
+                return 400, {"message": "vendor's own words", "type": "invalid_request_error", "param": "messages",
+                             "code": "context_length_exceeded"}
+            return 500, {"message": str(error), "type": "internal_server_error", "param": None, "code": None}
+
+    fastapi, exceptions = types.ModuleType("fastapi"), types.ModuleType("fastapi.exceptions")
+    exceptions.RequestValidationError, fastapi.exceptions = RequestValidationError, exceptions
+    package, server, errors = (types.ModuleType(name) for name in ("llama_cpp", "llama_cpp.server",
+                                                                   "llama_cpp.server.errors"))
+    errors.RouteErrorHandler, server.errors, package.server = RouteErrorHandler, errors, server
+    for name, module in (("fastapi", fastapi), ("fastapi.exceptions", exceptions), ("llama_cpp", package),
+                         ("llama_cpp.server", server), ("llama_cpp.server.errors", errors)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return RequestValidationError, RouteErrorHandler
+
+
+def _refused(RequestValidationError):
+    """The first hour's refused row (``refused_send``) with a file's size words as its content, refused by a model that
+    wants a tool result there: as pydantic raises it and as FastAPI wraps it for the route."""
+    from typing import Literal
+
+    from pydantic import BaseModel, ValidationError
+
+    class ToolResult(BaseModel):
+        role: Literal["tool"]
+        tool_call_id: str
+
+    with pytest.raises(ValidationError) as refused:
+        ToolResult.model_validate({**FIRST_HOUR["refused_send"]["assistant_row"], "content": _SIZE_WORDS})
+    rows = [{**row, "loc": ("body", "messages", 1, *row["loc"])} for row in refused.value.errors()]
+    return refused.value, RequestValidationError(rows)
+
+
+def test_a_request_the_servers_model_refuses_is_answered_422_without_its_input(monkeypatch):
+    """The decision's 422 (review nv-r13 §1): the owned server answers a request its request model refuses as an invalid
+    request, its words naming each refused field without the input the vendor's text quotes; the patch goes on once;
+    another error, and an answer the vendor gives itself, stay the vendor's."""
+    from ouroboros.local_model_server import install_validation_refusal
+
+    RequestValidationError, RouteErrorHandler = _vendor_error_modules(monkeypatch)
+    vendor = RouteErrorHandler.error_message_wrapper
+    install_validation_refusal()
+    installed = RouteErrorHandler.error_message_wrapper
+    install_validation_refusal()
+    assert RouteErrorHandler.error_message_wrapper is installed and installed is not vendor
+    handler = RouteErrorHandler()
+    model_error, route_error = _refused(RequestValidationError)
+    for error, at in ((route_error, "body.messages.1."), (model_error, "")):
+        assert any(_SIZE_WORDS in str(row["input"]) for row in error.errors())  # what the vendor's text quotes
+        status, answer = handler.error_message_wrapper(error=error, body=None)
+        assert (status, answer["type"], answer["param"], answer["code"]) == (422, "invalid_request_error", None, None)
+        assert answer["message"] == (f"2 validation errors: {at}role: Input should be 'tool' (literal_error); "
+                                     f"{at}tool_call_id: Field required (missing)")
+    assert handler.error_message_wrapper(error=RuntimeError("boom"), body=None) == (500, {
+        "message": "boom", "type": "internal_server_error", "param": None, "code": None})
+    assert handler.error_message_wrapper(error=model_error, body=object())[0] == 400  # the vendor's own answer
+    import types
+
+    monkeypatch.setitem(sys.modules, "llama_cpp.server.errors", types.ModuleType("llama_cpp.server.errors"))
+    install_validation_refusal()  # a vendor without this wrapper starts as it is, its answers its own
+
+
+def test_the_422_is_a_bad_request_the_loop_does_not_repeat_and_reads_no_size_from(monkeypatch):
+    """Through the SDK's own errors: the 422 is a bad request, sent once (the loop's 422 rule), and its words read as no
+    size refusal even at any status (the built-in lane's reading); the same refusal quoting its input would read as one.
+    The vendor's 500, as the stand recorded it, was an outage the loop repeats, and a 503 still is."""
+    import httpx
+    import openai
+
+    from ouroboros.llm_attempt import is_size_refusal
+    from ouroboros.local_model_server import install_validation_refusal
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    RequestValidationError, RouteErrorHandler = _vendor_error_modules(monkeypatch)
+    _model_error, route_error = _refused(RequestValidationError)
+    vendor = RouteErrorHandler().error_message_wrapper(error=route_error, body=None)
+    install_validation_refusal()
+    status, answer = RouteErrorHandler().error_message_wrapper(error=route_error, body=None)
+    request = httpx.Request("POST", "http://127.0.0.1:8766/v1/chat/completions")
+
+    def answered(kind, status, answer):
+        body = {"error": answer}
+        return kind(json.dumps(body), response=httpx.Response(status, json=body, request=request), body=body)
+
+    refused = answered(openai.UnprocessableEntityError, status, answer)
+    assert is_size_refusal(refused, any_status=True) is False
+    verdict = classify_llm_exception(refused)
+    assert (verdict.kind, verdict.retry_same_request, verdict.status_code) == ("bad_request", False, 422)
+    quoting = answered(openai.UnprocessableEntityError, 422, {**answer, "message": vendor[1]["message"]})
+    assert is_size_refusal(quoting, any_status=True) is True  # why the input stays out of the words
+    recorded = answered(openai.InternalServerError, 500, {"message": FIRST_HOUR["refused_send"]["message"],
+                                                          "type": "internal_server_error", "param": None, "code": None})
+    outage = answered(openai.InternalServerError, 503, {"message": "Service Unavailable", "type": "server_error",
+                                                        "param": None, "code": None})
+    for failure in (recorded, outage):
+        verdict = classify_llm_exception(failure)
+        assert (verdict.kind, verdict.retry_same_request) == ("provider_transient", True)
+
+
+def test_on_the_vendors_own_server_code_a_refused_request_is_answered_422_without_its_input(monkeypatch):
+    """The same patch on llama-cpp-python 0.3.38's own ``RouteErrorHandler`` and FastAPI's own error, for the request
+    the stand's server refused (its seven errors), its row carrying a file's size words. Skips where the vendor package
+    is absent (the default test environment); run against 0.3.38 with its site on the user path."""
+    errors = pytest.importorskip("llama_cpp.server.errors")
+    exceptions = pytest.importorskip("fastapi.exceptions")
+    types = pytest.importorskip("llama_cpp.server.types")
+    from pydantic import ValidationError
+
+    from ouroboros.local_model_server import install_validation_refusal
+
+    monkeypatch.setattr(errors.RouteErrorHandler, "error_message_wrapper",
+                        errors.RouteErrorHandler.error_message_wrapper)  # put back after the test
+    install_validation_refusal()
+    row = {**FIRST_HOUR["refused_send"]["assistant_row"], "content": _SIZE_WORDS}
+    with pytest.raises(ValidationError) as refused:
+        types.CreateChatCompletionRequest(model="local-model", messages=[{"role": "user", "content": "go"}, row])
+    route_error = exceptions.RequestValidationError([{**error, "loc": ("body", *error["loc"])}
+                                                     for error in refused.value.errors()])
+    for error in (route_error, refused.value):
+        status, answer = errors.RouteErrorHandler.error_message_wrapper(
+            SimpleNamespace(pattern_and_formatters={}), error=error, body=None)
+        assert status == 422 and answer["type"] == "invalid_request_error"
+        assert answer["message"].startswith("7 validation errors: ") and _SIZE_WORDS not in answer["message"]
+        assert "function_call: Input should be a valid dictionary (dict_type)" in answer["message"]
