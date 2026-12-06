@@ -1,0 +1,120 @@
+# QA only, never merged: on one Windows runner set up as post-merge's windows leg (setup-python 3.10, test temp on
+# the work disk), where test_a_frozen_older_page_steps_over_rows_imported_after_it_froze spends its time: the base
+# test and the final product test (with its synchronous checks) as they are, and, for the phase A B B A and the
+# scope controls only, the earlier candidate's exact bytes as tests/test_qa_frozen_page_probe_subject.py (the same
+# seeding body and _unflushed without those checks), flushed (FULL) against its scoped synchronous = OFF, one pytest
+# process each, then the flows' recorded facts compared offline.
+# The stores must run PERSIST here: otherwise the journal step fails the job before anything is measured, and the
+# comparison takes exactly the four native flows, each with its own store in PERSIST, or names the package
+# incomplete. Every process runs even when one before it fails; each exit code is kept, and the step fails after the
+# last process if any failed.
+# It lives only on the branch qa/frozen-page-windows; no other workflow triggers on a push there. No secrets, no
+# network beyond checkout, the base commit's fetch and the locked dependency sync, no time threshold of its own:
+# each test keeps CI's 300 s hang bound (--timeout=300) and each process the launcher's deadline.
+name: QA frozen page (Windows)
+
+on:
+  push:
+    branches: ['qa/frozen-page-windows']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  phases:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: ede7af6b664075f83a3008b1a45900b3f111b8ef
+      BASE_TEST_SHA256: 215b855aa3b1124ef163010e3df31813978271e92125a98fdcb75896e49d1dc5
+      BASE_COPY_SHA256: 3080042da314c55cc93219b31b3449ded33facda4c74cb73dea17be47b695e6b
+      PRODUCT_TEST_SHA256: 1fff2c3ca0803c74d03ef462de123efc7c2a40cc0bc4d208b6b24aa1c12dcb16
+      PROBE_SUBJECT_SHA256: 71fb80d1222205b551ef797831f99ee096d8c5269a5f092f3146fa06af60c04e
+      WITNESS_SHA256: 39641a452a1d20d35bdf8560cf23dfdd7546893234e5adf9c1dc38e931a60095
+      AGREEMENT_SHA256: 57951842a28a77842edef69d561022e32cc71762e4bbc682051930ac6fbd0fb7
+      FLOWS: native-A1-full,native-B1-off,native-B2-off,native-A2-full
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Put Windows test temp on the work disk
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/qa-frozen-page" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: The stores run PERSIST here, or nothing is measured
+        id: journal
+        run: |
+          mkdir -p "$EVIDENCE"
+          python -c "import pathlib, tempfile; from ouroboros import store; probe = pathlib.Path(tempfile.mkdtemp()) / 'probe.sqlite'; probe.touch(); print(store._journal_mode(probe, store.TIER_ENFORCED))" > "$EVIDENCE/journal.txt"
+          mode="$(tr -d '\r\n' < "$EVIDENCE/journal.txt")"
+          echo "stores run ${mode:-nothing}"
+          if [ "$mode" != PERSIST ]; then
+            echo "::error title=QA journal mode::this runner runs the stores in ${mode:-nothing}, not PERSIST; nothing is measured"
+            exit 1
+          fi
+      - name: The exact inputs, and the base test beside the candidate
+        run: |
+          mkdir -p "$EVIDENCE/logs" "$EVIDENCE/runs"
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git show "$BASE:tests/test_presence_history.py" > qa_base_source.py
+          sed 's/frozen-page-after-later-imports\.json/frozen-page-after-later-imports.base.json/' qa_base_source.py > tests/test_qa_base_presence_history.py
+          printf '%s  %s\n' "$BASE_TEST_SHA256" qa_base_source.py "$BASE_COPY_SHA256" tests/test_qa_base_presence_history.py \
+            "$PRODUCT_TEST_SHA256" tests/test_presence_history.py "$PROBE_SUBJECT_SHA256" tests/test_qa_frozen_page_probe_subject.py \
+            "$WITNESS_SHA256" tests/test_qa_frozen_page_phases.py \
+            "$AGREEMENT_SHA256" tests/qa_frozen_page_agreement.py > qa_inputs.sha256
+          sha256sum -c qa_inputs.sha256 | tee "$EVIDENCE/inputs-checked.txt"
+          cp qa_inputs.sha256 "$EVIDENCE/inputs.sha256"
+          { git rev-parse HEAD; python -c "import sqlite3, sys; print(sys.version); print('sqlite', sqlite3.sqlite_version)"; } > "$EVIDENCE/runner.txt"
+      - name: Base, final product test and witness over the probe subject, one pytest process each (A B B A)
+        timeout-minutes: 60
+        run: |
+          PY="$(python -c 'import sys; print(sys.executable)')"
+          failed=0
+          one() {
+            local name="$1" started code
+            shift
+            started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            # Actions runs bash with -e and pipefail: a red process must not end the step before its code is kept.
+            if python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$EVIDENCE/runs" --timeout 420 -- \
+              "$PY" -m pytest -p no:cacheprovider -p no:xdist --timeout=300 --durations=0 --durations-min=0 "$@" \
+              > "$EVIDENCE/logs/$name.log" 2>&1; then code=0; else code=$?; fi
+            [ "$code" -eq 0 ] || failed=1
+            echo "$name $code $started $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$EVIDENCE/exit-codes.txt"
+            tail -n 25 "$EVIDENCE/logs/$name.log" || true
+          }
+          target='test_a_frozen_older_page_steps_over_rows_imported_after_it_froze'
+          witness='tests/test_qa_frozen_page_phases.py'
+          one 1-base "tests/test_qa_base_presence_history.py::$target"
+          one 2-candidate "tests/test_presence_history.py::$target"
+          one 3-controls "$witness" -k test_scope_controls
+          one 4-flow-A1-full "$witness::test_flow[native-A1-full]"
+          one 5-flow-B1-off "$witness::test_flow[native-B1-off]"
+          one 6-flow-B2-off "$witness::test_flow[native-B2-off]"
+          one 7-flow-A2-full "$witness::test_flow[native-A2-full]"
+          one 8-candidate "tests/test_presence_history.py::$target"
+          one 9-base "tests/test_qa_base_presence_history.py::$target"
+          exit "$failed"
+      - name: The four flows' facts compared (no time asserted; an incomplete set is a problem)
+        if: ${{ always() && steps.journal.outcome == 'success' }}
+        run: |
+          python -I tests/qa_frozen_page_agreement.py tests/test_qa_frozen_page_phases.py "$EVIDENCE/runs" \
+            "$EVIDENCE/frozen-page-phases-summary.json" --flows "$FLOWS" --journal PERSIST
+      - name: Upload the QA evidence (JSON, JSONL, logs; no JUnit or XML)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qa-frozen-page-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/qa-frozen-page/**/*.json
+            ${{ runner.temp }}/qa-frozen-page/**/*.jsonl
+            ${{ runner.temp }}/qa-frozen-page/**/*.log
+            ${{ runner.temp }}/qa-frozen-page/**/*.txt
+            ${{ runner.temp }}/qa-frozen-page/**/*.sha256
