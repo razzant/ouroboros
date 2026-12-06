@@ -1,0 +1,101 @@
+# A temporary, keyless consumer check. The parent commit is the product; this file is not part of it.
+name: Verify vision receipts and memory consumers dfd6ef71
+on:
+  push:
+    branches: ['qa/memory-search-dfd6ef71']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  PRODUCT_COMMIT: '4723cda6df55c6fa37c87d8d4d94de8777ce183c'
+  PRODUCT_TREE: 'dfd6ef717928cd73d44ffb4be5c3e20e3a35f40c'
+  BASE_COMMIT: '9fdb0018aa7bd01062b90ef928be79bfa8544884'
+  QA_BRANCH: qa/memory-search-dfd6ef71
+  QA_WORKFLOW: .github/workflows/qa-memory-search-dfd6ef71.yml
+jobs:
+  check:
+    name: Vision receipts and memory consumers (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the exact product without the temporary workflow
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$QA_BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format=%P "$PRODUCT_COMMIT")" = "$BASE_COMMIT"
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = "$(printf 'A\t%s' "$QA_WORKFLOW")"
+          git checkout --detach "$PRODUCT_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain)"
+          echo "Product $PRODUCT_COMMIT, tree $PRODUCT_TREE, base $BASE_COMMIT"
+      - uses: ./.github/actions/setup-python-env
+        id: ready
+        with:
+          profile: test
+          interpreter: shipped
+          install-project: 'false'
+      - name: Check the changed readers with synthetic inputs
+        id: focused
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          nodes=(
+            tests/test_context_refused_density.py::test_refusal_measurement_keeps_its_source_label_in_retained_capsules
+            tests/test_context_attention_mind.py::test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_only
+            tests/test_context_renewal.py::test_the_size_terminal_frame_reads_across_an_update_and_a_rollback
+            tests/test_schedule_notes.py::test_the_next_turn_reads_the_note_as_a_host_fact
+            tests/test_host_service_notify.py::test_the_next_turn_reads_a_notice_as_a_host_fact
+            tests/test_owner_words.py::test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_every_ingress_branch
+            tests/test_direct_reasoning_retry.py::test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission
+            tests/test_chronicle_lead_rule.py::test_observation_reads_the_actual_attempt_not_an_expanded_saved_schema
+            tests/test_live_context_recovery.py::test_exposure_records_only_delivered_rows_on_a_usable_adopted_connection
+          )
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py="$PWD/.venv/Scripts/python.exe"
+            nodes+=(
+              tests/test_vision_model_wait.py::test_strict_child_schema_rejects_false_capture_and_wrong_receipt
+              tests/test_vision_model_wait.py::test_strict_child_receipt_preserves_the_optional_api_surface
+              'tests/test_vision_model_wait.py::test_real_child_retains_one_generation_and_unknown_cost[success]'
+              tests/test_vision_model_wait.py::test_killed_child_retains_exact_operation_checkpoint
+              tests/test_llm_extraction.py::test_llm_leaves_never_import_their_parent
+              tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
+            )
+          else
+            py="$PWD/.venv/bin/python"
+            nodes+=(tests/test_vision_model_wait.py)
+          fi
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/focused" --timeout 960 -- \
+            "$py" -m pytest -o addopts='' -p no:xdist -vv -rA --color=no --timeout=180 \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/focused" "${nodes[@]}"
+      - name: Check size against the product parent
+        id: size
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success' }}
+        timeout-minutes: 16
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_COMMIT }}
+        run: |
+          set -euo pipefail
+          py="$PWD/.venv/bin/python"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/size" --timeout 840 -- \
+            "$py" -m pytest -o addopts='' -p no:xdist -vv -rA --color=no --timeout=300 -m size_ratchet \
+            tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+      - name: Publish the observed test phases
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.github/actions/test-evidence
+        with:
+          name: vision-receipts-${{ runner.os }}
+          passes: focused=${{ steps.focused.outcome }} size=${{ steps.size.outcome }}
