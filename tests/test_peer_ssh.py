@@ -667,7 +667,7 @@ def test_windows_platform_unsupported(tmp_path: pathlib.Path, monkeypatch: pytes
     from ouroboros import peer_win_ssh
 
     monkeypatch.setattr(peer_ssh, "IS_WINDOWS", True)
-    monkeypatch.setattr(peer_win_ssh, "resolve_windows_ssh", lambda *_a, **_k: None)
+    monkeypatch.setattr(peer_win_ssh, "resolve_windows_ssh_client", lambda *_a, **_k: None)
     holder = PeerSshHolder(
         link_id="link_win_check", alias="peer-a1", local_dir=tmp_path / "peer",
         remote_door_dir="/tmp/remote-peer", next_session=_monotonic_session_counter(1),

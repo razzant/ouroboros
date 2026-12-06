@@ -69,8 +69,8 @@ REASON_SOCKET_PATH_TOO_LONG, REASON_INVALID_CONFIG, REASON_SESSION_NOT_UP, REASO
     "session_not_up",
     "command_timeout",
 )
-REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_REMOTE_IS_WINDOWS = (
-    "ssh_config_forwards", "ssh_containment_failed", "remote_is_windows")
+REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_REMOTE_IS_WINDOWS, REASON_SSH_TOO_OLD = (
+    "ssh_config_forwards", "ssh_containment_failed", "remote_is_windows", "ssh_too_old")
 
 _SESSION12_RE = re.compile(r"^[0-9a-f]{12}$")
 _LINK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -763,8 +763,9 @@ def run_oneshot_command(
     ssh_executable: Optional[str] = None,
     allow_identity_agent: bool = True,
     shutdown_begun: Callable[[bool], bool],
+    client_version: Optional[Tuple[int, int]] = None,
 ) -> PeerSshCommandResult:
-    """Execute one standalone SSH command without agent or port/socket forwardings."""
+    """Execute one standalone SSH command without agent or port/socket forwardings (``client_version``: Windows)."""
     try:
         validate_ssh_alias(alias)
         remote_cmd = _format_remote_command(command)
@@ -779,6 +780,7 @@ def run_oneshot_command(
         remote_command=remote_cmd,
         allow_identity_agent=allow_identity_agent,
         connect_timeout_sec=connect_timeout_sec,
+        client_version=client_version,
     )
     return run_bounded_command(
         argv, drive_root=pathlib.Path(drive_root), timeout_sec=timeout_sec, was_up=False, shutdown_begun=shutdown_begun
@@ -786,23 +788,32 @@ def run_oneshot_command(
 
 
 def start_master_stderr_drain(
-    proc: subprocess.Popen, on_end: Callable[[], None], *, errors: str = "replace"
+    proc: subprocess.Popen, on_end: Callable[[], None], *, errors: str = "replace",
+    on_chunk: Optional[Callable[[bytes], None]] = None,
 ) -> Tuple[Callable[[], str], threading.Thread]:
+    """Keep the last 32 KiB of ``proc``'s stderr. ``on_chunk`` (opt-in; the Windows forward audit) receives every
+    chunk as it is read, then ``b""`` once reading has ended for any reason."""
     tail = bytearray()
     buf_lock = threading.Lock()
 
     def _drain() -> None:
         stream = proc.stderr
-        if stream is not None:
-            try:
-                for chunk in iter(lambda: stream.read1(_PIPE_CHUNK_BYTES), b""):
-                    with buf_lock:
-                        _append_tail(tail, chunk, _STDERR_BUFFER_MAX_BYTES)
-            except OSError:
-                pass
-            finally:
-                stream.close()
-        _quiet_wait(proc, 0.2)
+        try:
+            if stream is not None:
+                try:
+                    for chunk in iter(lambda: stream.read1(_PIPE_CHUNK_BYTES), b""):
+                        with buf_lock:
+                            _append_tail(tail, chunk, _STDERR_BUFFER_MAX_BYTES)
+                        if on_chunk is not None:
+                            on_chunk(chunk)
+                except OSError:
+                    pass
+                finally:
+                    stream.close()
+            _quiet_wait(proc, 0.2)
+        finally:
+            if on_chunk is not None:
+                on_chunk(b"")
         on_end()
 
     def _snapshot() -> str:

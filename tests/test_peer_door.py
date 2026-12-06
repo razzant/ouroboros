@@ -673,6 +673,39 @@ def test_f1_a_door_task_that_raises_during_shutdown_still_hands_its_socket_to_th
     assert _port_free(windows_door.port) and windows_door.listener.fileno() == -1
 
 
+def test_r5_a_door_that_raises_while_stopping_does_not_skip_the_rest_of_shutdown(monkeypatch, caplog):
+    """Opus wave 4 (2): the door task ends with an exception while it is being stopped. The error is logged and the
+    shutdown goes on: the Host Service is still stopped and its listener closed (and server.py's later steps, such
+    as ``stop_owned_work``, are reached because nothing propagates)."""
+    from ouroboros import peer_ssh_manager
+    from ouroboros.server_boot import stop_embedded_services
+
+    monkeypatch.setattr(peer_ssh_manager, "stop_all_for_shutdown", lambda _timeout: [])
+
+    async def scenario() -> tuple:
+        async def door_fails() -> None:
+            raise OSError("the door's server failed while shutting down")
+
+        host_server = SimpleNamespace(should_exit=False)
+
+        async def host_serves() -> None:
+            while not host_server.should_exit:
+                await asyncio.sleep(0.01)
+
+        door, host = asyncio.create_task(door_fails()), asyncio.create_task(host_serves())
+        await asyncio.sleep(0.02)
+        closed: list[str] = []
+        boot = SimpleNamespace(peer_door_server=SimpleNamespace(should_exit=False), peer_door_task=door,
+                               peer_door_listener=None, host_service_server=host_server, host_service_task=host,
+                               host_service_listener=SimpleNamespace(close=lambda: closed.append("host")))
+        await stop_embedded_services(boot)
+        return host.done(), closed, door.done()
+
+    host_done, closed, door_done = asyncio.run(scenario())
+    assert host_done and closed == ["host"] and door_done
+    assert "the peer letters door failed while stopping: OSError: the door's server failed" in caplog.text
+
+
 def test_n_door_a_socket_that_cannot_be_duplicated_is_a_clear_bind_failure(windows_door, monkeypatch):
     """N-door: if Windows refuses to duplicate the door socket, the door is reported as not started (503
     ``peer_door_bind_failed``), never as listening while nothing serves."""

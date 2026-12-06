@@ -50,6 +50,7 @@ from ouroboros.peer_ssh_exec import (
     REASON_REMOTE_IS_WINDOWS,
     REASON_SSH_CONFIG_FORWARDS,
     REASON_SSH_CONTAINMENT_FAILED,
+    REASON_SSH_TOO_OLD,
 )
 
 log = logging.getLogger(__name__)
@@ -142,6 +143,9 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
                              "without LocalForward, RemoteForward or DynamicForward.", 400, raw_detail=raw)
     if reason == REASON_SSH_CONTAINMENT_FAILED:
         return PeerLinkError("ssh_containment_failed", "Windows could not contain ssh.exe, so it was not started.",
+                             503, raw_detail=raw)
+    if reason == REASON_SSH_TOO_OLD:  # the sentence names the version found, 7.7 and how to update
+        return PeerLinkError("ssh_too_old", raw or "Update the Windows OpenSSH Client to 7.7 or later, then try again.",
                              503, raw_detail=raw)
     if reason == REASON_REMOTE_IS_WINDOWS:
         return _remote_is_windows(who, raw)

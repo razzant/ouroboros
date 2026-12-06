@@ -102,11 +102,12 @@ def run_ssh_command(
     allow_identity_agent: bool = True,
 ) -> PeerSshCommandResult:
     """Execute one standalone SSH command without agent or port/socket forwardings."""
+    client_version = None
     if IS_WINDOWS:  # Win32 OpenSSH only, resolved and contained like the channel's own ssh.exe
         from ouroboros.peer_win_ssh import resolve_windows_ssh_for_command
 
-        ssh_executable, refused = resolve_windows_ssh_for_command(pathlib.Path(drive_root), ssh_executable,
-                                                                  _helper_shutdown_begun)
+        ssh_executable, client_version, refused = resolve_windows_ssh_for_command(
+            pathlib.Path(drive_root), ssh_executable, _helper_shutdown_begun)
         if refused is not None:
             return refused
     return _exec.run_oneshot_command(
@@ -118,6 +119,7 @@ def run_ssh_command(
         ssh_executable=ssh_executable,
         allow_identity_agent=allow_identity_agent,
         shutdown_begun=_helper_shutdown_begun,
+        client_version=client_version,
     )
 
 
@@ -865,6 +867,7 @@ class PeerSshHolder:
             _exec.REASON_SSH_CONFIG_FORWARDS,
             _exec.REASON_SSH_CONTAINMENT_FAILED,
             _exec.REASON_REMOTE_IS_WINDOWS,
+            _exec.REASON_SSH_TOO_OLD,
         ) or (failure.reason == REASON_FORWARDING_REFUSED and failure.subreason == "disabled")
         state = STATE_WAITING_OWNER if failure.reason == REASON_AUTH_REQUIRED else STATE_FAILED
         with self._lock:

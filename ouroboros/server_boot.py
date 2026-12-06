@@ -258,8 +258,12 @@ async def stop_embedded_services(boot: Any) -> None:
             from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
             alive = await asyncio.to_thread(stop_all_for_shutdown, 3.0)
-        await _stop_embedded_server(boot, "peer_door")
-        stopped = True
+        try:
+            await _stop_embedded_server(boot, "peer_door")
+            stopped = True
+        except Exception as exc:  # noqa: BLE001 - the Host Service and the rest of shutdown still stop
+            # Text only: a record that kept the traceback would keep the stopped door's session alive with it.
+            log.warning("the peer letters door failed while stopping: %s", f"{type(exc).__name__}: {exc}")
     finally:  # a Windows door (a loopback TCP port) is settled however the wait ended: held while ssh.exe may live
         listener = getattr(boot, "peer_door_listener", None)
         if listener is not None and (stopped or peer_door.IS_WINDOWS):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pathlib
-from typing import List
+from typing import List, Optional, Tuple
 
 
 def validate_ssh_alias(alias: str) -> str:
@@ -19,9 +19,14 @@ def _control_path(path: pathlib.Path | str) -> str:
     return str(path).replace("%", "%%")
 
 
-def _foreground_opts(session: str, *ignore_too: str) -> tuple[str, ...]:
+def _foreground_opts(session: str, *ignore_too: str, client: Optional[Tuple[int, int]] = None) -> tuple[str, ...]:
     # IgnoreUnknown predates these options (OpenSSH 6.3; RemoteCommand 7.6;
     # SessionType and ForkAfterAuthentication 8.7). Older clients lack the corresponding config too.
+    # A known Windows client version gets only the options its readconf.c knows and no IgnoreUnknown of ours:
+    # OpenSSH keeps the first IgnoreUnknown, so ours would replace the owner's (e.g. for UseKeychain).
+    if client is not None:
+        return (*(("ForkAfterAuthentication=no", f"SessionType={session}") if client >= (8, 7) else ()),
+                "RemoteCommand=none", "RequestTTY=no")
     return (
         ",".join(("IgnoreUnknown=ForkAfterAuthentication", "SessionType", "RemoteCommand", *ignore_too)),
         "ForkAfterAuthentication=no",
@@ -150,11 +155,12 @@ def build_oneshot_command_argv(
     remote_command: str,
     allow_identity_agent: bool = True,
     connect_timeout_sec: float = 10.0,
+    client_version: Optional[Tuple[int, int]] = None,
 ) -> List[str]:
     """Build a standalone one-shot SSH command (e.g. initial ``link invite --remote``)."""
     validate_ssh_alias(alias)
     opts = (
-        *_foreground_opts("default"),
+        *_foreground_opts("default", client=client_version),
         "ControlMaster=no",
         "ControlPath=none",
         "ControlPersist=no",
@@ -191,6 +197,7 @@ def build_windows_tunnel_argv(
     connect_timeout_sec: float = 10.0,
     server_alive_interval_sec: float = 15.0,
     server_alive_count_max: int = 3,
+    client_version: Optional[Tuple[int, int]] = None,
 ) -> List[str]:
     """Windows opener: one foreground ``ssh.exe`` carrying exactly the two letter forwards on its command line.
 
@@ -208,7 +215,7 @@ def build_windows_tunnel_argv(
     if local_port == local_door_port:
         raise ValueError("the channel port must differ from the letters door port")
     opts = _windows_tunnel_opts(allow_identity_agent, connect_timeout_sec, server_alive_interval_sec,
-                                server_alive_count_max)
+                                server_alive_count_max, client_version)
     return [
         ssh_bin, "-N", "-T", "-v", *_ssh_opts(*opts),
         "-L", f"127.0.0.1:{local_port}:{_windows_remote_path(remote_door_sock, 'remote_door_sock')}",
@@ -218,10 +225,11 @@ def build_windows_tunnel_argv(
 
 
 def _windows_tunnel_opts(allow_identity_agent: bool, connect_timeout_sec: float, server_alive_interval_sec: float,
-                         server_alive_count_max: int) -> tuple[str, ...]:
+                         server_alive_count_max: int, client: Optional[Tuple[int, int]] = None) -> tuple[str, ...]:
     return (
-        *_foreground_opts("none", "LogVerbose"),  # LogVerbose 8.5
-        "LogVerbose=none",  # wins over the owner's file (the first value obtained): its tags change the -v lines
+        *_foreground_opts("none", "LogVerbose", client=client),  # LogVerbose 8.5
+        # wins over the owner's file (the first value obtained): its tags change the -v lines
+        *(("LogVerbose=none",) if client is None or client >= (8, 5) else ()),
         "ControlMaster=no",
         "ControlPath=none",
         "ControlPersist=no",
@@ -242,11 +250,13 @@ def _windows_tunnel_opts(allow_identity_agent: bool, connect_timeout_sec: float,
 
 def build_ssh_config_dump_argv(ssh_bin: str, *, alias: str, allow_identity_agent: bool = True,
                                connect_timeout_sec: float = 10.0, server_alive_interval_sec: float = 15.0,
-                               server_alive_count_max: int = 3) -> List[str]:
+                               server_alive_count_max: int = 3,
+                               client_version: Optional[Tuple[int, int]] = None) -> List[str]:
     """``ssh -G`` for ``alias`` with the Windows tunnel's own options, without connecting: the forwards it lists
     are exactly those the tunnel would carry (the first value wins, so a configured ``ClearAllForwardings yes``
     cannot hide a ``LocalForward`` the tunnel's ``ClearAllForwardings=no`` would still open)."""
     validate_ssh_alias(alias)
     return [ssh_bin, "-G", *_ssh_opts(*_windows_tunnel_opts(allow_identity_agent, connect_timeout_sec,
-                                                            server_alive_interval_sec, server_alive_count_max)),
+                                                            server_alive_interval_sec, server_alive_count_max,
+                                                            client_version)),
             alias]

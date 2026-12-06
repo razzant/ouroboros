@@ -270,6 +270,7 @@ export function channelStatusWords(place) {
             : ch.reason === 'forwarding_refused' ? tr('peer.channel.forwarding_refused', 'Unix-socket forwarding refused')
                 : ch.reason === 'host_unreachable' ? (alias ? fmt('Cannot reach {alias}', { alias }) : tr('peer.channel.unreachable', 'Cannot reach host'))
                     : ch.reason === 'ssh_not_found' ? tr('peer.channel.ssh_missing', 'ssh not found')
+                    : ch.reason === 'ssh_too_old' ? tr('peer.channel.ssh_too_old', 'OpenSSH older than 7.7')
                         : ch.reason === 'socket_path_too_long' ? tr('peer.channel.socket_long', 'Socket path too long')
                             : ch.reason === 'ssh_config_forwards' ? (ch.subreason === 'forwards_unconfirmed'
                                 ? tr('peer.channel.forwards_unconfirmed', 'SSH forwards unconfirmed')
