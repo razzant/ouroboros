@@ -74,6 +74,11 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     const disposers = [];
     const announced = new Set();  // `key@revision` of held modules a notice already named
     const heldToasts = new Set();  // held notices still offering Start it: this page's Panic withdraws the offer
+    // The held notices still on the page: one that left (its time ran out, closed or pressed) is let go.
+    const shownHeldToasts = () => {
+        for (const toast of heldToasts) if (toast.isConnected === false) heldToasts.delete(toast);
+        return heldToasts;
+    };
     let mode = 'idle';  // idle → running → stopped (Panic, unload, destroy)
     let toldFacts = '';  // the facts listeners last heard, so a store change that moved none tells nobody
 
@@ -213,7 +218,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             const toast = notice(text, 'warn', { action: { label: tr('holds.start_it', 'Start it'), run() {
                 group.forEach((item) => startHeldModule(item.key, item.revision));
             } } });
-            if (toast?.dispose) heldToasts.add(toast);
+            if (toast?.dispose) shownHeldToasts().add(toast);
         }
     }
 
@@ -257,7 +262,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         if (mode === 'stopped') return;
         mode = 'stopped';
         for (const rec of [...mounts.values()]) retire(rec);
-        for (const toast of heldToasts) toast.dispose?.();
+        for (const toast of shownHeldToasts()) toast.dispose?.();
         heldToasts.clear();
         notifyFacts();
     }

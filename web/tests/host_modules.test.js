@@ -205,6 +205,23 @@ test('after this page\'s Panic the facts are still told when they move: an updat
     h.runtime.destroy();
 });
 
+test('a held notice that has left is let go: Panic withdraws only the notices still shown', async () => {
+    const one = hostItem('one:x');
+    const two = hostItem('two:x');
+    const modules = Object.fromEntries([one, two].map((item) => [item.render.url, { mount: () => ({ dispose() {} }) }]));
+    const h = await setup({ items: [one, two], modules, href: 'http://127.0.0.1:8765/?hold=all#chat',
+        local: seeded({ 'module:one:x': { reason: 'start', rev: 'r1', at: 1 } }) });
+    assert.equal(h.notices.length, 2, 'one notice per reason');
+    const [left, shown] = h.notices;
+    let leftDisposals = 0;
+    Object.assign(left, { isConnected: false, dispose() { leftDisposals += 1; } });  // its time ran out
+    shown.isConnected = true;
+    h.runtime.stop();
+    assert.equal(leftDisposals, 0, 'a notice that left is no longer held');
+    assert.equal(shown.disposed, true, 'the one still shown loses its Start it');
+    h.runtime.destroy();
+});
+
 test('a module that fails in any way is off for this page with one notice naming it; the others run', async () => {
     const good = hostItem('good:ok');
     const failing = {
