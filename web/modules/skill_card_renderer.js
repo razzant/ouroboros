@@ -301,6 +301,7 @@ export function renderRequirementNotice(deployment) {
     </section>`;
 }
 
+const paintedCases = new WeakMap();  // a Skills card -> the markup it was last given
 /**
  * The card that starts Skills (`#skills-page-modules`): one row per standing page-module case (`pageModuleCases`), in
  * the words Settings says it with, its action beside it — Start it in place, or Open the skill's own card. Hidden
@@ -318,7 +319,12 @@ export function paintPageModuleCases(card, facts) {
             + `<p class="ui-row-meta" data-i18n-fmt="skills.page_module">${escapeHtml(item.note)}</p>`
             + `<div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" ${attrs} aria-describedby="${words}">${escapeHtml(item.label)}</button></div></div>`;
     }).join('');
-    if (card.innerHTML !== rows) card.innerHTML = rows;
+    // Compared with the markup this card was last given, never with the browser's serialization of it (which writes
+    // an escaped apostrophe back as itself): an unchanged case keeps its node and the focus on its button.
+    if (paintedCases.get(card) !== rows) {
+        card.innerHTML = rows;
+        paintedCases.set(card, rows);
+    }
     card.hidden = !rows;
 }
 

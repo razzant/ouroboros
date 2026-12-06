@@ -223,3 +223,34 @@ def test_facts_reach_skills_and_the_settings_home_already_on_screen(skills_brows
             skills.close(browser)
         else:
             browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_an_unchanged_case_keeps_its_node_and_focus_through_a_repaint(skills_browser, browser_name):
+    """The Skills card compares cases, not the browser's serialization: a reason with ' and & keeps its button."""
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 1180, "height": 844})
+        skills = open_skills(page, extensions=[DEMO_SKILL], catalog=CATALOG)
+        page.goto(URL, wait_until="networkidle")
+        kept = page.evaluate("""async () => {
+            const { paintPageModuleCases } = await import('/static/modules/skill_card_renderer.js');
+            const card = document.createElement('section');
+            document.body.append(card);
+            const fault = { key: 'demo:host', revision: 'r1', skill: 'demo', skill_label: 'Demo', label: "Tom's & Jerry's",
+                reason: "Couldn't start & gave up", current: true };
+            paintPageModuleCases(card, { faults: [fault], held: [] });
+            const button = card.querySelector('button');
+            button.focus();
+            paintPageModuleCases(card, { faults: [{ ...fault }], held: [] });  // a background update, nothing moved
+            const unchanged = { same: card.querySelector('button') === button, focused: document.activeElement === button };
+            paintPageModuleCases(card, { faults: [{ ...fault, reason: 'Another reason' }], held: [] });
+            return { ...unchanged, redrawn: card.querySelector('button') !== button && card.textContent.includes('Another reason') };
+        }""")
+        assert kept == {"same": True, "focused": True, "redrawn": True}
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
