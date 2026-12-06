@@ -1,0 +1,84 @@
+name: Preserve the staged Git selection on Ubuntu
+on:
+  push:
+    branches: ['qual/g29-d-4d88851658b6']
+permissions:
+  contents: read
+jobs:
+  preserve-staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 36
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact product parent, then leave the QA-only commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = '5409aab3b27e1fa3b8301805945556ca9f88b06e'
+          test "$(git rev-parse HEAD^^)" = '739efc1aebed41ba0834e82c107d44c8200c01a4'
+          test "$(git rev-parse 'HEAD^^{tree}')" = '4d88851658b677dcbf565a779c55b468f9c9e5d8'
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qual-g29-preserve-staging.yml')"
+          git checkout --detach '5409aab3b27e1fa3b8301805945556ca9f88b06e'
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Install the locked test dependencies
+        shell: bash
+        run: |
+          set -eu
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/test-env" uv sync --locked --group dev --extra browser --no-install-project --python "$(command -v python)"
+      - name: Observe the staged and working versions separately
+        shell: bash
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/test-env/bin/python"
+          "$RUNNER_TEMP/test-env/bin/ruff" check --select F --no-cache .
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/staging-proof" --timeout 1500 -- env OURO_SIZE_RATCHET_BASE_REF='739efc1aebed41ba0834e82c107d44c8200c01a4' "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -q --junitxml="$RUNNER_TEMP/staged.xml" \
+            tests/test_commit_index.py \
+            tests/test_receptive_commit_review.py \
+            tests/test_workflow_commit_author.py \
+            tests/test_git_extraction.py \
+            tests/test_mutation_attribution.py \
+            tests/test_candidate_attribution_continuity.py \
+            tests/test_module_handle_extraction.py \
+            tests/test_git_review_preflight_gate.py \
+            tests/test_review_ledger.py \
+            tests/test_preflight_runner.py::test_disposable_index_matches_source_while_files_match_live_worktree \
+            tests/test_docs_sync.py \
+            tests/test_smoke.py::test_no_oversized_modules \
+            tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree \
+            tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base \
+            tests/test_smoke.py::test_no_extremely_oversized_functions \
+            tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map \
+            tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read \
+            tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts \
+            tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact \
+            tests/test_appearance_static.py \
+            tests/test_available_subagents_ui_static.py \
+            tests/test_chat_lazy_rows_static.py \
+            tests/test_design_quantities_static.py \
+            tests/test_design_system_css_static.py \
+            tests/test_floating_material_static.py \
+            tests/test_mcp_ui_static.py \
+            tests/test_modal_surfaces_static.py \
+            tests/test_motion_static.py \
+            tests/test_page_chrome_static.py \
+            tests/test_pages_registry_static.py \
+            tests/test_settings_addresses_static.py \
+            tests/test_settings_zero_survives_static.py \
+            tests/test_shell_layout_static.py \
+            tests/test_shell_tokens_static.py \
+            tests/test_status_marks_static.py \
+            tests/test_web_dialogs_static.py \
+            tests/test_web_source_picker_static.py \
+            tests/test_web_typography_static.py \
+            tests/test_widgets_ui_static.py \
+            tests/test_words_glossary_static.py
