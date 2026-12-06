@@ -909,6 +909,7 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
                                       reviewers=[reviewer], goal=goal or commit_message, scope=scope,
                                       review_rebuttal=review_rebuttal,
                                       _preflight_execution=getattr(ctx, "_preflight_execution", None),
+                                      _frames=getattr(ctx, "_commit_review_frames", None) or {},
                                       _cycles_held=int(bool(getattr(ctx, "_commit_panel_buys_wave", False))))
     except (BudgetExceeded, BudgetPauseRequested):
         raise

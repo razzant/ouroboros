@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import pathlib
 import shutil
@@ -656,3 +657,300 @@ def test_a_packed_task_reads_its_selected_sources_from_its_own_packs(evidence_co
     assert packet["source_complete"] is True and packet["gap_count"] == 0, raw
     assert selected["result_complete"] is True and selected["result"] == full
     assert selected["following_visible_text"] == "Recorded visible assessment"
+
+
+# --- The author's frames (review_frames): frozen once with the subject, delivered by each seat's own road. ---
+
+def _png(color, size=(6, 4)):
+    import io
+    from PIL import Image
+
+    raw = io.BytesIO()
+    Image.new("RGB", size, color).save(raw, format="PNG")
+    return raw.getvalue()
+
+
+def _frames_manifest(folder, frames=None, not_taken=None, **extra):
+    """A manifest beside its frames: ``frames`` maps a file name to its bytes (``None``: named, never written)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for index, (name, raw) in enumerate((frames if frames is not None else {"after.png": _png("red")}).items()):
+        if raw is not None:
+            (folder / name).write_bytes(raw)
+        rows.append({"id": f"f{index + 1}", "path": name, "screen": "Settings", "state": "loaded",
+                     "size": "390x844 portrait", "theme": "dark", "engine": "Chromium", "surface": "plain browser",
+                     "phase": "after", "caption": "the row opens in place", **extra.get(name, {})})
+    document = {"frames": rows, "not_taken": not_taken if not_taken is not None else [
+        {"what": "WebKit", "reason": "no WebKit engine on this install"}]}
+    (folder / "frames.json").write_text(json.dumps(document), encoding="utf-8")
+    return folder / "frames.json"
+
+
+def _frozen(ctx, manifest):
+    from ouroboros.review_frames import freeze_frames_manifest
+    return freeze_frames_manifest(manifest, data_root=ctx.budget_drive_root, task_id=ctx.task_id)
+
+
+def test_authored_frames_are_frozen_once_and_a_later_edit_changes_nothing_sent(evidence_context, tmp_path):
+    ctx, original = evidence_context, _png("red")
+    manifest = _frames_manifest(tmp_path / "shots", {"after.png": original})
+    exhibit = _frozen(ctx, manifest)
+    frame = exhibit["frames"][0]
+    assert frame["status"] == "frozen" and frame["sha256"] == hashlib.sha256(original).hexdigest()
+    assert frame["media_type"] == "image/png" and frame["bytes"] == len(original)
+    assert {key: frame[key] for key in ("screen", "size", "theme", "engine", "surface", "phase")} == {
+        "screen": "Settings", "size": "390x844 portrait", "theme": "dark", "engine": "Chromium",
+        "surface": "plain browser", "phase": "after"}
+    assert exhibit["not_taken"] == [{"what": "WebKit", "reason": "no WebKit engine on this install"}]
+    assert str(tmp_path / "shots") not in json.dumps(exhibit)  # labels, digests and store refs; never the author's paths
+    (tmp_path / "shots" / "after.png").write_bytes(_png("blue"))  # the author edits the file after the freeze
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, frame["ref"]) == original
+    assert _frozen(ctx, manifest)["manifest_sha256"] != exhibit["manifest_sha256"]  # a new call freezes the new bytes
+
+
+@pytest.mark.parametrize("problem", ["missing", "not_an_image", "digest", "outside", "link"])
+def test_a_frame_that_cannot_be_frozen_stays_a_named_unavailable_frame(evidence_context, tmp_path, problem):
+    ctx = evidence_context
+    frames, extra = {"good.png": _png("green"), "bad.png": _png("red")}, {}
+    if problem == "missing":
+        frames["bad.png"] = None
+    elif problem == "not_an_image":
+        frames["bad.png"] = b"plain text, despite the suffix"
+    elif problem == "digest":
+        extra = {"bad.png": {"sha256": "0" * 64}}
+    elif problem == "outside":
+        (tmp_path / "elsewhere.png").write_bytes(_png("red"))
+        frames.pop("bad.png")
+        frames["../elsewhere.png"] = None
+    elif problem == "link":
+        (tmp_path / "elsewhere.png").write_bytes(_png("red"))
+        frames["bad.png"] = None
+        (tmp_path / "shots").mkdir()
+        (tmp_path / "shots" / "bad.png").symlink_to(tmp_path / "elsewhere.png")
+    exhibit = _frozen(ctx, _frames_manifest(tmp_path / "shots", frames, **extra))
+    good, bad = exhibit["frames"]
+    assert good["status"] == "frozen" and bad["status"] == "unavailable" and bad["reason"]
+    assert "ref" not in bad  # nothing of an unavailable frame is stored or sent
+
+
+@pytest.mark.parametrize("document", [
+    {"frames": [{"id": "x"}]},  # no path
+    {"frames": [{"path": "a.png", "phase": "during"}]},
+    {"frames": [], "not_taken": [{"what": "WebKit"}]},  # no reason
+    {"frames": [{"path": "a.png", "id": "x"}, {"path": "b.png", "id": "x"}]},
+    {"pictures": []},
+])
+def test_a_malformed_manifest_is_refused_before_anything_is_frozen(evidence_context, tmp_path, document):
+    from ouroboros.review_frames import freeze_frames_manifest
+
+    (tmp_path / "frames.json").write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="frames manifest"):
+        freeze_frames_manifest(tmp_path / "frames.json", data_root=evidence_context.budget_drive_root,
+                               task_id=evidence_context.task_id)
+    assert not (pathlib.Path(evidence_context.budget_drive_root) / "task_results").exists()
+    assert freeze_frames_manifest("", data_root=evidence_context.budget_drive_root, task_id="t") == {}
+
+
+def test_the_manifest_digest_follows_pixels_and_words_not_the_files_location(evidence_context, tmp_path):
+    ctx = evidence_context
+    base = _frozen(ctx, _frames_manifest(tmp_path / "one", {"a.png": _png("red")}))
+    assert _frozen(ctx, _frames_manifest(tmp_path / "two", {"a.png": _png("red")}))["manifest_sha256"] == base["manifest_sha256"]
+    recaptioned = _frozen(ctx, _frames_manifest(tmp_path / "three", {"a.png": _png("red")}, **{"a.png": {"caption": "other"}}))
+    repainted = _frozen(ctx, _frames_manifest(tmp_path / "four", {"a.png": _png("blue")}))
+    assert len({base["manifest_sha256"], recaptioned["manifest_sha256"], repainted["manifest_sha256"]}) == 3
+
+
+def test_the_round_identity_changes_with_the_frames_and_never_without_them(evidence_context, tmp_path):
+    from ouroboros.review_frames import frames_digest
+    from ouroboros.review_ledger import round_sha_of
+    from ouroboros.tools.parallel_review import _commit_review_retry_key
+
+    fields = {"rebuttal_sha": "r", "questions": ["q"], "goal": "g", "scope": "s", "base": "b", "head": "h"}
+    historical = hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    plain = round_sha_of(rebuttal_sha="r", questions=["q"], goal="g", scope="s", base="b", head="h")
+    assert plain == historical == round_sha_of(rebuttal_sha="r", questions=["q"], goal="g", scope="s", base="b",
+                                               head="h", frames="")
+    exhibit = _frozen(evidence_context, _frames_manifest(tmp_path / "shots"))
+    framed = round_sha_of(rebuttal_sha="r", questions=["q"], goal="g", scope="s", base="b", head="h",
+                          frames=frames_digest(exhibit))
+    assert framed != plain
+    ctx = evidence_context
+
+    def key(frames):
+        ctx._commit_review_frames = frames
+        return _commit_review_retry_key(ctx, "msg", goal="g", scope="s", review_rebuttal="", binding_fingerprint="fp")
+    assert key({}) == key(None) and key(exhibit) != key({})
+    assert key(dict(exhibit)) == key(exhibit)  # a retry with untouched frames is the same round
+
+
+@pytest.mark.parametrize("trace", [True, False])
+@pytest.mark.parametrize("delivery", ["packet", "native", "session"])
+def test_each_seat_receives_the_authors_frames_by_its_own_road(evidence_context, tmp_path, monkeypatch, delivery, trace):
+    from ouroboros.review_frames import FRAMES_KEY, materialize_frames_session_view
+    from ouroboros.review_records import ReviewRouteKind
+    from ouroboros.tools.review_multi_model import _query_model
+    import ouroboros.review_substrate as substrate
+
+    ctx, raw = evidence_context, _png("red")
+    evidence = {}
+    if trace:
+        model_response(ctx, "before", "Before")
+        tool_response(ctx, "one", "before")
+        model_response(ctx, "after", "Assessment")
+        evidence = capture_commit_review_evidence(ctx)
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    if delivery == "session":
+        frames = materialize_frames_session_view(frames, ctx.repo_dir)
+    captured = []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: captured.append(request) or SimpleNamespace(
+        actors=[{"status": "ok", "raw_text": "[]"}]))
+    route = ReviewRouteKind.AGENT_SESSION if delivery == "session" else ReviewRouteKind.API_CHAT
+    messages = [{"role": "user", "content": "packet"}]
+
+    def send(authored):
+        asyncio.run(_query_model(None, "model", messages, asyncio.Semaphore(1), ctx, route=route, session_task="Review",
+                                 session_root=str(ctx.repo_dir), task_evidence=evidence, native_retrieval=delivery == "native",
+                                 subagent_id="native" if delivery == "native" else "", use_local=False,
+                                 **({"authored_frames": authored} if authored is not None else {})))
+        return captured.pop()
+    without, request = send(None), send(frames)
+    # A request without frames is today's request; the frames add only their own key and section.
+    assert FRAMES_KEY not in without.evidence and send({}).session_task == without.session_task
+    assert request.evidence[FRAMES_KEY] == frames
+    assert {k: v for k, v in request.evidence.items() if k != FRAMES_KEY} == without.evidence
+    digest = frames["frames"][0]["sha256"]
+    if delivery == "packet":
+        assert request.messages == messages == without.messages and request.session_task == ""
+        return
+    assert request.session_task.startswith(without.session_task) and digest in request.session_task
+    assert "no WebKit engine on this install" in request.session_task  # "not taken" reaches every seat
+    if delivery == "native":
+        path = request.session_task.split('view_image(file_path="', 1)[1].split('"', 1)[0]
+        assert hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() == digest
+        assert request.policy["native_data_root"] == ctx.budget_drive_root
+    else:
+        relative = frames["session_views"][0]["relative"]
+        assert relative in request.session_task and not relative.startswith("/")
+        assert hashlib.sha256((ctx.repo_dir / relative).read_bytes()).hexdigest() == digest
+        assert "native_data_root" not in request.policy
+
+
+def test_real_packet_assembly_carries_the_frames_section_and_nothing_else_changes(evidence_context, tmp_path, monkeypatch):
+    from ouroboros.review_frames import frames_section
+    from ouroboros.review_records import ReviewRouteKind
+    from ouroboros.tools import review
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("SNAPSHOT\n")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    monkeypatch.setattr(review, "_preflight_check", lambda *a: None)
+    monkeypatch.setattr(review, "_load_checklist_section", lambda *_a, **_k: "CHECKLIST_MARKER")
+    monkeypatch.setattr("ouroboros.reviewer_slot_config.commit_triad_delivery", lambda: {
+        "models": ["fixture"], "routes": [ReviewRouteKind.API_CHAT], "slot_ids": ["triad-one"],
+        "session_profiles": [""], "subagent_ids": [""], "use_local": [False]})
+    monkeypatch.setattr(review, "reviewer_context_window", lambda *a, **kw: 1000000)
+    monkeypatch.setattr(review, "calibrated_input_token_limit", lambda *a, **kw: 10**9)
+    monkeypatch.setattr(review, "estimate_tokens", len)
+
+    def build(frames):
+        ctx._commit_review_frames = frames
+        prepared, early, exited = review._prepare_unified_review(ctx, "candidate", goal="INTENT_MARKER")
+        assert not exited and early is None
+        return prepared
+    plain = build({})
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots"))
+    framed = build(frames)
+    section = frames_section(frames, delivery="packet")
+    assert "Frames the author attached" not in plain["prompt"] and plain["authored_frames"] == {}
+    assert section in framed["prompt"] and framed["prompt"].replace(section, "", 1) == plain["prompt"]
+    assert "base64" not in framed["prompt"] and frames["frames"][0]["sha256"] in framed["prompt"]
+    assert framed["authored_frames"] == frames
+
+
+def test_two_reviews_hold_their_own_frame_copies_and_settling_one_leaves_the_other_readable(evidence_context, tmp_path):
+    from ouroboros.review_frames import materialize_frames_session_view, release_frames_session_view
+
+    ctx, raw = evidence_context, _png("red")
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    first, second = (materialize_frames_session_view(frames, ctx.repo_dir) for _ in range(2))
+    path = pathlib.Path(first["session_views"][0]["session_path"])
+    assert path == pathlib.Path(second["session_views"][0]["session_path"])
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ctx.repo_dir,
+                            check=True, capture_output=True, text=True)
+    assert ".review-drive" not in status.stdout
+    release_frames_session_view(first)
+    assert path.read_bytes() == raw  # the other review still reads it
+    release_frames_session_view(second)
+    assert not path.exists()
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, frames["frames"][0]["ref"]) == raw
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_failed_or_settled_commit_review_lets_go_of_its_frame_copies(evidence_context, tmp_path, monkeypatch, pending):
+    from ouroboros.review_frames import materialize_frames_session_view
+    from ouroboros.tools import git_review_cycle
+
+    ctx, raw = evidence_context, _png("red")
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    ctx._commit_review_frames = materialize_frames_session_view(frames, ctx.repo_dir)
+    path = pathlib.Path(ctx._commit_review_frames["session_views"][0]["session_path"])
+    monkeypatch.setattr(git_review_cycle, "_review_custody_pending", lambda c: pending)
+    git_review_cycle._release_review_evidence_if_settled(ctx)  # what every exit of the cycle, a failed one too, calls
+    assert path.exists() is pending
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, frames["frames"][0]["ref"]) == raw
+
+
+def test_nothing_on_the_frames_path_starts_a_renderer_or_a_browser(evidence_context, tmp_path, monkeypatch):
+    import sys
+    import types
+    from ouroboros.review_frames import (
+        frames_for_send, frames_section, materialize_frames_session_view, release_frames_session_view,
+    )
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+
+    real_popen = subprocess.Popen
+
+    class Trap(real_popen):
+        def __init__(self, args, *rest, **kwargs):
+            program = pathlib.Path(str(args[0] if isinstance(args, (list, tuple)) else str(args).split()[0])).name
+            if program != "git":
+                raise AssertionError(f"the frames path started {program}")
+            super().__init__(args, *rest, **kwargs)
+    monkeypatch.setattr(subprocess, "Popen", Trap)
+    poisoned = types.ModuleType("playwright")
+    poisoned.__getattr__ = lambda name: pytest.fail(f"the frames path reached playwright.{name}")
+    monkeypatch.setitem(sys.modules, "playwright", poisoned)
+    with pytest.raises(AssertionError, match="started node"):  # the trap fires on a launch attempt
+        subprocess.Popen(["node", "--version"])
+    ctx = evidence_context
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots"))
+    viewed = materialize_frames_session_view(frames, ctx.repo_dir)
+    for delivery in ("packet", "native", "session"):
+        assert frames_section(viewed, delivery=delivery)
+    executor = SimpleNamespace(messages=[{"role": "user", "content": "packet"}], assignment=SimpleNamespace(
+        request=ReviewRequest(surface="multi_model_review", goal="g", evidence={"authored_frames": frames}),
+        slot=ReviewSlot(slot_id="s", model="openai/vision-fixture")))
+    monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: True)
+    assert frames_for_send(executor) and executor._frames_sent
+    release_frames_session_view(viewed)
+
+
+def test_commit_reviewed_freezes_the_named_frames_before_anything_is_staged(evidence_context, tmp_path, monkeypatch):
+    from ouroboros.tools import git as git_module
+    from supervisor import update_merge
+
+    ctx, raw = evidence_context, _png("red")
+    manifest = _frames_manifest(ctx.repo_dir / "shots", {"after.png": raw})
+    seen = []
+    monkeypatch.setattr(update_merge, "managed_assisted_tx_for", lambda *_a: (None, ""))
+    monkeypatch.setattr(git_module, "prepare_author_commit_request", lambda c, *a, **k: seen.append(
+        dict(c._commit_review_frames)) or "STOPPED BEFORE STAGING")
+    ctx._commit_review_frames = {"stale": "a previous call's"}
+    assert "STOPPED BEFORE STAGING" in git_module._commit_reviewed(ctx, "msg", frames_manifest="shots/frames.json")
+    assert seen[0]["frames"][0]["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert seen[0]["not_taken"] == [{"what": "WebKit", "reason": "no WebKit engine on this install"}]
+    git_module._commit_reviewed(ctx, "msg")
+    assert seen[1] == {}  # a call without frames never inherits a previous call's
+    (ctx.repo_dir / "shots" / "frames.json").write_text('{"frames": "not a list"}', encoding="utf-8")
+    refused = git_module._commit_reviewed(ctx, "msg", frames_manifest=str(manifest))
+    assert "TOOL_ARG_ERROR" in refused and "frames manifest" in refused and len(seen) == 2

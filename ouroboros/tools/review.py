@@ -718,10 +718,13 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
 
     from ouroboros.preflight_receipts import execution_section
     from ouroboros.review_evidence import commit_review_evidence_section, materialize_commit_review_session_view
+    from ouroboros.review_frames import frames_section, materialize_frames_session_view, release_frames_session_view
     task_evidence = dict(getattr(ctx, "_commit_review_evidence", None) or {})
+    frames = dict(getattr(ctx, "_commit_review_frames", None) or {})  # the author's frames, frozen at intake
     if any(route is ReviewRouteKind.AGENT_SESSION for route in row_routes):
         task_evidence = materialize_commit_review_session_view(task_evidence, target_repo)
         ctx._commit_review_evidence = task_evidence
+        ctx._commit_review_frames = frames = materialize_frames_session_view(frames, target_repo)
     task_evidence_compact = False
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
     # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
@@ -738,7 +741,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
             goal_section=goal_section, scope_section=scope_section, files_section=files_section,
             diff_text=staged_diff, changed_files=review_changed, rebuttal_section=rebuttal_section,
             review_history_section=review_history_section,
-            task_evidence_section=commit_review_evidence_section(task_evidence, delivery="packet", compact=task_evidence_compact),
+            task_evidence_section="\n\n".join(part for part in (
+                commit_review_evidence_section(task_evidence, delivery="packet", compact=task_evidence_compact),
+                frames_section(frames, delivery="packet")) if part),
             words_section=words_section,
         )
 
@@ -837,6 +842,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         review_words=words)
     if brief_failure is not None:
         _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
+        release_frames_session_view(frames)
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(
@@ -858,7 +864,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
         "models": models, "routes": row_routes, "row_plan": row_plan,
         "session_task": "", "target_repo": target_repo,
-        "task_evidence": task_evidence, "preflight_execution": execution,
+        "task_evidence": task_evidence, "preflight_execution": execution, "authored_frames": frames,
         "layer": layer,
         "governance_manifest": list(governance.manifest), "checking_source": commit_checking_source(ctx, row_plan, target_repo, frozen),
         "governance_packet_slots": [slot.slot_id for slot in api_slots],
@@ -916,7 +922,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
             row_plan=prepared["row_plan"],
             retry_key=str(prepared.get("retry_key") or ""),
             task_evidence=prepared.get("task_evidence"), preflight_execution=prepared.get("preflight_execution"),
-            layer=str(prepared.get("layer") or "body"),
+            authored_frames=prepared.get("authored_frames"), layer=str(prepared.get("layer") or "body"),
             checking_source=prepared.get("checking_source"),
         )
         result = json.loads(result_json)

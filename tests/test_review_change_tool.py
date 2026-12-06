@@ -311,7 +311,8 @@ def test_the_schema_is_the_planned_call() -> None:
     assert list(params["properties"]) == [
         "wake_on", "review_reference", "continue_seats", "author_conclusion", "root", "workspace_root", "subject", "base",
         "head", "surface", "answer", "goal", "scope", "author_questions",
-        "reviewers", "reason", "coupling_only", "reviewer_effort", "review_rebuttal", "treat_as_body", "since_review"]
+        "reviewers", "reason", "coupling_only", "reviewer_effort", "review_rebuttal", "treat_as_body", "since_review",
+        "frames_manifest"]
     props = params["properties"]
     assert "{state: abandoned | merged | in_work, rationale}" in props["author_conclusion"]["description"]  # owner 1A
     assert props["author_conclusion"].keys() == {"type", "description"}  # the custom wire's lead stays whole (#2628)
@@ -660,6 +661,48 @@ def test_the_same_identity_returns_the_settled_record_free(h: Harness) -> None:
     assert len(h.wave.calls) == 6 and len({c.retry_key for c in h.wave.calls}) == 6
     assert h.run(subject="index", goal="Bound the cache")["reused"] is True and len(h.wave.calls) == 6
     assert [attempt.attempt for attempt in h.attempts(h.project)] == [1, 2, 3, 4, 5, 6]
+
+
+def test_the_authors_frames_are_frozen_at_intake_and_make_their_own_round(
+        h: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    seen: List[Dict[str, Any]] = []
+
+    def wave(ctx: Any, *args: Any, **kwargs: Any):  # what the seats would be handed, read inside the wave
+        seen.append(dict(getattr(ctx, "_commit_review_frames", None) or {}))
+        return h.wave(ctx, *args, **kwargs)
+    monkeypatch.setattr(rc, "run_parallel_review", wave)
+    _stage(h.project, "a.py", "a = 1\n")
+    h.ctx._commit_review_frames = {"task": "the caller's own"}
+    plain = h.run(subject="index", goal="Show the row")
+    assert seen == [{}] and h.ctx._commit_review_frames == {"task": "the caller's own"}  # restored after the wave
+    red = _png("red")
+    manifest = _frames_manifest(h.project / "shots", {"after.png": red})
+    framed = h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))
+    assert framed["reused"] is False and len(h.wave.calls) == 2
+    assert h.wave.calls[1].retry_key != h.wave.calls[0].retry_key  # the frames are part of the round
+    frame = seen[1]["frames"][0]
+    assert frame["status"] == "frozen" and seen[1]["not_taken"][0]["reason"] == "no WebKit engine on this install"
+    (h.project / "shots" / "after.png").write_bytes(_png("blue"))  # edited after the freeze
+    assert read_actor_source_bytes(seen[1]["data_root"], seen[1]["task_id"], frame["ref"]) == red
+    edited = h.run(subject="index", goal="Show the row", frames_manifest="shots/frames.json")  # workspace-relative
+    assert edited["reused"] is False and len(h.wave.calls) == 3 and seen[2]["manifest_sha256"] != seen[1]["manifest_sha256"]
+    (h.project / "shots" / "after.png").write_bytes(red)
+    again = h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))  # untouched evidence: same round
+    assert again["reused"] is True and again["record_id"] == framed["record_id"] and len(h.wave.calls) == 3
+    (h.project / "shots" / "frames.json").write_text('{"frames": [{"id": "x"}]}', encoding="utf-8")
+    with pytest.raises(rc.ReviewChangeArgumentError, match="frames manifest"):
+        h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))
+    outside = _frames_manifest(tmp_path.parent / f"{tmp_path.name}-outside", {"after.png": red})
+    monkeypatch.setattr("ouroboros.tools.vision._allowed_file_roots", lambda *a, **kw: [h.project])
+    with pytest.raises(rc.ReviewChangeArgumentError, match="outside every root view_image may read"):
+        h.run(subject="index", goal="Show the row", frames_manifest=str(outside))
+    assert len(h.wave.calls) == 3
+    with pytest.raises(rc.ReviewChangeArgumentError, match="frames_manifest belongs to a change review"):
+        rc.parse_request({"subject": "result", "frames_manifest": str(manifest)})
+    assert plain["reused"] is False
 
 
 def test_an_undecided_record_is_not_reused(h: Harness) -> None:

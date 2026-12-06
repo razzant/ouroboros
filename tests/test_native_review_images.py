@@ -392,3 +392,125 @@ def test_dispatched_transport_failure_never_claims_visual_inspection(tmp_path, s
     image = facts["native_tool_receipts"][0]["image_attachment"]
     assert image["status"] == "unconfirmed" and image["delivered"] is False and not image.get("deliveries")
     assert facts["native_transcript_chars"] == native._wire_size(llm.calls[1]["messages"], llm.calls[1]["tools"])
+
+
+# --- The author's frames (review_frames) on the tool-round and packet routes. ---
+
+def _authored(tmp_path, data, frames, task_id="t-native"):
+    from ouroboros.review_frames import freeze_frames_manifest
+
+    folder = tmp_path / "shots"
+    folder.mkdir(exist_ok=True)
+    rows = []
+    for index, (name, raw) in enumerate(frames.items()):
+        (folder / name).write_bytes(raw)
+        rows.append({"id": f"f{index + 1}", "path": name, "screen": f"screen {index + 1}", "state": "loaded",
+                     "size": "1100x750", "theme": "dark", "engine": "Chromium", "surface": "desktop shell",
+                     "phase": "before" if index == 0 else "after"})
+    (folder / "frames.json").write_text(json.dumps({"frames": rows, "not_taken": [
+        {"what": "phone landscape", "reason": "no touch emulation here"}]}), encoding="utf-8")
+    return freeze_frames_manifest(folder / "frames.json", data_root=data, task_id=task_id)
+
+
+def test_a_tool_round_seat_opens_the_authors_frozen_frame_by_its_digest(tmp_path, screenshot):
+    from ouroboros.review_frames import frames_section
+
+    data = tmp_path / "data"
+    exhibit = _authored(tmp_path, data, {"after.png": screenshot})
+    section = frames_section(exhibit, delivery="native")
+    path = pathlib.Path(section.split('view_image(file_path="', 1)[1].split('"', 1)[0])
+    (tmp_path / "shots" / "after.png").write_bytes(b"edited after the freeze")
+    executor, llm = _executor(tmp_path, path, data=data)  # the seat's admitted root is its data root
+    result = executor.execute()
+    fact = _receipt(result)
+    assert fact["delivered"] and fact["source_sha256"] == exhibit["frames"][0]["sha256"]
+    assert base64.b64decode(_parts(llm.calls[1])[0]["image_url"]["url"].split(",", 1)[1]) == screenshot
+
+
+def _packet(exhibit, llm, *, model="openai/vision-fixture", use_local=False):
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+
+    request = ReviewRequest(surface="multi_model_review", goal="review", task_id="t-native",
+                            messages=[{"role": "system", "content": "rules"}, {"role": "user", "content": "PACKET"}],
+                            evidence={"authored_frames": exhibit} if exhibit else {})
+    return ApiChatReviewExecutor(ReviewAssignment(request=request, slot=ReviewSlot(
+        slot_id="p1", model=model, use_local=use_local), call_id="op-packet"), llm=llm)
+
+
+def _sent_images(call):
+    blocks = call["messages"][-1]["content"]
+    return [(blocks[i - 1]["text"], base64.b64decode(block["image_url"]["url"].split(",", 1)[1]))
+            for i, block in enumerate(blocks) if isinstance(block, dict) and block.get("type") == "image_url"]
+
+
+def test_a_packet_seat_that_takes_images_receives_each_frames_pixels_beside_its_label(tmp_path):
+    from tests.test_commit_review_task_evidence import _png
+
+    before, after = _png("red"), _png("blue")
+    exhibit = _authored(tmp_path, tmp_path / "data", {"before.png": before, "after.png": after})
+    llm = _ScriptedLLM([{"content": _VERDICT}])
+    executor = _packet(exhibit, llm)
+    assert executor.execute().raw_text == _VERDICT
+    images = _sent_images(llm.calls[0])
+    assert [(label.split(":")[0], raw) for label, raw in images] == [
+        ("Image of frame f1", before), ("Image of frame f2", after)]
+    assert "screen=screen 1" in images[0][0] and "phase=before" in images[0][0] and "phase=after" in images[1][0]
+    assert "2 of 2 frozen frames are attached" in str(llm.calls[0]["messages"][-1])
+    # The prompt record keeps the text packet: labels and digests travel in its text, never pixels.
+    assert executor.prompt_payload()["messages"] == executor.assignment.request.messages
+    assert "base64" not in json.dumps(executor.prompt_payload())
+
+
+@pytest.mark.parametrize("why", ["metadata", "local", "none"])
+def test_a_packet_seat_that_cannot_take_images_gets_the_labels_and_why_never_an_image(tmp_path, monkeypatch, why):
+    from tests.test_commit_review_task_evidence import _png
+
+    exhibit = _authored(tmp_path, tmp_path / "data", {"after.png": _png("red")}) if why != "none" else {}
+    if why == "metadata":
+        monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: False)
+    llm = _ScriptedLLM([{"content": _VERDICT}])
+    executor = _packet(exhibit, llm, use_local=why == "local")
+    assert executor.execute().raw_text == _VERDICT
+    sent = llm.calls[0]["messages"]
+    assert not _parts(llm.calls[0])
+    if why == "none":  # a request without frames sends today's messages unchanged
+        assert sent == executor.messages == executor.assignment.request.messages
+        return
+    note = sent[-1]["content"][-1]["text"]
+    assert "0 of 1 frozen frames are attached" in note and "not delivered to this reviewer" in note
+    assert "frame f1" in note and '"not seen"' in note
+    assert ("no image input" in note) if why == "metadata" else len(note.split("not delivered to this reviewer: ", 1)[1]) > 2
+
+
+def test_a_provider_that_refuses_the_frames_hears_the_same_request_again_with_the_refusal_stated(tmp_path):
+    import httpx
+    import openai
+    from tests.test_commit_review_task_evidence import _png
+
+    exhibit = _authored(tmp_path, tmp_path / "data", {"after.png": _png("red")})
+
+    class RefusingImages(_ScriptedLLM):
+        def chat(self, **kwargs):
+            if not self.calls:
+                self.calls.append(copy.deepcopy(kwargs))
+                error = openai.BadRequestError("image input unsupported", body={"code": "unsupported_image"},
+                    response=httpx.Response(400, request=httpx.Request("POST", "https://provider.invalid/chat")))
+                error.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id="frames-refusal",
+                    provider_status_code=400, provider_code="unsupported_image", provider_error="image input unsupported")
+                raise error
+            return super().chat(**kwargs)
+    llm = RefusingImages([{"content": _VERDICT}])
+    assert _packet(exhibit, llm).execute().raw_text == _VERDICT
+    assert len(llm.calls) == 2 and _parts(llm.calls[0]) and not _parts(llm.calls[1])
+    note = llm.calls[1]["messages"][-1]["content"][-1]["text"]
+    assert "provider refused the request containing this image" in note and "unsupported_image" in note
+
+    class Broken(_ScriptedLLM):  # any other failure stays the send's own failure, never a resend
+        def chat(self, **kwargs):
+            self.calls.append(copy.deepcopy(kwargs))
+            raise RuntimeError("connection lost")
+    broken = Broken([])
+    with pytest.raises(RuntimeError, match="connection lost"):
+        _packet(exhibit, broken).execute()
+    assert len(broken.calls) == 1

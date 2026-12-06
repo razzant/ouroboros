@@ -45,6 +45,7 @@ from ouroboros.delegate_custody_usage import (
     ReviewAttemptCosts, model_identity_delta, observe_failed_review_send, observe_session_usage, run_names,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
+from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
     default_output_contract,
@@ -398,7 +399,6 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         request, slot = self.assignment.request, self.assignment.slot
         if self._chat_kwargs is None:
             self._chat_kwargs = {
-                "messages": self.messages,
                 "model": slot.model,
                 "chat_conversation_id": self.assignment.call_id,
                 "model_role": slot.model_role,
@@ -426,9 +426,14 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))
+        # The author's frames join this physical send only; the prompt record keeps the text messages.
+        self._chat_kwargs["messages"] = frames_for_send(self)
         return self._chat_kwargs
 
     def execute(self) -> ReviewAttemptResult:
+        return send_with_frames(self, self._send)
+
+    def _send(self) -> ReviewAttemptResult:
         chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
         async_chat = getattr(self.llm, "chat_async", None)

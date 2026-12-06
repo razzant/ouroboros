@@ -416,7 +416,7 @@ def collect_commit_reference(ctx, reference, **request):
 
 
 _PAID_FIELDS = ("review_rebuttal", "goal", "scope", "reviewers", "reason", "preflight_reviewer", "since_review",
-                "author_disposition")  # the order of ``commit_reviewed``'s ``mutations``
+                "author_disposition", "frames_manifest")  # the order of ``commit_reviewed``'s ``mutations``
 
 
 def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=(), continue_seats=None):

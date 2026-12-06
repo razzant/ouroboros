@@ -225,6 +225,40 @@ def test_operator_lane_is_the_commit_gate_dry_run_in_an_isolated_checkout(tmp_pa
     assert not (repo / ".gitignore").exists()
 
 
+def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them(tmp_path, monkeypatch):
+    """``--frames-manifest`` resolves against the caller's folder before the isolated checkout is entered; the images
+    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames, and
+    the settled custody leaves no project copy behind. Without it, no seat's request carries frames."""
+    import hashlib
+
+    import ouroboros.review_substrate as substrate
+    import scripts.run_external_review as module
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_frames import FRAMES_KEY
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    _operator_fixture(tmp_path, monkeypatch)
+    golden, requests = substrate.run_review_request, []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: requests.append(request) or golden(request, **kw))
+    exit_code, _output = _run_operator_lane(module, monkeypatch, tmp_path)
+    assert exit_code == 0 and requests and not any(FRAMES_KEY in request.evidence for request in requests)
+    requests.clear()
+    raw = _png("red")
+    _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.chdir(tmp_path)
+    exit_code, output = _run_operator_lane(module, monkeypatch, tmp_path, "--frames-manifest=shots/frames.json")
+    assert exit_code == 0, (output / "outcome.json").read_text(encoding="utf-8")
+    frames = requests[0].evidence[FRAMES_KEY]
+    frame = frames["frames"][0]
+    assert frame["sha256"] == hashlib.sha256(raw).hexdigest() and Path(frames["data_root"]) == tmp_path / "drive"
+    assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
+    assert all(request.evidence[FRAMES_KEY]["manifest_sha256"] == frames["manifest_sha256"] for request in requests)
+    for request in requests:
+        given = request.session_task or json.dumps(request.messages, ensure_ascii=False)
+        assert frame["sha256"] in given and "no WebKit engine on this install" in given
+    assert not list((tmp_path / "drive").rglob("*.holders"))
+
+
 def test_operator_lane_runs_the_named_preflight_through_review_change(tmp_path, monkeypatch, capsys):
     """Contract approval item 3: ``--preflight-reviewer`` runs the commit gate's own look,
     ``review_change(subject=worktree, surface=preflight)`` on the ONE named row, inside the

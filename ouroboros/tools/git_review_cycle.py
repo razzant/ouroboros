@@ -54,6 +54,9 @@ def _release_review_evidence_if_settled(ctx: ToolContext) -> None:
 
     if not _review_custody_pending(ctx):
         release_commit_review_session_view(getattr(ctx, "_commit_review_evidence", None) or {})
+        from ouroboros.review_frames import release_frames_session_view
+
+        release_frames_session_view(getattr(ctx, "_commit_review_frames", None))  # the author's frames' project copies
         from ouroboros.tools.review_brief_coupling import release_wave_copies
 
         release_wave_copies((getattr(ctx, "_last_review_structured", {}) or {}).get("retrieving_manifests"))  # seats' copies
@@ -516,8 +519,9 @@ def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only
     return subject, unfrozen
 
 
-def _reset_commit_review_state(ctx):
-    """One per-call reset for committing and review-only entry points."""
+def _reset_commit_review_state(ctx, frames=None):
+    """One per-call reset for committing and review-only entry points; ``frames`` is this call's author frames
+    exhibit, frozen at its intake (``review_frames.freeze_frames_manifest``)."""
     ctx.last_push_succeeded = False
     ctx._review_advisory = []
     ctx._last_triad_models = []
@@ -544,6 +548,7 @@ def _reset_commit_review_state(ctx):
     ctx._commit_preflight, ctx._commit_panel_buys_wave = None, False
     ctx._commit_review_panel = None
     ctx._preflight_execution, ctx._review_since, ctx._commit_attribution = None, "", None
+    ctx._commit_review_frames = dict(frames or {})  # THIS call's author frames, never a previous call's
     ctx._review_dispute_input = None  # this call's own prepared input (``review_history.prepare_history``)
     ctx._review_detached_operations = []  # what THIS call's author left (``review_pause.watch_left_review``)
     ctx._staged_selection = None  # what this call staged (``_stage_candidate_for_review``)
@@ -722,6 +727,9 @@ def _reviewed_stage_cycle(
     ctx._commit_review_evidence = (
         pending_commit_review_evidence(ctx) if getattr(ctx, "_review_reconcile_only", False)
         else capture_commit_review_evidence(ctx) if advisory_replay is None else {})
+    if getattr(ctx, "_review_reconcile_only", False):  # the seats' frozen frames, never this call's manifest
+        from ouroboros.review_frames import FRAMES_KEY
+        ctx._commit_review_frames = pending_commit_review_evidence(ctx, FRAMES_KEY)
     if resumes_open:  # the seats' frozen exhibit, never this call's tests
         ctx._preflight_execution = pending_commit_review_evidence(ctx, "preflight_execution") or {"status": "unobserved"}
     preflight_gate_outcome = None
@@ -886,13 +894,15 @@ def _run_non_committing_review_cycle(
     preflight_reviewer: str = "",
     reviewers: Optional[List[str]] = None,
     reason: str = "",
+    frames: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """The review-only cycle; ``frames``: the author's frames its caller froze at intake."""
     from ouroboros.tools.commit_gate import compose_commit_panel
     from ouroboros.tools.review_change import ReviewChangeArgumentError
 
     skip_advisory_pre_review = bool(skip_advisory_review or skip_advisory_pre_review)
     ctx.last_reviewed_commit_sha = ""
-    _git()._reset_commit_review_state(ctx)
+    _git()._reset_commit_review_state(ctx, frames)
     commit_start = time.time()
     if not commit_message.strip():
         return {"status": "failed", "message": _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text="⚠️ ERROR: commit_message must be non-empty."))}

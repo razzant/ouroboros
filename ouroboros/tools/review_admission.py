@@ -1077,6 +1077,7 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     )
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
     from ouroboros.review_evidence import commit_review_evidence_section
+    from ouroboros.review_frames import frames_section
     from ouroboros.usage_admission import review_seat_envelope
 
     if exited or not prepared:
@@ -1098,6 +1099,8 @@ def commit_gate_paid_seats(prepared, exited) -> list:
             task = str(tasks[index] if index < len(tasks) else "") or str(prepared.get("session_task") or "")
             if prepared.get("task_evidence"):
                 task += "\n\n" + commit_review_evidence_section(prepared["task_evidence"], delivery="native")
+            if prepared.get("authored_frames"):  # measured as the fan-out appends it (review_multi_model._query_model)
+                task += "\n\n" + frames_section(prepared["authored_frames"], delivery="native")
             policy = (policies[index] if index < len(policies) else None) or {}
             chars = native_first_send_chars(
                 str(prepared.get("target_repo") or ""), surface="multi_model_review", role_hint=TRIAD_ROLE_HINT,

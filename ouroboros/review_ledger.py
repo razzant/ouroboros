@@ -1179,13 +1179,13 @@ def reuse_key_digest(*, surface: str, kind: str, root: str, diff_sha: str, tree_
 
 
 def round_sha_of(*, rebuttal_sha: str = "", questions: Any = (), goal: str = "", scope: str = "",
-                 base: str = "", head: str = "", since_review: str = "") -> str:
+                 base: str = "", head: str = "", since_review: str = "", frames: str = "") -> str:
     """The logical-round digest over a record's own fields — the same bytes
-    ``review_subject.review_round_sha`` hashes from a frozen subject. A named
-    ``since_review`` joins only when given, so every earlier round keeps its digest."""
+    ``review_subject.review_round_sha`` hashes from a frozen subject. A named ``since_review`` and the author's
+    frames (their manifest digest) join only when given, so every earlier round keeps its digest."""
     fields = {"rebuttal_sha": str(rebuttal_sha or ""), "questions": [str(item) for item in (questions or [])],
               "goal": str(goal or ""), "scope": str(scope or ""), "base": str(base or ""), "head": str(head or ""),
-              **({"since_review": str(since_review)} if since_review else {})}
+              **({"since_review": str(since_review)} if since_review else {}), **({"frames": str(frames)} if frames else {})}
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 

@@ -1232,18 +1232,19 @@ def assigned_seats(triad_seat_ids: Any, scope_seat_ids: Any) -> Tuple[Tuple[str,
 
 
 def review_round_sha(frozen: FrozenSubject, *, rebuttal_sha: str = "", questions: Sequence[str] = (),
-                     goal: str = "", scope: str = "", since_review: str = "") -> str:
+                     goal: str = "", scope: str = "", since_review: str = "", frames: str = "") -> str:
     """Identity (b), the LOGICAL round of one subject: what the author asked of the
     reviewers this time — the rebuttal (its sha), the author questions, the semantic
-    brief (goal, scope), the earlier review named for comparison (``since_review``) —
-    and the resolved revisions the record names (parent and head: two commits with one
+    brief (goal, scope), the earlier review named for comparison (``since_review``), the
+    author's frames (``frames``: their manifest digest, ``review_frames``) — and the
+    resolved revisions the record names (parent and head: two commits with one
     tree are two rounds). It enters identity (a), so a changed brief never reuses an old
     answer, and identity (c), so a new round is a new physical operation while a retry
     of the SAME round rejoins the old one. Host observations never enter it."""
     from ouroboros.review_ledger import round_sha_of
 
     return round_sha_of(rebuttal_sha=rebuttal_sha, questions=questions, goal=goal, scope=scope,
-                        base=frozen.parent_sha, head=frozen.spec.head, since_review=since_review)
+                        base=frozen.parent_sha, head=frozen.spec.head, since_review=since_review, frames=frames)
 
 
 def review_reuse_key(frozen: FrozenSubject, *, layer: str, assigned: Any, enforcement: str,
