@@ -535,7 +535,8 @@ def test_endpoint_tiers_keep_literal_cache_prices_and_original_precision(endpoin
     assert schedule.source == {"provider": "openrouter", "model": "vendor/tier-model", "endpoint_tag": "vendor",
         "service_tier": None, "processing": "standard", "price": {"input": 2.0, "output": 8.0, "tiers": [
             {"min_prompt_tokens": 2000, "input": 3.0, "output": 8.0}]},
-        "url": "https://openrouter.ai/api/v1/models/vendor/tier-model/endpoints", "status": 0}
+        "url": "https://openrouter.ai/api/v1/models/vendor/tier-model/endpoints", "status": 0,
+        "supported_parameters": ["temperature"]}
 
 
 def test_endpoint_rows_keep_their_declared_token_limits_beside_the_tariffs(endpoint_catalog):
@@ -565,7 +566,8 @@ def test_endpoint_rows_keep_their_declared_token_limits_beside_the_tariffs(endpo
     request.assert_called_once()
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="default") == pytest.approx(0.008)
     assert get_pricing(provider="openrouter", model="vendor/tier-model")["other/region"].source.keys() == {
-        "provider", "model", "endpoint_tag", "service_tier", "processing", "price", "url", "status"}  # it declared none
+        "provider", "model", "endpoint_tag", "service_tier", "processing", "price", "url", "status",
+        "supported_parameters"}  # no token limit declared; the fields it accepts, which ``require_parameters`` reads
     assert declared_token_limits("anthropic", "claude-fixture") == {} == declared_token_limits("openai-compatible", "vendor/tier-model")
     assert declared_token_limits("openrouter", "vendor/unlisted") == {}  # an endpoint list for another id certifies nothing
     assert request.call_count == 2

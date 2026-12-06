@@ -239,6 +239,12 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
     return False
 
 
+def stream_rejected_on_chain(error: BaseException) -> bool:
+    """Whether the chain's stream fact is a terminal local rejection (``RejectedProviderStream``, a provider frame
+    without a status): complete wire judged unusable, a known unsuccessful end, never an interruption."""
+    return stream_incomplete_on_chain(error) and not stream_incomplete_on_chain(error, exclude_rejected=True)
+
+
 def outcome_unknown_on_chain(error: BaseException) -> bool:
     """Whether the response is incomplete or has no terminal provider fact.
 

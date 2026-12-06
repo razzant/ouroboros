@@ -199,8 +199,11 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "route_options": {
             "type": "object",
             "description": (
-                "Optional OpenRouter serving preferences for this child alone (e.g. only, ignore, order, sort, "
-                "quantizations, allow_fallbacks, max_price). Use inspect_route first; never inherited by descendants."
+                "OpenRouter serving preferences for this child alone from its first send (only, ignore, order, sort, "
+                "quantizations, allow_fallbacks, max_price...; inspect_route first). Omit to inherit my standing "
+                "choice for its exact route; {} drops only that standing choice (Settings, my human's words and host "
+                "pins still bind), and the result says so. On another lane {} changes nothing and other options are "
+                "refused before any start. Its descendants never inherit them."
             ),
         },
     }

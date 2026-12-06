@@ -50,6 +50,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
         "input_files": [],  # an explicit none gates no surface
         "memory_view": {},  # an explicit none widens no view; the child's start, not the schedule, judges it
         "knowledge_notes": [],  # an explicit none names no note, and says so
+        "route_options": None,  # an explicit none inherits: a filled form's default never opts out (#4951)
     }
     schema = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]
     # Session-only choices have no API-child default; omission preserves native execution.
@@ -78,6 +79,7 @@ def test_api_all_fields_form_queues_without_changing_write_surface(registry, acc
     assert event["task_constraint"]["mode"] == (
         "local_readonly_subagent" if surface == "read_only" else "acting_subagent")
     assert "access" not in event["configured_subagent"]
+    assert "route_options" not in event["configured_subagent"] and "Serving:" not in result.text  # inherits
     saved = read_result(registry._ctx.drive_root, event["task_id"])
     assert saved["configured_subagent"] == event["configured_subagent"]
     # The result's receipt line repeats the ignored request from the saved record, never from the event.
