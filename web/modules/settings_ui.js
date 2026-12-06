@@ -385,10 +385,15 @@ export function bindNetworkHintCopy(host, { copy = copyTextWithToast } = {}) {
     return () => host?.removeEventListener('click', onClick);
 }
 
-/** Paint the address row's control from a read's `_meta`: the address as a link, and Copy link carrying that address. */
+const paintedHints = new WeakMap();  // a host -> the address it shows and whether it can be copied
+/** Paint the address row's control from a read's `_meta`: the address as a link, and Copy link carrying that address.
+ *  What the host already shows is left alone, so a reread that changes nothing keeps the focus on the link or the button. */
 export function paintNetworkHint(host, meta) {
     const address = lanAddress(meta);
-    if (!host || !address) { if (host) host.innerHTML = ''; return; }
+    if (!host || !address) { if (host) { host.innerHTML = ''; paintedHints.delete(host); } return; }
+    const shown = paintedHints.get(host);
+    if (shown?.url === address.url && shown.copy === address.copy) return;
+    paintedHints.set(host, { url: address.url, copy: address.copy });
     const url = escapeHtml(address.url);
     host.innerHTML = (address.copy ? `<a class="settings-row-value settings-row-link" href="${url}" target="_blank" rel="noopener">${url}</a>`
         + `<button type="button" class="btn btn-default btn-sm ui-hit-area" data-copy-lan-url="${url}">Copy link</button>`
