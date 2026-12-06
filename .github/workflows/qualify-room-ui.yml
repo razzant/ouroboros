@@ -1,0 +1,192 @@
+name: Targeted room-state UI proof
+on:
+  push:
+    branches: ['ui-proof/room-states/*']
+permissions:
+  contents: read
+jobs:
+  room-states:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the reviewed product, without the proof workflow
+        shell: bash
+        run: |
+          set -eu
+          tree=${GITHUB_REF_NAME##*/}
+          [[ $tree =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/qualify-room-ui.yml'
+          git switch -c proof-under-test "$GITHUB_SHA^"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/public"
+          printf 'workflow=%s\nproduct=%s\ntree=%s\n' "$GITHUB_SHA" "$(git rev-parse HEAD)" "$tree" > "$RUNNER_TEMP/public/revisions.txt"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/ui-browsers" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install both Playwright engines and their pinned driver Node
+        id: browsers
+        timeout-minutes: 70
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Run the named cases once; report incomplete cases by name
+        if: ${{ !cancelled() }}
+        env:
+          READY: ${{ steps.browsers.outcome == 'success' }}
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          set -eu
+          t=$RUNNER_TEMP; mkdir -p "$t/public" "$t/private"
+          bad=0
+          for e in chromium webkit; do
+            export OUROBOROS_UI_BROWSER_ENGINE=$e
+            nodes=(
+              "tests/test_direct_admission_browser.py::test_direct_admission_waits_for_the_queue_write"
+              "tests/test_chat_history_paging_browser.py::test_project_history_distinguishes_late_delivery_from_quota[$e-1050x679]"
+              "tests/test_chat_history_paging_browser.py::test_open_failed_card_turns_done_when_the_late_receipt_arrives[$e-late-delivery]"
+              "tests/test_activity_outcomes_browser.py::test_activity_outcome_rows_and_their_controls_in_a_real_browser[$e]"
+              "tests/test_notifications_browser.py::test_an_unopened_project_room_notifies_and_machine_traffic_does_not[$e]"
+              "tests/test_task_episode_history_browser.py::test_project_quota_episode_survives_continue[$e]"
+              "tests/test_task_episode_history_browser.py::test_physical_episode_content_survives_continue[$e]"
+              "tests/test_panic_recovery_browser.py::test_two_resume_doors_distinguish_a_refused_503_from_an_unknown_503[$e]"
+            )
+            rc=125
+            if [[ $READY == true ]] && [[ -z $(git status --porcelain --untracked-files=all) ]]; then
+              rc=0
+              python -I -S scripts/safe_test.py --timeout 1200 --evidence-dir "$t/raw/$e" -- \
+                "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -q -m ui_browser --tb=short "${nodes[@]}" \
+                --junitxml="$t/private/$e.xml" --ci-evidence-dir="$t/projection/$e" || rc=$?
+            fi
+            python3 -I -S - "$t" "$e" "$rc" "${nodes[@]}" <<'PY' || bad=1
+          import json, sys, xml.etree.ElementTree as X
+          from pathlib import Path
+          t, e, rc, *nodes = sys.argv[1:]; t = Path(t)
+          try: data = json.loads((t/'projection'/e/'results.json').read_text())
+          except (OSError, ValueError): data = {}
+          rows = data.get('reports', [])
+          bad = (rc != '0' or data.get('session_exit_code') != 0 or data.get('tests_collected') != len(nodes)
+                 or any(r['nodeid'] not in nodes for r in rows))
+          suite = X.Element('testsuite', name=e, tests=str(len(nodes)))
+          for n in nodes:
+              r = [x for x in rows if x['nodeid'] == n]; phases = [x['phase'] for x in r]
+              states = [x['outcome'] for x in r]
+              case = X.SubElement(suite, 'testcase', classname=n.split('::')[0], name=n.split('::')[1])
+              kind = ('failure' if 'failed' in states else 'skipped' if 'skipped' in states else
+                      'error' if phases != ['setup','call','teardown'] or states != ['passed']*3
+                      or any(x.get('wasxfail') is not None for x in r) else '')
+              if kind:
+                  X.SubElement(case, kind, message=', '.join(f'{p}:{s}' for p,s in zip(phases,states)) or 'no final phase evidence'); bad = True
+          for attr, tag in [('errors','error'),('failures','failure'),('skipped','skipped')]:
+              suite.set(attr, str(len(suite.findall('testcase/'+tag))))
+          X.ElementTree(suite).write(t/'public'/f'{e}.xml', encoding='utf-8', xml_declaration=True)
+          sys.exit(bool(bad))
+          PY
+          done
+          exit "$bad"
+      - name: Export only declared diagnostics
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: python -m ouroboros.test_evidence export-diagnostics "$RUNNER_TEMP/raw" "$RUNNER_TEMP/frames"
+      - name: Collect the named test screenshots
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -I -S - "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import shutil, sys
+          root = Path(sys.argv[1]); expected = """direct-admission-ui/01-preparing.png
+          direct-admission-ui/02-handoff.png
+          direct-admission-ui/03-refused.png
+          history-ui/history-trail-map-quota-main-portal-{engine}.png
+          history-ui/history-trail-map-quota-main-reload-{engine}.png
+          history-ui/history-trail-map-sent-main-portal-{engine}.png
+          history-ui/history-trail-map-sent-main-reload-{engine}.png
+          history-ui/late-delivery-before-{engine}.png
+          history-ui/late-delivery-after-{engine}.png
+          history-ui/late-delivery-main-portal-before-{engine}.png
+          history-ui/late-delivery-main-portal-after-{engine}.png
+          history-ui/late-delivery-main-portal-early-done-{engine}.png
+          history-ui/late-delivery-main-portal-after-delayed-failed-{engine}.png
+          history-ui/project-answer-{engine}.png
+          history-ui/project-latest-trail-map-owed-{engine}.png
+          history-ui/project-latest-trail-map-quota-{engine}.png
+          history-ui/project-latest-trail-map-sent-{engine}.png
+          history-ui/trail-map-owed-{engine}-1050x679.png
+          history-ui/trail-map-owed-main-portal-{engine}.png
+          history-ui/trail-map-owed-main-reload-{engine}.png
+          history-ui/trail-map-owed-project-reopen-{engine}.png
+          history-ui/trail-map-quota-{engine}-1050x679.png
+          history-ui/trail-map-quota-main-portal-{engine}.png
+          history-ui/trail-map-quota-main-reload-{engine}.png
+          history-ui/trail-map-quota-project-reopen-{engine}.png
+          history-ui/trail-map-sent-{engine}-1050x679.png
+          history-ui/trail-map-sent-main-portal-{engine}.png
+          history-ui/trail-map-sent-main-reload-{engine}.png
+          history-ui/trail-map-sent-project-reopen-{engine}.png
+          ui/activity-outcomes-{engine}-after-controls.png
+          ui/activity-outcomes-{engine}-census-unreadable.png
+          ui/activity-outcomes-{engine}-dark-1200.png
+          ui/activity-outcomes-{engine}-dark-390.png
+          ui/activity-outcomes-{engine}-failed-menu.png
+          ui/activity-outcomes-{engine}-light-1200.png
+          ui/activity-outcomes-{engine}-light-390.png
+          ui/activity-retired-{engine}.png
+          ui/activity-trail-map-owed-{engine}.png
+          ui/activity-trail-map-quota-{engine}.png
+          ui/activity-trail-map-sent-{engine}.png
+          ui/{engine}/after.png
+          ui/{engine}/before.png
+          ui/{engine}/continued-by-unrecorded.png
+          ui/{engine}/continued-by-you.png
+          ui/{engine}/history-box-focus.png
+          ui/{engine}/logs-project-outcomes.png
+          ui/{engine}/names.png
+          ui/{engine}/notifications-click-to-source.png
+          ui/{engine}/notifications-trail-map-owed.png
+          ui/{engine}/notifications-trail-map-quota.png
+          ui/{engine}/notifications-trail-map-sent.png
+          ui/{engine}/notifications-unopened-project.png
+          ui/{engine}/past-quota-reloaded.png
+          ui/{engine}/past-quota.png
+          ui/{engine}/reload-narrow.png
+          ui/panic-resume-accepted-{engine}.png
+          ui/panic-resume-refused-{engine}.png
+          ui/panic-resume-unknown-{engine}.png
+          ui/resume-refused-{engine}.png
+          ui/resume-unknown-{engine}.png""".split()
+          missing = []
+          for engine in ('chromium', 'webkit'):
+              runs = list((root / 'frames' / engine).glob('run-*'))
+              if len(runs) != 1:
+                  missing.append(f'{engine}: expected one evidence run, got {len(runs)}'); continue
+              dest = root / 'public' / 'frames' / engine; dest.mkdir(parents=True, exist_ok=True)
+              for name in expected:
+                  producer, rel = name.format(engine=engine).split('/', 1)
+                  directory = runs[0] / producer
+                  files = list(directory.rglob(Path(rel).name))
+                  files = [p for p in files if p.is_file() and (p == directory / rel or str(p).endswith('/' + rel))]
+                  if len(files) != 1:
+                      missing.append(f'{engine}/{name}'); continue
+                  with files[0].open('rb') as image: is_png = image.read(8) == bytes.fromhex('89504e470d0a1a0a')
+                  if not is_png:
+                      missing.append(f'{engine}/{name}: not a PNG'); continue
+                  shutil.copyfile(files[0], dest / Path(rel).name)
+          if missing: sys.exit('Missing or ambiguous screenshots: ' + ', '.join(missing))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: room-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/public/*.xml
+            ${{ runner.temp }}/public/revisions.txt
+            ${{ runner.temp }}/public/frames/*/*.png
