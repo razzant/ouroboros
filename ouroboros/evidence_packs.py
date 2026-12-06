@@ -81,11 +81,12 @@ class SidecarCorrupt(OSError):
 
 class EvidenceUnavailable(OSError):
     """``evidence_unavailable``: where the bytes lie cannot be learned NOW (``reason``: ``busy``, ``damaged``, ``tier_mismatch``,
-    ``unreadable``: a failed open or read, no verdict on the file); the address stays good. Never absence, never corruption."""
+    ``unreadable``: a failed open or read, no verdict on the file); the address stays good. Never absence, never corruption.
+    ``copy``: the last confirmed pack-copy failure (``absent`` or ``corrupt``) this read observed, else ``""``."""
 
-    def __init__(self, message: str, *, reason: str) -> None:
+    def __init__(self, message: str, *, reason: str, copy: str = "") -> None:
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.copy = reason, copy
 
 
 def packs_dir(root: Any) -> pathlib.Path:
@@ -748,7 +749,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
     the owning task (a cost hint, never a proof of absence), that task's own sidecars, in each root;
     only then each root's shared index, one copy per question (the next once that one fails). Any copy found
     is right: its size and sha256 are checked. Without bytes, a typed placement gap (index, sidecar I/O or view part)
-    outranks a copy's I/O failure, damage or absence.
+    outranks copy failures; its ``copy`` names the last pack copy confirmed missing or corrupt, if any.
 
     ``admit`` (optional) sees each loose, placement or pack file before it is opened; what it
     raises propagates, so a refusal never becomes a miss, corruption or fallback. A read a pack answered
@@ -764,6 +765,7 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
     failure: Optional[Exception] = None
     unknown: Optional[OSError] = None  # first copy I/O failure, not proof of corrupt bytes
     unavailable: Optional[EvidenceUnavailable] = None
+    copy = ""  # only a known pack placement can give a copy verdict; a loose miss cannot
     roots = _blob_roots(root, ref, sha256, kind)
     try:
         for indexed, candidate in [*((False, each) for each in roots), *((True, each) for each in roots)]:
@@ -847,9 +849,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                     except EvidenceUnavailable as exc:
                         unavailable = unavailable or exc
                     except FileNotFoundError as exc:
-                        failure = failure or exc
-                    except ValueError as exc:
-                        failure = exc
+                        failure, copy = failure or exc, "absent"
+                    except ValueError as exc:  # a byte limit is this copy's record, never its verdict
+                        failure, copy = exc, ("corrupt" if isinstance(exc, EvidenceCorrupt) else copy)
                     except OSError as exc:
                         unknown = unknown or exc  # opening a pack can fail before any bytes are verified
                     else:  # the verified digest, not this placement, now answers the ref
@@ -858,6 +860,9 @@ def blob_bytes(root: Any, ref: Any, *, expected_kind: Optional[str] = None, max_
                         counted("packed_reads")
                         return raw
                 after = (located[1]["task_id"], located[1]["generation"]) if indexed and placements and located else ()
+        if unavailable is not None and copy:  # that copy's verdict stays beside the wait, in fixed words: no path, no file
+            raise EvidenceUnavailable(f"evidence_unavailable: a known pack copy is {copy}; other copies may exist",
+                                      reason=unavailable.reason, copy=copy) from unavailable
         if unavailable is not None:
             raise unavailable
         raise unknown or failure or FileNotFoundError(str(root / "observability" / "blobs" / f"{sha256}.{kind}.gz"))
