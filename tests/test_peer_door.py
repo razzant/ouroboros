@@ -541,8 +541,8 @@ def windows_door(tmp_path, monkeypatch):
 
     def stop_all(timeout_sec: float = 3.0):
         state.stops.append(timeout_sec)
-        if isinstance(state.alive, BaseException):
-            raise state.alive
+        if isinstance(state.alive, (BaseException, type)):
+            raise state.alive  # an exception class raises a fresh instance that retains no caller frame
         return list(state.alive)
 
     monkeypatch.setattr(peer_door, "IS_WINDOWS", True)
@@ -620,6 +620,55 @@ def test_a2_the_held_door_outlives_its_server_session_until_ssh_is_confirmed_sto
     gc.collect()
     assert session() is None, "the test must really drop the server session"
     assert not _port_free(windows_door.port) and windows_door.listener.fileno() != -1
+    assert peer_door.settle_door_listener(ExitStack(), []) is False  # a later stop confirmed: nothing owned is alive
+    assert _port_free(windows_door.port) and windows_door.listener.fileno() == -1
+
+
+class _DoorServerFailingOnShutdown:
+    """Stands in for the door's uvicorn: serves until asked to exit, closes what it served, then fails."""
+
+    def __init__(self, config):
+        self.config, self.started, self.should_exit = config, False, False
+
+    async def serve(self, sockets=None):
+        self.started = True
+        while not self.should_exit:
+            await asyncio.sleep(0.01)
+        for sock in sockets or ():
+            sock.close()
+        raise OSError("the door's server failed while shutting down")
+
+
+@pytest.mark.parametrize("outcome,held", [([4242], True), (RuntimeError, True), ([], False)])
+def test_f1_a_door_task_that_raises_during_shutdown_still_hands_its_socket_to_the_hold(
+        windows_door, monkeypatch, outcome, held):
+    """F1: the door task ends with an exception during server shutdown, when its own done-callback is already
+    disabled. The original door socket still reaches the process-lifetime hold while our ssh.exe is reported
+    alive (or its stop is unconfirmed), and stays bound after the server session is dropped and collected."""
+    from ouroboros import server_process
+    from ouroboros.server_boot import stop_embedded_services
+
+    monkeypatch.setattr(server_process, "_embedded_uvicorn_server", _DoorServerFailingOnShutdown)
+    windows_door.alive = outcome
+
+    async def serve_then_stop() -> weakref.ref:
+        boot = SimpleNamespace(peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack())
+        await peer_door.serve_peer_door(windows_door.root, boot)
+        while not boot.peer_door_server.started:
+            await asyncio.sleep(0.01)
+        boot.marker = marker = ExitStack()  # referenced by nothing but the session: collected only with it
+        session = weakref.ref(marker)
+        with contextlib.suppress(OSError):
+            await stop_embedded_services(boot)
+        assert boot.peer_door_task.done() and isinstance(boot.peer_door_task.exception(), OSError)
+        return session
+
+    session = asyncio.run(serve_then_stop())
+    gc.collect()
+    assert session() is None, "the test must really drop the server session"
+    assert windows_door.stops == [3.0]
+    assert _port_free(windows_door.port) is (not held)
+    assert (windows_door.listener.fileno() != -1) is held
     assert peer_door.settle_door_listener(ExitStack(), []) is False  # a later stop confirmed: nothing owned is alive
     assert _port_free(windows_door.port) and windows_door.listener.fileno() == -1
 

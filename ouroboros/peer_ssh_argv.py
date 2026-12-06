@@ -19,11 +19,11 @@ def _control_path(path: pathlib.Path | str) -> str:
     return str(path).replace("%", "%%")
 
 
-def _foreground_opts(session: str) -> tuple[str, ...]:
+def _foreground_opts(session: str, *ignore_too: str) -> tuple[str, ...]:
     # IgnoreUnknown predates these options (OpenSSH 6.3; RemoteCommand 7.6;
     # SessionType and ForkAfterAuthentication 8.7). Older clients lack the corresponding config too.
     return (
-        "IgnoreUnknown=ForkAfterAuthentication,SessionType,RemoteCommand",
+        ",".join(("IgnoreUnknown=ForkAfterAuthentication", "SessionType", "RemoteCommand", *ignore_too)),
         "ForkAfterAuthentication=no",
         f"SessionType={session}",
         "RemoteCommand=none",
@@ -220,7 +220,8 @@ def build_windows_tunnel_argv(
 def _windows_tunnel_opts(allow_identity_agent: bool, connect_timeout_sec: float, server_alive_interval_sec: float,
                          server_alive_count_max: int) -> tuple[str, ...]:
     return (
-        *_foreground_opts("none"),
+        *_foreground_opts("none", "LogVerbose"),  # LogVerbose 8.5
+        "LogVerbose=none",  # wins over the owner's file (the first value obtained): its tags change the -v lines
         "ControlMaster=no",
         "ControlPath=none",
         "ControlPersist=no",
