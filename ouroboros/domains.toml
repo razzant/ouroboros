@@ -1308,7 +1308,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/routing_wait.py" = "D17"
 "ouroboros/tools/owner_delivery.py" = "D05"
 "ouroboros/tools/patch_verdict.py" = "D07"
-"ouroboros/tools/patch_staging.py" = "D07"
+"ouroboros/tools/patch_staging.py" = "D17"  # a work target's Git index read, staged and restored for patch integration (D07) and commit staging (D10)
 "ouroboros/tools/process_facts.py" = "D04"
 "supervisor/telemetry_events.py" = "D08"
 
