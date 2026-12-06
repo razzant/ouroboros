@@ -480,7 +480,8 @@ def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_hel
             assert failed[0].event.wait(10)
     from tests.test_plan_explicit_continuation import _eventually
 
-    expected = f"plan-complete:{ctx.task_id}:{original['ask_id']}"
+    # A new dispatch's frame names its ledger record (#4928); an earlier-schema ask keeps its bare id (test_reviewer_panel_r3).
+    expected = f"plan-complete:{ctx.task_id}:{original['ask_id']}:{original['record_id']}"
     _eventually(lambda: notices, lambda got: got == [(expected, True)], "one delivered settlement frame")
     text, _ = _call(ctx)
     [same] = plan_record.load_plan_record(h.drive, ctx.task_id)["asks"]

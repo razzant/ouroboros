@@ -357,6 +357,40 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     assert result.meta["plan_pending_asks"] == 0 and executor.execute_calls == 3
 
 
+def test_a_council_reusing_a_lost_records_ask_number_is_sent_and_announced_as_its_own(harness, monkeypatch):
+    """#4928 through the REAL substrate: a lost plan record makes the next council ``a1`` again. Its key names its
+    own ledger record, so custody replays nothing the first council settled: its seats are sent, settle into the
+    new ask and announce a frame the earlier one's acknowledgement does not hide; the read sends nothing."""
+    from ouroboros import task_store
+    from ouroboros.owner_mailbox import acknowledge_task_messages
+    from tests._plan_tool_calls import _reply
+
+    executor = _install_real_substrate(monkeypatch, answer=CLEAN)
+    ctx = harness.make_ctx()
+    try:
+        _write(ctx, ask="council")
+        assert _wait_until(lambda: executor.execute_calls == 3)
+        executor.release.set()
+        assert _wait_until(lambda: len(_mailbox_entries(harness.drive, "task-1")) == 1)
+        [first] = _mailbox_entries(harness.drive, "task-1")
+        assert acknowledge_task_messages(harness.drive, "task-1", [first["msg_id"]], wake_id="w0")
+        task_store.patch_document(harness.drive, "task-1", lambda doc: {k: v for k, v in doc.items() if k != "plan_record"})
+        executor.release.clear()
+        executor.answer = _reply("Second council.")
+        text, result = _write(ctx, ask="council")
+        assert result.meta["plan_pending_asks"] == 1, text  # never the first council's settled answers replayed
+        assert _wait_until(lambda: executor.execute_calls == 6)
+        executor.release.set()
+        assert _wait_until(lambda: len(_mailbox_entries(harness.drive, "task-1")) == 1)
+    finally:
+        executor.release.set()
+    ask = _record(harness)["asks"][0]
+    [second] = _mailbox_entries(harness.drive, "task-1")
+    assert ask["ask_id"] == "a1" and second["msg_id"] == f"plan-complete:task-1:a1:{ask['record_id']}" != first["msg_id"]
+    assert [p["reply"]["prose"] for p in ask["participants"]] == ["Second council."] * 3
+    assert _call(ctx)[1].meta["plan_pending_asks"] == 0 and executor.execute_calls == 6
+
+
 def test_a_seat_released_at_the_barrier_is_no_last_execution_while_a_settled_one_is():
     """The «runs as» projection (D22) skips a seat released at the dispatch barrier — it is
     running, not failed — and records a settled one."""

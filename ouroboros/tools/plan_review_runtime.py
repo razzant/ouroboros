@@ -252,12 +252,14 @@ async def run_plan_review_slots(
     return rows
 
 
-def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, operation_id: str, token: str) -> None:
-    """Address this initial seat's durable invocation before its external turn is sent."""
+def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, operation_id: str, token: str,
+                           *, retry_key: str = "") -> None:
+    """Address this initial seat's durable invocation before its external turn is sent; refused (nothing is sent)
+    when the ask number now names another dispatch than ``retry_key``."""
     from ouroboros import plan_record
     from ouroboros.review_operation import controller_identity
 
-    plan_record.update_participant(root, task_id, ask_id=ask_id, seat_id=seat_id, checkpoint=True, facts={
+    plan_record.update_participant(root, task_id, ask_id=ask_id, seat_id=seat_id, checkpoint=True, retry_key=retry_key, facts={
         "operation_id": operation_id, "pending_invocation_id": token, "review_controller": controller_identity(),
         "operation_state": "pending_dispatch", "late_result_pending": True,
     })
@@ -294,7 +296,7 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
         fresh = plan_record.load_plan_record(root, task_id)
         participant = next((p for a, p in plan_record.pending_participants(fresh)
                             if a.get("ask_id") == ask.get("ask_id") and a.get("dispatch_controller") == controller
-                            and p.get("seat_id") == seat_id), {})
+                            and plan_record.same_dispatch(a, str(ask.get("retry_key") or "")) and p.get("seat_id") == seat_id), {})
         if _missing_plan_checkpoint(participant):
             return {"operation_state": "not_dispatched", "cost": 0.0, "model": plan_request_model(participant),
                     "operation_id": str(participant.get("operation_id") or ""),

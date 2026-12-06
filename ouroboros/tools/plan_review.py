@@ -317,9 +317,10 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
             notes.append(f"Identical content: revision {latest.get('n')} stands, nothing new was recorded.")
         plan_ask._reference(ctx, task_id, record, state_root)
     effect = "write+ask" if (writes and asks) else "ask" if asks else "write" if writes else "read"
+    ask_record = ""
     if prepared is not None:
-        record = plan_ask.dispatch_ask(ctx, prepared, revision=latest, state_root=state_root, task_id=task_id)
-        notes.append(_ask_summary(prepared, record))
+        record, ask_record = plan_ask.dispatch_ask(ctx, prepared, revision=latest, state_root=state_root, task_id=task_id)
+        notes.append(_ask_summary(prepared, record, ask_record))
     if effect == "read":
         try:
             record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id)
@@ -327,7 +328,7 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
         except Exception:
             log.warning("plan_task read: pending seats could not be collected", exc_info=True)
     return _publish(ctx, record, effect=effect, notes=notes, legacy=legacy, legacy_error=legacy_error,
-                    ask_id=prepared.ask_id if prepared is not None else None)
+                    ask_id=prepared.ask_id if prepared is not None else None, ask_record=ask_record)
 
 
 def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, state_root: Any, task_id: str) -> str:
@@ -347,9 +348,8 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
         log.warning("plan continuation evidence unavailable", exc_info=True)
         return _refuse(ctx, "TOOL_ERROR", "ERROR: PLAN_CONTINUATION_FAILED: the recorded continuation could not be read. "
                        "Read plan_task before deciding on another ask.")
-    ask_id = outcome["ask_id"]
-    participants = next((a["participants"] for a in outcome["record"]["asks"] if a["ask_id"] == ask_id), ())
-    by_seat = {p["seat_id"]: p for p in participants}
+    ask_id, ask_record = outcome["ask_id"], outcome["record_id"]
+    by_seat = {p["seat_id"]: p for p in _own_ask(outcome["record"], ask_id, ask_record).get("participants") or ()}
     unknown, awaiting, refused = [], [], []
     for item in outcome["continued"]:
         participant = by_seat.get(item["seat_id"], {})
@@ -381,7 +381,7 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
         if seats:
             notes.append(f"{action} in ask {ask_id}: {', '.join(seats)}. Read plan_task to collect any reply; "
                          "a new ask to these participants may pay twice.")
-    return _publish(ctx, outcome["record"], effect="continue", notes=notes, ask_id=ask_id,
+    return _publish(ctx, outcome["record"], effect="continue", notes=notes, ask_id=ask_id, ask_record=ask_record,
                     operation_unknown=bool(unknown or awaiting))
 
 
@@ -408,8 +408,18 @@ def _refuse_unroutable(ctx: ToolContext, exc: Any, *, revision_fields: Optional[
                    "obligation reads it as attempted — disclosed in your final answer, not held. Ask again when a route is available.")
 
 
-def _ask_summary(prepared: Any, record: Mapping[str, Any]) -> str:
-    ask = next((a for a in record.get("asks") or [] if a.get("ask_id") == prepared.ask_id), {})
+def _own_ask(record: Mapping[str, Any], ask_id: str, record_id: str) -> Dict[str, Any]:
+    """The row of the ask this call dispatched or continued: its number AND its ledger record id. After a lost record a
+    later ask reuses the number (``plan_record.same_dispatch``); a row matching the number alone is another dispatch."""
+    return next((row for row in record.get("asks") or () if row.get("ask_id") == ask_id
+                 and str(row.get("record_id") or "") == record_id), {})
+
+
+def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> str:
+    ask = _own_ask(record, prepared.ask_id, record_id)
+    if not ask:
+        return (f"Ask {prepared.ask_id}: dispatch outcome unknown — the plan record no longer holds it (ledger record {record_id}), "
+                f"so its replies cannot be shown here; any ask {prepared.ask_id} below is another dispatch. A new ask may pay twice.")
     rows = ask.get("participants") or []
     awaiting = [p["seat_id"] for p in rows if plan_record.awaits_dispatch(p)]
     sent = [p for p in rows if p.get("dispatched") and p["seat_id"] not in awaiting and not p.get("unresolved")]
@@ -628,7 +638,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
 
 def _publish(ctx: ToolContext, record: Mapping[str, Any], *, effect: str, notes: List[str],
              legacy: Optional[Dict[str, Any]] = None, legacy_error: Optional[Dict[str, str]] = None,
-             ask_id: str | None = None, operation_unknown: bool | None = None) -> str:
+             ask_id: str | None = None, ask_record: str = "", operation_unknown: bool | None = None) -> str:
     state_root, task_id = plan_ask.state_location(ctx)
     if legacy is None:
         legacy, legacy_error = plan_record.legacy_facts(state_root, task_id)
@@ -651,15 +661,16 @@ def _publish(ctx: ToolContext, record: Mapping[str, Any], *, effect: str, notes:
         "plan_pending_asks": len(decision.get("pending_asks") or []),
     }
     if ask_id is not None:
-        ask = next((row for row in record.get("asks") or [] if row.get("ask_id") == ask_id), {})
+        ask = _own_ask(record, ask_id, ask_record)
         # A rejoined choice concerns only its selected operations, not other seats of the same ask.
         if operation_unknown is None:
             operation_unknown = not ask or any(plan_record.awaits_dispatch(p) or (p.get("status") == "pending" and p.get("unresolved"))
                                                for p in ask.get("participants") or ())
         # The ask's ledger record id, made before it was recorded and sent: the small address under which the plan
-        # record at the finish proves an unknown outcome (task_finalization), never a copied list of operations.
-        meta.update(plan_ask_id=ask_id, plan_ask_record=str(ask.get("record_id") or ""),
-                    operation_outcome="unknown" if operation_unknown else "completed")
+        # record at the finish proves an unknown outcome (task_finalization), never a copied list of operations. It is
+        # this call's own pair, never a later ask's reusing the number: with its row gone the outcome stays unknown.
+        meta.update(plan_ask_id=ask_id, plan_ask_record=ask_record,
+                    operation_outcome="unknown" if not ask or operation_unknown else "completed")
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text, meta=meta))
 
 

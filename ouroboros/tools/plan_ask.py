@@ -570,8 +570,9 @@ def _progress(ctx: Any, text: str) -> None:
 
 
 def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[str, Any]], state_root: pathlib.Path,
-                 task_id: str) -> Dict[str, Any]:
-    """Record the ask, send it, record the dispatch barrier. Returns the plan record. ``revision=None``
+                 task_id: str) -> tuple[Dict[str, Any], str]:
+    """Record the ask, send it, record the dispatch barrier. Returns the plan record and the ask's ledger record id,
+    the receipt's address of this dispatch however the number reads later. ``revision=None``
     is a reading of the request: the ask row and its ledger record name no revision."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_operation import controller_identity
@@ -580,6 +581,9 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
 
     number = (revision or {}).get("n")
     record_id = ledger.new_record_id()
+    # This dispatch's own address before its ledger record, ask row and send: after a lost plan record a later ask
+    # reuses the number, never the record (#4928).
+    prepared = replace(prepared, retry_key=f"{prepared.retry_key}:{record_id}")
     base_facts = {str(s.slot_id): {"status": "pending", **({"checkpoint_required": True} if slot_is_session(s) else {})}
                   for s in prepared.callable}
     controller = controller_identity() if any(f.get("checkpoint_required") for f in base_facts.values()) else None
@@ -625,11 +629,12 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             slot_session_tasks=prepared.delivery["slot_session_tasks"], request_policy=prepared.delivery["request_policy"],
             session_threads=prepared.session_threads, retry_key=prepared.retry_key, release_at_dispatch=True,
             # only a session seat sends through a write-ahead invocation; an API seat has no address to bind
-            **({"bind_pending_invocation": partial(checkpoint_participant, state_root, task_id, prepared.ask_id)}
+            **({"bind_pending_invocation": partial(checkpoint_participant, state_root, task_id, prepared.ask_id,
+                                                   retry_key=prepared.retry_key)}
                if controller is not None else {}),
             reconciliation_identity={"subject_hash": prepared.retry_key, "roster_hash": plan_reviewer_config_fingerprint(prepared.callable),
                                      "epoch": prepared.retry_key, "health_epoch": [], "plan_ask_id": prepared.ask_id,
-                                     "plan_revision": number}))
+                                     "plan_record_id": record_id, "plan_revision": number}))
     except Exception as exc:
         log.error("plan ask %s dispatch failed: %s", prepared.ask_id, exc, exc_info=True)
         # The substrate already held every sent seat: an exception after the hand-off is UNKNOWN —
@@ -639,12 +644,13 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         # cleaned into "nobody reached".
         unknown = {"status": "pending", "unresolved": True, "error": f"dispatch outcome unknown: {exc}"}
         for sid in sent:
-            record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=unknown)
+            record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=unknown,
+                                                    retry_key=prepared.retry_key)
             settle_ledger_seat(state_root, task_id, record_id, sid, unknown)
         _progress(ctx, f"📐 Plan: ask {prepared.ask_id} — dispatch outcome unknown ({type(exc).__name__}); the {len(sent)} offered "
                        f"participant{'' if len(sent) == 1 else 's'} stay pending, a reply may still arrive; a new ask may pay twice.")
         _reference(ctx, task_id, record, state_root)
-        return record
+        return record, record_id
     for row in rows:
         sid = str(row.get("slot_id") or "")
         facts = reply_facts_from_row(row)
@@ -652,7 +658,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
                         if str(p.get("seat_id") or "") == sid), None)
         # a seat the custody hook settled meanwhile keeps its answer: ``update_participant`` refuses the pending echo
         try:
-            record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=facts)
+            record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=facts,
+                                                    retry_key=prepared.retry_key)
         except (OSError, StoreError, plan_record.PlanRecordInvalid) as exc:
             if (facts.get("status") != "pending" or not facts.get("operation_id") or
                     (isinstance(exc, plan_record.PlanRecordInvalid) and not isinstance(exc.__cause__, StoreError))):
@@ -665,10 +672,11 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         if facts.get("status") != "pending":
             reply_ref = settle_ledger_seat(state_root, task_id, record_id, sid, facts, raw_text=str(row.get("text") or ""))
             if reply_ref:
-                record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts={"reply_ref": reply_ref})
+                record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts={"reply_ref": reply_ref},
+                                                        retry_key=prepared.retry_key)
             _announce_reply(ctx, current or {"seat_id": sid}, facts)
     _reference(ctx, task_id, record, state_root)
-    return record
+    return record, record_id
 
 
 # ------------------------------------------------------------------ settlement
@@ -696,9 +704,10 @@ def _actor_row(actor: Any, slot: Any) -> Dict[str, Any]:
     return _plan_row_from_actor(raw, slot)
 
 
-def _ask_and_participant(record: Mapping[str, Any], ask_id: str, seat_id: str) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+def _ask_and_participant(record: Mapping[str, Any], ask_id: str, seat_id: str,
+                         retry_key: str = "") -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     ask = next((a for a in record.get("asks") or [] if str(a.get("ask_id") or "") == ask_id), None)
-    if ask is None:
+    if ask is None or not plan_record.same_dispatch(ask, retry_key):
         return None, None
     return ask, next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == seat_id), None)
 
@@ -720,20 +729,24 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
         _progress(ctx, f"📐 Plan: {who} was not sent the plan.")
 
 
-def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """Settle one seat's row into the record and the ledger; ``None`` when the ask or seat is unknown."""
+def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, row: Mapping[str, Any],
+                 retry_key: str = "") -> Optional[Dict[str, Any]]:
+    """Settle one seat's row into the record and the ledger; ``None`` when the ask or seat is unknown or the
+    number now names another dispatch than ``retry_key`` (the row stays in its own custody)."""
     record = plan_record.load_plan_record(state_root, task_id)
-    ask, participant = _ask_and_participant(record, ask_id, seat_id)
+    ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
     if ask is None or participant is None:
         return None
     facts = reply_facts_from_row(row)
     if not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
-    record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts)
+    record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts, retry_key=retry_key)
+    if _ask_and_participant(record, ask_id, seat_id, retry_key)[0] is None:
+        return None  # replaced between the read and the locked write: the later ask keeps its seats
     if facts.get("status") != "pending" and ask.get("record_id"):
         reply_ref = settle_ledger_seat(state_root, task_id, str(ask["record_id"]), seat_id, facts, raw_text=str(row.get("text") or ""))
         if reply_ref:
-            record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts={
+            record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, retry_key=retry_key, facts={
                 "reply_ref": reply_ref, **({"operation_id": facts["operation_id"]} if facts.get("operation_id") else {})})
             if participant.get("status") == "pending":  # it settles now
                 _keep_late_reply_in_view(state_root, task_id, ask, participant, facts, reply_ref)
@@ -781,13 +794,17 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     seat whose record write has not landed — a sibling's hook still running, or a write lost
     to a store failure — at $0, never a send; what it still cannot record the frame names as
     settled in custody, never as still owed. A request without a plan ask id is an
-    earlier-schema (v2) wave: its result stays in the operation's custody as history."""
+    earlier-schema (v2) wave: its result stays in the operation's custody as history. The request's own
+    dispatch (its ``retry_key`` and the ledger record captured at the send) addresses the ask and its frame:
+    a callback of an ask whose number a later ask now holds writes nothing there."""
     if str(getattr(request, "surface", "") or "") != "plan_review":
         return
     identity = dict(getattr(request, "reconciliation_identity", {}) or {})
     ask_id = str(identity.get("plan_ask_id") or "")
     if not ask_id:
         return
+    dispatch = str(getattr(request, "retry_key", "") or "")
+    frame_id = ":".join(filter(None, (ask_id, str(identity.get("plan_record_id") or ""))))
     if usage_ctx is None or not getattr(usage_ctx, "drive_root", None):
         return
     seat_id = str(getattr(actor, "slot_id", "") or "")
@@ -796,14 +813,29 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     except Exception:
         log.warning("plan ask %s: no state root to settle %s into", ask_id, seat_id, exc_info=True)
         return
-    record = None
+    record, row = None, {}
     try:
+        row = _actor_row(actor, slot)
         record = record_reply(usage_ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat_id,
-                              row=_actor_row(actor, slot))
+                              row=row, retry_key=dispatch)
     except Exception as exc:  # the reply is safe in custody; the owner hears it, nothing is lost silently
         log.warning("plan ask %s: reply of %s could not be settled", ask_id, seat_id, exc_info=True)
         _progress(usage_ctx, f"📐 Plan: {seat_id}'s reply reached custody, but the plan record could not take it "
                              f"({type(exc).__name__}); plan_task() collects it at $0.")
+    else:
+        if record is None and dispatch:
+            # The record was read: a released seat is its own dispatch's participant, so its ask is lost or another
+            # dispatch's. That answer stands; a second read failing never turns it into the fallback's frame. The paid
+            # reply settles once into the ledger record captured at its send, never into the later ask's.
+            try:
+                facts, record_id = reply_facts_from_row(row), str(identity.get("plan_record_id") or "")
+                if record_id and facts.get("status") != "pending":
+                    settle_ledger_seat(state_root, task_id, record_id, seat_id, facts, raw_text=str(row.get("text") or ""))
+            except Exception:
+                log.warning("plan ask %s: displaced reply of %s not settled into its ledger record", ask_id, seat_id, exc_info=True)
+            return
+        if dispatch and _ask_and_participant(record or {}, ask_id, "", dispatch)[0] is None:
+            return  # the ledger took the answer, but the subsequent write of its reference observed displacement
     if slot is not None and record is not None:
         try:  # D22: the seat's «runs as» row, recorded when it settles (the barrier skipped it as pending)
             from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
@@ -816,7 +848,9 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     completed = None
     try:
         record = plan_record.load_plan_record(state_root, task_id)
-        ask, _ = _ask_and_participant(record, ask_id, "")
+        ask, _ = _ask_and_participant(record, ask_id, "", dispatch)
+        if dispatch and ask is None:
+            return  # a known lost or displaced ask never reaches the unreadable-store fallback
         for participant in list((ask or {}).get("participants") or []):
             sid = str(participant.get("seat_id") or "")
             held = (settled_actors or {}).get(sid)
@@ -824,15 +858,17 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
                 continue
             try:  # $0: custody's copy of a seat the record has not taken yet (its own hook announces it when it lands)
                 settled = record_reply(None, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=sid,
-                                       row=_actor_row(held.get("actor"), held.get("slot")))
+                                       row=_actor_row(held.get("actor"), held.get("slot")), retry_key=dispatch)
+                if dispatch and _ask_and_participant(settled or {}, ask_id, "", dispatch)[0] is None:
+                    return  # a lost or displaced ask observed while writing a sibling never reaches the fallback
                 if settled is not None:
                     record = settled
             except Exception:
                 log.warning("plan ask %s: custody's copy of %s could not be recorded", ask_id, sid, exc_info=True)
-        completed = plan_record.claim_ask_completion(state_root, task_id, ask_id, settled_wave)
+        completed = plan_record.claim_ask_completion(state_root, task_id, ask_id, settled_wave, retry_key=dispatch)
         if completed is None:
             return
-        ask, _ = _ask_and_participant(completed, ask_id, "")
+        ask, _ = _ask_and_participant(completed, ask_id, "", dispatch)
         participants = (ask or {}).get("participants") or []
         objections = plan_record.open_objections(completed)
     except Exception:
@@ -843,17 +879,18 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
 
     delivered = False
     try:
-        # A completion after an explicit continuation is its own frame, never the earlier one's.
+        # A completion after an explicit continuation is its own frame, never the earlier one's; a number reused after
+        # a lost record never repeats an earlier, possibly acknowledged, frame (an earlier-schema request keeps its id).
         continued = sorted(str(p.get("operation_id") or "") for p in participants if p.get("superseded_operation_ids"))
         delivered = write_task_message(pathlib.Path(str(usage_ctx.drive_root)), plan_packet.settled_frame(ask_id, participants, objections, custody=settled_wave),
                                        task_id, source_task_id=task_id, provenance="system",
-                                       msg_id=f"plan-complete:{task_id}:{ask_id}" + "".join(f":{op}" for op in continued))
+                                       msg_id=f"plan-complete:{task_id}:{frame_id}" + "".join(f":{op}" for op in continued))
     except Exception:
         log.warning("plan ask %s settled-wave frame failed for %s", ask_id, task_id, exc_info=True)
     finally:
         if not delivered and completed is not None:
             try:
-                plan_record.release_ask_completion(state_root, task_id, ask_id)
+                plan_record.release_ask_completion(state_root, task_id, ask_id, retry_key=dispatch)
             except Exception:
                 log.warning("plan ask %s: undelivered completion claim could not be released", ask_id, exc_info=True)
 
@@ -944,14 +981,16 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             facts = lost_continuation_facts(custody, request, seat, operation, decision["invocation_id"])
             if isinstance(exc, ReviewRouteUnavailable) and exc.code:
                 facts["failure_code"] = exc.code
-            now = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat, facts=facts)
-            _, saved = _ask_and_participant(now, ask_id, seat)
+            now = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat, facts=facts, retry_key=retry_key)
+            _, saved = _ask_and_participant(now, ask_id, seat, retry_key)
             if saved and saved.get("continuation_return_lost") and (saved.get("status"), saved.get("operation_id")) == (facts["status"], operation):
                 settle_ledger_seat(state_root, task_id, record_id, seat, facts)  # keeps an already settled ledger seat
             continue
         for actor in result.actors:
-            record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat, row=_actor_row(actor, slot))
-    return {"record": plan_record.load_plan_record(state_root, task_id), "continued": outcome["continued"], "ask_id": ask_id}
+            record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat, row=_actor_row(actor, slot),
+                         retry_key=retry_key)
+    return {"record": plan_record.load_plan_record(state_root, task_id), "continued": outcome["continued"], "ask_id": ask_id,
+            "record_id": record_id}
 
 
 def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str) -> Dict[str, Any]:
@@ -969,7 +1008,7 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
         if row is None:
             continue
         settled = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=str(ask.get("ask_id") or ""),
-                               seat_id=str(participant.get("seat_id") or ""), row=row)
+                               seat_id=str(participant.get("seat_id") or ""), row=row, retry_key=str(ask.get("retry_key") or ""))
         if settled is not None:
             current = settled
     return current
