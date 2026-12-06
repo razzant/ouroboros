@@ -541,15 +541,28 @@ class RoomResolver:
         tid = str(task_id or "").strip()
         return (self._facts(tid) if tid else None) or {}
 
-    def _bound(self, task_id: str) -> int:
+    def binding_chat(self, task_id: str) -> int:
+        """Explicit binding at this id, without ancestry, under this resolver's snapshot and rules."""
         row = project_binding_for_task(self.root, task_id, strict=self.current, bindings_snapshot=self.bindings)
+        chat = _binding_chat(row, self.current)
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
-            if not project or type(project.get("chat_id")) is not int:
+            registered = store_bindings.room_address(project.get("chat_id") if project else None)
+            if not registered:
                 raise ValueError("project_source_unknown")
-            return project["chat_id"]
-        return _binding_chat(row, self.current)
+            return registered
+        return chat
+
+    def opening_chat(self, binding: Dict[str, Any]) -> int:
+        """Check a founding reference's room in the captured registry using the read-side lens, not task placement."""
+        from ouroboros.project_dialogue import lens_bindings
+
+        project = (self.reserved or {}).get(_checked(binding)["project_id"])
+        chat = store_bindings.room_address(project.get("chat_id") if project else None)
+        if not chat or not lens_bindings({chat: binding}, chat):
+            raise ValueError("project_source_unknown")
+        return chat
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "") -> int:
         tid = str(task_id or "").strip()
@@ -563,7 +576,7 @@ class RoomResolver:
         cur, parent, chat = tid, str(parent_task_id or "").strip(), 0
         while cur and cur not in chain:
             chain.append(cur)
-            if chat := self._bound(cur):
+            if chat := self.binding_chat(cur):
                 break
             if not parent:
                 reads.append(self._facts(cur))
@@ -574,7 +587,7 @@ class RoomResolver:
         own = own or {}
         if not chat:
             root = str(root_task_id or "").strip() or own.get("root_task_id", "")
-            chat = self._bound(root) if root and root not in chain else 0
+            chat = self.binding_chat(root) if root and root not in chain else 0
             if not chat and own.get("chat_id"):
                 if self._projects is None:
                     self._projects = (frozenset(reserved_project_chat_ids(self.root, strict=True)) if self.strict
@@ -606,7 +619,7 @@ class RoomResolver:
     def _ends_walk(self, task_id: str) -> bool:
         """The rule's walk ends at a task bound to a Project; a binding that cannot be read ends nothing here."""
         try:
-            return bool(self._bound(task_id))
+            return bool(self.binding_chat(task_id))
         except Exception:
             return False
 

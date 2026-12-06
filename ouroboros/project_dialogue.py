@@ -499,7 +499,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
     Each answers with its first stored occurrence (an identical replay is the same source) or None: no row, two
     distinct rows its saved fields cannot tell apart, or a partial address while the import still runs (a row still
     importing may share it; an unread line hides only itself). It never requires the import (``owner_message_entry``)."""
-    from ouroboros.chat_chain import source_row_id
+    from ouroboros.chat_chain import indexed_stamps, source_row_id
     from ouroboros.owner_relay import source_words
 
     wanted = {key: ref for ref in refs if isinstance(ref, dict) and (key := _source_ref_identity(ref)) is not None}
@@ -511,7 +511,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
         if client_id and not physical:
             clients.add(client_id)
         elif ts:
-            stamps.update((room, ts) for room in ([chat_id, None] if chat_id == 1 else [chat_id]))  # a missing chat is 1
+            stamps.update((room, key) for room in legacy_owner_source_chat_keys(chat_id) for key in indexed_stamps(ts))
         else:
             rooms.setdefault(chat_id, set()).add(digest)
     candidates = list(dialogue_store.iter_probes(drive_root, "chat", [("client_message_id", client) for client in sorted(clients)]))

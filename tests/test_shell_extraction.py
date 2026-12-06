@@ -134,19 +134,21 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Pro a system_repo file is eligible only while it has uncommitted changes. Audit 08.11 item12 names what
     # stop-by-pid/name reaches; cmd already describes argv. Result review adds capture after failure only for
     # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
-    # completed service_teardown=keep tasks also outlive the task. This pin covers both contributions' composed descriptions.
-    # Rolled for #4798: run_script gains the Node-only module_format choice ('esm' -> .mjs, 'commonjs' -> .cjs) and
-    # three description sentences; removing exactly those restores 316712582f….
+    # completed service_teardown=keep tasks also outlive the task. Safety hardening adds additive
+    # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
+    # foreground command. The full pin includes run_script's Node module-format choice and its description.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "469aa0b1541fcb57bfb90dad302d61b3cdb5b63eede5f83cfc7fc37b2201fce1"
+        "e7b28c4129a5e461d62a96e7c00982a56ee441b0a7d3aea79276830b5f432ce9"
     )
     original = json.loads(schema_bytes)
     for schema in original:
         schema["parameters"]["properties"].pop("env_from_settings")
+        schema["parameters"]["properties"].pop("secret_files_from_settings")
         schema["parameters"]["properties"]["outputs"]["description"] = (
             "Generated file paths to copy/register into the task artifact store after success."
         )
-    original[1]["parameters"]["properties"].pop("module_format")  # #4798's addition, like env_from_settings
+    # That optional Node selector did not exist in the reference schema reconstructed here.
+    del original[1]["parameters"]["properties"]["module_format"]
     original[1]["description"] = (
         "Run a short task-scoped temporary script with a declared interpreter. "
         "Use for multi-line diagnostics or harness helpers; generated script files live under the task drive. "

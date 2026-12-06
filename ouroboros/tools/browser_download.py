@@ -15,7 +15,7 @@ import os
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from email.message import Message
 from pathlib import PurePath
@@ -200,6 +200,208 @@ def watch_document(page, generation):
     if emitter is not None:
         emitter.on("navigated", commit)
     page.on("response", observe)
+
+
+# A page script Full reads runs only through a handle Playwright gives for the main document's own JavaScript
+# context (``hold_read_document``): once that document is replaced the handle refuses, it never moves.
+DOCUMENT_CHANGED = ("SAFETY_DOCUMENT_CHANGED: not run. The page loaded another document after Safety read this "
+                    "script; call it again to have it read on the current page.")
+DOCUMENT_UNHELD = ("SAFETY_DOCUMENT_UNAVAILABLE: not run. Safety holds no confirmed page document for this script "
+                   "(no page then, or the page changed while it was taken); call it again to have it read on the "
+                   "current page, or reopen the page with browse_page if this repeats.")
+DOCUMENT_NONE = ("SAFETY_DOCUMENT_UNAVAILABLE: not run. No page is open for Safety to read this script on; open it with "
+                 "browse_page, then call it again.")
+DOCUMENT_ELSEWHERE = ("SAFETY_DOCUMENT_UNAVAILABLE: not run. The page is open in {}, and the "
+                      "call asks for {}, which would close that page. The page is still open: call it without engine "
+                      "and device, or open the page in that browser with browse_page first.")
+DOCUMENT_LEFT = ("SAFETY_DOCUMENT_CHANGED: outcome unknown. The page loaded another document while this script was "
+                 "being sent: it ran at most in the document Safety read, never in another, and was not repeated. "
+                 "Inspect the page before deciding what to do next.")
+
+
+@dataclass(frozen=True)
+class HeldDocument:
+    """What one Safety reading of a page script is about, fixed once: the main document's handle and the host's own
+    facts of that document (generation token, ``document_epoch``, origin and path from Playwright's events, never
+    from the page's script), all taken on the generation's loop in the step the handle arrived. The reading's facts,
+    its verdict and card keys and the one run come from here and are never read again from the page or context."""
+    handle: object
+    generation: str
+    document: int
+    origin: str = ""
+    path: str = ""
+
+    @property
+    def identity(self):
+        return {"generation": self.generation, "document": self.document}
+
+    @property
+    def page(self):
+        return {"origin": self.origin, "path": self.path} if self.origin else {}
+
+
+def _call_seconds(arguments):
+    try:  # the session default of the call itself (``browser._browser_action``)
+        return max(int((arguments or {}).get("timeout") or 0), 30000) / 1000
+    except (TypeError, ValueError):
+        return 30.0
+
+
+async def _hold(page, generation, seconds):
+    from types import SimpleNamespace
+
+    from ouroboros.safety_gates import browser_document_identity, browser_page_host_fact
+
+    deadline = asyncio.get_running_loop().time() + seconds
+
+    async def release(handle):
+        with suppress(Exception):
+            await asyncio.wait_for(handle.dispose(), max(0, deadline - asyncio.get_running_loop().time()))
+
+    previous, generation._safety_document_handle = getattr(generation, "_safety_document_handle", None), None
+    if previous is not None:  # an earlier reading's handle no call used (a refused or held one)
+        await release(previous)
+    view = SimpleNamespace(browser_state=generation)
+    before = browser_document_identity(view)
+    if not before or generation.page is not page or getattr(generation, "_retired", False):
+        return None
+    handle = await asyncio.wait_for(page.main_frame.evaluate_handle("document"),
+                                    max(0, deadline - asyncio.get_running_loop().time()))
+    after, fact = browser_document_identity(view), browser_page_host_fact(view)  # the answer's own step: nothing ran
+    if after != before or generation.page is not page or getattr(generation, "_retired", False):
+        await release(handle)
+        return None
+    generation._safety_document_handle = handle
+    return HeldDocument(handle, after["generation"], after["document"], fact.get("origin", ""), fact.get("path", ""))
+
+
+@dataclass(frozen=True)
+class ReadScript:
+    """What this one invocation's Safety reading is about: the script and the document it was read on (None: none was
+    held). It lives on the invocation's own cell (``browser._BrowserCall``), so the reading, its verdict and card keys
+    and the one run share it, while no other call of the same task can see, replace or use it."""
+    value: object
+    held: HeldDocument | None
+
+
+def _own_call(ctx):
+    from ouroboros.tools.browser import _browser_call
+
+    call = _browser_call.get()
+    return call if call is not None and call.ctx is ctx else None
+
+
+def page_reading_scope(ctx, name):
+    """The one cell of a ``browser_action`` around its Safety check and its handler; an outer cell of the same
+    invocation (``loop_tool_execution`` pins the submitted generation) is kept. Any other call opens none."""
+    from ouroboros.tools.browser import browser_call_scope
+
+    return browser_call_scope(ctx) if name == "browser_action" and ctx is not None else nullcontext()
+
+
+def bind_read_script(ctx, value=None, held=None, *, clear=False):
+    if (call := _own_call(ctx)) is not None:
+        call.reading = None if clear else ReadScript(value, held)
+
+
+def held_document(ctx):
+    """The document this invocation's reading is about, or None."""
+    reading = getattr(_own_call(ctx), "reading", None)
+    return reading.held if reading is not None else None
+
+
+def _reading_generation(ctx):
+    call = _own_call(ctx)
+    return call.generation if call is not None else getattr(ctx, "browser_state", None)
+
+
+def _browser_mismatch(generation, engine, device):
+    from ouroboros.tools.browser import _normalize_browser_engine
+
+    own = (getattr(generation, "_browser_engine", "") or "chromium", getattr(generation, "_browser_device", "") or "")
+    asked = (_normalize_browser_engine(engine) if engine else own[0], str(device or "").strip() or own[1])
+    if (asked[0], asked[1].lower()) == (own[0], own[1].lower()):
+        return ""
+    return DOCUMENT_ELSEWHERE.format(" ".join(filter(None, own)), " ".join(filter(None, asked)))
+
+
+def prepare_script_reading(ctx, arguments):
+    """Bind one confirmed document to this call, or return its refusal before a model call."""
+    generation = _reading_generation(ctx)
+    refusal = (DOCUMENT_NONE if getattr(generation, "page", None) is None else
+               _browser_mismatch(generation, arguments.get("engine"), arguments.get("device")))
+    held = None if refusal else hold_read_document(generation, arguments)
+    bind_read_script(ctx, arguments.get("value"), held)
+    return held, "" if held else refusal or DOCUMENT_UNHELD
+
+
+def hold_read_document(generation, arguments):
+    """Observe the invocation's chosen generation on its loop; a commit during the read is unconfirmed."""
+    owner, page = getattr(generation, "_owner", None), getattr(generation, "page", None)
+    if page is None or owner is None or not owner.started:
+        return None
+    try:
+        return owner.run(_hold(page, generation, _call_seconds(arguments)), active=False)
+    except Exception:
+        return None  # nothing is held: the script will not run on this reading (``DOCUMENT_UNHELD``)
+
+
+def _reads_page_scripts(ctx):
+    try:  # the coverage Safety itself applies to this work (Full reads a page script before it runs)
+        from ouroboros import safety
+
+        return safety.get_safety_mode(safety.coverage_kind(getattr(ctx, "task_metadata", None))) == "full"
+    except Exception:
+        return True  # unknown coverage never runs a script unbound
+
+
+def unread_script_refusal(ctx, call, value, engine="", device=""):
+    """Why this page script cannot run on the document it was read on, said before the call opens, replaces or retires
+    any browser; "" when it can, or where no reading binds it (Off, Outgoing). Asking for another engine or device
+    would close the page the reading was about, so the page stays and the call says so."""
+    reading, generation = call.reading, call.generation
+    if ctx.browser_state is not generation or (reading is None and not _reads_page_scripts(ctx)):
+        return ""  # a retired generation keeps its own refusal
+    if getattr(generation, "page", None) is None:
+        return DOCUMENT_NONE
+    if mismatch := _browser_mismatch(generation, engine, device):
+        return mismatch
+    return "" if reading is not None and reading.value == value and reading.held is not None else DOCUMENT_UNHELD
+
+
+async def run_on_read_document(ctx, page, generation, value, run):
+    """``(kind, payload)`` of ``run(target)`` for a page script. Off and Outgoing read none: ``run(page)`` as before.
+    Under Full it runs once, only through the handle of the ``HeldDocument`` its reading recorded for this very
+    script, else not at all: ``not_run`` with ``DOCUMENT_UNHELD`` (no confirmed document, another script's reading,
+    or a handle a later reading released) or ``DOCUMENT_CHANGED`` (a new document already seen), ``unknown`` with
+    ``DOCUMENT_LEFT`` when the document goes away once the script is sent. No retry; the handle is released. Any
+    other failure propagates as before."""
+    call = _own_call(ctx)
+    reading = getattr(call, "reading", None)
+    if reading is None or reading.value != value:
+        if not _reads_page_scripts(ctx):
+            return "observation", str(await run(page))
+        return "not_run", DOCUMENT_UNHELD
+    held, call.reading = reading.held, ReadScript(value, None)  # one reading, one run
+    live = held is not None and getattr(generation, "_safety_document_handle", None) is held.handle
+    try:
+        if not live or held.generation != getattr(generation, "_safety_generation", None):
+            return "not_run", DOCUMENT_UNHELD
+        if held.document != getattr(generation, "document_epoch", 0):
+            return "not_run", DOCUMENT_CHANGED
+        try:
+            return "observation", str(await run(held.handle))
+        except Exception as exc:
+            left = held.document != getattr(generation, "document_epoch", 0)
+            if left or "Execution context was destroyed" in str(exc):
+                return "unknown", DOCUMENT_LEFT
+            raise
+    finally:
+        if live:
+            if getattr(generation, "_safety_document_handle", None) is held.handle:  # a newer reading's handle stays
+                generation._safety_document_handle = None
+            with suppress(Exception):
+                await held.handle.dispose()
 
 
 @dataclass(frozen=True)

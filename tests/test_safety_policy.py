@@ -1007,16 +1007,15 @@ def test_python_m_pytest_still_whitelisted_after_pip_removal():
     assert _normalize_safe_shell_subject(["python3", "-m", "pytest", "-q"]) == "pytest"
 
 
-def test_check_conditional_is_only_process_tools():
-    """POLICY_CHECK_CONDITIONAL applies only to command-running tools; another tool
-    using it must extend the safe-subject extraction in _run_llm_check or it would
-    silently bypass the LLM via the shell whitelist. verify_and_record runs its
-    declared `check` like run_command (its `check` arg IS wired into the extractor)."""
-    from ouroboros.safety import TOOL_POLICY, POLICY_CHECK_CONDITIONAL
+def test_check_conditional_is_only_process_and_write_tools():
+    """POLICY_CHECK_CONDITIONAL applies only to command-running and risk-tiered write tools;
+    any additional tool using it must extend the conditional dispatch in _assess_call or it would
+    silently fall through to the shell whitelist."""
+    from ouroboros.safety import TOOL_POLICY, POLICY_CHECK_CONDITIONAL, WRITE_CONDITIONAL_TOOLS
 
     conditional = {n for n, p in TOOL_POLICY.items() if p == POLICY_CHECK_CONDITIONAL}
-    assert conditional == {"run_command", "run_script", "start_service", "verify_and_record"}, (
-        "Extend _run_llm_check if you add another check_conditional tool; "
+    assert conditional == {"run_command", "run_script", "start_service", "verify_and_record"} | WRITE_CONDITIONAL_TOOLS, (
+        "Extend _assess_call if you add another check_conditional tool; "
         f"found: {conditional}"
     )
 

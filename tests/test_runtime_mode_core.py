@@ -1661,6 +1661,7 @@ def test_data_settings_path_wins_over_stale_bucket_skill_name(tmp_path, monkeypa
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1690,6 +1691,7 @@ def test_data_settings_case_variant_wins_over_stale_bucket_skill_name(tmp_path, 
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1717,6 +1719,7 @@ def test_explicit_data_skills_path_wins_over_stale_bucket_skill_name(tmp_path, m
     skill = drive / "skills" / "external" / "alpha"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# alpha\n", encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = ToolRegistry(repo_dir=repo, drive_root=drive)
 

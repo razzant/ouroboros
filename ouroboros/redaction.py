@@ -15,8 +15,14 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
-from ouroboros.secret_masking import SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS
+from ouroboros.secret_masking import (
+    SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, call_mask_walk, configured_secret_values,
+    UNVERIFIED_SETTING_REFERENCE as UNVERIFIED_SETTING_REFERENCE, known_value_echoes, masked_form_value,
+    masked_setting_references, opaque_argument, opaque_field_names, redact_pem_private_keys, unique_shown_key,
+)
+from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES
 
 
 # A trailing quantity/identity qualifier names METADATA about a credential —
@@ -281,10 +287,15 @@ def _schema_names(item: Any) -> bool:
 
 
 def _redact_any(value: Any, records: List[RedactionRecord], path: str, *, secret_literals: bool = False,
-                schema: bool = False, part: Optional[Callable[..., Any]] = None, walk=None) -> Any:
+                schema: bool = False, part: Optional[Callable[..., Any]] = None, walk=None,
+                text: Callable[..., str] = _redact_text, shown: Optional[Callable[[str], str]] = None,
+                opaque: Optional[Callable[[str, Any, str], Any]] = None) -> Any:
     """The masked copy of ``value`` at ``path``, its records appended in walk order; ``part``, when given, redacts
     each dict element of a list reached from the root through dicts only (a request view's part, ``shared_values``).
-    ``walk`` applies to the root string alone: it holds the occurrences of one text."""
+    ``walk`` applies to the root string alone: it holds the occurrences of one text. ``text`` masks every string leaf.
+    ``shown`` renders a key as a copy shows it (it and the record paths carry that form, two keys shown alike stay two);
+    each value is still classified by its ORIGINAL key. ``opaque(key, item, path)`` answers a root field's own mask, or
+    ``_NOT_OPAQUE`` (``opaque_argument``: what the call's tool makes opaque)."""
     if secret_literals and not isinstance(value, (dict, list, tuple, bool)) and value not in (None, ""):
         records.append(RedactionRecord(path=path, rule="secret_key_name"))
         return _secret_value_fingerprint(value)
@@ -296,27 +307,37 @@ def _redact_any(value: Any, records: List[RedactionRecord], path: str, *, secret
         out: Dict[str, Any] = {}
         for key, item in value.items():
             key_text = str(key)
-            item_path = f"{path}.{key_text}" if path else key_text
-            if schema and key_text in SCHEMA_MAPS and _schema_names(item):
-                out[key_text] = {str(name): _redact_any(sub, records, f"{item_path}.{name}", schema=True, part=part,
-                                                        secret_literals=secret_literals or _is_secret_key_name(str(name)))
-                                 for name, sub in item.items()}
+            name = key_text if shown is None else unique_shown_key(out, shown(key_text))
+            item_path = f"{path}.{name}" if path else name
+            if opaque is not None and (masked := opaque(key_text, item, item_path)) is not _NOT_OPAQUE:
+                out[name] = masked
+            elif schema and key_text in SCHEMA_MAPS and _schema_names(item):
+                names: Dict[str, Any] = {}
+                for sub_key, sub in item.items():
+                    sub_name = str(sub_key) if shown is None else unique_shown_key(names, shown(str(sub_key)))
+                    names[sub_name] = _redact_any(sub, records, f"{item_path}.{sub_name}", schema=True, part=part,
+                                                  text=text, shown=shown,
+                                                  secret_literals=secret_literals or _is_secret_key_name(str(sub_key)))
+                out[name] = names
+            elif key_text == "secret_files_from_settings":
+                records.append(RedactionRecord(path=item_path, rule="settings_file_references"))
+                out[name] = "[SETTINGS_FILE_REFERENCES]"
             elif _is_secret_key_name(key_text):
                 if item not in (None, "", False):
                     records.append(RedactionRecord(path=item_path, rule="secret_key_name"))
-                out[key_text] = (
+                out[name] = (
                     _secret_value_fingerprint(item) if item not in (None, "", False) else item
                 )
             else:
-                out[key_text] = _redact_any(item, records, item_path, part=part,
-                                            secret_literals=secret_literals and key_text not in SCHEMA_NOTES)
+                out[name] = _redact_any(item, records, item_path, part=part, text=text, shown=shown,
+                                        secret_literals=secret_literals and key_text not in SCHEMA_NOTES)
         return out
     if isinstance(value, (list, tuple)):
         return [part(item, records, f"{path}[{idx}]", secret_literals) if part is not None and isinstance(item, dict)
-                else _redact_any(item, records, f"{path}[{idx}]", secret_literals=secret_literals)
+                else _redact_any(item, records, f"{path}[{idx}]", secret_literals=secret_literals, text=text, shown=shown)
                 for idx, item in enumerate(value)]
     if isinstance(value, str):
-        return _redact_text(value, records, path, walk=walk)
+        return text(value, records, path, walk=walk)
     return value
 
 
@@ -359,3 +380,128 @@ def redact_projection(value: Any, *, facts: Optional[Dict[tuple, tuple]] = None,
 
     records: List[RedactionRecord] = []
     return RedactionResult(_redact_any(value, records, "$", part=part if facts is not None else None, walk=walk), records)
+
+
+_NOT_OPAQUE = object()  # ``_redact_any``'s ``opaque``: this field has no mask of its tool's own
+
+
+def _omitted_unparsed(tool: str, raw: Any) -> Optional[str]:
+    """A marker in place of a call's argument text no parser bounded (``raw_arguments``) when this tool has opaque
+    fields and the text may hold one (it names one, or escapes a name with ``\\u``), or the tool is a gateway (its
+    text holds another tool's call, whatever field it names): without field boundaries no rule can find that value.
+    Other unparsed text stays as ordinary arg-error evidence; the call and its history keep it."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    names = opaque_field_names(tool)
+    if tool not in GATEWAY_TOOL_NAMES and (not names or not ("\\u" in raw or any(name in raw for name in names))):
+        return None
+    return f"[OMITTED: unparsed {tool} arguments, {len(raw)} chars]"
+
+
+def _omitted_payload(tool: str, value: Any) -> str:
+    """A gateway envelope's value no reading bounds, by kind and size only; never parsed nor serialized."""
+    size = (f", {len(value)} chars" if isinstance(value, str)
+            else f", {len(value)} items" if isinstance(value, (list, tuple, dict)) else "")
+    return f"[OMITTED: {tool} payload, {type(value).__name__}{size}]"
+
+
+def redact_call_projection(value: Any, *, tool: str = "") -> RedactionResult:
+    """``redact_projection`` of a tool call's own arguments, for a copy someone reads or keeps (a log row, a notice, the
+    retained dispatch source): private-key blocks and the configured Settings values are masked too, over one walk of
+    each original text, so a conventional rule that cuts a value leaves no part of it. ``tool`` (the resolved tool's
+    name) adds its own field rules (``opaque_argument``; a gateway envelope's ``arguments`` take its target's); without
+    it only the call's words decide."""
+    return _call_projection(value, configured_secret_values(), tool=tool)
+
+
+def _call_projection(value: Any, secrets: Tuple[str, ...], *, tool: str = "", path: str = "$") -> RedactionResult:
+    records: List[RedactionRecord] = []
+    echoes = known_value_echoes(secrets)  # once: most strings hold none of them
+
+    def text(leaf: str, records: List[RedactionRecord], path: str, *, walk=None) -> str:
+        walk = call_mask_walk(leaf, secrets if any(echo in leaf for echo in echoes) else ())
+        if walk.spans:
+            records.append(RedactionRecord(path=path, rule="configured_value"))
+        keyless = redact_pem_private_keys(leaf, walk=walk)
+        if keyless != leaf:
+            records.append(RedactionRecord(path=path, rule="private_key_block"))
+        return walk.finish(_redact_text(keyless, records, path, walk=walk))
+
+    def shown(key: Any) -> str:  # a key's display; its value is still classified by the key itself
+        return text(str(key), [], "")
+
+    def opaque(key: str, item: Any, item_path: str) -> Any:
+        if tool in GATEWAY_TOOL_NAMES and not (key == "name" and isinstance(item, str)):
+            # An envelope dispatch did not unwrap (its door refused it, or its target or arguments are invalid): its
+            # ``arguments`` object is the named target's own call, masked with that tool's field rules; any other value
+            # (text, a list, a scalar, an object with no target named, a ``name`` that is no text, a key beside ``name``
+            # and ``arguments``) is no field of the envelope a rule can bound, so the copy names its kind and size and
+            # keeps the envelope's other facts.
+            if item is None:
+                return item
+            target = value.get("name").strip() if isinstance(value.get("name"), str) else ""
+            if key == "arguments" and isinstance(item, dict) and target:
+                found = _call_projection(item, secrets, tool=target, path=item_path)
+                records.extend(found.records)
+                return found.value
+            records.append(RedactionRecord(path=item_path, rule="unbounded_call_payload"))
+            return _omitted_payload(tool, item)
+        rule = opaque_argument(tool, value, key)
+        if rule == "form_value":
+            if item not in (None, "", 0, False):
+                records.append(RedactionRecord(path=item_path, rule="form_value"))
+            return masked_form_value(item)
+        if rule == "setting_references":
+            from ouroboros.config import SETTINGS_DEFAULTS  # product names only: this copy reads no Settings names
+
+            masked, hidden = masked_setting_references(  # a named setting passes the same walk as any text
+                item, SETTINGS_DEFAULTS, key=shown, name=lambda reference: text(reference, records, item_path))
+            if hidden:
+                records.append(RedactionRecord(path=item_path, rule="unverified_setting_reference"))
+            return masked
+        return _NOT_OPAQUE
+
+    if tool in GATEWAY_TOOL_NAMES and value is not None and not isinstance(value, dict):
+        records.append(RedactionRecord(path=path, rule="unbounded_call_payload"))  # an envelope that is no object
+        return RedactionResult(_omitted_payload(tool, value), records)
+    return RedactionResult(_redact_any(value, records, path, text=text, shown=shown,
+                                       opaque=opaque if tool else None), records)
+
+
+def shown_page_address(scheme: str, host: str, path: str) -> Tuple[str, str]:
+    """A page's ``(origin, path)`` for a reader, each secret in either masked where it stands. A value no mask can place
+    hides what it is in: both when it runs across them or stands in another case (a browser lower-cases a host), the
+    path when it is percent-encoded there."""
+    origin, plain = scheme + host, unquote(path)
+    secrets = configured_secret_values()  # all parts of this display use the same snapshot
+    start, shown, read, whole = _call_projection((origin, path, plain, origin + plain), secrets).value
+    folded = whole.lower()
+    if whole != start + read or any(value.lower() in folded for value in secrets):
+        return f"{scheme}***", "/***"
+    return start, shown if unquote(shown) == read else "/***"
+
+
+def redact_call_record(record: Dict[str, Any]) -> RedactionResult:
+    """A tool-call ledger record: its arguments as ``redact_call_projection`` masks them, with its ``tool``'s field
+    rules (``_omitted_unparsed`` for text no parser bounded); its identities, results and other facts stay under the
+    ordinary rules, so a common word that is also a setting never rewrites them. The record's own field names stay as
+    written: its readers find them."""
+    out, records, secrets, tool = {}, [], None, str(record.get("tool") or "")
+    for key, item in record.items():
+        if key in ("args", "arguments", "raw_arguments"):
+            # Unparsed: the arg-error record's own text, or the dispatch source's ``{"raw_arguments": text}``.
+            wrapped = isinstance(item, dict) and list(item) == ["raw_arguments"]
+            omitted = _omitted_unparsed(tool, item["raw_arguments"] if wrapped else item if key == "raw_arguments" else None)
+            if omitted is not None:
+                records.append(RedactionRecord(path=f"$.{key}.raw_arguments" if wrapped else f"$.{key}",
+                                               rule="unparsed_opaque_arguments"))
+                out[key] = {"raw_arguments": omitted} if wrapped else omitted
+                continue
+            secrets = configured_secret_values() if secrets is None else secrets
+            found = _call_projection(item, secrets, tool=tool, path=f"$.{key}")
+            out[key] = found.value
+        else:
+            found = redact_projection({key: item})
+            out.update(found.value)
+        records.extend(found.records)
+    return RedactionResult(out, records)

@@ -123,7 +123,7 @@ def persist_dispatch_source(meta: Dict[str, Any], drive_logs: pathlib.Path, task
                      payload={"tool": tool, "arguments": arguments, **invocation_fields(invocation)},
                      manifest={"tool": tool, **invocation_fields(invocation)}, keep_raw=False)
         _manifest, payload, verified = read_call_payload(root, task_id=task_id, call_id=call_id)
-        if payload.get("invocation_id") != invocation["invocation_id"]:
+        if payload.get("invocation_id") != invocation["invocation_id"] or "arguments" not in payload:
             raise ValueError("dispatch source identity mismatch")
         invocation["args_source_ref"] = verified["manifest_ref"]
         invocation["args_source_status"] = "ready"

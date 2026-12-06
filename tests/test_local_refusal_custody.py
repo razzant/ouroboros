@@ -13,7 +13,9 @@ from tests.test_owner_pause import _owner_park
 def _world(tmp_path, monkeypatch):
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.registry import ToolRegistry
+    from tests._safety_fixtures import disable_safety
 
+    disable_safety(monkeypatch)
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
     repo = tmp_path / "repo"

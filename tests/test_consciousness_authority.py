@@ -255,7 +255,7 @@ def test_a_repo_path_reached_through_user_files_is_still_light_blocked(tmp_path,
     assert expected in result, (level, result[:300])
     assert not target.exists()
     if level == "act":
-        # The same root still writes a genuine user file outside the repo.
+        # The same root still writes a genuine user file outside the repo (an ordinary user_files write skips the check).
         assert "OK: wrote" in reg.execute(
             "write_file", {"root": "user_files", "path": "notes.txt", "content": "kept\n"})
 

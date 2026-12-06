@@ -40,6 +40,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import ntpath
 import os
 import re
 import socket
@@ -89,6 +90,10 @@ BAND_MARGIN = 300
 WORK_MARGIN = 32
 WHEN = dt.datetime(2026, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
 PORT, PID = 8767, 31
+# The context gate's host (Linux CI). The product reads each skill's manifest ``os`` against its host
+# (``skill_manifest.host_platform``); every start here reads this one, so any host counts the gate's profile, its
+# default-on built-ins included (a Windows host's own hold windows_computer_use: #4528's post-merge Windows leg).
+REFERENCE_PLATFORM = "linux"
 
 
 def work_floor(window: int) -> int:
@@ -206,10 +211,21 @@ def unload_extensions():
         extension_loader.unload_extension(name)
 
 
+def release_profile(scratch):
+    """After a start on the profile under ``scratch``: unload its extensions and close this process's store
+    connections below it (a start leaves its current and usage stores open), so its folder can go; Windows refuses
+    to delete a file a handle holds (WinError 32), as ``store.close_connections_under`` says."""
+    from ouroboros import store
+
+    unload_extensions()
+    store.close_connections_under(Path(scratch))
+
+
 def install_default_builtins(drive):
-    """This host's default-on built-ins as a new install's starter gets them: ``install_builtin_skill``, then the
-    ordinary turn-on (review, grants, dependencies, switch, extension load). Extensions load in this process, as the
-    product loads one without native or declared dependencies; a child-process catalog is refused (r4, item 5)."""
+    """The reference platform's default-on built-ins (``capture_start`` reads it as the host) as a new install's
+    starter gets them: ``install_builtin_skill``, then the ordinary turn-on (review, grants, dependencies, switch,
+    extension load). Extensions load in this process, as the product loads one without native or declared
+    dependencies; a child-process catalog is refused (r4, item 5)."""
     from ouroboros import extension_loader, extension_process_runner, skill_lifecycle_actions
     from ouroboros.extension_liveness import is_extension_live
     from ouroboros.skill_builtin import default_on_names, install_builtin_skill
@@ -444,10 +460,12 @@ def first_round(llm, registry, ctx, plan, tools, task, drive):
     return call, message, kinds
 
 
+@patch("ouroboros.contracts.skill_manifest.host_platform", lambda: REFERENCE_PLATFORM)
 def capture_start(text, model, count, source, *, present, sizes, installed=None):
     """One ordinary Nano start on a fresh synthetic profile served by ``model``, through its first Main round; a cold
     start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
-    on this profile, whose installation, memory and evidence a second start reuses."""
+    on this profile, whose installation, memory and evidence a second start reuses. The whole start reads the host as
+    ``REFERENCE_PLATFORM``: install, turn-on, discovery and the round."""
     from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
     from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env
@@ -670,11 +688,23 @@ def measure_governance(count, rows, tools, governance, grow=False):
     return total, part_tokens, rows
 
 
+def stood_in(text, value, stand_in):
+    """``text`` with ``value`` (a path or the git head) as ``stand_in`` in each form the text holds it. A Windows path
+    (one with a backslash) stands as written and, in a JSON row such as the runtime facts, with its backslashes
+    doubled; the path under it then reads with ``/`` as a POSIX host's does, so frames compare across machines."""
+    if "\\" not in value:
+        return text.replace(value, stand_in)
+    for form, sep in ((json.dumps(value, ensure_ascii=False)[1:-1], r"\\\\|/"), (value, r"[\\/]")):
+        text = re.sub(re.escape(form) + rf"((?:(?:{sep})[^\\/\s`'\"]+)*)",
+                      lambda match, sep=sep: stand_in + re.sub(sep, "/", match[1]), text)
+    return text
+
+
 def machine_free(rows):
-    """The request with this machine's own strings (paths, git head and branch, platform, disk numbers, runtime
-    versions, SQLite gate, hashes: known facts, any other stays compared, r6) as stand-ins: frames compare across machines.
-    They stand in the system row and the row after it: the local notice that opens the task carries the runtime facts
-    since #4571 (``llm_messages.project_local_system_prefix``)."""
+    """The request with this machine's own strings (paths as the text holds them, ``stood_in``; git head and branch,
+    platform, disk numbers, runtime versions, SQLite gate, hashes: known facts, any other stays compared, r6) as
+    stand-ins: frames compare across machines. They stand in the system row and the row after it: the local notice
+    that opens the task carries the runtime facts since #4571 (``llm_messages.project_local_system_prefix``)."""
     index = next(i for i, row in enumerate(rows) if row["role"] == "system")
     held = {i: rows[i]["content"] for i in (index, index + 1) if i < len(rows) and isinstance(rows[i]["content"], str)}
     row_at, at = next(((i, j) for i, text in held.items() for j, line in enumerate(text.split("\n"))
@@ -685,7 +715,8 @@ def machine_free(rows):
     facts = json.loads(lines[at])
     if json.dumps(facts, ensure_ascii=False, separators=(",", ":")) != lines[at]:
         raise ValueError("the runtime facts row does not read back; its machine strings cannot be told apart")
-    found = [(str(Path(facts["drive_root"]).parent), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
+    # The profile is the data root's parent as the facts write it, either separator (Path would use this host's).
+    found = [(ntpath.dirname(facts["drive_root"]), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
              (facts.get("git_head") or "", "0" * 40)]
     disk = facts["storage"] if isinstance(facts.get("storage"), dict) else {}  # its other facts stay compared (r6)
     disk.update({key: 0 for key in ("free_bytes", "free_gb", "volume_total_bytes", "volume_total_gb") if key in disk})
@@ -696,7 +727,7 @@ def machine_free(rows):
     held[row_at] = "\n".join(lines)
     for i, text in held.items():
         for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
-            text = text.replace(value, stand_in) if value else text
+            text = stood_in(text, value, stand_in) if value else text
         held[i] = re.sub(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", "0" * 64, text)  # r11: hashes of paths, OS, user, date
     return [{**row, "content": held[i]} if i in held else row for i, row in enumerate(rows)]
 
@@ -977,7 +1008,7 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
                     if blocked:
                         raise ValueError("reference profile tried to connect while assembling its request")
                 finally:
-                    unload_extensions()
+                    release_profile(scratch)
                 rows[model] = row
     return rows
 

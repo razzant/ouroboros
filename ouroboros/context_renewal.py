@@ -37,13 +37,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+from collections import Counter
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, Dict, List, Sequence, Tuple
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_ROW_KINDS, REQUIRED_BOOK_UNFIT_KEY, bound_host_row
 
 RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
+log = logging.getLogger(__name__)
 
 
 def _is_note(row: Dict[str, Any]) -> bool:
@@ -390,6 +394,184 @@ def _protocol_spans(messages):
     return spans
 
 
+def _visible_search_parts(blocks, *, responses=False):
+    """Ordered non-replayable projections of documented web search results/citations."""
+    from ouroboros.llm_messages import route_only_block
+
+    # Report original positions without exposing the provider's tool-use/replay IDs.
+    server_positions = {block.get("id"): i for i, block in enumerate(blocks)
+                        if block.get("type") == "server_tool_use" and isinstance(block.get("id"), str)}
+    records, omitted = [], Counter()
+
+    def emit(kind, positions, entries, item_type, text_fields, *, opaque_fields=(), **binding):
+        if not isinstance(entries, list):
+            omitted[kind] += 1
+            return
+        projected, missing = [], []
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, Mapping) or entry.get("type") != item_type:
+                missing.append(i)
+                continue
+            fields = {key: entry[key] for key in text_fields if isinstance(entry.get(key), str)}
+            if item_type == "url_citation":
+                fields.update({key: entry[key] for key in ("start_index", "end_index") if type(entry.get(key)) is int})
+            if "url" not in fields or set(entry) - set(fields) - {"type", *opaque_fields}:
+                missing.append(i)
+            if fields:
+                projected.append({"index": i, **fields})
+        records.append({"kind": kind, "position": positions, **binding, "entries": projected,
+                        "coverage": "partial" if missing else "complete_supported_projection", "partial_entries": missing})
+
+    for i, block in enumerate(blocks):
+        kind = block.get("type")
+        if route_only_block(block):
+            continue
+        if not responses and kind == "web_search_tool_result":
+            key = block.get("tool_use_id")
+            server = server_positions.get(key) if isinstance(key, str) else None
+            emit("web_search_result", [i], block.get("content"), "web_search_result", ("title", "url", "page_age"),
+                 opaque_fields=("encrypted_content",), server_tool_use_position=server)
+        elif not responses and kind == "text" and "citations" in block:
+            emit("web_search_citation", [i], block["citations"], "web_search_result_location",
+                 ("title", "url", "cited_text"), opaque_fields=("encrypted_index",))
+        elif responses and kind == "web_search_call":
+            action = block.get("action")
+            if isinstance(action, Mapping) and "sources" in action:
+                emit("web_search_sources", [i], action["sources"], "url", ("url",))
+            else:
+                omitted["web_search_sources"] += 1
+        elif responses and kind == "message":
+            parts = block.get("content")
+            for j, part in enumerate(parts if isinstance(parts, list) else ()):
+                if isinstance(part, Mapping) and part.get("type") == "output_text" and "annotations" in part:
+                    emit("web_search_citation", [i, j], part["annotations"], "url_citation", ("title", "url"))
+        elif kind not in {"text", "tool_use", "function_call", "server_tool_use"}:
+            omitted["unsupported_visible_part"] += 1
+    return records, dict(omitted)
+
+
+def _lost_native_source(row, *, position, source_target):
+    """Write only the supported visible projection. Failure leaves an explicit local gap, never a model failure."""
+    from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, native_content_for_exposure
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.openai_responses_custody import items_for_exposure
+    from ouroboros.redaction import redact_projection
+
+    is_responses = ANTHROPIC_NATIVE_RECEIPT_KEY not in row
+    bound = items_for_exposure(row) if is_responses else native_content_for_exposure(row)
+    if bound is None:
+        return {"status": "source_unavailable"}
+    parts, omitted = _visible_search_parts(bound[1] if is_responses else bound, responses=is_responses)
+    if not parts and not omitted:
+        return None  # nothing besides ordinary text/calls or entirely route-private content
+    if not any(part["entries"] or part["coverage"] == "complete_supported_projection" for part in parts):
+        return {"status": "unsupported_visible_shape"}
+    reply_complete = not is_responses or bool(bound[0])
+    value = {"kind": "native_visible_result_projection", "source_row": position,
+             "format": "responses" if is_responses else "anthropic_messages", "reply_complete": reply_complete,
+             "parts": parts, "unavailable": omitted}
+    projection = redact_projection(value)
+    partial = not reply_complete or bool(omitted or projection.records or any(part["partial_entries"] for part in parts))
+    # Escaped line separators make the entire source one read_file line, even with multilingual citations.
+    data = json.dumps({**projection.value, "redaction_count": len(projection.records)}, ensure_ascii=True,
+                      separators=(",", ":"), sort_keys=True).encode("ascii")
+    if not source_target or not all(source_target):
+        return {"status": "store_unavailable"}
+    try:
+        ref = store_actor_source_bytes(*source_target, category="native_visible_results", source_id="native-visible-results",
+                                       data=data, extension="json", fsync=True)
+    except (OSError, ValueError):
+        log.warning("Native visible result projection could not be retained", exc_info=True)
+        return {"status": "store_unavailable"}
+    return {"status": "retained_partial" if partial else "retained_projection", "source": ref, "complete_chars": len(data)}
+
+
+def _receipt_identity(row):
+    from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY
+    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY
+
+    for key, field in ((ANTHROPIC_NATIVE_RECEIPT_KEY, "content_sha256"), (RESPONSES_RECEIPT_KEY, "items_sha256")):
+        stored = row.get(key)
+        if isinstance(stored, Mapping) and isinstance(digest := stored.get(field), str):
+            return digest
+    return None
+
+
+def retain_adopted_native_sources(messages, prepared, *, source_target):
+    """Resolve the original rows of accepted fallback candidates; fit can have moved or removed trial rows."""
+    from ouroboros.context_budget import NATIVE_VISIBLE_SOURCE_KEY as key
+
+    for i, row in enumerate(prepared):
+        marker = row.get(key)
+        if not isinstance(marker, dict) or marker.get("status") != "trial":
+            continue
+        position = marker["position"]
+        if 0 <= position < len(messages) and marker["identity"] == _receipt_identity(messages[position]):
+            source = _lost_native_source(messages[position], position=position, source_target=source_target)
+        else:
+            source = {"status": "source_unavailable"}
+        published = {k: value for k, value in row.items() if k != key}
+        if source is not None:
+            published[key] = source
+        prepared[i] = published
+
+
+def native_visible_source_rows(ctx, messages):
+    """Inspection-only items in the existing pagination, not selectors or evidence of a model's reading."""
+    from ouroboros.context_budget import NATIVE_VISIBLE_SOURCE_KEY
+    from ouroboros.delegate_readonly_inputs import selected_one_line_reader
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    for position, row in enumerate(messages):
+        mark = row.get(NATIVE_VISIBLE_SOURCE_KEY)
+        if not isinstance(mark, dict):
+            continue
+        status = mark.get("status", "source_unavailable")
+        body = {"kind": "native_visible_source", "row_position": position, "eligible": False}
+        if "source" in mark:
+            ref, chars = mark["source"], mark.get("complete_chars")
+            if type(chars) is not int or chars < 1:
+                yield {**body, "status": "source_unavailable"}
+                continue
+            reader, binding = selected_one_line_reader(
+                ctx, ref, page_chars=min(chars, tool_result_limit("read_file") // 2), complete_chars=chars)
+            if reader is None:
+                yield {**body, "status": "reader_unavailable"}
+                continue
+            if binding is None or not binding.target_path.is_file():
+                yield {**body, "status": "source_unavailable"}
+                continue
+            body.update(read={"tool": "read_file", "arguments": {"start_char": 0, **reader}}, complete_chars=chars,
+                        read_mode="fixed_cursor" if "start_char" in reader else "paged")
+        yield {**body, "status": "source_unavailable" if status == "trial" else status}
+
+
+def preserve_native_fold_holds(messages, prepared, *, source_target=None, trial=False):
+    """A position-preserving scrub keeps local exposure limits and the address of a visible projection, never replay."""
+    from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, native_tool_unit_active
+    from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY
+    from ouroboros.context_source_view import native_exposure
+    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY
+
+    keys = ANTHROPIC_NATIVE_RECEIPT_KEY, RESPONSES_RECEIPT_KEY
+    if prepared is messages or not any(any(key in row for key in keys) for row in messages):
+        return prepared
+    spans = _protocol_spans(messages)
+    for i, row in enumerate(messages):
+        if not any(key in row and key not in prepared[i] for key in keys):
+            continue
+        active = i in spans and native_tool_unit_active(messages, i, spans[i])
+        whole = native_exposure(row)[0]
+        if active or not whole:
+            prepared[i] = {**prepared[i], NATIVE_TOOL_FOLD_HOLD_KEY: active or "partial"}
+        if not whole and (source_target or trial):
+            source = ({"status": "trial", "position": i, "identity": _receipt_identity(row)} if trial else
+                      _lost_native_source(row, position=i, source_target=source_target))
+            if source is not None:
+                prepared[i] = {**prepared[i], NATIVE_VISIBLE_SOURCE_KEY: source}
+    return prepared
+
+
 def _cut_units(messages, *, usable_input=None, density=1.0):
     """Eligible whole units in the order a physical cut spends them (``_cut_tier``), oldest first within a tier.
 
@@ -407,13 +589,12 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     record whose change the task accounts name concluded (``review_resident_rows.concluded_parts``), outside any
     exchange, is a unit of its own that never leaves: spent, it is shown as its decision list; the third value maps
     each such unit to its record and how it ended."""
-    from ouroboros.anthropic_native_custody import anthropic_tool_unit_active
+    from ouroboros.anthropic_native_custody import native_tool_unit_active
     from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
                                          REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
     from ouroboros.context_source_view import _obsolete_host_rows, chosen_read_rows
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
-    from ouroboros.openai_responses_custody import responses_tool_unit_active
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
     from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, concluded_parts,
                                                 obsolete_review_index_positions)
@@ -469,9 +650,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
         or i in feedback or (row.get(REVIEW_CONTEXT_INDEX_KEY) and i not in obsolete and i not in listed)
         or row.get(HOST_CONTEXT_KIND_KEY) == 'context_physical_cut'
         or (row.get(HOST_CONTEXT_KIND_KEY) in restated and host_row_intact(row) and i not in superseded)}
-    # A provider that still has to replay a call's native reasoning beside its results needs both in the wire request.
-    protected.update(i for start, end in spans.items() if anthropic_tool_unit_active(messages, start, end)
-                     or responses_tool_unit_active(messages, start, end) for i in range(start, end + 1))
+    protected.update(i for start, end in spans.items() if native_tool_unit_active(messages, start, end)
+                     for i in range(start, end + 1))
     protected.update(chosen_read_rows(messages, spans, usable_input=usable_input, density=density))
     # A fresh selection may reuse a source delivered many turns ago. Its digest, rather than adjacency,
     # keeps that exact reading (including its files) beside the protected turn.

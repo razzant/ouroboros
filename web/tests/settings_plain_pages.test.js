@@ -140,7 +140,7 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     for (const id of ['OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE']) {
         assert.deepEqual(page.row(id).querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Off', 'Outgoing', '+ Commands']);
     }
-    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
+    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
     assert.equal(page.meta('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'), 'Messages, posts, skills, connectors and starting work are read first.');
     // No module of the client spells the old labels of this scale beside its stored values.
     for (const name of fs.readdirSync(new URL('../modules/', import.meta.url)).filter((file) => file.endsWith('.js'))) {
@@ -172,7 +172,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
             routes.set(route, async (...args) => { await write.promise; return send(...args); });
         } });
     assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
-    assert.match(page.meta(own), /ordinary file edits\. Saved in Settings\.$/);
+    assert.match(page.meta(own), /or restrict program access\. Saved in Settings\.$/);
     known = false;
     await page.shown();
     assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
@@ -185,7 +185,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
     const press = page.press(page.option(owner, 'full'));
     await settle();
     try {
-        assert.match(page.meta(owner), /^Also checks selected commands and inline scripts\./);
+        assert.match(page.meta(owner), /^Also checks selected commands and edits,/);
         assert.doesNotMatch(page.meta(owner), /From the launch environment/);
     } finally {
         write.resolve();

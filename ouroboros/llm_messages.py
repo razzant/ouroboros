@@ -107,12 +107,12 @@ def _utf8_ok(text: str) -> bool:
         return False
 
 
-def _safe_raw_text(value: Any) -> str:
+def _safe_raw_text(value: Any) -> Tuple[str, bool]:
     try:
         text = value if isinstance(value, str) else repr(value)
     except RecursionError:
-        return "<unrepresentable nested arguments>"
-    return text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)
+        return "<unrepresentable nested arguments>", True
+    return (text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)), False
 
 
 def _strict_json_dumps(value: Any) -> Optional[str]:
@@ -130,9 +130,9 @@ def _strict_json_value_ok(value: Any) -> bool:
     return _strict_json_dumps(value) is not None
 
 
-def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
+def _decode_strict_json(raw: str, object_pairs_hook: Any = None) -> Tuple[bool, Any]:
     try:
-        parsed = json.loads(raw, parse_constant=_reject_non_json_constant)
+        parsed = json.loads(raw, parse_constant=_reject_non_json_constant, object_pairs_hook=object_pairs_hook)
     except (ValueError, RecursionError):
         return False, None
     if isinstance(parsed, float) and not math.isfinite(parsed):
@@ -140,37 +140,45 @@ def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
     return (_strict_json_value_ok(parsed), parsed)
 
 
-def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
-    """Project historical function tool-call arguments to a strict-JSON object mapping on a send copy.
+def project_tool_call_arguments_object(raw_args: Any) -> Tuple[Dict[str, Any], bool]:
+    """Return the send-copy argument object and whether its representation was lost.
 
     Canonical history stays untouched. Empty/missing text becomes ``{}``; valid non-object JSON becomes
-    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow), lone-surrogate, or
-    overly deep inputs become ``{"raw": raw_text}`` without losing the original bytes.
+    ``{"value": parsed}``; invalid inputs use ``{"raw": raw_text}``. The representation is lost when even the
+    raw text cannot be rendered, or when an object at any depth repeats a key: the object keeps its last value
+    (what a native-object lane sends) while the string itself stays whole (what a string-preserving lane
+    sends). Callers must not infer either fact from a literal value in the object.
     """
     if raw_args is None:
-        return {}
-    if isinstance(raw_args, dict):
-        dumped = _strict_json_dumps(raw_args)
-        if dumped is not None:
-            try:
-                return json.loads(dumped)
-            except (ValueError, RecursionError):
-                pass
-        return {"raw": _safe_raw_text(raw_args)}
+        return {}, False
     if isinstance(raw_args, str):
         if not raw_args.strip():
-            return {}
-        ok, parsed = _decode_strict_json(raw_args)
-        if not ok:
-            return {"raw": _safe_raw_text(raw_args)}
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    dumped = _strict_json_dumps(raw_args)
-    if dumped is not None:
+            return {}, False
+        repeated: List[bool] = []
+
+        def keep_last(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+            decoded = dict(pairs)  # the default decoder's object: a repeated key keeps its first place, last value
+            if len(decoded) < len(pairs):
+                repeated.append(True)
+            return decoded
+
+        ok, parsed = _decode_strict_json(raw_args, keep_last)
+        if ok:
+            return (parsed if isinstance(parsed, dict) else {"value": parsed}), bool(repeated)
+    elif (dumped := _strict_json_dumps(raw_args)) is not None:
         try:
-            return {"value": json.loads(dumped)}
+            parsed = json.loads(dumped)
         except (ValueError, RecursionError):
             pass
-    return {"raw": _safe_raw_text(raw_args)}
+        else:
+            return (parsed if isinstance(raw_args, dict) else {"value": parsed}), False
+    text, lost = _safe_raw_text(raw_args)
+    return {"raw": text}, lost
+
+
+def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
+    """The strict-JSON wire object, without its host-only representation fact."""
+    return project_tool_call_arguments_object(raw_args)[0]
 
 
 def normalize_tool_call_arguments_json(raw_args: Any) -> str:
@@ -188,7 +196,7 @@ def normalize_tool_call_arguments_json(raw_args: Any) -> str:
         ok, parsed = _decode_strict_json(raw_args)
         if ok and isinstance(parsed, dict) and _utf8_ok(raw_args):
             return raw_args
-        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)}
+        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)[0]}
         return _strict_json_dumps(envelope) or json.dumps(envelope, ensure_ascii=True, allow_nan=False)
     obj = normalize_tool_call_arguments_object(raw_args)
     return _strict_json_dumps(obj) or json.dumps(obj, ensure_ascii=True, allow_nan=False)
@@ -1091,3 +1099,21 @@ def shown_content(message: Dict[str, Any]) -> Any:
     projected = _MessageShapingMixin._strip_openrouter_roundtrip_metadata([{"role": "assistant", "content": content}])
     blocks = projected[0]["content"]
     return [block for block in blocks if not (isinstance(block, dict) and block.get("thought") is True)]
+
+
+def route_only_block(block: Any) -> bool:
+    """An assistant block only its own route reads, one ``shown_content`` omits: a reasoning type or a thought part."""
+    return isinstance(block, dict) and (block.get("thought") is True or str(block.get("type") or "").strip().lower()
+                                        in _MessageShapingMixin._REASONING_CONTENT_BLOCK_TYPES)
+
+
+def text_part(part: Any) -> bool:
+    """A shown part that says only its text, whichever adapter flattens it: a string, or a text type (or none) with
+    nothing beside ``text`` but host keys, route marks and empty fields. Any other shown part is content of its own."""
+    from ouroboros.context_compaction import WIRE_TEXT_TYPES
+
+    if not isinstance(part, dict):
+        return isinstance(part, str)
+    said = {key for key, value in part.items() if value not in (None, "", [], {})} - HOST_ONLY_MESSAGE_KEYS
+    return (said <= {"type", "text", "thought", "signature"} and str(part.get("type") or "text") in WIRE_TEXT_TYPES
+            and isinstance(part.get("text") or "", str))

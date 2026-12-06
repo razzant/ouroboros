@@ -1302,7 +1302,9 @@ class ToolRegistry:
         resolved_binding = None
         if entry is not None and not skip_binding and _target_binding_operation(name, args) is not None:
             try:
-                resolved_binding = _build_builtin_target_binding(self._ctx, name, args)
+                checked = path_normalization.checked_entries
+                resolved_binding = (_build_builtin_target_binding(self._ctx, name, args, checked_entries=checked)
+                                    if checked else _build_builtin_target_binding(self._ctx, name, args))
             except Exception as exc:
                 redirect = tool_resolution._light_binding_failure_result(name, args)
                 if redirect is not None:
@@ -1444,9 +1446,10 @@ class ToolRegistry:
         # LLM safety supervisor; only this first-party path carries a declaration.
         from ouroboros.peer_letters import message_approval_scope
         from ouroboros.safety import check_safety
-        from ouroboros.tools.process_facts import process_environment_scope
+        from ouroboros.tools.browser_download import page_reading_scope
+        from ouroboros.tools.process_facts import note_settings_file_cleanup, process_environment_scope
 
-        with message_approval_scope(self._ctx, name, args):
+        with message_approval_scope(self._ctx, name, args), page_reading_scope(self._ctx, name):
             is_safe, safety_msg = check_safety(
                 name,
                 args,
@@ -1457,6 +1460,9 @@ class ToolRegistry:
                 declared_policy=entry.safety_policy,
             )
             if not is_safe:
+                if name == "browser_action" and safety_msg.startswith("SAFETY_DOCUMENT_UNAVAILABLE:"):
+                    return ToolResult("blocked", "ACCESS_BLOCKED", text=f"⚠️ {safety_msg}",
+                                      meta={"operation_outcome": "completed_no_effect"})
                 return ToolResult(*safety_refusal(safety_msg), text=safety_msg)
             light_repo_before = (
                 registry_guard_process._light_repo_snapshot(system_repo_dir_for(self._ctx))
@@ -1468,26 +1474,31 @@ class ToolRegistry:
             )
             worktree_before = self._worktree_status_snapshot() if entry.mutates_worktree else None
             settings_before = registry_guard_process._owner_settings_snapshot() if name in _PROCESS_COMMAND_TOOLS else None
-            with process_environment_scope(self._ctx, name, args) as environment_error:
-                if environment_error is not None:
-                    return environment_error
-                if interpreter_resolution is None:  # node: post-gates (A-F4)
+            kept: list[str] = []
+            with process_environment_scope(self._ctx, name, args, cleanup_errors=kept) as environment_error:
+                if environment_error is None and interpreter_resolution is None:  # node: post-gates (A-F4)
                     from ouroboros.process_interpreters import resolve_node_postgates
 
                     args, interpreter_resolution = resolve_node_postgates(
                         self._ctx, name, args, runtime_mode=_runtime_mode,
                         effective_constraint=effective_constraint, resolved_binding=resolved_binding,
                     )
-                early_error, result = self._invoke_builtin_handler(
-                    name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
-                )
+                if environment_error is None:
+                    early_error, result = self._invoke_builtin_handler(
+                        name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
+                    )
+            if environment_error is not None:
+                return note_settings_file_cleanup(environment_error, kept, preparation_refused=True)
+            if early_error is not None:
+                early_error = note_settings_file_cleanup(early_error, kept)
+            else:
+                result = note_settings_file_cleanup(result, kept)
         if name in _PROCESS_COMMAND_TOOLS:
             # Tripwires run on the TOOL_ERROR path too: two early_error returns
             # fire AFTER the process already ran (#447 B2).
             checked = registry_guard_process._run_shell_post_checks(
                 self, early_error if early_error is not None else result,
-                light_repo_before=light_repo_before,
-                workspace_refs_before=workspace_refs_before,
+                light_repo_before=light_repo_before, workspace_refs_before=workspace_refs_before,
                 settings_before=settings_before, tool_name=name,
             )
             if early_error is not None:
@@ -1495,16 +1506,10 @@ class ToolRegistry:
             result = checked
         elif early_error is not None:
             return early_error
-
-        if (
-            name in _PROCESS_COMMAND_TOOLS
-            and mode_allows_protected_write(_runtime_mode)
-            and targets_system_repo
-            and getattr(self._ctx, "_protected_shell_notice_paths", None)
-        ):
+        if (name in _PROCESS_COMMAND_TOOLS and mode_allows_protected_write(_runtime_mode)
+                and targets_system_repo and getattr(self._ctx, "_protected_shell_notice_paths", None)):
             result = _append_shell_core_notice(
-                result,
-                args.get("cmd", args.get("command", "")),
+                result, args.get("cmd", args.get("command", "")),
                 paths=getattr(self._ctx, "_protected_shell_notice_paths", None),
             )
 
