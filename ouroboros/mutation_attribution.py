@@ -95,17 +95,17 @@ def _run_git(root: pathlib.Path, *args: str, timeout: float | None = None) -> st
         ["git", *args],
         cwd=str(root),
         capture_output=True,
-        text=True,
-        encoding="utf-8",  # Git writes paths as UTF-8 bytes, never in the locale's code page (cp1252 on Windows)
-        errors="surrogateescape",
         check=False,
         env=host_git_env(),
         timeout=timeout,
     )
+    # Git writes paths as UTF-8 bytes, never in the locale's code page (cp1252 on Windows); decoded as bytes, since
+    # text mode's newline translation would turn a carriage return inside a name into a line feed.
+    stdout, stderr = (stream.decode("utf-8", "surrogateescape") for stream in (proc.stdout or b"", proc.stderr or b""))
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "git command failed").strip()
+        detail = (stderr or stdout or "git command failed").strip()
         raise RuntimeError(detail)
-    return proc.stdout
+    return stdout
 
 
 _GIT_PROBE_TIMEOUT_SEC = 10.0  # one rev-parse of a surface's HEAD or top level; the status walk keeps no bound
