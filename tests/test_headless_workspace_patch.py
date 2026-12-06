@@ -8,9 +8,12 @@ vetoes, and the acting-base-sha manifest contract.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
+import tempfile
 import time
+from datetime import datetime
 
 import pytest
 
@@ -860,6 +863,37 @@ def test_a_direct_folders_evidence_folder_is_retained_once_beside_its_direct_cap
     assert _retained_files(mine["summary_path"]) == {".review-evidence/later.txt": b"mine\n"}, "the first task's evidence stays its own"
 
 
+def _task_start(clock):
+    """A task's ``started_at`` after every file written before this call and at or before every file written after
+    it, as the product orders them (``workspace_file_outputs._changed_before``: changed before the start when
+    ``max(st_ctime_ns, st_mtime_ns)`` is below it). Neither call order nor a pause of assumed length decides that:
+    the wall clock and file stamps tick on their own (CPython <= 3.12 reads the wall clock at Windows' ~15.6 ms
+    system tick, so a start read just after a write can lie below its stamp; Linux stamps files by the jiffy, so a
+    file written just after a start can lie below it). A file just made in ``clock``, outside the folder under
+    capture, stands for the files on either side."""
+    def written_now():
+        handle, name = tempfile.mkstemp(dir=clock)
+        os.close(handle)
+        info = os.lstat(name)
+        return max(info.st_ctime_ns, info.st_mtime_ns)
+
+    def start_ns(started_at):  # as workspace_file_outputs._direct_named_evidence reads it
+        return int(datetime.fromisoformat(started_at.replace("Z", "+00:00")).timestamp() * 1e9)
+
+    earlier, deadline = written_now(), time.monotonic() + 5
+    started_at = utc_now_iso()
+    while start_ns(started_at) <= earlier:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the wall clock never passed the files written before the start")
+        time.sleep(0.001)
+        started_at = utc_now_iso()
+    while written_now() < start_ns(started_at):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("a file written after the start still reads as written before it")
+        time.sleep(0.001)
+    return started_at
+
+
 @pytest.mark.parametrize("where", ["root", "entry"])
 def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, monkeypatch, where):
     """Windows lists a junction as a folder, and ``os.walk`` enters it. A direct capture finds one made in the folder's
@@ -870,9 +904,10 @@ def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, 
 
     from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
 
-    parent, folder, outside = tmp_path / "data", tmp_path / "folder", tmp_path / "outside"
+    parent, folder, outside, clock = tmp_path / "data", tmp_path / "folder", tmp_path / "outside", tmp_path / "clock"
     parent.mkdir()
     folder.mkdir()
+    clock.mkdir()
     (outside / "nested").mkdir(parents=True)
     (outside / "nested" / "marker.log").write_bytes(b"not this folder's\n")
     supplied = b"a,b\n1,2\n"
@@ -882,10 +917,8 @@ def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, 
         (folder / ".review-evidence" / "run-1").mkdir(parents=True)
         (folder / ".review-evidence" / "earlier.log").write_bytes(b"an earlier task's\n")
         (folder / ".review-evidence" / "supplied.csv").write_bytes(supplied)
-    time.sleep(0.05)
-    task = {"id": "task-direct", "workspace_root": str(folder), "started_at": utc_now_iso(),
+    task = {"id": "task-direct", "workspace_root": str(folder), "started_at": _task_start(clock),
             "metadata": {"file_baseline": baseline}}
-    time.sleep(0.05)
     if where == "root":
         link, files = folder / ".review-evidence", {}
     else:
@@ -893,9 +926,8 @@ def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, 
         link, files = folder / ".review-evidence" / "linked-dir", {".review-evidence/run-1/check.log": b"ran the checks\r\n"}
     changes = _Junctions(monkeypatch).make(outside, link)
     listed, gap = _listed(monkeypatch), {"path": link.relative_to(folder).as_posix(), "reason": "evidence_symlink"}
-    for current in (task, {"id": "task-later", "workspace_root": str(folder), "started_at": utc_now_iso()}):
+    for current in (task, {"id": "task-later", "workspace_root": str(folder), "started_at": _task_start(clock)}):
         if current is not task:
-            time.sleep(0.05)
             (changes / "added.log").write_bytes(b"new behind the junction\n")
         write_task_result(parent, current["id"], "completed", workspace_root=str(folder), artifact_status="finalizing")
         finalize_task_artifacts(parent, current)
@@ -903,6 +935,7 @@ def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, 
         if current is not task and where == "entry":
             assert "named_evidence" not in manifest, "nothing new: the junction is the earlier task's, its target none"
         else:
+            assert "named_evidence" in manifest, "the junction was not named"
             summary = json.loads(pathlib.Path(manifest["named_evidence"]["summary_path"]).read_text(encoding="utf-8"))
             assert summary["gaps"] == [gap] and _retained_files(summary["summary_path"]) == (files if current is task else {})
         assert _through(listed, link) == [], "its target was listed"
