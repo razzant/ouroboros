@@ -7,6 +7,13 @@ import time
 from typing import Any, Dict, Optional
 
 
+def _call_name(call: Any) -> str:
+    """The function name of a call the SDK returned (an object) or a reader read (a dict)."""
+    function = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+    name = function.get("name") if isinstance(function, dict) else getattr(function, "name", None)
+    return name if isinstance(name, str) else ""
+
+
 def run_tool_calling_test(port: int) -> Dict[str, Any]:
     """Run basic chat and tool-call checks against the local server.
 
@@ -145,7 +152,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                       or LLMClient._parse_tool_calls_from_content(
                           reply, {"get_time"}, think_opened=counted_think_opened(target, payload)))
             tool_calls = parsed.get("tool_calls") or []
-        if tool_calls:
+        if any(_call_name(call) == "get_time" for call in tool_calls):  # the one tool it offered, read or returned
             result["tool_call_ok"] = True
         else:
             result["details"] = "Model returned text instead of tool_call"

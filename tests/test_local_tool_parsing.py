@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import json
 import os
@@ -2551,3 +2552,178 @@ def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path,
                            model_role="")
     assert "extra_body" not in payload and ask.counted[-1]["messages"] == payload["messages"]
     assert _shown(message) == read
+
+
+@contextlib.contextmanager
+def _text_loop(tmp_path, monkeypatch):
+    """A real registry bound as the text loop binds it (``bind_resident_schemas`` with ``gateway=True``) inside a task's
+    model wait whose tool context is the registry's own, so the resident Nano schemas come out marked as that loop's
+    selection. ``(registry, resident, run)``: ``run(call)`` dispatches one read call as the loop does
+    (``resolve_gateway_call``, ``_execute_single_tool``), after the wait (a bare test task has no pause authority to
+    read); Safety's model is not asked."""
+    import queue
+
+    import ouroboros.safety as safety
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.model_wait import current_model_wait, task_model_wait_scope
+    from ouroboros.owner_wait import direct_owner_wait
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from ouroboros.tools.tool_discovery import bind_resident_schemas, resolve_gateway_call
+
+    monkeypatch.setattr(safety, "check_safety", lambda *_args, **_kwargs: (True, ""))
+    repo, logs = tmp_path / "repo", tmp_path / "logs"
+    repo.mkdir(exist_ok=True)
+    logs.mkdir(exist_ok=True)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path, task_id="root-task", is_direct_chat=True, current_chat_id=1,
+                      event_queue=queue.Queue())
+    ctx.owner_wait_callback = direct_owner_wait
+    registry = ToolRegistry(repo_dir=repo, drive_root=tmp_path)
+    registry.set_context(ctx)
+    with task_model_wait_scope(task={"id": "root-task"}, drive_root=tmp_path, event_queue=None, worker_slot_held=False):
+        current_model_wait().tool_context = ctx
+        resident = initial_tool_schemas(registry, context_mode="nano")
+        bind_resident_schemas(registry, resident, gateway=True)
+
+        def run(call):
+            return _execute_single_tool(registry, resolve_gateway_call(call, tools=registry), logs,
+                                        "root-task")["tool_result"]
+
+        yield registry, resident, run
+
+
+_S5_OBJECTIVE = ("Прочитать файл project-notes.md из моих файлов и записать его краткое содержание (10–15 строк) в "
+                 "файл summary.md там же.")
+_S5_CALL = ("start_task", {"objective": _S5_OBJECTIVE, "allowed_resources": {"user_files": "read, write"},
+                           "memory_mode": "low"})
+_ASK_S5 = [{"role": "user", "content": "Запусти фоновую работу: прочитай project-notes.md и запиши summary.md."}]
+
+
+def test_the_first_hours_background_start_is_read_in_the_text_loop_and_its_registry_answers_it(tmp_path, monkeypatch):
+    """c4 S5 (Nano): asked to start background work, the model called ``start_task``, which Nano keeps out of its
+    standing schemas but its catalog can call (``call_tool``), and the request's name filter made the call the person's
+    text. In the text loop's own request the call is read (review nv-r13 §2) and the registry answers it as it answers
+    any call: these arguments are not ``start_task``'s, so the next round gets a typed argument error with the tool's
+    schema, and nothing is scheduled."""
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, run):
+        assert "start_task" not in {row["function"]["name"] for row in resident}
+        ask = _local_lane(tmp_path, monkeypatch, [_server_text("c4-S5-start_task")])
+        message, payload = ask(_ASK_S5, resident)
+        assert [row["function"]["name"] for row in payload["tools"]] == [row["function"]["name"] for row in resident]
+        assert _calls(message) == [_S5_CALL] and message["content"] is None
+        assert message["reasoning"] == FIRST_HOUR["replies"]["c4-S5-start_task"]["message"]["reasoning_content"]
+    result = run(message["tool_calls"][0])
+    assert result.code == "TOOL_ARG_ERROR" and "unsupported argument(s): allowed_resources, memory_mode" in result.text
+    assert "\n## start_task\n" in result.text  # the tool's schema for the corrected call (``with_gateway_schema``)
+
+
+def test_a_cold_calls_values_take_the_types_its_catalog_schema_declares(tmp_path, monkeypatch):
+    """A call of a tool outside the request's schemas has its XML values typed by the catalog's schema for it: ``mine``
+    is ``start_task``'s boolean. Without that schema the value stays the text the model wrote, which the tool refuses."""
+    from ouroboros.llm import LLMClient
+
+    reply = ("<tool_call>\n<function=start_task>\n<parameter=objective>\nSummarize the notes.\n</parameter>\n"
+             "<parameter=mine>\ntrue\n</parameter>\n</function>\n</tool_call>")
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        message, _payload = _local_lane(tmp_path, monkeypatch, [reply])(_ASK_S5, resident)
+    assert _calls(message) == [("start_task", {"objective": "Summarize the notes.", "mine": True})]
+    assert _calls(LLMClient._parse_tool_calls_from_content({"content": reply})) == [
+        ("start_task", {"objective": "Summarize the notes.", "mine": "true"})]
+
+
+@pytest.mark.parametrize("reply,disabled,answer", [
+    ("<tool_call>\n<function=rm_rf>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>", [],
+     ("error", "UNKNOWN_TOOL", "Nothing was executed")),
+    (None, ["start_task"], ("blocked", "RESOURCE_CONSTRAINT_BLOCKED", "disabled_tools withholds 'start_task'")),
+], ids=["a-name-no-catalog-has", "a-tool-the-task-withholds"])
+def test_a_call_read_in_the_text_loop_meets_the_registrys_own_gates(tmp_path, monkeypatch, reply, disabled, answer):
+    """Reading any name in the text loop admits nothing by itself: a name outside the actor's catalog is unknown and
+    nothing runs; a tool the task's contract withholds is blocked, as for a call the server returned."""
+    with _text_loop(tmp_path, monkeypatch) as (registry, resident, run):
+        registry._ctx.task_contract = {"disabled_tools": disabled}
+        message, _payload = _local_lane(tmp_path, monkeypatch, [reply or _server_text("c4-S5-start_task")])(
+            _ASK_S5, resident)
+        [call] = message["tool_calls"]
+    result = run(call)
+    assert (result.status, result.code) == answer[:2] and answer[2] in result.text, result.text
+
+
+def test_outside_the_text_loop_or_under_a_named_choice_only_the_requests_own_tools_are_read(tmp_path, monkeypatch):
+    """A direct call (plain schema rows, no loop's marking) reads only the tools it declared, and a request naming one
+    function reads only that one, in the text loop too; for either reader (Qwen's, Gemma 4's by its first marker)."""
+    s5, gemma4 = _server_text("c4-S5-start_task"), f"<|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    named = {"type": "function", "function": {"name": "read_file"}}
+    ask = _local_lane(tmp_path, monkeypatch, [s5, gemma4, s5, gemma4, gemma4])
+    for reply in (s5, gemma4):
+        direct, _payload = ask(_ASK_S5, [_tool("get_time"), _tool("read_file")])
+        assert _calls(direct) == [], reply
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        for _reply in (s5, gemma4):
+            chosen, payload = ask(_ASK_S5, resident, tool_choice=named)
+            assert payload["tool_choice"] == named and _calls(chosen) == []
+        read, _payload = ask(_ASK_S5, resident)
+    assert _calls(read) == [("start_task", {"objective": "x"})]
+
+
+def test_behind_gemma4s_own_tail_the_text_loops_call_is_gemma4s_and_a_qwen_call_stays_text(tmp_path, monkeypatch):
+    """With the text loop's catalog, behind a prompt its count says ended as Gemma 4's template ends one: a Gemma 4 call
+    of a tool outside the standing schemas is read, and a Qwen call is still this reader's text, never the Qwen
+    reader's (the isolation behind ``gemma4_tail`` stays)."""
+    gemma4 = f"<|channel>thought\nStart it.<channel|><|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        ask = _local_lane(tmp_path, monkeypatch, [gemma4, _server_text("c4-S5-start_task")], template=GEMMA4_TEMPLATE)
+        read, _payload = ask(_ASK_S5, resident)
+        kept, _payload = ask(_ASK_S5, resident)
+    assert _shown(read) == ("", "Start it.", [("start_task", {"objective": "x"})])
+    assert _calls(kept) == [] and kept["content"] == _server_text("c4-S5-start_task")
+
+
+def test_gemma4_reads_a_named_choice_strictly_and_a_later_call_indented_as_code_keeps_all_text():
+    """Review nv-r15 #2 (Astra): a call after the first that starts a new line indented four spaces is a Markdown code
+    example, so the whole batch stays text, even where any name may be read; two calls on one line, or a call on a
+    new line not indented as code, still run. A request naming one function reads only that one (nv-r13 §1)."""
+    second = f"<|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    first = "<|tool_call>call:list_files{}<tool_call|>"
+    for gap, read in (("\n\n    ", None), ("\n\t", None), ("    ", 2), ("\n\n", 2), ("\n   ", 2)):
+        reply = first + gap + second
+        shown = _read(reply, declared=("list_files",), allow_undeclared=True)
+        assert shown == ((reply, "", []) if read is None else ("", "", [("list_files", {}), ("start_task", {"objective": "x"})])), gap
+    assert _read(first + "\n" + second, declared=("list_files",)) == (first + "\n" + second, "", [])
+    named = {"type": "function", "function": {"name": "list_files"}}
+    assert _read(first, declared=("list_files", "get_time"), tool_choice=named) == ("", "", [("list_files", {})])
+    assert _read(GCALL, declared=("list_files", "get_time"), tool_choice=named) == (GCALL, "", [])
+
+
+@pytest.mark.parametrize("content,tool_calls,passed", [
+    (QCALL, None, True),
+    ('<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>', None, False),
+    (None, [("get_time", "{}")], True),
+    (None, [("read_file", '{"path": "a"}')], False),
+], ids=["get_time-in-the-text", "another-tool-in-the-text", "the-servers-get_time", "the-servers-other-tool"])
+def test_setups_test_passes_only_on_a_call_of_the_tool_it_offered(monkeypatch, tmp_path, content, tool_calls, passed):
+    """Setup's Test offers ``get_time`` alone and passes only on a call of it, read from the text or returned by the
+    server (review nv-r13 §2): another tool's call is no proof the model calls tools as asked."""
+    from ouroboros import config, llm_attempt, settings_scales
+    from ouroboros import model_concurrency as mc
+    from ouroboros.local_model_probe import run_tool_calling_test
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.delenv("OUROBOROS_MODEL_MAX_CONCURRENCY", raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(settings_scales, "effort_range", lambda settings=None: {
+        "min": "low", "recommended": "none", "max": "high"})
+    mc.reset_for_tests()
+
+    class Completions:
+        def create(self, **payload):
+            calls = [SimpleNamespace(id="c0", type="function", function=SimpleNamespace(name=name, arguments=arguments))
+                     for name, arguments in tool_calls or ()] or None
+            message = SimpleNamespace(content=content if payload.get("tools") else "Hello", tool_calls=calls)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(completion_tokens=1))
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **_kwargs: SimpleNamespace(
+        chat=SimpleNamespace(completions=Completions()))))
+    result = run_tool_calling_test(8766)
+    assert (result["tool_call_ok"], result["success"]) == (passed, passed), result

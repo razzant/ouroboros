@@ -11,7 +11,7 @@ import logging
 import re
 import threading  # noqa: F401  (prior import surface)
 import time  # noqa: F401  (prior import surface)
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ouroboros.model_wait import dispatch_deadline_remaining_sec, model_waitable
 from ouroboros._usage_response import UnusableReplyError, usage_reply_unfinished, usage_reply_usability
@@ -241,9 +241,11 @@ def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
         i = j + len("</tool_call>")
 
 
-def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
+                           schema_lookup: Optional[Callable[[str], Any]] = None) -> Tuple[str, Dict[str, Any]]:
     """``(name, arguments)`` of one ``<tool_call>`` body: a JSON object (Qwen3 and earlier) or a
-    ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later)."""
+    ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later), whose values a tool's
+    parameters schema types: the request's own (``tool_schemas``), else ``schema_lookup``'s for a tool outside it."""
     if body.startswith("{"):
         try:
             obj = json.loads(body)
@@ -286,6 +288,8 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) ->
         params.append((om.group(1), val))
         pos = close_pos + len("</parameter>")
     schema = (tool_schemas or {}).get(name) if isinstance(tool_schemas, dict) else None
+    if schema is None and schema_lookup is not None:
+        schema = schema_lookup(name)
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
     return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
@@ -689,6 +693,7 @@ class LLMClient(
         allowed_tool_names: Optional[Set[str]] = None,
         tool_schemas: Optional[Dict[str, Any]] = None,
         *,
+        schema_lookup: Optional[Callable[[str], Any]] = None,
         think_opened: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Read a local reply's calls: the ``<tool_call>`` blocks it ends with, after any words of its own.
@@ -701,7 +706,8 @@ class LLMClient(
         it on a line of its own outside code all thought: no call. The words before the calls stay the reply's content
         (None without words); its reasoning goes beside the calls.
 
-        ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form."""
+        ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form, and
+        ``schema_lookup`` (``tool_discovery.local_catalog_schema_lookup``) those of a tool outside them."""
         content = str(msg.get("content", "") or "")
         if think_opened is True and _split_leading_reasoning(content)[0] == content:
             return msg
@@ -717,7 +723,7 @@ class LLMClient(
         tool_calls = []
         for i, raw in enumerate(matches):
             try:
-                name, args = _parse_tool_call_block(raw, tool_schemas)
+                name, args = _parse_tool_call_block(raw, tool_schemas, schema_lookup)
                 if not name:
                     raise ValueError("tool_call missing function name")
                 if allowed and name not in allowed:

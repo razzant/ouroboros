@@ -32,7 +32,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import read_gemma4_reply
+from ouroboros.local_reply_grammar import named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -550,19 +550,26 @@ class _LocalLaneMixin:
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
-        # first marker. Any other reply as before, except that a request which forbids tools (``tool_choice`` none, as
-        # llama.cpp's parsers take it) reads no call from the text.
+        # first marker. Any other reply by the Qwen reader. One name policy for both: a request with no tools, or one
+        # that forbids them (``tool_choice`` none, as llama.cpp's parsers take it), reads no call from the text; one
+        # naming a function reads only it; the text loop's own request (its marked schemas, read from ``tools`` as
+        # given: ``clean_tools`` are plain rows) reads a call of any tool, which its registry then admits, refuses or
+        # calls unknown, the catalog's schema typing its values; any other (a direct call, voice) only its own tools.
+        from ouroboros.tools.tool_discovery import local_catalog_schema_lookup
+
         tail = counted_gemma4_tail(local_target, candidate)
-        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
+        choice = candidate.get("tool_choice")
+        named = named_tool_choice(choice)
+        catalog = None if named else local_catalog_schema_lookup(tools)
+        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=choice, allow_undeclared=catalog is not None)
         if gemma4 is not None:
             msg = gemma4
-        elif (not msg.get("tool_calls") and msg.get("content") and clean_tools
-              and candidate.get("tool_choice") != "none"):
+        elif not msg.get("tool_calls") and msg.get("content") and clean_tools and choice != "none":
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
-            allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas,
-                                                      think_opened=counted_think_opened(local_target, candidate))
+            msg = self._parse_tool_calls_from_content(
+                msg, {named} if named else None if catalog is not None else set(schemas), schemas,
+                schema_lookup=catalog, think_opened=counted_think_opened(local_target, candidate))
         msg = stamp_display(dict(msg))
         if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
