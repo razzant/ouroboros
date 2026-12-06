@@ -8,7 +8,10 @@
 #   Windows runner, and neither side answered in 75 minutes.
 # - qual (windows-2025, no nested virtualization): the native Windows side on the runner (System32 OpenSSH) and that
 #   image under QEMU TCG (real Linux kernel and sshd), reachable only through user-net forwards bound to 127.0.0.1;
-#   the guest only boots, installs this run's keys and starts its side.
+#   the guest only boots, installs this run's keys and starts its side. QEMU comes from the runner's MSYS2;
+#   Chocolatey (run 2 sat 3.5 h in `choco install qemu`) is only a bounded fallback.
+# Every step that can hang has its own timeout, and the wait ends as soon as a side outlives a phase budget, so a
+# hang ends with its logs well before the job limit.
 # Synthetic data only; no repository secret is read; the guest clones the public repository.
 name: windows-peer-qual
 
@@ -40,11 +43,13 @@ jobs:
       sha: ${{ steps.sha.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
         with:
           persist-credentials: false
           path: harness
 
       - uses: actions/checkout@v4
+        timeout-minutes: 10
         with:
           repository: razzant/ouroboros
           ref: ${{ env.PRODUCT_REF }}
@@ -56,6 +61,7 @@ jobs:
         run: echo "sha=$(git -C ouroboros rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
 
       - name: QEMU (KVM when the runner offers it)
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           if [ -e /dev/kvm ]; then
@@ -112,6 +118,7 @@ jobs:
 
       - name: Stop the smoke guest
         if: always()
+        timeout-minutes: 3
         run: |
           for f in qemu-smoke.pid seed-http.pid; do
             [ -f "$f" ] || continue
@@ -120,6 +127,7 @@ jobs:
           done
 
       - name: Compress the image
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           qemu-img convert -c -O qcow2 noble.img guest.qcow2
@@ -127,6 +135,7 @@ jobs:
           sha256sum guest.qcow2 | tee guest.qcow2.sha256
 
       - uses: actions/upload-artifact@v4
+        timeout-minutes: 20
         with:
           name: guest-image
           path: |
@@ -137,6 +146,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
+        timeout-minutes: 10
         with:
           name: guest-image-logs
           path: |
@@ -155,11 +165,13 @@ jobs:
       QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
         with:
           persist-credentials: false
           path: harness
 
       - uses: actions/checkout@v4
+        timeout-minutes: 15
         with:
           repository: razzant/ouroboros
           ref: ${{ needs.guest-image.outputs.sha }}
@@ -168,51 +180,96 @@ jobs:
           path: ouroboros
 
       - uses: actions/setup-python@v5
+        timeout-minutes: 10
         with:
           python-version: '3.12'
 
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 10
         with:
           version: '0.12.1'
 
       - name: Windows side dependencies (locked)
         shell: pwsh
         working-directory: ouroboros
+        timeout-minutes: 20
         run: |
           git checkout -B ouroboros
           if ((git rev-parse HEAD) -ne $env:QUAL_SHA) { throw "checkout is not $env:QUAL_SHA" }
           git config user.name QualHarness; git config user.email qual@e2e.invalid
           uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
 
-      - name: QEMU
+      # windows-2025 is the windows-2025-vs2026 image: MSYS2 in C:\msys64 (not on PATH, no mingw packages) and
+      # Chocolatey (actions/runner-images Windows2025-VS2026-Readme.md, toolset-2025-vs2026.json). The UCRT64
+      # package brings qemu-img through its dependency qemu-image-util. Its dependencies also install python.exe,
+      # curl.exe and openssl.exe into ucrt64\bin, so that folder is NOT put on PATH: later steps call QEMU by the
+      # full path in QEMU_BIN. -y because the image's package database is as old as the image.
+      - name: QEMU from the runner's MSYS2 (UCRT64 package)
+        id: qemu_msys2
+        continue-on-error: true
         shell: pwsh
+        timeout-minutes: 20
         run: |
-          choco install qemu -y --no-progress | Out-Null
-          "C:\Program Files\qemu" | Out-File -Append $env:GITHUB_PATH
-          & "C:\Program Files\qemu\qemu-system-x86_64.exe" --version
+          $bash = 'C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path $bash)) { throw "no MSYS2 at C:\msys64" }
+          & $bash -lc 'pacman -Sy --noconfirm --needed --noprogressbar mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE) { throw "pacman exited $LASTEXITCODE" }
+          $bin = 'C:\msys64\ucrt64\bin'
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: QEMU fallback (Chocolatey, bounded; only when the MSYS2 step did not succeed)
+        if: steps.qemu_msys2.outcome != 'success'
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $bin = 'C:\msys64\ucrt64\bin'  # the MSYS2 step may have installed QEMU and then been stopped
+          $ok = $false
+          if ((Test-Path "$bin\qemu-system-x86_64.exe") -and (Test-Path "$bin\qemu-img.exe")) {
+            & "$bin\qemu-system-x86_64.exe" --version
+            $ok = $LASTEXITCODE -eq 0
+          }
+          if (-not $ok) {
+            $bin = 'C:\Program Files\qemu'
+            choco install qemu -y --no-progress --execution-timeout=900
+            if ($LASTEXITCODE) { throw "choco exited $LASTEXITCODE" }
+          }
+          foreach ($exe in 'qemu-system-x86_64', 'qemu-img') {
+            & "$bin\$exe.exe" --version
+            if ($LASTEXITCODE) { throw "$exe --version exited $LASTEXITCODE" }
+          }
+          "QEMU_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - uses: actions/download-artifact@v4
+        timeout-minutes: 15
         with:
           name: guest-image
           path: ${{ runner.temp }}\guest
 
       - name: Keys, alias and boot seed
         shell: pwsh
+        timeout-minutes: 5
         run: python harness/qual/prepare.py windows --seed "$env:RUNNER_TEMP\seed"
 
       - name: Boot the Linux guest under TCG (it boots, installs this run's keys and starts its side)
         shell: pwsh
+        timeout-minutes: 10
         run: |
+          $qemu = $env:QEMU_BIN
+          if (-not $qemu -or -not (Test-Path "$qemu\qemu-system-x86_64.exe")) { throw "no QEMU in QEMU_BIN '$qemu'" }
           $g = "$env:RUNNER_TEMP\guest"
           $hash = (Get-FileHash "$g\guest.qcow2" -Algorithm SHA256).Hash.ToLower()
           $want = (Get-Content "$g\guest.qcow2.sha256").Split(' ')[0]
           if ($hash -ne $want) { throw "guest image hash $hash is not $want" }
-          & "C:\Program Files\qemu\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
+          & "$qemu\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
           if ($LASTEXITCODE) { throw "qemu-img create failed" }
           $py = (Get-Command python).Source
           & harness\qual\start_logged.ps1 -Name seed-http `
             -Line "`"$py`" -m http.server 8099 --bind 127.0.0.1 --directory `"$env:RUNNER_TEMP\seed`""
-          $q = '"C:\Program Files\qemu\qemu-system-x86_64.exe" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144' +
+          $q = "`"$qemu\qemu-system-x86_64.exe`" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144" +
                " -drive file=$env:RUNNER_TEMP\run.qcow2,if=virtio,format=qcow2" +
                ' -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799' +
                " -device virtio-net-pci,netdev=n0,mac=$env:GUEST_MAC" +
@@ -222,6 +279,7 @@ jobs:
 
       - name: Start the Windows side
         shell: pwsh
+        timeout-minutes: 5
         run: |
           $repo = (Resolve-Path ouroboros).Path
           $side = (Resolve-Path harness\qual\side.py).Path
@@ -229,6 +287,9 @@ jobs:
                   " --root `"$env:RUNNER_TEMP\wroot`" --ctl-port 8798 --stack-every 300 --ready-timeout 900"
           & harness\qual\start_logged.ps1 -Name side-win -Line $line -Cwd $repo
 
+      # Phase budgets: the Windows side answers /info from its first second and fails itself after its
+      # --ready-timeout 900; the guest (TCG) must boot, run cloud-init and start its side, which fails itself after
+      # its --ready-timeout 3600. Each budget is the longest one phase may last; the overall --timeout stays.
       - name: Wait for both sides (phases, processes, the guest's SSH port and log tails every 4 minutes)
         shell: pwsh
         timeout-minutes: 125
@@ -240,6 +301,10 @@ jobs:
           --tail guest-serial=$env:RUNNER_TEMP\guest-serial.log
           --tail side-win.out=$env:RUNNER_TEMP\side-win.out --tail side-win.err=$env:RUNNER_TEMP\side-win.err
           --tail qemu.err=$env:RUNNER_TEMP\qemu.err --tail seed-http.err=$env:RUNNER_TEMP\seed-http.err
+          --budget windows:unreachable=600 --budget windows:created=300 --budget windows:importing=900
+          --budget windows:starting-the-scripted=300 --budget windows:starting-the-server=1200
+          --budget linux:unreachable=3600 --budget linux:created=600 --budget linux:importing=2400
+          --budget linux:starting-the-scripted=900 --budget linux:starting-the-server=3900
           --timeout 7200 --every 240 --poll 15
 
       - name: Scenarios
@@ -257,6 +322,7 @@ jobs:
       - name: Collect logs (shared reads first; then stop the guest and copy its serial log again)
         if: always()
         shell: pwsh
+        timeout-minutes: 10
         run: |
           New-Item -ItemType Directory -Force qual-out | Out-Null
           $t = $env:RUNNER_TEMP
@@ -287,6 +353,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
+        timeout-minutes: 10
         with:
           name: windows-peer-qual
           path: qual-out

@@ -1,0 +1,1 @@
+/opt/homebrew/opt/python@3.14/bin/python3.14: can't find '__main__' module in '/Users/anton/Ouroboros/projects/Мультибрейн-—-от-третьего-показа-к-работающим-агентам/research/90-windows-peer/qual'

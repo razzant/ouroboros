@@ -26,6 +26,10 @@ branch first.
     QEMU user-net then reaches the guest's sshd. Known hosts are exact and `StrictHostKeyChecking=yes`.
   - **Test control only**: the guest side's control port is forwarded to the runner's 127.0.0.1:2224. The
     product never uses it.
+  - **QEMU** comes from the runner's MSYS2 (`mingw-w64-ucrt-x86_64-qemu`; `qemu-img` arrives through its
+    dependency `qemu-image-util`) and is called by the full path in `QEMU_BIN`. `ucrt64\bin` stays off PATH
+    because the same dependencies install `python.exe`, `curl.exe` and `openssl.exe` there. Chocolatey is only
+    a 20-minute fallback.
 
 ## Files
 | file | role |
@@ -33,7 +37,7 @@ branch first.
 | `prepare.py` | seeds and keys: `build` (image build), `smoke` (throwaway keys, smoke boot), `windows` (the run's keys, the alias, the boot seed) |
 | `guest/build.sh`, `guest/qual-side.service` | the one-time image build and the guest side's unit |
 | `side.py` | one side: server, stub model and a control API that answers `/info` from its first second |
-| `watch.py` | `wait` for the sides with periodic evidence; `copy` logs with a shared read |
+| `watch.py` | `wait` for the sides with periodic evidence and per-phase budgets; `copy` logs with a shared read |
 | `start_logged.ps1` | starts a long-lived process on Windows so that it outlives its step and keeps its output |
 | `scripts.py` | named stub-model steps |
 | `coordinator.py`, `negatives.py` | scenarios and negative controls; `report.json` after each |
@@ -45,7 +49,9 @@ branch first.
   error and server output, whether the Windows side's, QEMU's and the seed server's processes still live,
   what the guest's port 2222 answers, and the tails of `guest-serial.log` (kernel, cloud-init, the guest
   side's lines), `side-win.out/err`, `qemu.err` and `seed-http.err`. A failed phase or a dead process ends the
-  wait at once.
+  wait at once, and so does a side that stays in one phase longer than its `--budget` (exit 4; the budgets are
+  in the wait step). Every step that can hang has its own `timeout-minutes`, so a hang ends in the always-run
+  collection steps and the artifact, not at the job limit.
 - The **artifact** `windows-peer-qual`, which is always uploaded. It holds `report.json`, the guest serial log
   (copied with a shared read before QEMU stops and again after), `qemu.*`, `seed-http.*`, `side-win.*`,
   `win-server-stdio.log` and `guest-logs.txt` (the side's journal, cloud-init output and the guest server's
@@ -91,3 +97,9 @@ branch first.
 - **Guest.** It installed everything under TCG and was not up in 75 minutes. The image is now built in the
   Linux job. The serial log was missing because `Copy-Item` reads with `FileShare.Read`, which QEMU's open
   write handle refuses. `watch.py copy` reads with sharing, before QEMU stops and again after.
+
+## Run 2 (never reached the guest)
+GitHub run 47668775707, harness eaacbfa3, product 549fb1fa. The guest-image job passed. The Windows job sat
+3.5 h in `choco install qemu -y --no-progress | Out-Null` (no step timeout, output discarded) and was
+cancelled. QEMU now comes from MSYS2, Chocolatey is a bounded fallback that keeps its output, and the wait has
+per-phase budgets.
