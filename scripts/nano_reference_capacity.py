@@ -211,6 +211,16 @@ def unload_extensions():
         extension_loader.unload_extension(name)
 
 
+def release_profile(scratch):
+    """After a start on the profile under ``scratch``: unload its extensions and close this process's store
+    connections below it (a start leaves its current and usage stores open), so its folder can go; Windows refuses
+    to delete a file a handle holds (WinError 32), as ``store.close_connections_under`` says."""
+    from ouroboros import store
+
+    unload_extensions()
+    store.close_connections_under(Path(scratch))
+
+
 def install_default_builtins(drive):
     """The reference platform's default-on built-ins (``capture_start`` reads it as the host) as a new install's
     starter gets them: ``install_builtin_skill``, then the ordinary turn-on (review, grants, dependencies, switch,
@@ -998,7 +1008,7 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
                     if blocked:
                         raise ValueError("reference profile tried to connect while assembling its request")
                 finally:
-                    unload_extensions()
+                    release_profile(scratch)
                 rows[model] = row
     return rows
 

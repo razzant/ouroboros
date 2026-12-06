@@ -338,7 +338,7 @@ def _start(present, monkeypatch, sizes=None):
                 return reference.capture_start(WORK, "fixture", _counter([])["fixture"][0],
                                                {"instruction": FIXTURE_SKILL}, present=present, sizes=sizes or {})
             finally:
-                reference.unload_extensions()
+                reference.release_profile(scratch)
 
 
 def test_the_instruction_is_drawn_by_the_products_own_renderers(monkeypatch):
@@ -528,6 +528,7 @@ def test_every_host_counts_the_reference_platforms_profile(monkeypatch):
     that one starts only with its packages in an extension process. Every host counts the context gate's profile:
     taken as Windows, its built-ins, the tools they register and its frame are those taken as Linux, and no package
     is installed for it."""
+    from ouroboros import storage
     from ouroboros.contracts import skill_manifest
     from ouroboros.marketplace import isolated_deps
     from ouroboros.skill_builtin import default_on_names
@@ -536,6 +537,10 @@ def test_every_host_counts_the_reference_platforms_profile(monkeypatch):
         raise AssertionError("the reference profile installs no package")
 
     monkeypatch.setattr(isolated_deps, "install_isolated_dependencies", no_package)
+    # One disk reading for both starts: free space crossing a decimal boundary between them moves the governance
+    # estimate by a token (#4945's review), which is the disk's change, not the host's.
+    reading = {"free_bytes": 187_200_000_000, "total_bytes": 994_662_584_320, "observed_at": "2026-01-01T00:00:00+00:00"}
+    monkeypatch.setattr(storage, "_volume", lambda _path: dict(reading))
     count, tokens = _counter([])["fixture"]
 
     def taken_as(host):
@@ -549,6 +554,32 @@ def test_every_host_counts_the_reference_platforms_profile(monkeypatch):
     assert "windows_computer_use" in windows_offer and "unix_computer_use" not in windows_offer  # the host's own offer
     assert linux[0] == linux_offer and "unix_computer_use" in linux_offer and sum(linux[2].values()) > 0
     assert windows == linux
+
+
+def test_a_released_profile_holds_no_store_file(monkeypatch):
+    """#4945's review: a start leaves the profile's current and usage stores open, and Windows refuses to remove a
+    folder with an open file below it (WinError 32), so the profile is released before its folder goes: after
+    ``release_profile`` this process holds no store connection below it."""
+    from ouroboros import store
+
+    def open_below(scratch):
+        root = os.path.join(os.path.realpath(scratch), "")
+        return sorted(os.path.relpath(os.path.realpath(name), root) for pool in list(store._CONNECTION_POOLS)
+                      for name, entry in list(pool.entries.items())
+                      if entry.conn is not None and os.path.realpath(name).startswith(root))
+
+    release, held = reference.release_profile, []
+
+    def audited(scratch):
+        before = open_below(scratch)
+        release(scratch)
+        held.append((before, open_below(scratch)))
+
+    monkeypatch.setattr(reference, "release_profile", audited)
+    _start(False, monkeypatch)
+    [(before, after)] = held
+    assert before and all(name.endswith(".sqlite") for name in before)  # the start did hold its stores
+    assert after == []
 
 
 def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch):
@@ -630,7 +661,7 @@ def test_the_band_reply_ceiling_is_the_original_requests_not_a_retrys(monkeypatc
                 start = reference.capture_start(WORK, "fixture", inflated, {"instruction": FIXTURE_SKILL},
                                                 present=False, sizes=reference.mature_sizes(12))
             finally:
-                reference.unload_extensions()
+                reference.release_profile(scratch)
     prepared = start["prepared"]["fixture"]
     assert start["round"]["counts"][0] == reference.WINDOW and prepared["max_tokens"] == reference.REPLY_FLOOR
     assert prepared["reply_ceiling"] == 20_000  # 7af098ca: 8 192, the retry's own ask
