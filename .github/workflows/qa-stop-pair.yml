@@ -1,0 +1,92 @@
+name: 'QA only: synthetic B5 / B7 stop pair on shipped Ubuntu'
+on:
+  push:
+    branches: ['qual/plan-recovery-stop-pair-17f8da98']
+permissions:
+  contents: read
+jobs:
+  stop-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    env:
+      BASE: 34c0ac3f4e47e11b68de98d42a46414832f888c9
+      PRODUCT: 17f8da98274cbc374448b0870a0fac6fa5e69661
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin the inputs and remove the QA commit from the working tree
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git rev-parse "$PRODUCT^{tree}")" = 'b23163090b3d34de0e342c8b1e7c0521141a936e'
+          test "$(git rev-parse "$BASE^{tree}")" = '37b303c1add42c13f57fbfd690694c748e09e393'
+          expected="$(printf 'A\t.github/workflows/qa-stop-pair.yml\nA\t.github/qa/prepare_stop_pair.py\nA\t.github/qa/stop_pair.py' | sort)"
+          test "$(git diff --name-status --no-renames HEAD^ HEAD | sort)" = "$expected"
+          git diff --quiet "$BASE" "$PRODUCT" -- uv.lock pyproject.toml requirements-runtime.lock .github/actions/setup-python-env scripts/download_python_standalone.sh
+          mkdir "$RUNNER_TEMP/stop-pair-tools"
+          cp .github/qa/{prepare_stop_pair,stop_pair}.py "$RUNNER_TEMP/stop-pair-tools/"
+          git checkout --detach "$BASE"
+          test -z "$(git status --porcelain)"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Run one native selection per side, then preserve both exits
+        shell: bash
+        run: |
+          set -eu
+          py="$GITHUB_WORKSPACE/.venv/bin/python"
+          "$py" -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
+          result="$RUNNER_TEMP/stop-pair-output"
+          mkdir "$result"
+          failed=0
+          for arm in base product; do
+            sha="$BASE"
+            if [[ "$arm" = product ]]; then sha="$PRODUCT"; fi
+            mkdir "$result/$arm" "$RUNNER_TEMP/qa-$arm"
+            git checkout --detach "$sha"
+            test -z "$(git status --porcelain)"
+            printf '%s\n' "$sha" > "$result/$arm/product-head.txt"
+            "$py" -B "$RUNNER_TEMP/stop-pair-tools/prepare_stop_pair.py" "$sha" > "$result/$arm/overlay.sha256"
+            rc=0
+            "$py" -B -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP/qa-$arm" \
+              --evidence-dir "$result/$arm" --timeout 2250 -- "$py" -B -m pytest \
+              -o addopts= -n 0 -p no:cacheprovider -p tests._qa_stop_pair --tb=short -rA -q \
+              --junitxml "$result/$arm/junit.xml" tests/test_cost_contract.py \
+              -m 'scale and not integration' -k 'test_b5_stop_of_a_tree_is_flat or cancel_intent_sweep' \
+              > "$result/$arm/stdout.txt" 2>&1 || rc=$?
+            printf '%s\n' "$rc" > "$result/$arm/exit.txt"
+            printf '%s pytest/safe-test exit=%s\n' "$arm" "$rc"
+            [[ "$rc" = 0 ]] || failed=1
+            git restore --worktree -- tests/_cost_driver.py tests/test_cost_contract.py
+            rm -- tests/_qa_stop_pair.py
+            test -z "$(git status --porcelain)"
+          done
+          exit "$failed"
+      - name: Check and project the evidence, independently of pytest
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -eu
+          tools="$RUNNER_TEMP/stop-pair-tools"
+          if [[ -f "$tools/stop_pair.py" ]]; then
+            python3 -B "$tools/stop_pair.py" export "$RUNNER_TEMP/stop-pair-output" "$RUNNER_TEMP/stop-pair-public"
+          fi
+      - name: Retain only checked paired evidence, also on red
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-b5-b7-stop-pair
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/stop-pair-public/completeness.json
+            ${{ runner.temp }}/stop-pair-public/*/product-head.txt
+            ${{ runner.temp }}/stop-pair-public/*/overlay.sha256
+            ${{ runner.temp }}/stop-pair-public/*/exit.txt
+            ${{ runner.temp }}/stop-pair-public/*/pytest-phases.jsonl
+            ${{ runner.temp }}/stop-pair-public/*/stop-pair-events.jsonl
