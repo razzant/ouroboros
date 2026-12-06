@@ -24,7 +24,7 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix,
+    project_local_system_prefix, strip_empty_sdk_fields,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -318,8 +318,10 @@ class _LocalLaneMixin:
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         for index, msg in enumerate(clean_messages):
             content = msg.get("content")
-            if content is None and msg.get("role") == "assistant":
-                msg["content"] = ""
+            if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
+                strip_empty_sdk_fields(msg)
+                if content is None:
+                    msg["content"] = ""
             if isinstance(content, list):
                 texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
                 if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
@@ -535,7 +537,8 @@ class _LocalLaneMixin:
         if reported is not None and reported != LOCAL_WIRE_MODEL:
             usage["reported_model"] = reported
         choices = resp_dict.get("choices") or [{}]
-        msg = (choices[0] if choices else {}).get("message") or {}
+        # The SDK's own nulls never reach history, whichever reader reads the reply (a copy: the dump stays as it came).
+        msg = strip_empty_sdk_fields(dict((choices[0] if choices else {}).get("message") or {}))
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its

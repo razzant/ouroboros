@@ -895,15 +895,17 @@ def _as_the_vendor_reads(payload):
 def _local_lane(tmp_path, monkeypatch, replies, template=None):
     """``ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto") -> (message, payload)``: the
     built-in lane, as Main's own work unless told otherwise, answering with the next of ``replies`` through a stand-in
-    SDK, the payload as the lane sent it. With ``template`` a stand-in owned server counts every candidate exactly,
-    rendering it through that template with the server's own formatter call and reporting what its count reports
-    (``local_model_server.measure_chat_input``), the thought the prompt ends inside included."""
+    SDK, the payload as the lane sent it. A reply is a text, the whole message a server returned, or the SDK's own
+    parsed response (its ``model_dump()`` is what the lane reads). ``ask.usages`` keeps each answer's usage and
+    ``ask.counted`` each candidate the stand-in server counted. With ``template`` a stand-in owned server counts every
+    candidate exactly, rendering it through that template with the server's own formatter call and reporting what its
+    count reports (``local_model_server.measure_chat_input``), the thought the prompt ends inside included."""
     from ouroboros import llm_local, local_model, usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import input_fingerprint, served_formatter_call
     from ouroboros.local_reply_grammar import gemma4_tail
 
-    queue, sent = list(replies), []
+    queue, sent, usages, counted = list(replies), [], [], []
 
     class Response:
         def __init__(self, content):  # a reply's text, or the whole message a server returned
@@ -916,7 +918,8 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
 
     def create(**payload):
         sent.append(copy.deepcopy(payload))
-        return Response(queue.pop(0))
+        reply = queue.pop(0)
+        return reply if hasattr(reply, "model_dump") else Response(reply)
 
     manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: {})
     if template is not None:
@@ -924,6 +927,7 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
         serving = {"context_window": 80000, "confirmed": True, "process_id": 4242}
 
         def measure(payload, **_kwargs):
+            counted.append(copy.deepcopy(payload))
             prompt = render(None, **_as_the_vendor_reads(payload))
             return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 100,
                     "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
@@ -939,11 +943,13 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
 
     def ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto"):
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-gemma4")):
-            message, _usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
-                                          max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role,
-                                          tool_choice=tool_choice)
+            message, usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
+                                         max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role,
+                                         tool_choice=tool_choice)
+        usages.append(usage)
         return message, sent[-1]
 
+    ask.usages, ask.counted = usages, counted
     return ask
 
 
@@ -2155,3 +2161,103 @@ def test_a_visible_part_of_only_whitespace_keeps_its_bytes(tmp_path, monkeypatch
     ask = _local_lane(tmp_path, monkeypatch, ["<|channel>thought\nPlan.<channel|>" + visible], template=GEMMA4_TEMPLATE)
     message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
     assert message["content"] == visible and message["reasoning_content"] == "Plan." and not _calls(message)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The built-in model's first hour on the stand (Qwen3.5-9B Q8_0 on llama-cpp-python 0.3.38): its recorded replies
+# (fixtures/local_reasoning/first-hour-qwen35-9b-builtin.json and its README row)
+# ---------------------------------------------------------------------------------------------------------------------
+
+FIRST_HOUR = json.loads((FIXTURES / "first-hour-qwen35-9b-builtin.json").read_text(encoding="utf-8"))
+SDK_NULLS = ("refusal", "annotations", "audio", "function_call", "tool_calls")
+_LIST_FILES = ("Let me look.\n</think>\n\n<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n"
+               "<parameter=root>\nuser_files\n</parameter>\n</function>\n</tool_call>")
+
+
+def _sdk_reply(content=None, calls=()):
+    """The SDK's own parsed response, as the built-in server's JSON parses into it: its ``model_dump()`` writes every
+    message field it knows, None where the reply had none (``refusal``, ``annotations``, ``audio``, ``function_call``,
+    and ``tool_calls`` for a text reply), and ``cached_tokens: None`` in its usage."""
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
+    from openai.types.chat.chat_completion import Choice
+    from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+
+    tool_calls = [ChatCompletionMessageFunctionToolCall(id=f"call_server_{index}", type="function", function={
+        "name": name, "arguments": arguments}) for index, (name, arguments) in enumerate(calls)] or None
+    return ChatCompletion(id="chatcmpl-local", object="chat.completion", created=0, model="local-model", choices=[
+        Choice(index=0, finish_reason="tool_calls" if tool_calls else "stop",
+               message=ChatCompletionMessage(role="assistant", content=content, tool_calls=tool_calls))],
+        usage=CompletionUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2,
+                              prompt_tokens_details=PromptTokensDetails(cached_tokens=None)))
+
+
+def _null_fields(row):
+    return sorted(field for field in SDK_NULLS if field in row and row[field] is None)
+
+
+def test_the_sdks_empty_fields_go_and_real_values_stay():
+    """Only a field the SDK wrote as None goes; a real legacy ``function_call``, an empty list and content stay."""
+    from ouroboros.llm_messages import strip_empty_sdk_fields
+
+    legacy = {"role": "assistant", "content": None, "function_call": {"name": "get_time", "arguments": "{}"},
+              "refusal": None, "annotations": None, "audio": None, "tool_calls": None}
+    assert strip_empty_sdk_fields(legacy) is legacy and legacy == {
+        "role": "assistant", "content": None, "function_call": {"name": "get_time", "arguments": "{}"}}
+    kept = {"role": "assistant", "content": "", "tool_calls": [], "annotations": [], "refusal": "no"}
+    assert strip_empty_sdk_fields(dict(kept)) == kept
+
+
+@pytest.mark.parametrize("template,reply,calls", [
+    ("stand-qwen3.5-9b", (_LIST_FILES,), [("list_files", {"path": ".", "root": "user_files"})]),
+    ("gemma4", (GCALL,), [("get_time", {})]),
+    ("stand-qwen3.5-9b", (None, [("get_time", "{}")]), [("get_time", {})]),
+    ("stand-qwen3.5-9b", ("It is noon.",), []),
+    ("stand-qwen3.5-9b", None, None),
+], ids=["qwen-call-in-the-text", "gemma4-call", "the-servers-own-call", "text-answer", "recorded-row-of-an-older-history"])
+def test_a_reply_the_sdk_parsed_reaches_history_and_the_next_request_without_its_null_fields(
+        tmp_path, monkeypatch, template, reply, calls):
+    """The first hour's HTTP 500 (c3, 23 rows; ``refused_send`` in the fixture): after a call was read, the next request
+    carried the assistant row with the SDK's ``function_call: None`` (and ``refusal``, ``annotations``, ``audio``), which
+    llama-cpp-python 0.3.38's request model refuses. Through the lane with the SDK's own parsed responses: a Qwen call
+    read from the text, a Gemma 4 call, the server's own calls and a text answer reach history without those nulls, the
+    next request carries none where it is counted and where it is sent, nor does the recorded row an older history
+    keeps, and the usage keeps its own ``cached_tokens: None``."""
+    path = GEMMA4_TEMPLATE if template == "gemma4" else QWEN_TEMPLATES[template]
+    ask = _local_lane(tmp_path, monkeypatch, ([_sdk_reply(*reply)] if reply else []) + ["Done."], template=path)
+    tools = [_tool("list_files", {"path": {"type": "string"}, "root": {"type": "string"}}), _tool("get_time")]
+    start = [{"role": "user", "content": "go"}]
+    if reply is None:
+        row = FIRST_HOUR["refused_send"]["assistant_row"]  # the row the 500 quoted, as an older history keeps it
+        assert _null_fields(row) == ["annotations", "audio", "function_call", "refusal"]
+    else:
+        row, _payload = ask(start, tools)
+        assert (_calls(row), _null_fields(row)) == (calls, [])
+        assert ask.usages[-1]["prompt_tokens_details"]["cached_tokens"] is None
+    results = [{"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in row.get("tool_calls") or []]
+    _next, payload = ask([*start, row, *results], tools)
+    for request in (payload, ask.counted[-1]):
+        assert [_null_fields(sent) for sent in request["messages"] if sent["role"] == "assistant"] == [[]]
+
+
+def test_the_vendors_request_model_takes_the_next_request_it_refused(tmp_path, monkeypatch):
+    """llama-cpp-python 0.3.38's own request model (``CreateChatCompletionRequest``): the recorded row as the product
+    sent it fails with the seven errors the server reported; the next request the lane now sends after a call read
+    from the SDK's own response, and after that recorded row, validates. Skips where the vendor package is absent (the
+    default test environment); run against 0.3.38 with its site on the user path."""
+    from pydantic import ValidationError
+
+    types = pytest.importorskip("llama_cpp.server.types")
+    recorded = FIRST_HOUR["refused_send"]
+    assert recorded["message"].startswith("7 validation errors:")
+    start, result = [{"role": "user", "content": "go"}], {"role": "tool", "tool_call_id": "call_local_0", "content": "ok"}
+    with pytest.raises(ValidationError) as refused:
+        types.CreateChatCompletionRequest(model="local-model", messages=[*start, recorded["assistant_row"], result])
+    assert len(refused.value.errors()) == 7
+    ask = _local_lane(tmp_path, monkeypatch, [_sdk_reply(_LIST_FILES), "Done.", "Done."])
+    tools = [_tool("list_files", {"path": {"type": "string"}, "root": {"type": "string"}})]
+    read, _payload = ask(start, tools)
+    for row in (read, recorded["assistant_row"]):
+        _next, payload = ask([*start, row, result], tools)
+        request = types.CreateChatCompletionRequest(**{key: value for key, value in payload.items() if key != "extra_body"})
+        assert [message["role"] for message in request.messages][-2:] == ["assistant", "tool"]
+        assert request.messages[-2]["tool_calls"][0]["function"]["name"] == "list_files"
