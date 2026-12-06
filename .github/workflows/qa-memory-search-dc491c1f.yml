@@ -1,0 +1,109 @@
+# One-use Ubuntu check: native exposure accounting and the import boundary.
+name: QA memory search dc491c1f
+
+on:
+  push:
+    branches:
+      - qa/memory-search-dc491c1f
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  QA_BRANCH: qa/memory-search-dc491c1f
+  PRODUCT_COMMIT: "39c8e4944f607021a1c43ff447809383345f3d42"
+  PRODUCT_TREE: "dc491c1f321bdd42758b40aed3cfbc0a596f1fe4"
+  BASE_COMMIT: "d47cb893c3e269cf95833763f632a8e94feb00d9"
+  QA_WORKFLOW: ".github/workflows/qa-memory-search-dc491c1f.yml"
+
+jobs:
+  check:
+    name: Native Anthropic exchange and import boundaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the run to the reviewed bytes
+        timeout-minutes: 5
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          case "$PRODUCT_COMMIT" in *__*) die "PRODUCT_COMMIT is not substituted";; esac
+          [ "$GITHUB_REF" = "refs/heads/$QA_BRANCH" ] || die "not $QA_BRANCH: $GITHUB_REF"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || die "the checkout is not the pushed commit"
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || die "shallow clone: no history"
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || die "the QA commit must have exactly one parent"
+          [ "$(git rev-parse HEAD~1)" = "$PRODUCT_COMMIT" ] || die "parent is $(git rev-parse HEAD~1), not the product commit"
+          [ -z "$(git status --porcelain --untracked-files=all)" ] || die "the checkout is not clean"
+          [ "$(git rev-parse 'HEAD~1^{tree}')" = "$PRODUCT_TREE" ] || die "wrong product tree"
+          [ "$(git diff --name-status --no-renames HEAD~1 HEAD)" = "$(printf 'A\t%s' "$QA_WORKFLOW")" ] \
+            || die "the QA delta is not exactly this workflow"
+          [ "$(git rev-parse "$PRODUCT_COMMIT^1")" = "$BASE_COMMIT" ] || die "unexpected product parent"
+          git checkout --detach "$PRODUCT_COMMIT"
+          [ "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE" ] || die "the product tree moved"
+          echo "QA commit      $GITHUB_SHA"
+          echo "product commit $PRODUCT_COMMIT  tree $PRODUCT_TREE"
+          echo "base commit    $BASE_COMMIT"
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: false
+
+      - name: Locked environment on the shipped interpreter
+        id: ready
+        timeout-minutes: 15
+        run: |
+          echo "runner image: ${ImageOS:-?} ${ImageVersion:-?}"
+          PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          uv sync --locked --extra browser --group dev --no-install-project --python "$RUNNER_TEMP/shipped-python/bin/python3"
+          .venv/bin/python -c "import sqlite3, sys; print(f'interpreter {sys.executable}: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}')"
+
+      - name: Focused cases on the product bytes
+        id: focused
+        timeout-minutes: 14
+        run: |
+          nodes=(
+            tests/test_llm_extraction.py::test_llm_leaves_never_import_their_parent
+            tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
+            tests/test_context_physical_exposure.py::test_native_tool_exposure_reads_the_real_cache_boundary
+            tests/test_context_physical_exposure.py::test_native_partial_or_unordered_send_does_not_apply_the_requested_fold
+            tests/test_context_physical_exposure.py::test_native_fallback_attributes_repeated_calls_by_complete_ordered_results
+          )
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py \
+            --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/focused" --timeout 1500 -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts="" -p no:xdist -vv -rA --color=no --timeout=300 \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/focused" "${nodes[@]}"
+
+      - name: Size lane on the product bytes
+        id: size
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_COMMIT }}
+        run: |
+          size_nodes=(
+            tests/test_smoke.py
+            tests/test_repo_health_smoke.py
+            tests/test_reference_book_budgets.py
+          )
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py \
+            --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/safe-evidence/size" --timeout 1200 -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts="" -p no:xdist -vv -rA --color=no --timeout=300 \
+            -m size_ratchet "${size_nodes[@]}" \
+            --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+
+      - name: Publish safe test evidence
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.github/actions/test-evidence
+        with:
+          name: g33-memory-search
+          passes: focused=${{ steps.focused.outcome }} size=${{ steps.size.outcome }}
