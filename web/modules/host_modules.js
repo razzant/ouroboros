@@ -1,14 +1,16 @@
 // Skills' trusted page code (docs/CREATING_SKILLS.md "Page modules", CLIENT_CONTRACT §11): every live contribution
 // with `render.kind: "host"` is imported from its revision URL and mounted with one small, versioned context, never
 // the composer or the feed (placements are the way into those). A module that fails to load, throws, rejects or does
-// not start within the host's module bound is off for this page: its providers are unregistered, one notice names
-// its skill, and it stays off until the page reloads or the skill's revision changes. A module is disposed when its
-// skill leaves or changes revision, on this page's Panic and when the page goes away.
+// not start within the host's module bound is off for this page: its providers are unregistered, one ordinary notice
+// names it once, and it stays off until the page reloads or the skill's revision changes. A module is disposed when
+// its skill leaves or changes revision, on this page's Panic and when the page goes away.
 //
 // Recovery never depends on the modules: each start is written to the start ledger (holds.js) before the import,
-// and a module whose last start with this revision did not settle is not imported again by itself. One notice names
-// the held modules with "Start it"; a new revision of the skill starts as usual.
-import { getHolds, START_SETTLE_MS } from './holds.js';
+// and a module whose last start with this revision did not settle is not imported again by itself. One ordinary
+// notice names the newly held modules with "Start it"; a new revision of the skill starts as usual. What stands is a
+// case (`pageModuleCases`): one per contribution and revision, said in its place (Settings' card and Extensions row,
+// the card that starts Extensions › Skills) with its own action, until the fact changes.
+import { getHolds, HELD_LINES, START_SETTLE_MS } from './holds.js';
 import { fmt, tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { boundedText } from './utils.js';
@@ -26,6 +28,37 @@ export function originFacts(win = globalThis.window) {
 /** A page module's key in the start ledger; its revision is the ledger's `rev`. */
 export const moduleHoldKey = (item) => `module:${item.key}`;
 
+/** A module as the owner reads it: its skill, with the module's own label when that differs. */
+function moduleName(item) {
+    const skill = item.skill_label || item.skill;
+    return item.label && item.label !== skill ? `${item.label} (${skill})` : skill;
+}
+
+/**
+ * The standing cases of `pageModuleFacts()`, the one list every place that says them reads: one per contribution key
+ * and revision, a fault first, each with its words and its action. A held module is started in place while the page's
+ * runtime lives (`start`); a fault, or a hold after Panic, opens its skill (`open`).
+ */
+export function pageModuleCases(facts = {}) {
+    const seen = new Set();
+    const cases = [];
+    const add = (item, kind) => {
+        const id = `${item.key}@${item.revision}`;
+        if (seen.has(id)) return;
+        seen.add(id);
+        const name = moduleName(item);
+        const start = kind === 'held' && !facts.stopped;
+        cases.push({ id, kind, key: item.key, revision: item.revision, skill: item.skill, action: start ? 'start' : 'open',
+            label: start ? tr('holds.start_it', 'Start it') : fmt('Open'),
+            text: kind === 'fault' ? fmt('{name} stopped working', { name }) : fmt('{name} did not start', { name }),
+            note: kind === 'fault' ? boundedText(String(item.reason || 'unknown error'), 240)
+                : facts.stopped ? fmt('Reload this page to restore it.') : fmt(HELD_LINES[item.reason] || 'Held back in this window.') });
+    };
+    (facts.faults || []).filter((fault) => fault.current !== false).forEach((fault) => add(fault, 'fault'));
+    (facts.held || []).forEach((item) => add(item, 'held'));
+    return cases;
+}
+
 /**
  * The page-module runtime over a contributions store (contributions.js). `draft` is the visible room's draft port,
  * `notice(text, tone, options)` a toast, `holds` the start ledger; `importModule`, `mountTimeoutMs` and
@@ -40,8 +73,9 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     const factListeners = new Set();
     const disposers = [];
     const announced = new Set();  // `key@revision` of held modules a notice already named
-    const heldNotices = new Set();  // { toast, keys } for persistent recovery notices owned by this page runtime
+    const heldToasts = new Set();  // held notices still offering Start it: this page's Panic withdraws the offer
     let mode = 'idle';  // idle → running → stopped (Panic, unload, destroy)
+    let toldFacts = '';  // the facts listeners last heard, so a store change that moved none tells nobody
 
     const live = (rec) => mounts.get(rec.item.key) === rec && (rec.status === 'mounting' || rec.status === 'mounted');
 
@@ -52,6 +86,9 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     }
 
     function notifyFacts() {
+        const facts = JSON.stringify(pageModuleFacts());
+        if (facts === toldFacts) return;
+        toldFacts = facts;
         for (const listener of [...factListeners]) {
             try { listener(); } catch (error) { console.error('page-module fact listener failed', error); }
         }
@@ -86,10 +123,8 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         const reason = String(error?.message || error || 'unknown error');
         store.markFault(item, reason);
         notifyFacts();
-        const skill = item.skill_label || item.skill;
-        const name = item.label && item.label !== skill ? `${item.label} (${skill})` : skill;
-        notice(fmt('{name} stopped working: {reason}. It stays off until you reload or update the skill.', { name, reason }),
-            'warn', { ttl: 0 });
+        notice(fmt('{name} stopped working: {reason}. It stays off until you reload or update the skill.',
+            { name: moduleName(item), reason }), 'warn');
     }
 
     function registerProvider(rec, kind, impl) {
@@ -175,34 +210,19 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             const text = reason === 'all' ? fmt('{names} did not start: this page was opened with everything held.', { names })
                 : labels.length > 1 ? fmt('{names} did not start: the page stopped while they were starting last time.', { names })
                     : fmt('{names} did not start: the page stopped while it was starting last time.', { names });
-            const toast = notice(text, 'warn', { ttl: 0, action: { label: tr('holds.start_it', 'Start it'), run() {
-                group.forEach((item) => startHeldModule(item.key));
+            const toast = notice(text, 'warn', { action: { label: tr('holds.start_it', 'Start it'), run() {
+                group.forEach((item) => startHeldModule(item.key, item.revision));
             } } });
-            if (toast?.dispose) heldNotices.add({ toast, refs: group.map((item) => ({ key: item.key, revision: item.revision })) });
+            if (toast?.dispose) heldToasts.add(toast);
         }
     }
 
-    function retireClearedHeldNotices() {
-        for (const entry of [...heldNotices]) {
-            const current = entry.refs.map((ref) => store.byKey(ref.key));
-            const unchanged = current.map((item, index) => item && item.revision === entry.refs[index].revision
-                && holds.reason(moduleHoldKey(item), item.revision) ? item : null);
-            if (unchanged.every(Boolean)) continue;
-            entry.toast.dispose?.();
-            heldNotices.delete(entry);
-            entry.refs.forEach((ref) => announced.delete(`${ref.key}@${ref.revision}`));
-            const next = current.filter((item) => item && holds.reason(moduleHoldKey(item), item.revision));
-            if (next.length) announce(next);
-        }
-    }
-
-    function startHeldModule(key) {
+    // Starts the held module `key`; a `revision` the store has since replaced starts nothing (a stale button).
+    function startHeldModule(key, revision = undefined) {
         const item = store.byKey(key);
-        if (!item || mode !== 'running') return false;
+        if (!item || mode !== 'running' || (revision !== undefined && item.revision !== revision)) return false;
         holds.release(moduleHoldKey(item));
         sync();
-        retireClearedHeldNotices();
-        notifyFacts();
         return true;
     }
 
@@ -217,7 +237,6 @@ export function createHostModules({ store, draft = null, win = globalThis.window
 
     function sync() {
         if (mode !== 'running') return;
-        retireClearedHeldNotices();
         const wanted = new Map(store.hostEntries().map((item) => [item.key, item]));
         for (const rec of [...mounts.values()]) {
             const item = wanted.get(rec.item.key);
@@ -227,6 +246,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         const held = fresh.filter((item) => holds.reason(moduleHoldKey(item), item.revision));
         fresh.filter((item) => !held.includes(item)).forEach(mount);
         announce(held);
+        notifyFacts();
     }
 
     /** Panic, unload or teardown: every module is disposed and none mounts again in this page. */
@@ -234,8 +254,8 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         if (mode === 'stopped') return;
         mode = 'stopped';
         for (const rec of [...mounts.values()]) retire(rec);
-        for (const { toast } of heldNotices) toast.dispose?.();
-        heldNotices.clear();
+        for (const toast of heldToasts) toast.dispose?.();
+        heldToasts.clear();
         notifyFacts();
     }
 
@@ -262,9 +282,9 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         mode: () => mode,
         /** Keys of the modules mounted now. */
         mounted: () => [...mounts.values()].filter((rec) => rec.status === 'mounted').map((rec) => rec.item.key),
-        /** Page-local faults and holds for the Skills owner surface. */
+        /** Page-local faults and holds; `pageModuleCases` says them as the owner's cases. */
         pageModuleFacts,
-        /** One owner path for the held-module recovery offered by both toast and Skills. */
+        /** One owner path for the held-module recovery offered by the notice, Settings and Skills. */
         startHeldModule,
         /** Providers page modules registered (`ctx.providers.register`), of one kind (`stt`, `tts`). */
         clientProviders: (kind) => [...providers.values()].map(({ entry }) => entry).filter((entry) => entry.kind === kind),

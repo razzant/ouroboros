@@ -1,13 +1,14 @@
 // Skills' page modules (host_modules.js) over the real contributions store and a fake page: the versioned context
 // and nothing else, every failure (import, throw, reject, no start in time, a provider it does not declare) turning
-// that one contribution off with one notice while the rest run, disposal on leave, revision change, Panic and unload,
-// and recovery through the start ledger: an entry before every import, a module held after a start the page did not
-// outlive (named once, Start it mounts it, a new revision mounts as usual), and `?hold=all`.
+// that one contribution off with one ordinary notice while the rest run, disposal on leave, revision change, Panic and
+// unload, and recovery through the start ledger: an entry before every import, a module held after a start the page did
+// not outlive (named once, Start it mounts it, a new revision mounts as usual), and `?hold=all`. What stands is a case
+// (`pageModuleCases`): one per contribution and revision, followed by the facts listeners as it comes and goes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createContributionsStore } from '../modules/contributions.js';
 import { createHolds, HOLDS_KEY } from '../modules/holds.js';
-import { createHostModules, originFacts } from '../modules/host_modules.js';
+import { createHostModules, originFacts, pageModuleCases } from '../modules/host_modules.js';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -148,7 +149,8 @@ test('held-module facts expose one owner recovery path', async () => {
     assert.equal(h.runtime.startHeldModule(item.key), true);
     await tick();
     assert.deepEqual(h.runtime.mounted(), [item.key]);
-    assert.equal(h.notices[0].disposed, true, 'a recovered hold retires its stale toast action');
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()), [], 'the started module is no case');
+    assert.equal(h.notices.length, 1, 'starting it tells nothing again');
     h.runtime.destroy();
 });
 
@@ -186,7 +188,10 @@ test('a module that fails in any way is off for this page with one notice naming
         'missing:x': 'HTTP 404', 'thrower:x': 'boom', 'rejecter:x': 'nope', 'silent:x': 'it did not start in time',
         'empty:x': 'the module exports no mount(ctx)' });
     assert.equal(h.notices.length, 5);
-    assert.ok(h.notices.every((notice) => notice.tone === 'warn' && notice.ttl === 0), 'each one stays until read');
+    assert.ok(h.notices.every((notice) => notice.tone === 'warn' && notice.ttl === undefined),
+        'each one has the ordinary lifetime and leaves by itself');
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()).map((item) => `${item.key} ${item.action}`).sort(),
+        Object.values(failing).map(([item]) => `${item.key} open`).sort(), 'while each fault stands as its case');
     assert.ok(h.notices.some((notice) => notice.text === 'Silent clock (Clock) stopped working: it did not start in time. '
         + 'It stays off until you reload or update the skill.'));
     assert.equal(h.reads.length, 2, 'a failed import reads the projection again before it calls the module broken');
@@ -267,7 +272,8 @@ test('a module whose last start the page did not outlive is held, named once, an
     assert.deepEqual(h.imported, [two.render.url], 'a hold of an older revision is not this revision\'s');
     const [held] = h.notices;
     assert.equal(held.text, 'Device voice did not start: the page stopped while it was starting last time.');
-    assert.deepEqual([held.tone, held.ttl, held.action.label], ['warn', 0, 'Start it']);
+    assert.deepEqual([held.tone, held.ttl, held.action.label], ['warn', undefined, 'Start it'],
+        'an ordinary notice that keeps Start it while it shows');
     await h.publish([one, two, { ...hostItem('plain:z'), placement: 'composer.plus', render: { kind: 'declarative', url: '' } }]);
     assert.equal(h.notices.length, 1, 'a lifecycle change neither mounts it nor names it again');
     held.action.run();
@@ -281,27 +287,61 @@ test('a module whose last start the page did not outlive is held, named once, an
     assert.deepEqual(updated.notices, []);
 });
 
-test('a held recovery notice retires when its contribution leaves the projection', async () => {
+test('a held case leaves with its contribution, and the facts listeners hear it', async () => {
     const item = hostItem('demo:voice', { runtime: 'client', provides: 'tts' });
     const local = seeded({ [`module:${item.key}`]: { reason: 'start', rev: 'r1', at: 1 } });
-    const h = await setup({ items: [item], local, modules: { [item.render.url]: { mount: () => ({ dispose() {} }) } } });
-    assert.equal(h.notices.length, 1);
+    const h = await setup({ items: [item], local, modules: { [item.render.url]: { mount: () => ({ dispose() {} }) } }, start: false });
+    let heard = 0;
+    h.runtime.onFactsChange(() => { heard += 1; });
+    h.runtime.start();
+    assert.equal(heard, 1, 'a hold found at the start is told to the places that say it');
+    assert.equal(pageModuleCases(h.runtime.pageModuleFacts()).length, 1);
+    await h.publish([item, { ...hostItem('plain:z'), placement: 'composer.plus', render: { kind: 'declarative', url: '' } }]);
+    assert.equal(heard, 1, 'a store change that moves no page-module fact tells nobody');
     await h.publish([]);
-    assert.equal(h.notices[0].disposed, true, 'a removed held contribution cannot leave an obsolete recovery action');
+    assert.equal(heard, 2, 'the skill leaving is told without a reopen');
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()), []);
+    assert.equal(h.notices.length, 1, 'and nothing is told again');
     h.runtime.destroy();
 });
 
-test('a held recovery notice follows a contribution revision', async () => {
-    const item = hostItem('demo:voice', { runtime: 'client', provides: 'tts' });
-    const local = seeded({ [`module:${item.key}`]: { reason: 'start', rev: 'r1', at: 1 } });
-    const h = await setup({ items: [item], local, modules: { [item.render.url]: { mount: () => ({ dispose() {} }) } } });
-    const first = h.notices[0];
-    const revised = hostItem(item.key, { revision: 'r2', runtime: 'client', provides: 'tts',
-        render: { kind: 'host', url: '/api/extensions/demo/ui/r2/ui/voice.js' } });
-    await h.publish([revised]);
-    assert.equal(first.disposed, true, 'the old revision notice is retired');
-    assert.equal(h.notices.length, 2);
-    assert.equal(h.notices[1].disposed, false, 'the current revision remains recoverable');
+test('one case per contribution and revision: two modules of one skill are two, a working one none', () => {
+    const facts = {
+        faults: [{ key: 'voice:stt', revision: 'r1', skill: 'voice', skill_label: 'Voice', label: 'Dictation', reason: 'boom', current: true },
+            { key: 'voice:old', revision: 'r0', skill: 'voice', label: 'Old', reason: 'gone', current: false }],
+        held: [{ key: 'voice:tts', revision: 'r1', skill: 'voice', skill_label: 'Voice', label: 'Reading', reason: 'start' },
+            { key: 'voice:stt', revision: 'r1', skill: 'voice', skill_label: 'Voice', label: 'Dictation', reason: 'start' }],
+    };
+    assert.deepEqual(pageModuleCases(facts).map((item) => [item.id, item.kind, item.action, item.label, item.text, item.note]), [
+        ['voice:stt@r1', 'fault', 'open', 'Open', 'Dictation (Voice) stopped working', 'boom'],
+        ['voice:tts@r1', 'held', 'start', 'Start it', 'Reading (Voice) did not start',
+            'Held back: the page stopped while this was starting last time.'],
+    ], 'a fault first; a replaced revision\'s fault and a second fact of the same case are no case of their own');
+    assert.deepEqual(pageModuleCases({ ...facts, stopped: true }).map((item) => [item.action, item.note]),
+        [['open', 'boom'], ['open', 'Reload this page to restore it.']], 'after Panic a hold opens its skill and says why');
+    assert.deepEqual(pageModuleCases({ faults: [], held: [] }), []);
+    assert.deepEqual(pageModuleCases(), []);
+});
+
+test('starting one of two held modules tells nothing again; a stale button cannot start a replaced revision', async () => {
+    const one = hostItem('voice:tts');
+    const two = hostItem('voice:stt');
+    const next = hostItem('voice:stt', { revision: 'r2', render: { kind: 'host', url: '/api/extensions/voice/ui/r2/ui/stt.js' } });
+    const modules = Object.fromEntries([one, two, next].map((item) => [item.render.url, { mount: () => ({ dispose() {} }) }]));
+    const h = await setup({ items: [one, two], modules, href: 'http://127.0.0.1:8765/?hold=all#chat' });
+    assert.equal(h.notices.length, 1, 'held together, told once');
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()).map((item) => item.id), ['voice:tts@r1', 'voice:stt@r1']);
+    assert.equal(h.runtime.startHeldModule('voice:tts', 'r1'), true);
+    await tick();
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()).map((item) => item.id), ['voice:stt@r1'], 'exactly one case left');
+    assert.equal(h.notices.length, 1, 'no second notice for the one still held');
+    await h.publish([one, next]);
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()).map((item) => item.id), ['voice:stt@r2'], 'a new revision retires the old case');
+    assert.equal(h.runtime.startHeldModule('voice:stt', 'r1'), false, 'a button drawn for r1 starts nothing');
+    assert.deepEqual(h.runtime.mounted(), ['voice:tts']);
+    assert.equal(h.runtime.startHeldModule('voice:stt', 'r2'), true);
+    await tick();
+    assert.deepEqual(h.runtime.mounted().sort(), ['voice:stt', 'voice:tts']);
     h.runtime.destroy();
 });
 

@@ -321,6 +321,83 @@ test('a state read from before an outage never repaints the card: the page\'s on
     assert.equal(word(), 'Chat ready · starting executors', 'an older generation never paints over a newer one');
 });
 
+// A page module that stopped or is held in this page is a standing case (host_modules.js `pageModuleCases`): one entry
+// each on Ouroboros's card with its own action, and the count on Extensions' one door beside its present answer, whose
+// MCP sign-in keeps its own mark and entries.
+const moduleFacts = ({ held = [], faults = [], stopped = false } = {}) => ({ stopped,
+    held: held.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'start' })),
+    faults: faults.map((key) => ({ key, revision: 'r1', skill: 'voice', skill_label: 'Voice', label: key.split(':')[1], reason: 'boom', current: true })) });
+
+test('each page-module case is an entry with its action, and the Extensions row counts cases beside MCP sign-in', () => {
+    const signIn = { enabled: true, servers: [{ id: 'slack', name: 'Slack', enabled: true, tool_count: 0, sign_in: { state: 'needed' } }] };
+    const skills = { skills: [{ name: 'voice' }] };
+    const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules })['page:skills'];
+    assert.deepEqual(door(moduleFacts()), { text: '1 skill', owner: false }, 'no case: the answer as it was');
+    assert.deepEqual(door(undefined), { text: '1 skill', owner: false });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'] })), { text: '1 skill · 1 needs you', owner: true });
+    assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] })), { text: '1 skill · 2 need you', owner: true },
+        'two modules of one skill are two cases');
+    assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on', owner: true }, 'a sign-in keeps its own mark');
+    assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs you', owner: true });
+    assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) })['page:skills'], { text: '1 needs you', owner: true },
+        'a case is known in this page before any read');
+
+    const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
+    assert.deepEqual(kinds(rows), ['tool-sign-in:slack', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
+    assert.deepEqual(rows.slice(1).map((row) => [row.owner, row.text, row.note, row.action, row.skill, row.start?.key, row.start?.revision]), [
+        [true, 'stt (Voice) stopped working', 'boom', 'Open', 'voice', undefined, undefined],
+        [true, 'tts (Voice) did not start', 'Held back: the page stopped while this was starting last time.', 'Start it', undefined, 'voice:tts', 'r1'],
+    ]);
+    const stopped = needRows({ pageModules: moduleFacts({ held: ['voice:tts'], stopped: true }) });
+    assert.deepEqual(stopped.map((row) => [row.action, row.skill, row.start, row.note]),
+        [['Open', 'voice', undefined, 'Reload this page to restore it.']], 'after Panic no Start it is offered');
+    assert.deepEqual(needRows({ pageModules: moduleFacts() }), []);
+});
+
+test('the card and the Extensions row follow the page\'s module facts in place; Start it and Open act on their own case', async (t) => {
+    const { env, content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts();
+    const listeners = new Set();
+    const started = [];
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        startHeldModule(key, revision) { started.push([key, revision]); return true; } };
+    const tell = (next) => { facts = next; listeners.forEach((fn) => fn()); };
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    await home.refresh();
+    await settle();
+    const card = content.querySelector('[data-settings-card]');
+    const entries = () => card.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), []);
+    assert.equal(door(), '1 skill · No MCP servers');
+    // Facts that arrive while the home is on screen are painted there, without a reopen or a read.
+    const calls = env.calls.length;
+    tell(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1', 'voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 2 need you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, '2 things need you');
+    assert.equal(env.calls.length, calls, 'nothing is read for them');
+    const press = (id) => card.fire('click', { target: card.querySelector(`[data-need-id="${id}"]`).querySelector('[data-need-action]') });
+    const opened = [];
+    const onOpen = (event) => opened.push(event.detail);
+    env.window.addEventListener('ouro:open-skills', onOpen);
+    t.after(() => env.window.removeEventListener('ouro:open-skills', onOpen));
+    await press('voice:stt@r1');
+    assert.deepEqual(opened, [{ skill: 'voice' }], 'Open asks Extensions for that skill\'s card');
+    assert.deepEqual(started, []);
+    await press('voice:tts@r1');
+    assert.deepEqual(started, [['voice:tts', 'r1']], 'Start it starts that module, for the revision it was drawn for');
+    tell(moduleFacts({ faults: ['voice:stt'] }));
+    assert.deepEqual(entries(), ['voice:stt@r1'], 'the started case leaves, and only it');
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    assert.equal(card.querySelector('[data-being-count]').textContent, 'One thing needs you');
+    home.dispose();
+    assert.equal(listeners.size, 0, 'the home lets the runtime go');
+});
+
 test('showing the home reads only what is passive: no catalogue, no review pool, no wake, no refresh, no status poll', async (t) => {
     const { env, content } = world(t);
     const statusReads = [];

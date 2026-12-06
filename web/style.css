@@ -8189,6 +8189,10 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
+/* The card that starts Skills: one row per page module that stopped or is held here (skill_card_renderer.js
+   paintPageModuleCases), the owner's dot before its words. */
+.skills-page-modules { margin-bottom: var(--space-3); }
+.skills-page-modules .ui-row-title > .status-mark { margin-inline-end: var(--space-2); vertical-align: middle; }
 .skills-org-requirements { margin-bottom: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
 .skills-org-requirements-lead { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 .skills-org-requirements-list { margin: var(--space-1) 0 0; padding-left: var(--space-5); color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); overflow-wrap: anywhere; }

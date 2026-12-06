@@ -12,7 +12,7 @@ import { showToast } from './toast.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
     continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillCardElement, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere,
-    observePurposeFolds, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
+    observePurposeFolds, paintPageModuleCases, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
     renderRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
@@ -64,6 +64,7 @@ export function skillsViewsTemplate() {
             <div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome" hidden></div>
             <div class="skills-scroll scroll-fade-y">
                 <div class="skills-tab-panel" id="skills-pane-installed" data-pane="installed">
+                    <section id="skills-page-modules" class="ui-card skills-page-modules" aria-label="Needs you" hidden></section>
                     <div id="skills-status" class="ui-status skills-list-status" role="status" aria-live="polite"></div>
                     <div id="skills-org-requirements" hidden></div>
                     <div id="skills-list" class="skills-list"></div>
@@ -432,14 +433,15 @@ export function initSkills(ctx = {}) {
     let pendingListingHint = null;
     let firstStartAsked = false;
     const contributions = getContributions();
-    const hostModules = getHostModules();
+    // The cases stand first on Skills whatever the listing, its filter or its search says (`paintPageModuleCases`).
     const onPageModuleFacts = () => {
+        if (!destroyed) paintPageModuleCases(document.getElementById('skills-page-modules'), pageModuleFacts());
         if (destroyed || document.hidden || !snapshot) return;
         if (visible) paintInstalled();
         else if (section.rowsOnScreen()) section.paintAnswers();
     };
     const stopContributionFacts = contributions?.onChange?.(onPageModuleFacts);
-    const stopHostFacts = hostModules?.onFactsChange?.(onPageModuleFacts);
+    const stopHostFacts = getHostModules()?.onFactsChange?.(onPageModuleFacts);
 
     // ---- shared reads (Browse and Sources reuse them) -------------------------------------------
     const cache = { sources: null, sourcesValue: null, sourcesError: null, sourcesProblem: '', sourceSuggestions: [], catalog: null, catalogValue: null };
@@ -552,12 +554,7 @@ export function initSkills(ctx = {}) {
         const [sourceId, ...name] = String(skill.catalog_id || '').split('/');
         return sourceId && name.length ? [sourceId, name.join('/')] : null;
     };
-    const pageModuleFacts = () => {
-        const contributions = getContributions();
-        const host = getHostModules();
-        const facts = host?.pageModuleFacts?.() || { faults: contributions?.faults?.() || [], held: [] };
-        return { ...facts, startHeldModule: (key) => host?.startHeldModule?.(key) === true };
-    };
+    const pageModuleFacts = () => getHostModules()?.pageModuleFacts?.() || { faults: contributions?.faults?.() || [], held: [] };
     const cardOptions = () => ({ githubTokenConfigured: snapshot?.githubTokenConfigured, pageModules: pageModuleFacts(), signIn,
         contributionVisibility: (name) => contributions?.visibilityForSkill?.(name) || [] });
     // Listing and sheet accept a single status view; a late earlier read cannot replace a newer accepted one.
@@ -1308,6 +1305,8 @@ export function initSkills(ctx = {}) {
         }
         const goto = event.target.closest('[data-skills-goto]');
         if (goto) { void section.open(goto.dataset.skillsGoto, { opener: goto }); return; }
+        const reveal = event.target.closest('[data-skills-reveal]');  // a case's Open: its skill's own card
+        if (reveal) { requestInstalledSkill(reveal.dataset.skillsReveal, listingReadController); return; }
         const chip = event.target.closest('[data-installed-filter]');
         if (chip) { requestedSkill = ''; filter = chip.dataset.installedFilter; paintFilters(snapshot?.rawSkills ? projected() : null); applyInstalledFilter(); return; }
         const menuTrigger = event.target.closest('[data-skill-menu-trigger]');
@@ -1322,7 +1321,7 @@ export function initSkills(ctx = {}) {
         let refresh = true;
         try {
             if (action === 'start_host_module') {
-                refresh = pageModuleFacts().startHeldModule(actionTarget.dataset.hostModuleKey || '') === true;
+                refresh = getHostModules()?.startHeldModule?.(actionTarget.dataset.hostModuleKey || '', actionTarget.dataset.hostModuleRevision) === true;
             } else {
                 refresh = await runInstalledAction(name, action, { keys: actionTarget.dataset.keys || '', payloadRoot: actionTarget.dataset.payloadRoot || '', node: actionTarget,
                     contributionKey: actionTarget.dataset.contributionKey || '', contributionHidden: actionTarget.dataset.contributionHidden || '' }) !== false;
@@ -1572,6 +1571,7 @@ export function initSkills(ctx = {}) {
     };
     window.addEventListener('ouro:open-skills', onOpenSkills);
     paintFilters(null);
+    onPageModuleFacts();
 
     // `open` and `pressedAgain` are the app's doors to the section (app.js `openExtensions`, Settings' door).
     return { open: section.open, capture: section.capture, pressedAgain: section.pressedAgain, destroy() {
