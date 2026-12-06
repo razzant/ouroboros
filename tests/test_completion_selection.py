@@ -844,7 +844,13 @@ def test_a_loop_selects_the_held_first_answer_by_hash_after_reading_new_mail(tur
     def reconsider():
         assert any(written[0] in str(row.get('content')) for row in calls[-1])
         assert registry._ctx._delivery_candidate is None and not registry._ctx._completion_selected
-        return finish(answer_sha256=sha, acceptance_subject=subject())
+        observed = next(row['content'] for row in reversed(calls[-1])
+                        if str(row.get('content', '')).startswith('[ACCEPTANCE_SUBJECT_OBSERVATION]\n'))
+        assert f'unselected draft answer_sha256={sha}' in observed
+        assert 'set acceptance_subject.owner_source_sha256' in observed
+        fresh = json.loads(observed.splitlines()[1])['owner_source_sha256']
+        assert fresh == subject()['owner_source_sha256']
+        return finish(answer_sha256=sha, acceptance_subject={'owner_source_sha256': fresh})
 
     # The unmodified baseline refuses the same hash and needs the full bytes on its third model call.
     text, _, trace = run([response, reconsider, lambda: finish(first, acceptance_subject=subject())])
@@ -852,7 +858,6 @@ def test_a_loop_selects_the_held_first_answer_by_hash_after_reading_new_mail(tur
     assert (len(calls), refusals) == (2, ['owner_input_unread'])
     assert text == first and first not in notes and not trace.get('displaced_answer')
     assert any(f'kept unselected as answer_sha256={sha}' in str(row.get('content')) for row in calls[1])
-    assert any('[ACCEPTANCE_SUBJECT_OBSERVATION]' in str(row.get('content')) for row in calls[1])
 
 
 @pytest.mark.parametrize('drained', [False, True])

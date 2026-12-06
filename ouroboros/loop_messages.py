@@ -816,8 +816,10 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
         "While a review is running, answer status questions through send_user_message "
         "and keep the retained deliverable; a short progress reply is not its replacement. "
         "This observation supersedes an earlier source selector, not the owner's words."
-        + (f" The unselected draft answer_sha256={draft_hash} can be chosen by an explicit finish "
-           "with this fresh owner-source selector, or you may give complete new bytes." if draft_hash else "")
+        + (f" Read the new input before choosing the unselected draft answer_sha256={draft_hash}. "
+           "To keep it, use that hash and set acceptance_subject.owner_source_sha256 to the owner_source_sha256 "
+           "shown above, even if the same hash is also shown as retained. Or give a complete revised answer."
+           if draft_hash else "")
     )
 
 
