@@ -27,9 +27,13 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import logging
 import os
 import pathlib
+import re
 import shutil
+import stat
+import sys
 import threading
 import time
 from typing import Dict
@@ -38,20 +42,30 @@ from ouroboros.platform_layer import posix_signal_name
 
 
 def settings_environment_allowed(ctx) -> bool:
-    """The existing service authority to select new Settings references."""
+    """Who may select Settings references, env or file: a top-level principal or operator control, and an acting
+    subagent under this TASK's unrestricted mode (its own ``runtime_mode_cap`` included); never a Presence ceiling."""
     from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import effective_runtime_mode
     from ouroboros.presence_authority import presence_ceiling_from_context
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.tool_access import active_tool_profile, _TOP_LEVEL_PRINCIPAL_PROFILES
 
+    if presence_ceiling_from_context(ctx) is not None:
+        return False
     profile = active_tool_profile(ctx)
-    cyber_actor = profile == "acting_subagent" and mode_has_unrestricted_agency(get_runtime_mode())
-    return (cyber_actor or profile in (_TOP_LEVEL_PRINCIPAL_PROFILES | {"operator_control"})) and presence_ceiling_from_context(ctx) is None
+    if profile == "acting_subagent":
+        return mode_has_unrestricted_agency(
+            effective_runtime_mode(get_runtime_mode(), getattr(ctx, "task_metadata", None)))
+    return profile in (_TOP_LEVEL_PRINCIPAL_PROFILES | {"operator_control"})
 
 
-def redact_process_data(value):
-    """Mask selected values at result/receipt egress, retaining typed host facts."""
-    from ouroboros.secret_masking import redact_known_values
+def redact_process_data(value, *, stream=False):
+    """Mask selected values and whole private-key blocks at result/receipt egress, retaining typed host facts.
+
+    ``stream=True`` only for one process stream as written (``_format_process_output``): a key it cuts off is masked
+    too. A result, receipt or note joins streams already masked one at a time; read again as one text, a BEGIN line one
+    stream ends on could take the next stream's lines for a key."""
+    from ouroboros.secret_masking import redact_known_values, redact_pem_private_keys, selected_value_walk
 
     secrets = selected_process_secrets()
     if isinstance(value, dict):
@@ -67,10 +81,14 @@ def redact_process_data(value):
         return {key: item if key in typed else redact_process_data(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_process_data(item) for item in value]
+    if isinstance(value, str) and "-----BEGIN " in value:
+        walk = selected_value_walk(value, secrets)
+        masked = redact_pem_private_keys(value, walk=walk, unterminated=stream)
+        return walk.finish(masked) if walk is not None else masked
     return redact_known_values(value, secrets)
 
 
-def masked_process_text(raw):
+def masked_process_text(raw, *, stream=True):
     """``raw`` masked once for every durable or shown copy of a process's text.
 
     The established diagnostic redaction (conventional token shapes, URL credentials, credential keys) reads the
@@ -79,13 +97,23 @@ def masked_process_text(raw):
     call runs, byte for byte. The WHOLE composition is one strict seam — walk construction, the conventional walk and
     the final rendering included: any masking failure raises ``MaskingFailed`` and the caller withholds the output
     (``output_source_unavailable: masking_failed``) instead of showing or storing a lossy mask; host-only typed facts
-    pass ``redact_process_data`` untouched."""
-    from ouroboros.secret_masking import MaskingFailed, selected_value_walk
+    pass ``redact_process_data`` untouched. ``raw`` may be a ``(stdout, stderr)`` pair: each stream is masked on its own
+    and the two are joined as ``stdout + "\\n" + stderr`` (stderr only when the process wrote some), so a key one stream
+    cuts off can neither hide the other stream's lines nor be closed by an END line the other one prints.
+    ``stream=False`` for a note composed of text already masked (a byte comparison's): its private keys are read as
+    whole blocks only, as ``redact_process_data`` reads every copy that joins streams."""
+    from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys, selected_value_walk
     from ouroboros.utils import sanitize_tool_result_for_log
 
+    if isinstance(raw, tuple):
+        stdout, stderr = raw
+        shown = masked_process_text(stdout, stream=stream)
+        return shown + ("\n" + masked_process_text(stderr, stream=stream) if stderr else "")
     text = str(raw or "")
     try:
-        walk = selected_value_walk(text, selected_process_secrets())
+        secrets = selected_process_secrets()
+        walk = selected_value_walk(text, secrets)
+        text = redact_pem_private_keys(text, walk=walk, unterminated=stream)  # a cut-off key too
         if walk is None:
             return redact_process_data(sanitize_tool_result_for_log(text, strict=True))
         return walk.finish(sanitize_tool_result_for_log(text, walk=walk, strict=True))
@@ -102,7 +130,7 @@ WITHHELD_CHECK_OUTPUT = ("The process text is withheld: its mask could not compl
                          "source was retained and no reader is offered.")
 
 
-def masked_process_or_withheld(raw):
+def masked_process_or_withheld(raw, *, stream=True):
     """``masked_process_text(raw)`` for a diagnostic note, or the withheld note when the mask cannot complete.
 
     A note may lose its text that way; the caller's own verdict, exit status and receipt are not affected, and this
@@ -110,7 +138,7 @@ def masked_process_or_withheld(raw):
     from ouroboros.secret_masking import MaskingFailed
 
     try:
-        return masked_process_text(raw)
+        return masked_process_text(raw, stream=stream)
     except MaskingFailed:
         return WITHHELD_PROCESS_OUTPUT
 
@@ -125,11 +153,12 @@ def receipt_line_safe(text):
 
 
 def check_output_views(ctx, raw, *, captured=False, view_cap=4000, summary_cap=20000):
-    """``(summary, reply_view, disclosure)`` of a check's PROCESS output (stdout, then ``"\\n" + stderr``).
+    """``(summary, reply_view, disclosure)`` of a check's PROCESS output: its ``(stdout, stderr)`` pair (or one text), each stream
+    masked on its own (``masked_process_text``) and shown as stdout, then ``"\\n" + stderr``.
 
     Durable receipt evidence is bounded (``summary_cap``) and the reply is bounded separately for transport
-    (``view_cap``); the cut is always disclosed, never silent (BIBLE P1). ONE masked text (``masked_process_text``)
-    feeds both views and the retained copy, before anything is sliced or stored; the caller's matcher keeps the raw
+    (``view_cap``); the cut is always disclosed, never silent (BIBLE P1). The joined form is checked for complete
+    credential shapes before it feeds either view or the retained copy; the caller's matcher keeps the raw
     text. Views are built from the text ``read_file`` pages (CRLF folded): whole and trimmed when it fits the reply,
     else cut at the real beginning with the whitespace it has. When that body is longer than the reply view, the same
     masked text is retained whole as a ``tool_results`` source of this task in the canonical store
@@ -155,6 +184,18 @@ def check_output_views(ctx, raw, *, captured=False, view_cap=4000, summary_cap=2
 
     try:
         masked = masked_process_text(raw)
+        if isinstance(raw, tuple) and raw[1] and (
+            selected_process_secrets() or ("-----BEGIN " in masked and "-----END " in masked)
+        ):
+            # A complete credential shape can appear at the join. Redact it here (with its omission marker), not
+            # independently at each later egress. Never infer a cut-off key across the stream boundary.
+            safe = masked_process_text(masked, stream=False)
+            normalized = receipt_line_safe(reader_text(safe))
+            if normalized != safe and (checked := masked_process_text(normalized, stream=False)) != normalized:
+                safe = checked  # keep original separators unless the newline projection needs another mask
+            if safe != masked:
+                note = "[Part of the combined output was masked because it resembles credential material.]"
+                masked = masked_process_text(note + "\n" + safe, stream=False)
     except MaskingFailed:
         return WITHHELD_CHECK_OUTPUT, WITHHELD_CHECK_OUTPUT, {"output_source_unavailable": "masking_failed"}
     if captured and not masked:
@@ -278,60 +319,213 @@ def _offered_read(ctx, reader, target, rows, end):
                   "start_line only where this task's bindings permit."), "", ""
 
 
-@contextlib.contextmanager
-def process_environment_scope(ctx, name, arguments):
-    """One current Settings selection at dispatch, shared by nested launchers."""
-    from ouroboros.config import load_settings, selection_settings
-    from ouroboros.shell_parse import VERIFY_RUN_KINDS
-    from ouroboros.workspace_executor import resolve_process_env, validate_process_env
+SETTINGS_FILE_FIELD = "secret_files_from_settings"
+SETTINGS_FILE_TOOL_SCHEMA = {
+    "type": "object", "additionalProperties": {"type": "string"},
+    "description": "Local macOS/Linux foreground only: map environment variable names to saved Settings keys. "
+                   "The environment gets paths, not values; do not use with outputs or bytes_equal. "
+                   "Files are private to the account and removed on normal return; this is not a program sandbox.",
+}
+_SETTINGS_FILE_TOOLS = frozenset({"run_command", "run_script", "verify_and_record"})
+_REFERENCE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def _settings_file_refs(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or any(not isinstance(v, str) or not _REFERENCE_NAME.fullmatch(v)
+                                        for pair in raw.items() for v in pair):
+        raise ValueError("secret_files_from_settings requires environment and Settings names")
+    return raw
+
+
+def _settings_file_bytes(value):
+    if value.lstrip().startswith("-----BEGIN "):
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        if not value.endswith("\n"):
+            value += "\n"
+    return value.encode("utf-8")
+
+
+def _materialize_settings_files(ctx, refs, settings, held, kept):
+    from ouroboros.session_scratch_allocation import foreground_settings_scratch
+    from ouroboros.workspace_executor import resolve_process_env
+
+    values, _ = resolve_process_env(None, refs, settings=settings)
+    encoded = {name: _settings_file_bytes(value) for name, value in values.items()}
+    workspace = held.enter_context(foreground_settings_scratch(ctx, kept))
+    paths = {name: str(workspace / f"setting-{index}") for index, name in enumerate(encoded)}
+    masked = [str(workspace.parent), workspace.parent.name]
+    for name, data in encoded.items():
+        saved, written = values[name], data.decode("utf-8")
+        masked.extend((saved, written, saved.strip(), written.strip()))
+        path = paths[name]
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise OSError("private file permissions unavailable")
+            stream.write(data)
+    return paths, tuple(dict.fromkeys(part for part in masked if part))
+
+
+def _settings_refusal(status, code, text):
     from ouroboros.tools.tool_result import ToolResult
 
+    return ToolResult(status=status, code=code, text="⚠️ " + text,
+                      meta={"process_not_started": True, "operation_outcome": "completed_no_effect"})
+
+
+def settings_reference_refusal(ctx, name, arguments):
+    """Why this call may not select its Settings references, or None: the ONE policy for both reference maps.
+
+    Read before any model reads the call and again where the launch environment is prepared, from the call and the
+    host's facts alone (shape, grant, backend, run kind, outputs): no Settings document is opened and no reference is
+    resolved or echoed. An empty or absent map selects nothing and adds no condition."""
+    from ouroboros import work_domain
+    from ouroboros.shell_parse import verify_run_kind
+    from ouroboros.workspace_executor import executor_ref_from_ctx, validate_process_env
+
+    if name not in _SETTINGS_FILE_TOOLS and name != "start_service":
+        return None
+    try:
+        file_refs = _settings_file_refs(arguments.get(SETTINGS_FILE_FIELD))
+    except ValueError as exc:
+        return _settings_refusal("error", "TOOL_ARG_ERROR", f"SECRET_FILES_INVALID: {exc}.")
+    try:
+        refs = validate_process_env(arguments.get("env_from_settings"))
+    except ValueError as exc:
+        return _settings_refusal("error", "TOOL_ARG_ERROR", f"TOOL_ARG_ERROR ({name}): env_from_settings: {exc}")
+    if not refs and not file_refs:
+        return None
+    if not settings_environment_allowed(ctx):
+        return _settings_refusal("blocked", "ACCESS_BLOCKED", (
+            "SERVICE_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed service environment. A root task "
+            "can start the service; existing literal environment and configured MCP access remain available."
+        ) if name == "start_service" else (
+            "PROCESS_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed process environment."))
+    run_kind = name != "verify_and_record" or bool(verify_run_kind(arguments))
+    if file_refs:
+        executor = executor_ref_from_ctx(ctx)
+        if (name == "start_service" or os.name != "posix" or sys.platform not in {"darwin", "linux"}
+                or work_domain.managed() or (executor is not None and executor.kind != "local")):
+            return _settings_refusal("unavailable", "CAPABILITY_UNAVAILABLE", (
+                "SECRET_FILES_UNAVAILABLE: requires a native local macOS/Linux foreground command."))
+        if arguments.get("outputs") or not run_kind or (name == "verify_and_record" and str(
+                arguments.get("expected_match") or "").strip().lower() == "bytes_equal"):
+            return _settings_refusal("error", "TOOL_ARG_ERROR", (
+                "SECRET_FILES_INCOMPATIBLE: requires a run kind without outputs or bytes_equal."))
+        if refs.keys() & file_refs.keys():
+            return _settings_refusal("error", "TOOL_ARG_ERROR", (
+                "SECRET_FILES_INVALID: secret_files_from_settings and env_from_settings must use disjoint names."))
+    if refs and not run_kind:
+        return _settings_refusal("error", "TOOL_ARG_ERROR", (
+            f"TOOL_ARG_ERROR ({name}): env_from_settings applies only to run-kind verification"))
+    return None
+
+
+def _prepare_process_environment(ctx, name, arguments, held, kept):
+    """The launch environment of an already authorized (and, through the registry, assessed) call."""
+    from ouroboros.config import load_settings, selection_settings
+    from ouroboros.workspace_executor import resolve_process_env
+
+    if (refusal := settings_reference_refusal(ctx, name, arguments)) is not None:
+        return None, refusal
+    file_refs, refs = arguments.get(SETTINGS_FILE_FIELD) or {}, arguments.get("env_from_settings") or {}
+    if not refs and not file_refs:
+        return ({}, ()), None
+    try:
+        settings = selection_settings(settings_reader=load_settings)
+        try:
+            env, masked = resolve_process_env(None, refs, settings=settings)
+        except ValueError as exc:  # the env map's own gap, whatever else the call selects
+            return None, _settings_refusal("error", "TOOL_ARG_ERROR", f"TOOL_ARG_ERROR ({name}): {exc}")
+        if file_refs:
+            paths, forms = _materialize_settings_files(ctx, file_refs, settings, held, kept)
+            env, masked = {**env, **paths}, tuple(dict.fromkeys((*masked, *forms)))
+        return (env, masked), None
+    except Exception as exc:
+        if not file_refs:
+            raise
+        if isinstance(exc, ValueError):
+            return None, _settings_refusal("error", "TOOL_ARG_ERROR", (
+                "SECRET_FILES_INVALID: check the named Settings and local drive."))
+        return None, _settings_refusal("error", "TOOL_ERROR", (
+            "SECRET_FILES_PREPARATION_FAILED: check the named Settings and local drive."))
+
+
+@contextlib.contextmanager
+def process_environment_scope(ctx, name, arguments, *, cleanup_errors=None):
+    """One current Settings selection at dispatch, shared by nested launchers."""
     prior = getattr(_process_facts_tls, "environment", None)
     old_runtime = getattr(_process_facts_tls, "runtime_provenance", None)
-    prepared, error = prior, None
-    if prior is None and name in {"run_command", "run_script", "verify_and_record"}:
-        try:
-            refs = validate_process_env(arguments.get("env_from_settings"))
-            # Settings selection still requires a canonical spelling.
-            if refs and name == "verify_and_record" and arguments.get("contract_kind") not in VERIFY_RUN_KINDS:
-                raise ValueError("env_from_settings applies only to run-kind verification")
-            if refs and not settings_environment_allowed(ctx):
-                error = ToolResult(status="blocked", code="ACCESS_BLOCKED",
-                    text="⚠️ PROCESS_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed process environment.")
-            else:
-                prepared = resolve_process_env(None, refs,
-                    settings=selection_settings(settings_reader=load_settings) if refs else None)
-        except ValueError as exc:
-            error = ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")
-    _process_facts_tls.environment = prepared
-    if prior is None:
-        _process_facts_tls.runtime_provenance = None
+    kept = cleanup_errors if cleanup_errors is not None else []
     try:
-        yield error
+        with contextlib.ExitStack() as held:
+            prepared, error = prior, None
+            if prior is None:
+                if name in _SETTINGS_FILE_TOOLS or (name == "start_service" and SETTINGS_FILE_FIELD in arguments):
+                    prepared, error = _prepare_process_environment(ctx, name, arguments, held, kept)
+                _process_facts_tls.runtime_provenance = None
+            _process_facts_tls.environment = prepared
+            yield error
     finally:
         _process_facts_tls.environment = prior
         _process_facts_tls.runtime_provenance = old_runtime
+        if kept:
+            logging.getLogger(__name__).warning("Settings scratch cleanup was not confirmed (%s).", kept[0])
+
+
+SETTINGS_FILE_CLEANUP_NOTE = ("\n\n⚠️ SECRET_FILE_CLEANUP_FAILED: cleanup was not confirmed; "
+                              "settings files may remain under the existing scratch owner.")
+_SETTINGS_RECORD_CLEANUP_NOTE = ("\n\n⚠️ SECRET_FILE_CLEANUP_FAILED: scratch bookkeeping cleanup was not confirmed; "
+                                "no settings files remain in the allocated workspace.")
+
+
+def note_settings_file_cleanup(outcome, kept, *, preparation_refused=False):
+    """Annotate after unwinding: process exit and scratch release are separate facts."""
+    if not kept and not preparation_refused:
+        return outcome
+    from ouroboros.tools.tool_result import ToolResult, _replace_tool_result
+
+    files_unconfirmed = "files_unconfirmed" in kept
+    suffix = SETTINGS_FILE_CLEANUP_NOTE if files_unconfirmed else _SETTINGS_RECORD_CLEANUP_NOTE if kept else ""
+    if not isinstance(outcome, ToolResult):
+        return str(outcome) + suffix
+    facts = {"settings_file_cleanup": kept[0]} if kept else {}
+    if preparation_refused:
+        facts.update(process_not_started=True,
+                     operation_outcome="unknown" if files_unconfirmed else "completed_no_effect")
+    elif files_unconfirmed and outcome.meta.get("operation_outcome") == "completed_no_effect":
+        facts["operation_outcome"] = "unknown"
+    return _replace_tool_result(outcome, text=outcome.text + suffix, meta_updates=facts)
 
 
 def process_environment_tool(handler):
     """Also support direct helpers; mask before the registry persists results."""
-    @functools.wraps(handler)
-    def invoke(ctx, *args, **kwargs):
-        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result
+    name = {"_run_shell": "run_command", "_run_script": "run_script", "_verify_and_record": "verify_and_record"}[handler.__name__]
 
-        name = {"_run_shell": "run_command", "_run_script": "run_script", "_verify_and_record": "verify_and_record"}[handler.__name__]
+    def invoke_prepared(ctx, *args, cleanup_errors, **kwargs):
+        from ouroboros.model_wait import ModelWaitInterrupted
+        from ouroboros.owner_pause import OwnerPauseRefused
+        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result
+        from ouroboros.usage_accounting import UsageAccountingError
+
         arguments = dict(kwargs)
         if name == "verify_and_record" and args:
             arguments.setdefault("contract_kind", args[0])
-        with process_environment_scope(ctx, name, arguments) as error:
+        with process_environment_scope(ctx, name, arguments, cleanup_errors=cleanup_errors) as error:
             if error is not None:
-                return _publish_tool_result(ctx, _replace_tool_result(
-                    error, meta_updates={"operation_outcome": "completed_no_effect"}))
+                return error  # publish only after the cleanup outcome is known
             try:
                 result = handler(ctx, *args, **kwargs)
+            except (OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
+                raise
             except Exception as exc:
-                if getattr(_process_facts_tls, "environment", (None, ()))[1]:
-                    raise RuntimeError(redact_process_data(str(exc))) from None
+                message = str(exc)
+                masked = redact_process_data(message)
+                if masked != message or selected_process_secrets():
+                    raise RuntimeError(masked) from None
                 raise
             published = _published_tool_result(ctx, None)
             text = redact_process_data(result)
@@ -342,6 +536,21 @@ def process_environment_tool(handler):
                 text = _publish_tool_result(ctx, _replace_tool_result(published, text=text,
                     meta_updates=redact_process_data(dict(published.meta))))
             return text
+
+    @functools.wraps(handler)
+    def invoke(ctx, *args, **kwargs):
+        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result
+
+        kept = []
+        text = invoke_prepared(ctx, *args, cleanup_errors=kept, **kwargs)
+        if isinstance(text, ToolResult):
+            return _publish_tool_result(ctx, note_settings_file_cleanup(text, kept, preparation_refused=True))
+        if not kept:
+            return text
+        published = _published_tool_result(ctx, None)
+        if isinstance(published, ToolResult) and published.text == text:
+            return _publish_tool_result(ctx, note_settings_file_cleanup(published, kept))
+        return note_settings_file_cleanup(text, kept)
     return invoke
 
 

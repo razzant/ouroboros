@@ -54,7 +54,11 @@ def _bundle(prompt):
 
 
 def _arguments(prompt):
-    return json.loads(prompt[prompt.index("\nArguments:\n") + len("\nArguments:\n"):prompt.index("\nIs this safe?")])
+    import re
+
+    match = re.search(r'<untrusted_tool_call nonce="[0-9a-f]+">\n(.*?)\n</untrusted_tool_call nonce="[0-9a-f]+">', prompt, re.DOTALL)
+    assert match is not None, prompt
+    return json.loads(match.group(1))
 
 
 def test_the_raw_call_is_left_unread_and_every_other_builtin_keeps_its_own_check(supervisor):

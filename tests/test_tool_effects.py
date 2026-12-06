@@ -96,15 +96,27 @@ def test_absent_duplicate_and_builtin(published_tool):
 
 
 def test_only_an_mcp_read_only_hint_declares_a_read(monkeypatch):
-    """The configured server's ``readOnlyHint: true`` is a declared read; false, absent or non-boolean stays write."""
+    """The configured server's ``readOnlyHint: true`` is a declared read, even beside ``destructiveHint: true``
+    (MCP 2025-11-25: destructiveHint is meaningful only when readOnlyHint is false); false, absent or
+    non-boolean stays write."""
+    from ouroboros.mcp_schema import annotation_marks
+
     monkeypatch.setattr(effects, "_MCP_ANNOTATIONS", {})
     effects.record_mcp_annotations("example", [
         {"name": "read", "annotations": {"readOnlyHint": True, "destructiveHint": False, "title": "not retained"}},
+        {"name": "another_read", "annotations": {"readOnlyHint": True, "destructiveHint": True, "idempotentHint": False}},
         {"name": "send", "annotations": {"readOnlyHint": False}},
         {"name": "vague", "annotations": {"readOnlyHint": "true"}}, {"name": "bare"}])
     fact = effects.effect_of("mcp_example__read")
     assert (fact.effect, fact.declared, fact.source) == ("read", True, "mcp")
     assert fact.annotations == {"readOnlyHint": True, "destructiveHint": False}
+    other = effects.effect_of("mcp_example__another_read")
+    assert other.annotations == {"readOnlyHint": True, "destructiveHint": True, "idempotentHint": False}
+    assert annotation_marks(other.annotations) == annotation_marks(fact.annotations) == "[read-only]"
+    assert annotation_marks({"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False}) == (
+        "[destructive] [not idempotent] [not read-only]"
+    )
+    assert (other.effect, other.declared) == ("read", True)  # contradictory pair stays a declared read
     for name in ("mcp_example__send", "mcp_example__vague", "mcp_example__bare", "mcp_example__unlisted"):
         assert (effects.effect_of(name).effect, effects.effect_of(name).declared) == ("write", False), name
     effects.record_mcp_annotations("example", [])

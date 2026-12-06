@@ -1225,7 +1225,9 @@ def test_acting_schema_narrows_write_root_and_browser(tmp_path):
 def test_acting_browser_evaluate_runs_and_keeps_resource_targets(tmp_path, monkeypatch):
     """Page code is not a request; actual target admission remains separate."""
     from ouroboros.tools import browser as browser_mod
+    from tests._safety_fixtures import disable_safety
 
+    disable_safety(monkeypatch)
     repo = tmp_path / "repo"; repo.mkdir()
     drive = tmp_path / "data"; drive.mkdir()
     worktree = tmp_path / "wt"; worktree.mkdir()

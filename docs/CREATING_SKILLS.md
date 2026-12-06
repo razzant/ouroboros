@@ -1140,8 +1140,8 @@ contributes:
   reads speech from argument names, and no verdict marks a call speech. A built-in tool without declarations, such
   as `github_write`, declares no words (it can carry a comment body): outside Cyber Pro a DANGEROUS call of it waits
   for its exact call on your human's card, and in Cyber Pro its unread hold stays advice. An MCP tool is a declared
-  read when its configured server marks it `readOnlyHint: true`, otherwise `write`; that hint is trusted, so a server
-  lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
+  read when its configured server marks it `readOnlyHint: true` (a server annotation, not a review), otherwise
+  `write`; a server lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.

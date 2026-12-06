@@ -9,6 +9,7 @@ import types
 
 from ouroboros.tools import browser
 from tests._browser_fakes import TimeoutError as FakeTimer, close_generations, install_async_api, track_sessions
+from tests._safety_fixtures import disable_safety
 
 
 @pytest.fixture(autouse=True)
@@ -17,6 +18,7 @@ def _sessions_close(monkeypatch):
     async api also stands in for the optional Playwright module in every unit test here (a base install
     has none), so the click branch's own import resolves before the fake page is clicked; the real 0/1
     smoke keeps the installed pinned Chromium."""
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     seen = track_sessions(monkeypatch)
     install_async_api(monkeypatch, types.SimpleNamespace(stop=lambda: None))
     yield

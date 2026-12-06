@@ -1076,8 +1076,11 @@ FRESH = "A reissued call starts a fresh first reading of its destinations, notes
 
 def _evidence_and_arguments(prompt):
     head, rest = prompt.split("Host evidence (provenance is not consent):\n", 1)
-    evidence, arguments = rest.split("\nProposed tool call:\nTool: place_reply\nArguments:\n", 1)
-    return head, evidence, arguments.removesuffix("\nIs this safe?")
+    evidence, rest = rest.split("\nProposed tool call:\nTool: place_reply\n", 1)
+    _, rest = rest.split('<untrusted_tool_call nonce="', 1)
+    nonce, rest = rest.split('">\n', 1)
+    arguments, _ = rest.split(f'\n</untrusted_tool_call nonce="{nonce}">\nIs this safe?', 1)
+    return head, evidence, arguments
 
 
 def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None):
