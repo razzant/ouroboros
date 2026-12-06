@@ -188,6 +188,23 @@ test('held recovery refuses after the page has stopped', async () => {
     h.runtime.destroy();
 });
 
+test('after this page\'s Panic the facts are still told when they move: an update or a removal takes the case away', async () => {
+    const item = hostItem('demo:voice', { runtime: 'client', provides: 'tts' });
+    const next = hostItem('demo:voice', { revision: 'r2', render: { kind: 'host', url: '/api/extensions/demo/ui/r2/ui/voice.js' } });
+    const local = seeded({ [`module:${item.key}`]: { reason: 'start', rev: 'r1', at: 1 } });
+    const h = await setup({ items: [item], local, modules: { [item.render.url]: { mount: () => ({ dispose() {} }) } } });
+    h.runtime.stop();
+    let heard = 0;
+    h.runtime.onFactsChange(() => { heard += 1; });
+    await h.publish([item]);
+    assert.equal(heard, 0, 'a store change that moves no fact tells nobody');
+    await h.publish([next]);
+    assert.equal(heard, 1, 'a new revision while stopped is told');
+    assert.deepEqual(pageModuleCases(h.runtime.pageModuleFacts()), [], 'and the old case is gone');
+    assert.deepEqual(h.imported, [], 'nothing mounts after Panic');
+    h.runtime.destroy();
+});
+
 test('a module that fails in any way is off for this page with one notice naming it; the others run', async () => {
     const good = hostItem('good:ok');
     const failing = {

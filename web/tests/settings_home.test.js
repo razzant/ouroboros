@@ -13,7 +13,9 @@ test('a door names its destination, without adding words to an internal row', ()
 });
 
 import { STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
-import { getContributions } from '../modules/contributions.js';
+import { createContributionsStore, getContributions } from '../modules/contributions.js';
+import { createHolds } from '../modules/holds.js';
+import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initSettings } from '../modules/settings.js';
@@ -396,6 +398,36 @@ test('the card and the Extensions row follow the page\'s module facts in place; 
     assert.equal(card.querySelector('[data-being-count]').textContent, 'One thing needs you');
     home.dispose();
     assert.equal(listeners.size, 0, 'the home lets the runtime go');
+});
+
+test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    // The page's real runtime over a real contributions store, holding everything on this load.
+    const held = { key: 'voice:tts', skill: 'voice', skill_label: 'Voice', label: 'Reading', revision: 'r1',
+        render: { kind: 'host', url: '/api/extensions/voice/ui/r1/ui/tts.js' } };
+    let payload = { contributions: [held] };
+    const contributions = createContributionsStore({ client: { uiContributions: async () => payload } });
+    await contributions.refresh();
+    const win = { location: { href: 'http://127.0.0.1:8765/?hold=all#chat' }, addEventListener() {}, removeEventListener() {} };
+    const modules = createHostModules({ store: contributions, win, holds: createHolds({ win }), notice: () => null }).start();
+    t.after(() => modules.destroy());
+    const home = mountSettingsHome(content, { open() {}, store, modules,
+        ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({ supervisor_ready: true }) } } });
+    t.after(() => home.dispose());
+    await home.refresh();
+    await settle();
+    const entries = () => content.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
+    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    assert.deepEqual(entries(), ['voice:tts@r1']);
+    assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
+    modules.stop();  // this page's Panic
+    assert.deepEqual(entries(), ['voice:tts@r1'], 'the case stays, with Open');
+    payload = { contributions: [] };
+    await contributions.refresh();
+    assert.deepEqual(entries(), [], 'the skill left: no entry on the card');
+    assert.equal(door(), '1 skill · No MCP servers', 'and no count on the Extensions row');
 });
 
 test('showing the home reads only what is passive: no catalogue, no review pool, no wake, no refresh, no status poll', async (t) => {

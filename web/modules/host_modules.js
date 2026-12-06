@@ -237,8 +237,9 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         return { faults, held, stopped: mode === 'stopped' };
     }
 
+    // Follows the store: while running it mounts, retires and names; stopped or not, it tells the facts that moved.
     function sync() {
-        if (mode !== 'running') return;
+        if (mode !== 'running') { notifyFacts(); return; }
         const wanted = new Map(store.hostEntries().map((item) => [item.key, item]));
         for (const rec of [...mounts.values()]) {
             const item = wanted.get(rec.item.key);
