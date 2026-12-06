@@ -1139,6 +1139,28 @@ test('Web search opened cold follows the first read that lands, whoever made it,
     assert.deepEqual(facts(), ['openai', 'gpt-6', false, false, false], 'a read landing elsewhere does not rewrite the form being edited');
 });
 
+test('Web search ends on the document the reader accepted when its own read answers late with an older one', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.4' });
+    const reads = gatedReads(env.routes);
+    const container = new NodeStub();
+    const path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    const [source, model] = ['#s-websearch-source', '#s-websearch-model'].map((selector) => container.querySelector(selector));
+    const neighbour = readSettings();  // made elsewhere after the page's own read, and answered first
+    await settle();
+    await reads.answer(1);
+    await neighbour;
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'the open form takes the read that landed');
+    // The page's own read answers last with what the server held before: the reader keeps the newer document, and so does the form.
+    Object.assign(server.values, { OUROBOROS_WEBSEARCH_BACKEND: 'auto', OUROBOROS_WEBSEARCH_MODEL: 'older-model' });
+    await reads.answer(0);
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'an overtaken answer puts no older document on the form');
+});
+
 test('Local model applies what a deployment fixes from the first read that lands, its own or another page\'s', async (t) => {
     forgetSettingRows();
     const env = setup(t);

@@ -1060,6 +1060,56 @@ for (const path of ['computer', 'permissions']) {
     });
 }
 
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows ends on the document the reader accepted when its own read answers late with an older one`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        let newer = false;  // the newer document: reached on the network, an organization holding Access at Pro
+        server.document = () => {
+            const read = document();
+            if (!newer) return read;
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            await gate.promise;
+            return answer(url, init);
+        });
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        const own = gates.slice();
+        assert.ok(own.length > 0, 'the page made its own read');
+        newer = true;
+        const neighbour = readSettings();  // made elsewhere after the page's own, and answered first
+        await settle();
+        gates.at(-1).resolve();
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        const facts = () => (path === 'computer' ? container.querySelector('[data-lan-address]').textContent
+            : row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue).includes('cyber_pro'));
+        const landed = facts();
+        if (path === 'computer') assert.match(landed, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address the newer read gives');
+        else assert.equal(landed, false, 'Permissions offers nothing the organization closes');
+        // The page's own read answers last with what the server held before: the page keeps the newer document.
+        newer = false;
+        own.forEach((gate) => gate.resolve());
+        await settle();
+        assert.deepEqual(facts(), landed, 'an overtaken answer puts no older document on the page');
+        handle.unmount();
+    });
+}
+
 test('Your rules follows the reads made anywhere: its own fails while a newer one runs, then says what that one and the next find', async (t) => {
     forgetSettingRows();
     forgetUnsavedRules();

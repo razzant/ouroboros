@@ -93,9 +93,8 @@ function rowsPage(path, { ids, draw, tune = null, bind = null, paint = null, sho
             paint?.(container, settings, row);
         };
         const read = async () => {
-            let settings;
-            try { settings = await ctx.readSettings(); } catch { return; }  // the rows keep what they show
-            if (!gone) apply(settings);
+            await ctx.readSettings().catch(() => null);  // none read yet: the rows keep what they show
+            if (!gone && settingsSnapshot()) apply(settingsSnapshot());  // the accepted document, never an overtaken return
         };
         const follow = () => { if (!known && settingsSnapshot()) apply(settingsSnapshot()); };
         const onShown = (event) => {

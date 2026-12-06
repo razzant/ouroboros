@@ -1549,9 +1549,8 @@ function mountWebSearch(container, { path, ctx }) {
         void showPreview();
     };
     const read = async () => {
-        let settings;
-        try { settings = await ctx.readSettings(); } catch { settings = settingsSnapshot(); }
-        adopt(settings);
+        await ctx.readSettings().catch(() => null);
+        adopt(settingsSnapshot());  // the document the reader accepted, never this read's return that a newer one overtook
     };
     // Until a read has filled the form, it follows every read: one that lands, whoever made it, is adopted.
     const follow = () => { if (!asRead) adopt(settingsSnapshot()); };
