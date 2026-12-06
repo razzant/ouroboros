@@ -173,6 +173,14 @@ def attempt_roster(root, attempt):
                   review_contract=str(attempt.review_contract_fingerprint or ""))
 
 
+def offered_now(ctx, root, attempt, record):
+    """The record's offer read as its choice reads each stopped seat's start, on the attempt roster in hand (#4281)."""
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.review_continuation import checked_offers
+
+    return checked_offers(ctx, custody_root(ctx), record, attempt_roster(root, attempt))
+
+
 def continue_or_repair(ctx, root, attempt, record, selections):
     """An explicit choice (``selections``), else the repair of an already recorded one; ``None`` facts when
     neither applies. Returns the record, the attempt row read again, and what this call decided or projected."""
@@ -239,7 +247,8 @@ def _with_run_answers(ctx, attempt, record, result):
 
     revised = retain_original_run_answers(ctx, attempt, record, result)
     if revised is not None:
-        record, result = revised, {**result, **review_result(revised, reused=result.get("reused", True))}
+        record, result = revised, {**result, **{k: v for k, v in review_result(revised, reused=result.get("reused", True)).items()
+                                                if k != "continuable_seats"}}  # the offer read on the roster stays (#4281)
     read_original_run_answers(ctx, attempt.task_id, result["rows"])
     return record, result
 
@@ -282,6 +291,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     if record.get("state") == "settled" and not (read_only and open_additional_seats(record)):
         ctx._left_review_wait = None
         result = {**review_result(record, reused=True), **({"continuation": continuation} if continuation else {})}
+        result.update(offered_now(ctx, root, attempt, record) if result["continuable_seats"] else {})
         try:
             reconcile_collected_attempt(root, ledger_root(ctx), attempt, record)
         except ReviewStateLockError as exc:
@@ -337,28 +347,29 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     except (OSError, StoreError, ValueError):
         latest = None  # this call already has a durable canonical readback
     result = review_result(latest or settled, reused=not continuation)
+    result.update(offered_now(ctx, root, attempt, latest or settled) if result["continuable_seats"] else {})
     if row_deferred:
         result["attempt_row"] = row_deferred
     return {**result, "continuation": continuation} if continuation else result
 
 
 def commit_offer(ctx, record_id):
-    """A commit outcome without the handback (an owner's stop, a refusal after the wave): the exact
-    reference and offer of its stopped session seats, or ``""``. Choosing one is the same commit tool's own
-    collection of that paid gate (``prepare_commit_collection``), never an automatic send."""
-    from ouroboros.review_continuation import offers_for
-    from ouroboros.review_ledger import ledger_root, load_record
+    """A commit outcome outside the handback names its stopped seats' checked offers or reasons for refusal."""
+    from ouroboros.review_continuation import record_with_continuation_candidates
     from ouroboros.review_state import load_state
+    from ouroboros.tools.commit_gate import COMMIT_SEAT_CHOICE
 
-    offers = offers_for(ctx, record_id)
-    attempt = next((row for row in reversed(load_state(pathlib.Path(ctx.drive_root)).attempts)
-                    if row.review_record_id == record_id and row.task_id == str(ctx.task_id)), None) if offers else None
+    record = record_with_continuation_candidates(ctx, record_id)
+    if not record:
+        return ""
+    root = pathlib.Path(ctx.drive_root)
+    attempt = next((row for row in reversed(load_state(root).attempts)
+                    if row.review_record_id == record_id and row.task_id == str(ctx.task_id)), None)
     if attempt is None:
         return ""
-    return ("\nA reviewer in continuable_seats stopped with work its engine can continue: the same commit tool with "
-            "review_reference and continue_seats (no author_disposition) continues it in the same wave over its frozen "
-            "subject, inside this paid gate when the reviewed bytes are staged, else read-only.\n" + json.dumps({"review_reference": reference_for(load_record(ledger_root(ctx), record_id), attempt),
-                                           "continuable_seats": offers}, ensure_ascii=False, default=str))
+    offers = offered_now(ctx, root, attempt, record)
+    words = COMMIT_SEAT_CHOICE if offers["continuable_seats"] else "Reviewer continuation unavailable."
+    return f"\n{words}\n" + json.dumps({"review_reference": reference_for(record, attempt), **offers}, ensure_ascii=False, default=str)
 
 
 def state_busy_refusal(exc):
@@ -415,7 +426,7 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
     own = attempt.task_id == str(ctx.task_id)
     staged = git_mod._fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))
     exact = own and staged.get("fingerprint") == attempt.pre_review_fingerprint
-    if continue_seats is None and (read := settled_read(ctx, attempt, record, exact=exact, staged=staged)):
+    if continue_seats is None and (read := settled_read(ctx, root, attempt, record, exact=exact, staged=staged)):
         return read
     if attempt.raw_stripped:  # a compacted row keeps no roster to rejoin, and custody is never rebuilt from it
         raise ValueError("the returned review outcome is missing or no longer has its exact evidence")
@@ -430,7 +441,7 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
     return attempt
 
 
-def settled_read(ctx, attempt, record, *, exact, staged):
+def settled_read(ctx, root, attempt, record, *, exact, staged):
     """A non-resumable gate returns its exact closed outcome; a compacted row cannot rejoin an open adviser."""
     from ouroboros.review_ledger import ledger_root, seat_open
     from ouroboros.tools.commit_gate import commit_readback_text
@@ -441,15 +452,16 @@ def settled_read(ctx, attempt, record, *, exact, staged):
     if settled is None or (exact and not attempt.raw_stripped):
         return ""
     result = review_result(settled, reused=True)
+    if result["continuable_seats"]:
+        result.update(offered_now(ctx, root, attempt, settled))
     if attempt.raw_stripped and any(seat_open(row) for row in result["rows"]):
-        result.update(continuable_seats=[], collection_gap="The counted outcome is retained. An additional adviser's "
+        result.update(collection_gap="The counted outcome is retained. An additional adviser's "
                       "outcome is unknown: the compacted attempt no longer holds a roster to collect it.")
     return commit_readback_text(ctx, attempt, settled, staged, result, "Review outcome already settled, returned read-only")
 
 
 def read_only_collection(ctx, root, attempt, record, staged, continue_seats=None):
-    """Read-only commit collection (#2797, #2901): joins own wave without projecting continuations, or attaches to a
-    Continue predecessor's wave with no dispatch authority; explicit ``continue_seats`` is the sole sending act."""
+    """Collect the original commit wave without landing; only an explicit ``continue_seats`` can send."""
     from ouroboros.review_ledger import ledger_root, load_record, seat_open
     from ouroboros.store import StoreError
     from ouroboros.tools.commit_gate import commit_readback_text
@@ -468,17 +480,19 @@ def read_only_collection(ctx, root, attempt, record, staged, continue_seats=None
         if not saved or not set(selected) <= {row.get("operation_id") for row in saved["rows"] if not seat_open(row)}:
             raise
         result = {**review_result(saved, reused=False), "continuation": {"selected_outcomes_retained": True}}
+        if result["continuable_seats"]:
+            try:
+                _, refreshed = locate_commit_source(ctx, reference_for(saved, attempt), record_id=saved["record_id"])
+            except (OSError, StoreError, ValueError):
+                refreshed = None  # the ledger still stands; a row from the old roster cannot authorize a new operation
+            result.update(offered_now(ctx, root, refreshed or attempt, saved))
     return commit_readback_text(ctx, attempt, {**record, "state": result["state"], "rows": result["rows"]}, staged, result,
                            "Review outcome collected read-only")
 
 
 def attached_collection(ctx, root, attempt, record):
-    """A recorded Continue predecessor's commit wave read by its successor (#2901), with no dispatch authority over it:
-    its original operations are collected at $0 as a wave its author left (``review_pause._left_seats``): a retained
-    outcome, a bound run read attach-only to its terminal state; a live worker or an unbound start is left as it is,
-    never joined, replayed or sent again. What they settled lands on the record and, closed seats only, on the
-    predecessor's attempt row (``settle_collected_attempt``); retirement or contention there defers only that optional
-    projection (``attempt_row``), after the canonical record owns the result."""
+    """A verified successor collects the predecessor's wave attach-only, never sending or rejoining its workers.
+    The ledger settles first; a busy predecessor attempt row defers only its closed-seat projection."""
     from ouroboros import review_pause
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_ledger import ledger_root
@@ -493,6 +507,7 @@ def attached_collection(ctx, root, attempt, record):
     wave, seats, gap = review_pause._left_seats(left)
     settled = None if gap else review_pause._settle_left_record(left, seats, final=False)
     result = review_result(settled or record, reused=True)
+    result.update(offered_now(ctx, root, wave or attempt, settled or record) if result["continuable_seats"] else {})
     try:
         if settled is not None and wave is not None and (closed := [seat for seat in seats if not _row_is_pending(seat)]):
             settle_collected_attempt(root, wave, closed, settled, ledger=ledger_root(ctx))

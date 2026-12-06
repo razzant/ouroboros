@@ -205,19 +205,18 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     from ouroboros.owner_wait import worker_owner_wait
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.conversation_lane import ConversationAdmissionUnconfirmed, armed
 
     pool = _pool()
     task = meta["task"]
     task_id = str(task["id"])
     if meta.get("_unpublished"):  # the row is not on disk yet: no executor may hold the turn (a truthful refusal)
-        raise RuntimeError(f"conversation turn {task_id} was admitted but its row could not be published")
+        raise ConversationAdmissionUnconfirmed()
     if meta.get("worker_id") is not None:
         raise RuntimeError(f"conversation turn {task_id} is already held by carrier {meta['worker_id']}")
     owner = dict(task.get("_execution_owner") or {})
     owner.update(lane=LANE_CONVERSATION, executor=executor)
     task["_execution_owner"] = owner
-    from supervisor.conversation_lane import armed
-
     presence = bool(task.get("_presence_run"))
     # #3149: a Presence body on a host thread takes a NEGATIVE pseudo-slot id, never an
     # address the pool could own; a degraded direct-chat/call executor keeps the base
@@ -264,6 +263,7 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
         from supervisor.worker_process import run_worker_task
 
         try:
+            _disclose(task, executor, reason)  # only a thread that actually started can record an execution
             run_worker_task(agent, dispatched, wid=wid, out_q=out_q, repo_dir=str(pool.REPO_DIR),
                             drive_root=str(pool.DRIVE_ROOT), on_failure=on_failure)
             slot.proc.exitcode = 0
@@ -283,14 +283,13 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     meta["worker_id"] = wid
     meta["dispatched_at"] = time.time()
     meta["executor"] = executor
-    _disclose(task, executor, reason)
     queue.persist_queue_snapshot(reason="conversation_turn_inline")
     try:
         slot.proc.start()
     except RuntimeError as exc:
         # The process can start no thread: nothing ran. The pseudo-slot and the activity entry leave, the
         # row returns to "admitted, awaiting a carrier" (its owner record names the worker executor again),
-        # and the caller learns it by type: the Host answers a typed retry, the tick tries again later.
+        # and the caller learns it by type: the Host can answer a retry; an owner turn stays Preparing.
         registry.unregister(task_id)
         if pool.WORKERS.get(wid) is slot:
             pool.WORKERS.pop(wid)
@@ -305,7 +304,7 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
 
 
 class InlineExecutorUnavailable(RuntimeError):
-    """The inline executor's thread could not start: nothing ran, the admitted row still awaits a carrier."""
+    """The thread could not start: nothing ran. The admitting door owns the remaining row."""
 
 
 def arm_inline_stop(task_id: str) -> None:
@@ -369,7 +368,7 @@ def run_inline_turn(
 
     client_msg_id = _client_message_id(task_metadata)
     task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata)
-    agent = None
+    inline_start_withdrawn = False
     try:
         if realtime_turn is not None:
             from ouroboros.live_conversation import LiveConversationTurn
@@ -406,20 +405,21 @@ def run_inline_turn(
                         realtime_turn=realtime_turn,
                         on_failure=lambda runner, error: _inline_failure({**admitted, "agent": runner}, error),
                     )
-            except Exception:
-                # The body never started here and no carrier may take a process-local turn:
-                # the row leaves with the refusal (reported below), never awaiting a carrier.
-                # (A row some executor does hold keeps it: the refusal names it, nothing unseats it.)
+            except Exception as exc:
+                # A process-local turn cannot await another carrier. Withdraw only our own
+                # unbound reservation; neither other failures nor a different row prove nonstart.
                 with queue._queue_lock:
                     if _pool().RUNNING.get(str(task["id"])) is meta and meta.get("worker_id") is None:
                         _pool().RUNNING.pop(str(task["id"]))
+                        inline_start_withdrawn = isinstance(exc, InlineExecutorUnavailable)
                     queue.persist_queue_snapshot(reason="conversation_turn_inline_refused")
                 raise
         _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"})
         return meta
     except Exception as e:
         _report_direct_chat_error({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id,
-                                   "task_metadata": task_metadata, "realtime_turn": realtime_turn, "agent": agent}, e)
+                                   "task_metadata": task_metadata, "realtime_turn": realtime_turn, "agent": None}, e,
+                                  inline_start_withdrawn=inline_start_withdrawn)
         return None
 
 

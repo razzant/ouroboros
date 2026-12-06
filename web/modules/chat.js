@@ -3200,6 +3200,10 @@ export function createChatInstance({
 
     onWs('log', (msg) => {
         if (!msg?.data) return;
+        if (isMain && msg.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(msg.data.task_id))) {
+            portals.reflectRecoveredOutcome(msg);
+            return;
+        }
         // A log frame carries its task's canonical Project chat_id: only that panel builds/animates/finalizes its
         // card; a legacy frame without one goes to Main.
         if (!isMyLogThread(msg)) return;

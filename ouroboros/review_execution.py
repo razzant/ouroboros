@@ -1345,6 +1345,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         return drive
 
     def _run_session(self) -> None:
+        from ouroboros.review_continuation import PREFIX
+
         request, slot = self.assignment.request, self.assignment.slot
         try:  # Local argument preparation, before any delegated transport can run.
             root, drive, prompt = str(request.session_root or "").strip(), self._custody_drive(), self.session_prompt
@@ -1380,7 +1382,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 checking_source=getattr(request, "checking_source", None) or None,
                 answer_binding=(review_operation_binding(request, slot, self.assignment.call_id)
                                 if request.surface == "multi_model_review" else None),
-                first_send_only=bool(self._first_send_only and not self._handoff_entered),
+                first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
+                                 or (self._first_send_only and not self._handoff_entered)),
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:

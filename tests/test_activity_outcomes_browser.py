@@ -73,7 +73,7 @@ def _seed(root, monkeypatch):
     workers.PENDING.append({"id": "paused-root", "type": "task", "chat_id": 1, "root_task_id": "paused-root",
                             "title": "Budget-paused draft", "_budget_pause": {"reason": "budget"}})
     assert queue.persist_queue_snapshot("activity outcome fixture")
-    return workers
+    return queue, workers
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -83,7 +83,9 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
     from ouroboros.outcomes import public_task_result
     from ouroboros.task_results import load_task_result
 
-    _seed(tmp_path, monkeypatch)
+    from tests.test_chat_history_paging_browser import _seed_project_terminal_history, _TERMINAL_CASES
+
+    queue_store, workers = _seed(tmp_path, monkeypatch)
     posts = []
     reads = {"state": "complete", "queue": "ok"}
 
@@ -199,6 +201,8 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     page.close()
 
                 page = browser.new_page(viewport={"width": 1200, "height": 620})
+                errors = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
                 page.route("**/api/**", api)
                 menu = page.locator("body > .task-control-menu")
 
@@ -266,6 +270,29 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                 load()
                 expect(queue.locator(".activity-read-status")).to_contain_text("Current state is unknown")
                 expect(queue).not_to_contain_text("Nothing running")
+                # A physical slot can still be present in the published snapshot when its result lands.
+                # Join the queue to the real census at the same attempt, then let the slots retire.
+                tasks = _seed_project_terminal_history(tmp_path)
+                for tid, task in tasks.items():
+                    workers.RUNNING[tid] = {"task": task, "started_at": time.time() - 12, "attempt": task["_attempt"]}
+                assert queue_store.persist_queue_snapshot("project outcomes with their worker slots")
+                reads.update(state="complete", queue="ok")
+                load()
+                for tid, phase, _, _ in _TERMINAL_CASES:
+                    project_row = queue.locator(".activity-row").filter(has=page.locator(f'[data-id="{tid}"]'))
+                    badge = project_row.locator("[data-activity-phase]")
+                    expect(badge).to_be_visible()
+                    expect(badge).to_have_text(phase)
+                    project_row.screenshot(path=evidence / f"activity-{tid}-{engine}.png", animations="disabled")
+                for tid in tasks:
+                    del workers.RUNNING[tid]
+                assert queue_store.persist_queue_snapshot("project slots retired")
+                load()
+                expect(queue.locator('[data-id="done-root"]').locator("xpath=../..")).to_contain_text("Done")
+                for tid in tasks:
+                    expect(queue.locator(f'[data-id="{tid}"]')).to_have_count(0)
+                queue.screenshot(path=evidence / f"activity-retired-{engine}.png", animations="disabled")
+                assert errors == []
                 (evidence / f"activity-outcomes-{engine}-posts.json").write_text(json.dumps(posts, indent=2),
                                                                                 encoding="utf-8")
             finally:
@@ -288,7 +315,7 @@ def test_resume_withdrawn_by_the_accepted_state_while_an_unrelated_read_is_held(
     from ouroboros.outcomes import public_task_result
     from ouroboros.task_results import load_task_result
 
-    workers = _seed(tmp_path, monkeypatch)
+    _, workers = _seed(tmp_path, monkeypatch)
     posts = []
     state_gets = []
     reads = {"hold_schedules": False}

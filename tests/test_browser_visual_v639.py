@@ -62,9 +62,12 @@ def test_browser_disconnect_after_click_never_replays_action(monkeypatch):
     monkeypatch.setattr(browser, "_ensure_browser", lambda ctx, *a, **k: (page, ctx.browser_state))
     monkeypatch.setattr(browser, "_readonly_subagent", lambda ctx: False)
     monkeypatch.setattr(browser, "_is_infrastructure_error", lambda ctx: True)
-    result = browser._browser_action(_action_ctx(), "click", selector="#submit")
+    ctx = _action_ctx()
+    ctx._active_builtin_tool_result = None
+    result = browser._browser_action(ctx, "click", selector="#submit")
     assert seen == ["click"]
     assert "BROWSER_ACTION_OUTCOME_UNKNOWN" in result
+    assert ctx._active_builtin_tool_result.meta["operation_outcome"] == "unknown"
 
 
 def _clicking(monkeypatch, *, click_error=None, settle_error=None, fill_error=None):

@@ -1205,7 +1205,8 @@ def _resolve_forced_delivery_control(
     adopted. A request that is not adopted or rejected consumes nothing (latch, subject, binding, stop, silence).
     ``relay_replies`` naming an offered relay (its id or its source row) is a request too: without its action it is
     refused, never prose; any other ``relay_replies`` field is the author's data."""
-    from ouroboros.loop_delivery import _parse_delivery_control_body, apply_delivery_subject_decision
+    from ouroboros.loop_completion_schema import apply_forced_completion_subject
+    from ouroboros.loop_delivery import _parse_delivery_control_body
     from ouroboros.tools.control_runtime import extract_forced_work_replies, open_work_reply_ids
 
     tools = getattr(ctx, "tools", None)  # ``forced_work_reply_prompt_clause`` offers these returns
@@ -1245,38 +1246,35 @@ def _resolve_forced_delivery_control(
             held_sha256=getattr(tools_ctx, "_completion_held_sha256", ""))
         return resolved, REASON_DELIVERY_CONTROL_DEGRADED if degraded else "", retained, False
     envelope = ("presence_finish",) if presence_armed else (("relay_replies",) if native_call is None and requested(body) else ())
-    resolved, retained, degraded, consumed, replaced = _loop()._resolve_forced_delivery_control_body(
+    resolved, retained, envelope_degraded, consumed, replaced = _loop()._resolve_forced_delivery_control_body(
         body, candidate, armed=armed, envelope_keys=envelope, messages=getattr(ctx, "messages", None),
         held_sha256=getattr(tools_ctx, "_completion_held_sha256", ""), tool_ctx=tools_ctx, native=native_call is not None)
-    if native_call is not None and degraded and not kept and extracted and not requested(extracted):
+    if native_call is not None and envelope_degraded and not kept and extracted and not requested(extracted):
         resolved = _loop()._resolve_forced_delivery_control_body(extracted, None, armed=armed)[0]
-    consumed = consumed and not degraded  # a rejected control leaves the latch and every binding as they were
-    selected = consumed  # the request's own bytes; a refused subject below keeps them
+    consumed = consumed and not envelope_degraded  # a rejected envelope leaves the latch and every binding as they were
+    selected = consumed  # the request's own bytes; an acceptance-subject refusal below keeps them
+    subject_degraded = False
+    subject_blocks_selection = False
+    if consumed:
+        parsed, duplicate, embedded = _parse_delivery_control_body(body)
+        if not duplicate and not embedded:
+            subject_degraded = not apply_forced_completion_subject(tools_ctx, ctx, llm_trace, parsed, candidate)
+            # An offered draft may be selected only after its fresh source acknowledgement;
+            # a refusal there means the draft itself was never authorized. A literal
+            # answer's refusal degrades only its acceptance binding (as on the base).
+            subject_blocks_selection = bool((tools_ctx._forced_completion or {}).get("error"))
     if presence_armed and isinstance(tools_ctx._presence_forced_pending, dict):
         parsed, _, _ = _parse_delivery_control_body(extracted)
-        if degraded or not (isinstance(parsed, dict) and parsed.get("action") in {"finish", "stop"}):
+        if envelope_degraded or subject_blocks_selection or not (
+                isinstance(parsed, dict) and parsed.get("action") in {"finish", "stop"}):
             # A declaration cannot speak unless its outer control positively chose the final record.
             tools_ctx._presence_forced_pending = None
             tools_ctx._presence_forced_declaration = {
                 "status": "invalid", "reason": "the delivery-control envelope was rejected"}
     if consumed:
+        if subject_blocks_selection:
+            return (candidate.full_text if kept else ""), REASON_DELIVERY_CONTROL_DEGRADED, kept, False
         tools_ctx._delivery_control_required = False
-        parsed, duplicate, embedded = _parse_delivery_control_body(body)
-        # A null subject names none, as finish_task's own staging drops it: nothing to acknowledge or degrade.
-        if (not duplicate and not embedded and isinstance(parsed, dict)
-                and parsed.get("acceptance_subject") is not None):
-            applied, error = (
-                apply_delivery_subject_decision(ctx.tools, ctx, llm_trace, parsed["acceptance_subject"])
-                if ctx is not None and llm_trace is not None else
-                (False, "forced subject has no current source observation context")
-            )
-            if llm_trace is not None:
-                llm_trace["forced_acceptance_subject"] = {"applied": applied, "reason": error}
-            if not applied:
-                degraded = True
-                if ctx is not None and llm_trace is not None and isinstance(candidate, _loop().DeliveryCandidate):
-                    candidate.acceptance_binding = _loop()._forced_unaccepted_binding(
-                        ctx.tools, candidate, REASON_DELIVERY_CONTROL_DEGRADED)
     request = (tools_ctx._forced_completion or {}).get("request")
     if selected and not presence_armed and native_call is None and isinstance(request, dict):
         tools_ctx._forced_work_replies_pending = extract_forced_work_replies(body)
@@ -1284,6 +1282,7 @@ def _resolve_forced_delivery_control(
         # The author's stop travels with its selected bytes, as its silence does (a refused subject degrades the binding).
         llm_trace["task_completion"] = {"action": "stop", "rationale": request["rationale"],
             "answer_sha256": hashlib.sha256(resolved.encode("utf-8")).hexdigest(), "source": "forced_completion"}
+    degraded = envelope_degraded or subject_degraded
     return resolved, REASON_DELIVERY_CONTROL_DEGRADED if degraded else "", retained, replaced
 
 

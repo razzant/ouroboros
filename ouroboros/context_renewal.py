@@ -14,8 +14,8 @@ any row written before host state was bound to its text, which may hold merged o
 Ouroboros's outward dialogue; the mind's authored notes (actor capsules) and a predecessor's
 notes; the current review decisions; the address records the refusal passes wrote since the
 newest note; and the mind's own prose since its newest note, including the visible text it wrote
-beside a tool call. Chosen reads (their whole exchange) and explicitly restored sources stay whole; the image a leaving
-batch's viewing call attached before its results leaves with it. The record lists each removed tool exchange since the
+beside a tool call. Chosen reads (their whole exchange) and explicitly restored sources stay whole; the image (or its
+exact floor placeholder) a leaving batch's viewing call attached before its results leaves with it. The record lists each removed tool exchange since the
 newest note with its typed facts, shown or never shown. Unasked tool units, replies
 the notes already cover, host state the host sends afresh (facts, clock, roster and skill snapshots,
 bound and unchanged), superseded review copies and earlier address records leave the view;
@@ -126,15 +126,26 @@ def _exchange_unit(messages, start, end):
 
 def _image_attachment(row):
     """An image the viewing tool attached while its batch ran (``tools/vision.attach_local_image_to_context``): an
-    untyped user row of image blocks, each beside the caption block it records itself (``_caption``). Any other key,
-    block or text makes it a row of its own that stays: a notice the host writes before closing an interrupted call
-    (a Resume's ``budget_pause._resume_disclosure``), a reply merged into the row, a row of another producer."""
+    untyped user row of image blocks (or their exact ``context_images.image_placeholder`` forms, in either reader
+    rendering), each beside the caption block it records itself (``_caption``). Any other key, block or text makes it a
+    row of its own that stays: a notice the host writes before closing an interrupted call
+    (a Resume's ``budget_pause._resume_disclosure``), a reply merged into the row, a row of another producer, an altered
+    placeholder."""
+    from ouroboros.context_images import image_placeholder
+
+    def _floor_placeholder(block):
+        if not isinstance(block, dict) or not block.get("_evicted_image"):
+            return False
+        return any(block == image_placeholder(block, reader_available=available) for available in (True, False))
+
     content = row.get("content")
     if row.get("role") != "user" or set(row) != {"role", "content"} or not isinstance(content, list):
         return False
     images = [block for block in content if isinstance(block, dict) and block.get("type") in ("image_url", "image")]
-    captions = {block.get("_caption") for block in images} - {None, ""}
-    return bool(images) and all(any(block is image for image in images) or (
+    placeholders = [block for block in content if _floor_placeholder(block)]
+    media = images + placeholders
+    captions = {block.get("_caption") for block in media} - {None, ""}
+    return bool(media) and all(any(block is item for item in media) or (
         isinstance(block, dict) and set(block) == {"type", "text"} and block["type"] == "text"
         and isinstance(block["text"], str) and block["text"] in captions) for block in content)
 

@@ -58,7 +58,8 @@ def host_context(data_dir: Any) -> Any:
     key = str(pathlib.Path(data_dir).resolve())
     with _CONTEXTS_LOCK:
         if key not in _CONTEXTS:
-            _CONTEXTS[key] = HostServiceContext(pathlib.Path(data_dir))
+            # The peer door shares the embedded service even before its HTTP routes mount.
+            _CONTEXTS[key] = HostServiceContext(pathlib.Path(data_dir), managed_queue=True)
             _EARLY.add(key)
         return _CONTEXTS[key]
 
@@ -142,7 +143,7 @@ def presence_intake(ctx: Any, skill_name: str, admission: Any, event: Any, event
             on_dispatch(execution)
         dispatch_presence_turn(execution, drive_root=root, skill_name=skill_name, admission=admission,
                                event=event, event_payload=event_payload, staged_files=staged_files,
-                               gate_wait=continuing < 2)
+                               gate_wait=continuing < 2, managed_queue=ctx.managed_queue)
 
     execution, _started = ctx.presence_turns.start_or_dispatch(
         turn_id, identity=identity,

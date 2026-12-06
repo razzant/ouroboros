@@ -801,7 +801,8 @@ def test_one_publication_for_all_ready_pauses_and_none_for_unready(tmp_path, mon
     assert not wake_ready_sleepers(q) and len(barriers) == 1
 
 
-def _sleep_after_consumed_resume(tmp_path, monkeypatch, *, fold_first=True, **second_arm):
+def _sleep_after_consumed_resume(tmp_path, monkeypatch, *, fold_first=True, before_second=None,
+                                 park_second=True, expect_second_park=True, **second_arm):
     import copy
     from ouroboros import budget_pause, model_sleep, owner_wait
     from supervisor.events_budget import _handle_budget_pause
@@ -823,9 +824,12 @@ def _sleep_after_consumed_resume(tmp_path, monkeypatch, *, fold_first=True, **se
     ctx.repo_dir, ctx._loop_mailbox_seen_ids, ctx._budget_paused_sec = tmp_path, set(), 0.0
     ctx.event_queue = SimpleNamespace(put=events.append)
 
-    def park_cold(**arm):
+    def park_cold(*, expect_park=True, **arm):
         ctx._model_sleep, ctx._owner_wait_requested, ctx._owner_wait_deadline_at = None, "", ""
         assert '"reason": "sleep_armed"' in _await_tool(ctx, mode="cold", **arm)
+        if not expect_park:
+            budget_pause.enter_cold_sleep(limit_ctx)
+            return None
         with pytest.raises(budget_pause.BudgetPauseRequested) as raised:
             budget_pause.enter_cold_sleep(limit_ctx)
         budget_pause.end_dispatch_fence("sleeper")
@@ -855,7 +859,10 @@ def _sleep_after_consumed_resume(tmp_path, monkeypatch, *, fold_first=True, **se
     limit_ctx.messages, limit_ctx.round_idx = restored_messages, restored_round + 1
     sent.clear()
     events.clear()
-    return queue, workers, sup, ctx, limit_ctx, sent, events, first_pause, first_grant, consumed_evt, carrier, park_cold(**second_arm)
+    if before_second:
+        before_second(ctx, sup, workers)
+    second = park_cold(expect_park=expect_second_park, **second_arm) if park_second else None
+    return queue, workers, sup, ctx, limit_ctx, sent, events, first_pause, first_grant, consumed_evt, carrier, second
 
 
 @pytest.mark.parametrize("source", ["time", "mail"])
@@ -1070,3 +1077,310 @@ def test_automatic_sleep_wake_grants_no_new_child_selection_while_preserving_exp
     assert explicit["ok"] is True
     assert eb.live_root_resume_grant(queue, "sleeper", tmp_path)["grant_id"] == explicit["grant_id"]
     assert queue.resume_budget_paused_task("held-model", selected_by="sleeper")["ok"] is True
+
+
+@pytest.mark.parametrize("delivery", ["supervisor_first", "sleep_boundary_first", "deferred", "reply_lost",
+                                      "receipt_missing", "file_write_failed", "consumed_at_latest_write",
+                                      "definitely_unsent", "refused"])
+def test_cold_sleep_observes_one_child_resume_before_the_next_park(tmp_path, monkeypatch, delivery):
+    """Run a legitimate choice through the tool and supervisor, varying only transport/confirmation order."""
+    import queue as std_queue
+
+    from ouroboros import budget_pause, config, work_stop
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests.test_restart_retention import _queued
+
+    submitted, handled, tries = [], [], []
+    observed, rows = {}, {}
+    original_read = work_stop.read_resume_attempt
+    original_child_read = work_stop.read_child_resume_outcome
+    original_keep_attempt = work_stop._keep_attempt
+
+    def setup(ctx, sup, workers):
+        for task_id in ("chosen-child", "other-child"):
+            write_task_result(tmp_path, task_id, STATUS_SCHEDULED, chat_id=0,
+                              root_task_id="sleeper", parent_task_id="sleeper", delegation_role="subagent")
+            rows[task_id] = row = _queued(task_id, root_task_id="sleeper", parent_task_id="sleeper",
+                                          delegation_role="subagent")
+            eb.hold_budget_row(row, reason=eb.HOLD_SAVED_WORK, result_root=tmp_path)
+            workers.PENDING.append(row)
+        ctx.pending_events = []
+        first = budget_pause.budget_pause_row(tmp_path, "sleeper")
+        assert first["grant"]["consumed_at"]
+
+        def apply():
+            assert budget_pause.budget_pause_row(tmp_path, "sleeper")["pause_id"] == first["pause_id"]
+            (request,) = submitted
+            handled.append(request["request_id"])
+            eb._handle_budget_resume_child(request, sup)
+            if delivery == "consumed_at_latest_write":
+                assert observed["consumed_at_latest_write"] == request["request_id"]
+                assert not work_stop._child_resume_outcome_path(tmp_path, "sleeper", request["request_id"]).exists()
+
+        def put(event):
+            assert event["type"] == "budget_resume_child"
+            tries.append(event["request_id"])
+            if delivery == "definitely_unsent" or delivery == "deferred" and len(tries) == 1:
+                raise std_queue.Full
+            submitted.append(event)
+            if delivery in {"supervisor_first", "receipt_missing", "refused"}:
+                apply()
+            if delivery == "reply_lost":
+                raise BrokenPipeError("synthetic lost send reply")
+
+        def read(root, requester, task_id, request_id):
+            result = original_child_read(root, requester, task_id, request_id)
+            if submitted and not handled:
+                assert not result
+                apply()  # the body observes no answer until this original request is handled
+            return result
+
+        if delivery == "receipt_missing":
+            monkeypatch.setattr(work_stop, "_keep_attempt", lambda *_args: False)
+        if delivery in {"receipt_missing", "file_write_failed"}:
+            monkeypatch.setattr(work_stop, "keep_child_resume_outcome", lambda *_args: None)
+        if delivery == "consumed_at_latest_write":
+            def keep_then_consume(root, task_id, record):
+                kept = original_keep_attempt(root, task_id, record)
+                if task_id == "chosen-child" and (request_id := record.get("request_id")):
+                    assert original_child_read(root, "sleeper", task_id, request_id)["ok"] is True
+                    work_stop.retire_child_resume_outcome(root, "sleeper", request_id)
+                    observed["consumed_at_latest_write"] = request_id
+                return kept
+
+            monkeypatch.setattr(work_stop, "_keep_attempt", keep_then_consume)
+        if delivery == "refused":
+            # An ordinary independent owner Resume already released the target.
+            from supervisor.queue_transitions import resume_budget_paused_task
+            assert resume_budget_paused_task("chosen-child")["ok"]
+        if delivery in {"receipt_missing", "definitely_unsent"}:
+            monkeypatch.setattr(config, "CHILD_RESUME_CONFIRM_WAIT_SEC", 0.0)
+        monkeypatch.setattr(work_stop, "read_child_resume_outcome", read)
+        monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_args: None)
+        ctx.event_queue.put_nowait = put
+        observed["reply"] = join_ledger._resume_child_task(ctx, "chosen-child", reason="continue this ordinary work")
+        observed["pause_id"] = first["pause_id"]
+
+    expects_park = delivery not in {"receipt_missing", "definitely_unsent", "refused"}
+    queue, _workers, _sup, ctx, limit, _sent, _events, _p1, _grant, _cevt, _carrier, second = (
+        _sleep_after_consumed_resume(tmp_path, monkeypatch, before_second=setup,
+                                     expect_second_park=expects_park, senders=["peer-a"])
+    )
+    assert len(set(tries)) == 1 and len(tries) == (2 if delivery in {"deferred", "definitely_unsent"} else 1), observed
+    assert not ctx.pending_events, "no later flush can submit an ambiguous or already sent choice"
+    assert len(submitted) == len(handled) == (0 if delivery == "definitely_unsent" else 1)
+    if delivery == "receipt_missing":
+        assert rows["chosen-child"].get(eb.SELECTION_KEY), "the operation happened but its receipt is missing"
+    if delivery == "refused":
+        refusal = original_read(tmp_path, "chosen-child")
+        assert refusal["request_id"] == handled[0] and refusal["ok"] is False
+    if delivery == "reply_lost":
+        assert "unconfirmed" in observed["reply"].lower()
+    if expects_park:
+        record = original_read(tmp_path, "chosen-child")
+        assert record["request_id"] == handled[0] and record["ok"] is True
+        assert second["pause_id"] != observed["pause_id"]
+        _mail(tmp_path, "sleeper", "ready", sender="peer-a")
+        assert wake_ready_sleepers(queue)[0]["ok"] is True
+        assert eb.budget_resume_dispatch_allowed(queue, rows["chosen-child"])
+        assert not eb.live_root_resume_grant(queue, "sleeper", tmp_path)
+        assert eb.budget_hold_fact(rows["other-child"])
+    else:
+        assert budget_pause.budget_pause_row(tmp_path, "sleeper")["pause_id"] == observed["pause_id"]
+        notice = limit.messages[-1]["content"]
+        assert "cold sleep was not taken" in notice and tries[0] in notice
+        assert {"receipt_missing": "unconfirmed", "definitely_unsent": "was not submitted", "refused": "was not granted"}[delivery] in notice
+
+
+@pytest.mark.parametrize("outcome", ["lineage_refused", "unknown"])
+def test_child_resume_consumes_only_known_answer_and_default_wait_keeps_the_process(tmp_path, monkeypatch, outcome):
+    from ouroboros import budget_pause, config, store, work_stop
+    from supervisor import events_budget as eb, queue_transitions
+
+    monkeypatch.setattr(config, "CHILD_RESUME_CONFIRM_WAIT_SEC", 0.0)
+    # Set up the already-resumed sleeper; the second park is the action under test,
+    # and must not run until there is a tracked child selection to protect it from.
+    _, _, _, ctx, limit, _, _, first, *_ = _sleep_after_consumed_resume(tmp_path, monkeypatch, park_second=False)
+    request = {"type": "budget_resume_child", "requested_by": "sleeper", "task_id": "chosen-child",
+               "request_id": "ordinary-child-selection"}
+    ctx._model_sleep, ctx._owner_wait_requested = None, ""
+    ctx._child_resumes_before_sleep = {request["request_id"]: (request, "live")}
+    assert '"mode": "warm"' in _await_tool(ctx, senders=["peer-a"])
+    assert ctx._child_resumes_before_sleep
+    ctx._model_sleep, ctx._owner_wait_requested = None, ""
+
+    calls = []
+
+    def lost_reply(*args, **kwargs):
+        calls.append(kwargs["request_id"])
+        raise RuntimeError("synthetic lost reply after transition")
+
+    monkeypatch.setattr(queue_transitions, "resume_budget_paused_task", lost_reply)
+    row = {"id": "chosen-child", "parent_task_id": "sleeper"} if outcome == "unknown" else {}
+    sup = SimpleNamespace(DRIVE_ROOT=tmp_path, PENDING=[row], RUNNING={}, bridge=SimpleNamespace(push_log=lambda _: None))
+    monkeypatch.setattr(eb, "_address_ctx", lambda *_: None)
+    with store.open_store(tmp_path, write=True):
+        if outcome == "unknown":
+            with pytest.raises(RuntimeError, match="synthetic lost reply"):
+                eb._handle_budget_resume_child(request, sup)
+        else:
+            eb._handle_budget_resume_child(request, sup)
+    assert '"mode": "cold"' in _await_tool(ctx, mode="cold", senders=["peer-a"])
+    budget_pause.enter_cold_sleep(limit)
+    notice = limit.messages[-1]["content"]
+    assert "cold sleep was not taken" in notice and request["request_id"] in notice
+    assert budget_pause.budget_pause_row(tmp_path, "sleeper")["pause_id"] == first["pause_id"]
+    remains = work_stop.read_child_resume_outcome(tmp_path, "sleeper", "chosen-child", request["request_id"])
+    if outcome == "unknown":
+        assert "unconfirmed" in notice and remains["ok"] is None and calls == [request["request_id"]]
+        assert request["request_id"] in ctx._child_resumes_before_sleep
+    else:
+        assert "not_a_budget_paused_descendant" in notice and not remains and not calls
+        assert not ctx._child_resumes_before_sleep
+
+
+@pytest.mark.parametrize("case", ["late_grant", "later_owner_door", "child_ended", "still_unconfirmed",
+                                  "buffered_prefix", "buffered_uncertain_drain", "refused_once", "unsent_once"])
+def test_child_resume_outcome_across_cold_retry(tmp_path, monkeypatch, case):
+    import queue as std_queue
+    from ouroboros import budget_pause, config, model_sleep, owner_wait, work_stop
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_results import STATUS_COMPLETED, STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests.test_restart_retention import _queued
+
+    attempted, submitted, handled = [], [], []
+    ordinary = [{"type": "send_message", "text": word, "system_type": "main_notice"}
+                for word in ("first", "second")]
+    buffered = case.startswith("buffered_")
+    rows = {}
+
+    def handle(sup, request):
+        handled.append(request["request_id"])
+        eb._handle_budget_resume_child(request, sup)
+
+    def before_cold(ctx, sup, workers):
+        for tid in ("chosen-child", "other-child"):
+            write_task_result(tmp_path, tid, STATUS_SCHEDULED, chat_id=0, root_task_id="sleeper",
+                              parent_task_id="sleeper", delegation_role="subagent")
+            rows[tid] = row = _queued(tid, root_task_id="sleeper", parent_task_id="sleeper",
+                                      delegation_role="subagent")
+            eb.hold_budget_row(row, reason=eb.HOLD_SAVED_WORK, result_root=tmp_path)
+            workers.PENDING.append(row)
+        ctx.pending_events = list(ordinary) if buffered else []
+        if case == "refused_once":
+            # A separate, ordinary owner action has already released this hold.
+            from supervisor.queue_transitions import resume_budget_paused_task
+
+            assert resume_budget_paused_task("chosen-child")["ok"]
+
+        def put(event):
+            attempted.append(event["request_id"])
+            if buffered or case == "unsent_once":
+                raise std_queue.Full
+            submitted.append(event)
+            if case == "refused_once":
+                handle(sup, event)
+            else:
+                raise BrokenPipeError("synthetic lost submission reply")
+
+        ctx.event_queue.put_nowait = put
+        assert join_ledger._resume_child_task(ctx, "chosen-child", reason="continue this ordinary work")
+
+    monkeypatch.setattr(config, "CHILD_RESUME_CONFIRM_WAIT_SEC", 0.0)
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_args: None)
+    q, _workers, sup, ctx, limit, _sent, _events, first, *_ = _sleep_after_consumed_resume(
+        tmp_path, monkeypatch, before_second=before_cold, expect_second_park=False, senders=["peer-a"])
+    request_id = attempted[0]
+    notice = limit.messages[-1]["content"]
+    assert "cold sleep was not taken" in notice and request_id in notice
+    assert budget_pause.budget_pause_row(tmp_path, "sleeper")["pause_id"] == first["pause_id"]
+    assert ("queued behind" if buffered else {"refused_once": "was not granted",
+            "unsent_once": "was not submitted"}.get(case, "unconfirmed")) in notice
+
+    if case in {"late_grant", "later_owner_door", "child_ended"}:
+        if case == "child_ended":
+            _workers.PENDING.remove(rows["chosen-child"])
+            write_task_result(tmp_path, "chosen-child", STATUS_COMPLETED)
+        handle(sup, submitted[0])  # the one original event lands between the two park attempts
+    if case in {"later_owner_door", "still_unconfirmed"}:
+        # A different door writes a newer answer, even when our request did not arrive.
+        with owner_door("api_task_resume"):
+            other = q.resume_budget_paused_task("chosen-child")
+        if case == "still_unconfirmed":
+            assert other["ok"] is True
+    if buffered:
+        assert ctx.pending_events[:2] == ordinary
+        assert len(ctx.pending_events) == 3 and ctx.pending_events[2]["request_id"] == request_id
+        sent = []
+
+        def put(event):
+            sent.append(event)
+            if event["type"] == "budget_resume_child":
+                submitted.append(event)
+                handle(sup, event)
+                if case == "buffered_uncertain_drain":
+                    raise BrokenPipeError("synthetic lost drain reply")
+
+        # Exercise the real warm wait's FIFO drain. The synthetic scheduler returns
+        # this wait immediately; it never handles the ordinary notices externally.
+        commands = SimpleNamespace(get=lambda timeout: {**sent[-1], "phase": "resume_granted"})
+
+        def drain():
+            return owner_wait.worker_owner_wait(0, commands, SimpleNamespace(put=put), ctx, {"wait_id": "test-wait"})
+
+        if case == "buffered_uncertain_drain":
+            with pytest.raises(BrokenPipeError, match="lost drain reply"):
+                drain()
+        else:
+            with monkeypatch.context() as warm:
+                warm.setattr(model_sleep, "cold_blockers", lambda *_a, **_kw: [{"kind": "local_service"}])
+                warm.setattr("ouroboros.tools.control_events.child_resume_sleep_gaps",
+                             lambda *_a: pytest.fail("default warm sleep must not poll cold confirmation"))
+                assert '"mode": "warm"' in _await_tool(ctx, senders=["peer-a"])
+                budget_pause.enter_cold_sleep(limit)
+                drain()
+        assert [event["text"] for event in sent[:2]] == ["first", "second"]
+        assert [event["type"] for event in sent[2:]] == (["budget_resume_child"] if case == "buffered_uncertain_drain"
+                                                        else ["budget_resume_child", "owner_wait"])
+    assert not ctx.pending_events
+    exact = work_stop.read_resume_attempt(tmp_path, "chosen-child")
+    if buffered or case in {"late_grant", "refused_once"}:
+        assert exact["request_id"] == request_id and exact["ok"] is (case != "refused_once")
+    elif case in {"later_owner_door", "still_unconfirmed"}:
+        assert exact["by"] == {"actor": "owner"} and not exact.get("request_id")
+    else:
+        assert not exact
+
+    assert '"reason": "sleep_armed"' in _await_tool(ctx, mode="cold", senders=["peer-a"])
+    if case == "child_ended":
+        budget_pause.enter_cold_sleep(limit)
+        notice = limit.messages[-1]["content"]
+        assert request_id in notice and "not_a_budget_paused_descendant" in notice
+        assert "unconfirmed" not in notice and not ctx._child_resumes_before_sleep
+        assert '"reason": "sleep_armed"' in _await_tool(ctx, mode="cold", senders=["peer-a"])
+    if case == "still_unconfirmed":
+        budget_pause.enter_cold_sleep(limit)
+        assert request_id in limit.messages[-1]["content"] and "unconfirmed" in limit.messages[-1]["content"]
+        assert budget_pause.budget_pause_row(tmp_path, "sleeper")["pause_id"] == first["pause_id"]
+        assert request_id in ctx._child_resumes_before_sleep
+    else:
+        with pytest.raises(budget_pause.BudgetPauseRequested) as second:
+            budget_pause.enter_cold_sleep(limit)
+        budget_pause.end_dispatch_fence("sleeper")
+        assert second.value.pause["pause_id"] != first["pause_id"]
+        eb.install_exact_budget_pause(sup, "sleeper", budget_pause.exact_pause_marker(second.value.pause)["checkpoint"])
+        _mail(tmp_path, "sleeper", "ready", sender="peer-a")
+        assert wake_ready_sleepers(q)[0]["ok"] is True
+        assert not eb.live_root_resume_grant(q, "sleeper", tmp_path)
+        assert not ctx._child_resumes_before_sleep
+    processed = buffered or case in {"late_grant", "later_owner_door", "child_ended", "refused_once"}
+    assert handled == ([request_id] if processed else [])
+    assert [event["request_id"] for event in submitted] == ([] if case == "unsent_once" else [request_id])
+    assert attempted == [request_id] * (2 if case == "unsent_once" else 1)
+    assert eb.budget_hold_fact(rows["other-child"])

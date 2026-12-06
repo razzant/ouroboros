@@ -692,11 +692,11 @@ def _start_service(
             cause = ("processes of its previous start are not confirmed ended, so nothing new starts beside them; "
                      "stop_service retries their stop" if owed
                      else "another call still holds this name (a stop finishing its log and outputs, or a newer start)")
-            # Only that no new process started is claimed: the retire above may already have signalled processes,
-            # so no operation_outcome says the call changed nothing.
+            # No new start proves nothing about signals the retire already sent.
+            outcome = "unknown" if owed else "completed" if retired.outcome == STOP_CONFIRMED else "completed_no_effect"
             detail = json.dumps(retired.payload, ensure_ascii=False, indent=2) if retired.payload is not None else ""
             return _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True},
+                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True, "operation_outcome": outcome},
                 text=f"⚠️ SERVICE_ALREADY_RUNNING: {service_name}: {cause}.\n\n{detail}"))
     from ouroboros import body_candidate
 

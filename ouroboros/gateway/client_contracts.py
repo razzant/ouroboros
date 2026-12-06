@@ -985,7 +985,9 @@ class ScheduleActionRequest(TypedDict):
 # `expected_panic_hold_id` comes from `panic_recovery[].panic_hold_id`; a changed or used stop answers 409
 # `panic_selection_changed`.
 class TaskResumeRequest(TypedDict, total=False):
-    """Resume one saved task. A Panic group selection sends only the observed hold ID."""
+    """Resume one saved task. A Panic group selection sends only the observed hold ID.
+    Every field must have its declared type; a malformed body (e.g. a non-string ``reason``) answers 400
+    naming the field before any attempt."""
 
     accept_unknown: List[str]
     reason: str
@@ -997,7 +999,9 @@ class TaskResumeResponse(TypedDict, total=False):
     resume path ran (``same_generation``, ``owner_pause_released``, ``never_started``, ``warm``,
     ``grant_id``, ``held_siblings``, ``snapshot_persisted``, ``exact_continuation``,
     ``grant_generation``, ``paused_duration_sec``, ``eligible_descendants``, ``late_phase``).
-    Not idempotent: a repeat is refused (409 or 404); read the task to learn what happened."""
+    Not idempotent; read the task after an unclear answer. Refusals use ``ErrorResponse``:
+    proven exhaustion is 409, while ``root_accounting_unavailable`` is 503 marked
+    ``resume_refused: true``. An unmarked 503 is unconfirmed."""
 
     ok: Required[bool]
     task_id: Required[str]

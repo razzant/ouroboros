@@ -616,8 +616,13 @@ def _stamp_presence_terminal_facts(
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if reason_code == "resource_refusal_no_resend":
-        proof = presence_retry_proof(task, usage, llm_trace, ctx)
-        if proof:
+        from ouroboros.task_finalization import saved_presence_quota_project
+
+        refusal = usage.get("resource_refusal")
+        quota = isinstance(refusal, dict) and refusal.get("transport_reason") == "quota"
+        if project := (saved_presence_quota_project(task, ctx) if quota else {}):
+            usage["_quota_moved_presence_project"] = project  # terminal projection still requires round proof
+        elif project is not None and (proof := presence_retry_proof(task, usage, llm_trace, ctx)):
             task["metadata"] = metadata = {**metadata, "presence_retry_proof": proof}
     # The loop's own no-resend predicate, stamped where the Host guard reads the row back: a
     # dispatched attempt left unresolved is not answered by the rail's text or a salvaged draft.
@@ -964,11 +969,15 @@ def emit_task_results(
     # origin label (a wake-up's "consciousness"), so the chat row keeps both.
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
+    from ouroboros.terminal_time import source_task_attempt
     tool_metrics = task_tool_metrics(llm_trace)
+    attempt = source_task_attempt(task)
+    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     send_event = {
         "type": "send_message", "chat_id": _local_room or task["chat_id"],
         "text": published or "\u200b", "log_text": published or "",
         "format": "markdown", "task_id": task.get("id"), "ts": utc_now_iso(),
+        **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
         **({"address": LOCAL_FINAL_ADDRESS} if _local_return else {}),
     }
     if _message_meta:
@@ -1028,11 +1037,7 @@ def emit_task_results(
             if publication:  # an already owed or delivered answer needs no new rename
                 ctx._selected_answer_context = None
                 publication = None
-    from ouroboros.terminal_time import source_task_attempt
-
     duration_sec = round(time.time() - start_time, 3)
-    attempt = source_task_attempt(task)
-    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     _live_delivered = False
 
     def complete_publication() -> None:
@@ -1357,7 +1362,8 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             # ``status``, ``pass_index``); nothing reads them and new rows carry none.
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
-        model_execution = model_execution_projection(usage)
+        model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),

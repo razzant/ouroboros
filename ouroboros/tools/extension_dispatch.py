@@ -250,6 +250,12 @@ def _refusal_note(latch: Dict[str, Any], account: str) -> str:
             "repeating any of it.")
 
 
+def _refused_step_meta(result: ToolResult, latch: Dict[str, Any]) -> Dict[str, Any]:
+    """Refusing the next step proves no settlement for a call already dispatched."""
+    return {**result.meta, "control_reason": latch["reason"], "refused_step": True,
+            **({"operation_outcome": "unknown"} if result.meta.get("physical_dispatch") is True else {})}
+
+
 def _refused_failure(ctx: Any, handoff: Optional[Dict[str, Any]], result: ToolResult) -> ToolResult:
     """Keep a failure's type and provenance; a refusal of further work is a separate host fact.
     No returned report means no producer receipt, including when a timed-out handler has yet to unwind."""
@@ -260,7 +266,7 @@ def _refused_failure(ctx: Any, handoff: Optional[Dict[str, Any]], result: ToolRe
         return result
     note = _refusal_note(latch, "no extension report was returned to establish what ran")
     return ToolResult(status=result.status, code=result.code, text=f"{result.text}\n\n{note}",
-                      meta={**result.meta, "control_reason": latch["reason"], "refused_step": True},
+                      meta=_refused_step_meta(result, latch),
                       producer_text=result.producer_text, host_annotations=(*result.host_annotations, note))
 
 
@@ -310,7 +316,7 @@ def _extension_completion(result: str, safety_msg: str, *, handoff: Optional[Dic
     note = _refusal_note(latch, "the report above is the extension's own account of what ran")
     return ToolResult(status=base.status if reported_failure else "blocked",
                       code=base.code if reported_failure else "OWNER_OPERATION_REFUSED", text=f"{base.text}\n\n{note}",
-                      meta={**base.meta, "control_reason": latch["reason"], "refused_step": True},
+                      meta=_refused_step_meta(base, latch),
                       producer_text=base.text if base.producer_text is None else base.producer_text,
                       host_annotations=(*base.host_annotations, note))
 

@@ -88,6 +88,7 @@ class SkillReviewOutcome:
     seats: List[Dict[str, Any]] = field(default_factory=list)
     governance: Dict[str, Any] = field(default_factory=dict)
     continuable_seats: List[Dict[str, Any]] = field(default_factory=list)  # the record's offer (``review_continuation``)
+    continuation_unavailable: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _apply_auto_grant_outcome(outcome: SkillReviewOutcome, skill: Any, auto_grant: Any) -> None:
@@ -306,7 +307,8 @@ def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, re
         dispatch_refusal_code="LEGACY_BLOCKED" if str(refusal.get("kind") or "") == "review_cycles_exhausted" else "",
         panel=dict(result.get("panel") or {}), seats=seats,
         governance=dict((subject.delivery or {}).get("governance") or {}),
-        continuable_seats=list(result.get("continuable_seats") or []))
+        continuable_seats=list(result.get("continuable_seats") or []),
+        continuation_unavailable=list(result.get("continuation_unavailable") or []))
 
 
 def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebuttal: str = "",
@@ -413,8 +415,10 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
         frozen = skill_subject(ctx, skill, content_hash, drive_root=binding.state_drive_root,
                                governance_root=serving_repo_dir_for(ctx))
     except ContinuationRefused as exc:  # refused before any choice (the offer names the next one), or recorded unsent
-        return _pending(skill_name, f"{exc}. {exc.consequence()} continuable_seats: {json.dumps(exc.offers, sort_keys=True)}",
-                        content_hash=content_hash, code="TOOL_ERROR" if exc.recorded else "TOOL_ARG_ERROR")
+        outcome = _pending(skill_name, f"{exc}. {exc.consequence()} continuable_seats: {json.dumps(exc.offers, sort_keys=True)}",
+                           content_hash=content_hash, code="TOOL_ERROR" if exc.recorded else "TOOL_ARG_ERROR")
+        outcome.continuable_seats, outcome.continuation_unavailable = exc.offers, exc.unavailable
+        return outcome
     except (ValueError, LookupError, OSError, ReviewChangeArgumentError) as exc:
         return _pending(skill_name, str(exc), content_hash=content_hash, code="TOOL_ARG_ERROR")
     outcome = _outcome_from_result(skill, frozen, result, rebuttal_sha="")

@@ -3,7 +3,7 @@ import { formatUsd } from './storage_format.js';
 import { compactTokens } from './cost_period.js';
 import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_presentation.js';
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
-    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
+    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, resourceRefusalCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
 import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
@@ -131,6 +131,7 @@ export function childCauseFacts(evt) {
     const facts = Object.fromEntries(fields.filter(key => evt[key] !== undefined).map(key => [key, evt[key]]));
     if (evt.artifact_bundle?.status !== undefined) facts.artifact_bundle = { status: evt.artifact_bundle.status };
     if (Object.hasOwn(evt, 'result')) facts._result_text_present = typeof evt.result === 'string' && Boolean(evt.result);
+    if (resourceRefusalCause(evt, 'resource_refusal_no_resend') === 'subscription_window_exhausted') facts.card_quota_refusal = true;
     return facts;
 }
 
@@ -150,7 +151,7 @@ export function childLineCause(evt) {
         ? { ...evt, task_terminal_status: 'cancelled', outcome_axes: { ...evt.outcome_axes, lifecycle: { status: 'cancelled' } } } : evt;
     const codes = [];
     const cause = composed ? taskReasonDetail(record, codes)
-        : evt.reason_code ? taskReasonPhrase(configuredActorCauseKey(evt.reason_code, evt.outcome_axes?.execution)) : '';
+        : evt.reason_code ? taskReasonPhrase(configuredActorCauseKey(resourceRefusalCause(evt, evt.reason_code), evt.outcome_axes?.execution)) : '';
     return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'),
         lead: cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '' };
 }
@@ -276,6 +277,9 @@ function advisoryProceduralRefusal(record) {
 // the saved copy when one exists and says so when it does not. Twin: project_dialogue.terminal_delivery_clause.
 export function terminalDeliveryClause(delivery) {
     const state = String(delivery?.state || '');
+    if (state === 'unknown' && delivery.registry === 'unreadable') {
+        return tr('task.cause.terminal_delivery_unknown', 'The delivery registry could not be read. The result is in task details.');
+    }
     if (state === 'exhausted' && delivery.scope === 'task') {
         return tr('task.delivery.unidentified', 'Delivery attempts ran out for a terminal message from this task. The affected answer is unknown.');
     }
@@ -292,7 +296,7 @@ const causePhraseLookup = (key) => (TASK_CAUSE_PHRASES[String(key || '')] ? task
 // The debt is the record's current delegated_runs_unreconciled list, never its reason (#1583): only a nonempty
 // list states debt beside the cause; absence proves no reconciliation. Live task_done carries it too
 // (_custody_debt_event_fields); an older row's custody stamp is read beneath, from its typed execution reason.
-// Twin: _custody_debt_reason; other codes pass unchanged.
+// Twin: _completion_verdict in project_dialogue.py; other codes pass unchanged.
 const CUSTODY_DEBT_REASON = 'delegated_custody_unreconciled';
 
 function custodyDebtReason(record) {
@@ -414,7 +418,7 @@ export function taskReasonDetail(evt, codes = []) {
         clause = receiptVeto?.reason === reason && receiptVeto.detail
             ? String(receiptVeto.detail).split(/\s+/).filter(Boolean).join(' ')
             : incident ? tx(incident)
-                : phrase(configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : deliveredAnswerCause(record, reason) || reason, execution));
+                : phrase(configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : deliveredAnswerCause(record, reason) || resourceRefusalCause(record, reason), execution));
         firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
@@ -1324,8 +1328,8 @@ function summarizeChatLiveEventView(evt, known) {
     }
 
     if (t === 'task_done') return taskTerminalSummary(evt);
-    // A late review that resolved its ended task carries the CURRENT outcome a reload reads (late_review_marks).
-    if (t === 'review_late_result' && evt.current_outcome) return { ...taskTerminalSummary({ ...evt.current_outcome, task_id: evt.task_id, outcome_final: true }), currentOutcome: true };
+    // An in-place revision carries the same outcome as a history reload.
+    if ((t === 'review_late_result' || t === 'task_outcome_updated') && evt.current_outcome) return { ...taskTerminalSummary({ ...evt.current_outcome, task_id: evt.task_id, outcome_final: true }), currentOutcome: true };
     if (t === 'task_cost_finalized') {
         const unavailable = evt.cost_accounting_status === 'unavailable';
         const ownCost = unavailable ? 'cost unavailable' : formatLogMoney(accountedUpperBound(evt));
@@ -1380,8 +1384,19 @@ export function getLogTaskGroupId(evt) {
     return '';
 }
 
-// A late review's current outcome is as old as the row it read (its revision), not its later publication; it repaints only a shown, finished card, never over a newer frame of it (the card clock, chat.js, read to the microsecond).
-export const lateOutcomeIsCurrent = (record, evt) => Boolean(record?.finished) && !(isoMicros(evt?.current_outcome?.revision || evt?.ts) < isoMicros(record.latestSourceTs));
+// Order the stored revision, not this frame's later publication time.
+export function lateOutcomeIsCurrent(record, evt, confirmedAttempt = record?.cardAttempt) {
+    const outcome = evt?.current_outcome, revision = isoMicros(outcome?.revision);
+    if ((evt?.type || evt?.event) === 'task_outcome_updated') {
+        // May overtake task_done, but must not create a card or revise a different attempt.
+        return Boolean(record && revision && evt.task_id === outcome?.task_id && Number.isInteger(evt.task_attempt)
+            && evt.task_attempt >= 0 && evt.task_attempt === outcome.task_attempt
+            && (confirmedAttempt === evt.task_attempt || (confirmedAttempt == null && !record.finished
+                && !(revision < isoMicros(record.latestSourceTs))))
+            && !(revision < record.replayedEnding?.time));
+    }
+    return Boolean(record?.finished) && !(isoMicros(outcome?.revision || evt?.ts) < isoMicros(record.latestSourceTs));
+}
 
 export function isGroupedTaskEvent(evt) {
     const groupId = getLogTaskGroupId(evt);

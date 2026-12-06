@@ -591,20 +591,29 @@ console.log(JSON.stringify(JSON.parse(text).map(([row, late]) => [taskOutcomeSev
     return json.loads(checked.stdout)
 
 
-def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser():
+def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser(tmp_path):
     """The late projection keeps every fact a finished card's status and cause readers take (``current_outcome``):
     each record of the browser/host parity fixture reads alike whole and projected, through ``outcome_phase`` and
     ``_completion_verdict`` and through their twins ``taskOutcomeSeverity``, ``taskReasonDetail`` and the terminal
-    summary; an exhausted delivery keeps its saved-answer pointer."""
+    summary; a reread keeps the delivery reason and any saved-answer pointer."""
     import pathlib
+    from unittest.mock import patch
 
-    from ouroboros.late_review_marks import current_outcome
+    from ouroboros.late_review_marks import current_card_outcome, current_outcome
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_dialogue import _completion_verdict, outcome_phase
+    from ouroboros.terminal_projection import completion_notice
 
     fixture = pathlib.Path(__file__).resolve().parents[1] / "web" / "tests" / "fixtures" / "outcome_phase_parity.json"
     records = [case["record"] for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]]
     pairs = [(record, current_outcome(record, record.get("terminal_delivery"))) for record in records]
+    quota = {"status": "failed", "reason_code": "final_message", "outcome_axes": {
+        "execution": {"status": "infra_failed", "reason_code": "resource_refusal_no_resend"}},
+        "model_execution": {"used_model": "prior-model", "source": "usable_solve_response", "resource_refusal": {
+            "transport_reason": "quota", "reason": "private diagnostic", "unstarted_request": {"attempt": 1, "round": 2}}}}
+    card = current_outcome(quota)
+    assert card["card_quota_refusal"] is True and "model_execution" not in card and card["reason_code"] == "final_message"
+    pairs.append((quota, card))
     for whole, projected in pairs:
         assert (outcome_phase(projected, {}), _completion_verdict(projected, {})) == (
             outcome_phase(whole, {}), _completion_verdict(whole, {}))
@@ -616,7 +625,22 @@ def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_bro
               "terminal_delivery": {"state": "exhausted", "preserved_path": "/saved/answer.md"}}
     pairs.append((ending, current_outcome(stored, {"state": "exhausted", "delivery_id": "d1",
                                                    "preserved_path": "/saved/answer.md"})))
-    views = _js_views([[row, None] for pair in pairs for row in pair])
+    sample = {**stored, "task_id": "delivery-parity", "chat_id": 1}
+    with patch("supervisor.terminal_delivery.lineage_chat_id", side_effect=ValueError("room unavailable")) as lookup:
+        unknown = current_card_outcome(tmp_path, sample, {"state": "unknown"})
+    lookup.assert_called_once()
+    registry = tmp_path / "state" / "terminal_deliveries.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text('{"pending": []}', encoding="utf-8")  # invalid registry shape
+    cases = [
+        (unknown, "Delivery of this final answer is unconfirmed. The result is in task details."),
+        (current_card_outcome(tmp_path, sample), "The delivery registry could not be read. The result is in task details."),
+    ]
+    views = _js_views([[row, None] for row, _ in cases] + [[row, None] for pair in pairs for row in pair])
+    probe_views, views = views[:len(cases)], views[len(cases):]
+    for (card, expected), (phase, detail, _) in zip(cases, probe_views, strict=True):
+        notice = completion_notice(card)
+        assert (notice["phase"], notice["detail"]) == (phase, detail) == ("warn", expected)
     assert views[0::2] == views[1::2] and len(views) == 2 * len(pairs) > 300
     assert views[-1][:2] == ["warn", views[-1][1]] and "/saved/answer.md" in views[-1][1]
 

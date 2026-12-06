@@ -36,7 +36,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from ouroboros._outcome_tool_errors import HOST_INTERRUPTED, SAFETY_HELD_STATUSES
 from ouroboros.utils import append_jsonl, truncate_for_log
@@ -239,6 +239,12 @@ def batch_member_settlement(exc: BaseException, *, started: bool, skipped: bool 
     if skipped:
         return {**facts, "status": TOOL_NOT_STARTED}
     return {**facts, "is_error": True, **({} if started else {"invocation_not_started": True})}
+
+
+def batch_member_not_started(result: Mapping[str, Any]) -> bool:
+    """Only the batch's own settlement says it never reached a member; ignore handler text and nested metadata."""
+    meta = result.get("result_meta")
+    return isinstance(meta, Mapping) and meta.get("status") == TOOL_NOT_STARTED
 
 
 def claim_settlement(invocation: Optional[Dict[str, Any]]) -> bool:

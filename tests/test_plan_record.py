@@ -152,11 +152,12 @@ def test_unparseable_reply_changes_nothing_and_mind_added_critics_are_named_as_a
 
 def test_participant_views_track_last_seen_revision_and_last_answered_ask():
     record = _record(
-        [_participant(SEAT_A, reply={"prose": "first"}), _participant(SEAT_B)],
+        [_participant(SEAT_A, reply={"prose": "first"}),
+         {**_participant(SEAT_B), "operation_id": "op-b", "delegated_run_id": "run-b"}],
         [_participant(SEAT_A), _participant(SEAT_B, dispatched=False, status="not_dispatched")],
         revisions=2)
     views = pr.participant_views(record)
-    assert views[SEAT_A]["last_seen_revision"] == 2 and views[SEAT_A]["last_answered_ask"] == "a1" and views[SEAT_A]["latest_prose"] == "first"
+    assert views[SEAT_A]["last_seen_revision"] == 1 and views[SEAT_A]["last_answered_ask"] == "a1" and views[SEAT_A]["latest_prose"] == "first"
     assert views[SEAT_B]["last_seen_revision"] == 1 and views[SEAT_B]["last_answered_ask"] == "" and views[SEAT_B]["status"] == "not_dispatched"
     assert [a["ask_id"] for a in pr.pending_asks(record)] == ["a1", "a2"]
 

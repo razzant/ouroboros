@@ -18,12 +18,12 @@
  * the predecessor's own record (its admitted link) is read again when the owner presses Continue on a
  * card here, or when the census lists a new root that may be its successor. A successor whose frames
  * reach this chat (a room, Main's own work) then joins its card (task_episodes.js); Main sees none of a
- * portal's successor's frames, so that successor's census row is its whole present there.
+ * portal's successor's ordinary frames, so that successor's census row is its live present there.
  */
 import { apiClient, fetchTaskDetailStrict } from './api_client.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
-import { isTerminalTaskDetail, normalizeLogTs, taskPresentation } from './log_events.js';
+import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
 import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
@@ -31,7 +31,8 @@ import { nameProjectReference, projectReference } from './project_reference.js';
 import { admittedSuccessor } from './task_episodes.js';
 import { noteOrigin } from './task_origin.js';
 import { continueControlSuccessor, READ_EPOCH } from './task_continue.js';
-import { attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
+import { acceptLiveFrame, attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
+import { deliveredAnswerCause, taskReasonPhrase } from './task_reason_words.js';
 import { applyPortalWorkView, noteControlQueue } from './work_status.js';
 
 const key = (value) => String(value || '').trim();
@@ -212,6 +213,73 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         const line = closingLine(record);
         record.collapsedActivity = line;
         return renderCollapsedActivity(record, line);
+    }
+
+    // A record read after a receipt holds that receipt's own delivered answer: its attempt, binding and send.
+    const holdsReceipt = (detail, data, recovery) => {
+        const held = detail?.finalization_recovery;
+        return detail?.task_id === data.task_id && attemptOf(detail) === data.task_attempt
+            && Boolean(deliveredAnswerCause(detail, detail.reason_code))
+            && held?.delivery_bound === true && held.attempt === data.task_attempt && held.chat_id === recovery.chat_id
+            && held.delivery_id === recovery.delivery_id;
+    };
+
+    // The owner socket already carries the addressed room's revision. Only the outcome of the exact
+    // mounted portal crosses this presentation boundary; no Project timeline, words or delivery details do.
+    // A portal that cannot place the receipt on the attempt it shows reads its own record after the receipt.
+    // Matching delivery proves that attempt directly, even if a census repaint barred the read from painting
+    // ordinary detail. A later attempt, another address, a newer answered read or a newer ending still wins.
+    function reflectRecoveredOutcome({ chat_id: room, data }) {
+        const record = records.get(data.task_id), outcome = data.current_outcome, recovery = outcome?.finalization_recovery;
+        if (!isMain || data._historical || data.parent_task_id || !isPortal(record)
+                || !record.root.isConnected || !Number.isSafeInteger(room) || room !== data.chat_id
+                || outcome?.outcome_phase !== 'done' || outcome.task_id !== data.task_id
+                || !Number.isSafeInteger(data.task_attempt) || outcome.task_attempt !== data.task_attempt
+                || outcome.status !== 'failed' || recovery?.delivery_bound !== true || recovery.attempt !== data.task_attempt
+                || !Number.isSafeInteger(recovery.chat_id) || recovery.chat_id <= 0) return false;
+        const cause = deliveredAnswerCause(outcome, outcome.reason_code);
+        if (!cause) return false;
+        const project = record.root.dataset.projectId, attempt = data.task_attempt;
+        const known = () => Math.max(record.cardAttempt ?? -1, presentSources(record).attempt ?? -1);
+        const stillCurrent = () => {
+            const binding = bindings[record.groupId];
+            return records.get(data.task_id) === record && record.root.isConnected && record.root.dataset.projectId === project
+                && currentRoom(record) === room && (binding?.origin_bound || !binding?.project_id || binding.project_id === project)
+                && known() <= attempt;
+        };
+        if (!stillCurrent()) return false;
+        const current = { task_id: outcome.task_id, task_attempt: attempt, revision: outcome.revision,
+            status: outcome.status, outcome_phase: outcome.outcome_phase };
+        const frame = { type: data.type, task_id: data.task_id, task_attempt: attempt,
+            outcome_final: true, current_outcome: current };
+        const paint = (confirmedAttempt) => onDomWrite(() => {
+            if (!stillCurrent() || !lateOutcomeIsCurrent(record, frame, confirmedAttempt)
+                    || !acceptLiveFrame(frame, false, () => record)) return false;
+            record.portalProof = { epoch: record.readEpoch ?? 0, ended: true };
+            observePortalOutcome(record, current, current.outcome_phase, current);
+            record.collapsedActivity = boundActivityPreview(taskReasonPhrase(cause));
+            record.collapsedActivityLead = '';
+            record.causeHeld = true;
+            const ended = card.finish(record.groupId, current.outcome_phase);  // an open card's closing line follows its end
+            return dropLine(record) || ended;
+        });
+        if (!record.finished && (record.cardAttempt ?? known()) !== attempt) {
+            return onDomWrite(() => {
+                const barrier = record.readEpoch ?? 0;
+                record.portalProof = { ...record.portalProof, epoch: barrier };
+                card.missing(record.groupId);  // join its ordinary GET, but commit the matched receipt independently
+                const confirm = (again) => readCardDetail(record, { after: barrier }).then((detail) => {
+                    if (!stillCurrent()) return;
+                    // A superseding read may already have answered; keep the existing one-read retry, never a poll.
+                    if (detail === undefined && again) return confirm(false);
+                    const epoch = detail?.[READ_EPOCH];
+                    if (epoch > barrier && epoch === record.answeredEpoch && holdsReceipt(detail, data, recovery)) paint(attempt);
+                }, () => {});
+                void confirm(true);
+                return false;
+            });
+        }
+        return paint();
     }
 
     // A portal's title is renamed by its naming owner (task_episodes.js `renamed`), and any other writer is met at the
@@ -627,6 +695,6 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         return added;
     }
 
-    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, follow, present, refresh, relabel, retire, row, settle,
-        sync, syncConvert, turnIntoProject };
+    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, follow, present, refresh, reflectRecoveredOutcome,
+        relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }

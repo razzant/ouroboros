@@ -1367,7 +1367,7 @@ def _browser_action(ctx: ToolContext, action: str, selector: str = "",
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=(
                 "⚠️ BROWSER_ACTION_OUTCOME_UNKNOWN: the browser connection failed. "
                 "The action may already have taken effect and was not repeated. "
-                f"Inspect the target before deciding what to do next. Detail: {e}")))
+                f"Inspect the target before deciding what to do next. Detail: {e}"), meta={"operation_outcome": "unknown"}))
         raise
 
 

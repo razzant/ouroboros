@@ -1526,7 +1526,7 @@ class Txn:
         for kind in ROW_BACKED_FIELDS:
             wanted = document.get(kind) if isinstance(document.get(kind), dict) else {}
             current = held.get(kind, {})
-            if kind == "swarm_fanouts":  # immutable producer facts survive stale replicas/older writers
+            if kind == "swarm_fanouts":  # immutable producer facts survive stale writes
                 wanted = {**wanted, **current}
             for op_id in current.keys() - wanted.keys():
                 self.delete_handoff(task_id, str(op_id))

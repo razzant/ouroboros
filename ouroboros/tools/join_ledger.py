@@ -699,11 +699,7 @@ def _override_delegation_constraint(ctx: ToolContext, constraint_id: str, reason
 
 
 def _resume_child_task(ctx: ToolContext, task_id: str, reason: str = "", accept_unknown=None) -> str:
-    """Owner Q9: select ONE paused root descendant or intermediate parent's direct child.
-
-    The supervisor checks lineage and records the grant or refusal in
-    ``budget_resume_child_outcome``. This tool reports the request.
-    """
+    """Request one held descendant (Q9); the supervisor records the grant or refusal."""
     try:
         tid = validate_task_id(task_id)
     except ValueError as exc:
@@ -716,9 +712,8 @@ def _resume_child_task(ctx: ToolContext, task_id: str, reason: str = "", accept_
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
             f"⚠️ resume_child_task: {tid} is not a child of this task — only your own "
             "budget-paused descendants can be selected for continuation.")))
-    from ouroboros.tools.control import _emit_control_event
-
-    emitted = _emit_control_event(ctx, {
+    from ouroboros.tools.control_events import emit_child_resume
+    request_id, emitted = emit_child_resume(ctx, {
         "type": "budget_resume_child",
         "task_id": tid,
         "requested_by": requester,
@@ -726,12 +721,14 @@ def _resume_child_task(ctx: ToolContext, task_id: str, reason: str = "", accept_
         **({"accept_unknown": accept_unknown} if isinstance(accept_unknown, list) and accept_unknown else {}),
         "ts": utc_now_iso(),
     })
-    _record_child_decision_beacon(
-        ctx, tid, f"selected budget-paused child {tid} for continuation" + (f": {reason_text}" if reason_text else ""),
-    )
-    note = " (live)" if emitted == "live" else " (deferred to round end)"
+    if emitted not in {"live", "deferred"}:
+        text = "Submission unconfirmed; it may have landed and was not resent" if emitted == "unconfirmed" else "Not submitted: serialization failed"
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=f"{text} ({request_id}).",
+                                                   meta={"request_id": request_id, "submission": emitted}))
+    _record_child_decision_beacon(ctx, tid, f"requested continuation of paused child {tid}" + (f": {reason_text}" if reason_text else ""))
+    note = "live" if emitted == "live" else "deferred"
     return (
-        f"Resume requested for {tid}{note}. The supervisor checks this REQUEST against the child's checkpoint, "
+        f"Resume requested for {tid} ({note}, request {request_id}). The supervisor checks this REQUEST against the child's checkpoint, "
         "Stop, deadline, lifetime and budget. A grant removes the child's current_stop and queues the same task ID. "
         "A refusal keeps the hold. Read the child's status with peek_task or get_task_result. If the refusal offers "
         "a choice, your task mailbox receives its acceptable_unknown IDs. Name the IDs you accept and give a reason."
@@ -936,7 +933,8 @@ def get_tools() -> list[ToolEntry]:
                            "recorded as a budget_resume_child_outcome event. A held child reads status scheduled "
                            "with a current_stop whose door is this tool; a grant removes that current_stop, so "
                            "the child waits for a worker, then runs. Cancelled, completed or otherwise-stopped "
-                           "children are never revived; a child under a root that is itself still paused is refused.",
+                           "children are never revived; a child under a root that is still paused is refused. "
+                           "A following voluntary cold sleep checks the original selection without resending it.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
                 "reason": {"type": "string", "default": "", "description": "Why this child is still needed (recorded)."},

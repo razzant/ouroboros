@@ -12,7 +12,7 @@ import os
 import pytest
 
 import ouroboros.tools.project_journal as pj
-from ouroboros.task_status import _artifact_stat_marker, _child_artifact_pointers
+from ouroboros.child_result_handoff import _artifact_stat_marker, child_artifact_pointers as _child_artifact_pointers
 
 
 # ----------------------------------------------------------- I-b: artifact stat

@@ -889,6 +889,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         continuation_room, declared_inputs, execution_carry, owner_sources, recorded_task_type, successor_id, valid_nonce,
     )
     from ouroboros.task_results import STATUS_SCHEDULED, load_task_result, validate_task_id, write_task_result
+    from ouroboros.task_finalization import moved_presence_quota_project, promoted_project_work_id
     from ouroboros.extension_late_result import restricted_return
 
     from supervisor import queue as q
@@ -928,7 +929,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         return {"ok": False, "error": str(exc)}
     try:
         billing = {} if claim else _billing_group(q, predecessor, result)
-        if billing and verdict["cause"] == AUTHOR_STOP_CAUSE and _group_money_spent(q, billing):
+        if billing and verdict["cause"] in {AUTHOR_STOP_CAUSE, "subscription_window_exhausted"} and _group_money_spent(q, billing):
             return {"ok": False, "error": "hard_limit_reached", "cause": "budget_exhausted"}
     except Exception:
         return {"ok": False, "error": "billing_authority_unavailable"}
@@ -947,6 +948,9 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
         # Eligibility refused an unknown or spent budget: this is the known total and closed execution.
         **(execution_carry(result) or {}),
         **({"memory_mode": drive_mode} if drive_mode else {}),  # its own drive's mode; none on the canonical drive
+        **({"promoted_project_work_id": origin} if (room.get("project_id") == result.get("project_id")
+                                                   or (room and room == moved_presence_quota_project(result)))
+           and (origin := promoted_project_work_id(result)) else {}),
     }
     binding["admission_token"] = f"continue:{binding_sha({k: v for k, v in binding.items() if k != 'admission_token'})[:40]}"
     if not claim:

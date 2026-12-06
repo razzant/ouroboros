@@ -229,6 +229,24 @@ def presence_refusal_unstarted(error: Exception, round_idx: int) -> bool:
             and isinstance(capture, PhysicalAttemptCapture) and capture.state == "released")
 
 
+def record_quota_refusal(previous, error):
+    """Keep only released, positively unstarted sends with a transport-owned quota cause."""
+    from ouroboros.model_wait import model_wait_reason
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    if (previous is not None and isinstance(error, ClaudexorModelNotDispatched)
+            and model_wait_reason(error, caller_reason=False) == "quota"
+            and getattr(error, "presence_all_operations_not_started", False) is True
+            and (not error.operation_id or getattr(error, "dispatch_not_started", False) is True)
+            and isinstance(capture, PhysicalAttemptCapture) and capture.state == "released" and capture.attempt_id):
+        previous = (*previous, capture.attempt_id)
+    else:
+        previous = None
+    error.unstarted_quota_attempt_ids = previous
+    return previous
+
+
 # Only ordinary members of harness-codex's response-diagnostics.ts vendorCodes (#3547).
 # cyber_policy has its own refusal projection; unknown diagnostic strings can contain private text.
 DIAGNOSTIC_VENDOR_TYPES = {
@@ -775,8 +793,13 @@ class _ModelInvocation:
         cls = ClaudexorModelError if unknown else ClaudexorModelNotDispatched
         if not unknown:  # an engine refusal on a limit asks the subscription census for a read
             _note_limit_failure(problem)
-        return cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
+        error = cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
                    operation_id=self.operation_id, route=route, unknown=unknown, same_operation_recoverable=rejoinable)
+        dispatch = (detail or {}).get("dispatch") or {}
+        error.dispatch_not_started = bool(self.operation_id and detail and detail.get("id") == self.operation_id
+                                          and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
+                                          and dispatch.get("startedAt") is None)
+        return error
 
     def receive(self) -> dict:
         from ouroboros.model_concurrency import model_call_slot
@@ -822,6 +845,7 @@ class _ModelInvocation:
                         if _legacy_auth_reply_conflicts(detail, result):
                             raise self.error(result.get("problem"), detail, unknown=True)
                         error = self.error(result.get("problem"), detail)
+                        error.dispatch_not_started &= result.get("outcome") == "failed"
                         error.route = copy.deepcopy(result.get("route") or error.route)
                         raise error
                     if result.get("outcome") == "unknown" or (detail.get("dispatch") or {}).get("state") == "unknown":
@@ -1125,20 +1149,27 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
     The engine's new account receipt replaces provisional discovery. Pass the
     sanitized send copy to ordinary callers; Main re-applies an attested
     continuation reset to its canonical source before rebuilding its vision view.
+    If the original preparation cannot be rebound, decline the optional repair;
+    the caller keeps the exact provider refusal, not a task-control interruption.
     """
     values = {**parameters, "messages": payload["messages"], "tools": payload["tools"],
               "model": target["usage_model"], "use_local": False}
     waiter = current_model_wait()
     if waiter is None:
         if current_physical_attempt_context() is not None:
-            raise ModelWaitInterrupted("model_wait_reprepare_required", role=parameters.get("model_role", ""), cause=error)
+            return None
         return values  # Bare helpers have no captured Main fit to replace.
     values["_model_observed_route"] = {**error.route, "source": target["source"], "model": target["resolved_model"]}
     if error.code == "invalid_continuation" and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released":
         # A processing-only repair may also report another account. Only the
         # typed no-start native reset authorizes Main to scrub its source copy.
         values["_model_observed_route"]["_native_reset"] = True
-    return waiter.reprepare(parameters.get("model_role", ""), values)
+    try:
+        return waiter.reprepare(parameters.get("model_role", ""), values)
+    except ModelWaitInterrupted as exc:
+        if exc.control_reason != "model_wait_reprepare_required":
+            raise
+        return None
 
 
 def _processing_failure(result: dict) -> bool:
@@ -1202,7 +1233,8 @@ def _processing_repair(target: dict, payload: dict, parameters: dict, invocation
     repaired.add("processing")
     updated = {**payload, "options": {**options, "processingPreference": "standard"}}
     parameters = {**parameters, "_processing_submission": "standard"}
-    return updated, parameters, _retry_preparation(target, updated, parameters, error)
+    prepared = _retry_preparation(target, updated, parameters, error)
+    return (updated, parameters, prepared) if prepared is not None else None
 
 
 def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation: _ModelInvocation,
@@ -1229,6 +1261,8 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
         return None
     repaired.add(cause)
     prepared = _retry_preparation(target, *repair, error)
+    if prepared is None:
+        return None
     if cause == "auth":
         append_jsonl(invocation.root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "model_operation_reissued",
             "cause": error.code, "task_id": invocation.task_id, "model_role": invocation.role, "operation_id": invocation.operation_id})
@@ -1242,6 +1276,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
     retry_preparation, repaired = None, set()
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
+    quota_attempt_ids = ()
     for _preparation in range(5 + substitution.redos + rotation.CEILING):
         invocation = _ModelInvocation(target, payload, parameters)
         try:
@@ -1267,6 +1302,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started
+            quota_attempt_ids = record_quota_refusal(quota_attempt_ids, error)
             if invocation.response_ref:
                 invocation.acknowledge()
             strict = single_physical_send_active()
@@ -1306,10 +1342,14 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
         except PhysicalAttemptPreparationFailed as error:
             cause = error.__cause__
             if isinstance(cause, ClaudexorModelError):
+                existing = getattr(cause, "physical_attempt_capture", None)
+                if existing is not None and getattr(existing, "attempt_id", None) != error.physical_attempt_capture.attempt_id:
+                    quota_attempt_ids = None
                 cause.physical_attempt_capture = error.physical_attempt_capture
                 all_operations_not_started &= (isinstance(cause, ClaudexorModelNotDispatched)
                                                and error.physical_attempt_capture.state == "released")
                 cause.presence_all_operations_not_started = all_operations_not_started
+                quota_attempt_ids = record_quota_refusal(quota_attempt_ids, cause)
                 raise cause from None
             capability.unsent(error)
             raise
@@ -1399,6 +1439,7 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
     retry_preparation, repaired = None, set()
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
+    quota_attempt_ids = ()
     for _preparation in range(5 + substitution.redos + rotation.CEILING):
         invocation = _ModelInvocation(target, payload, parameters)
         try:
@@ -1432,6 +1473,7 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started
+            quota_attempt_ids = record_quota_refusal(quota_attempt_ids, error)
             if invocation.response_ref:
                 await invocation.offload(invocation.acknowledge)
             strict = single_physical_send_active()
@@ -1471,11 +1513,15 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
         except PhysicalAttemptPreparationFailed as error:
             cause = error.__cause__
             if isinstance(cause, (ClaudexorModelError, asyncio.CancelledError)):
+                existing = getattr(cause, "physical_attempt_capture", None)
+                if existing is not None and getattr(existing, "attempt_id", None) != error.physical_attempt_capture.attempt_id:
+                    quota_attempt_ids = None
                 cause.physical_attempt_capture = error.physical_attempt_capture
                 all_operations_not_started &= (isinstance(cause, ClaudexorModelNotDispatched)
                                                and error.physical_attempt_capture.state == "released")
                 if isinstance(cause, ClaudexorModelError):
                     cause.presence_all_operations_not_started = all_operations_not_started
+                    quota_attempt_ids = record_quota_refusal(quota_attempt_ids, cause)
                 raise cause from None
             capability.unsent(error)
             raise

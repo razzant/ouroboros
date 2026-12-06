@@ -23,7 +23,7 @@ URL = "/api/skills/weather/review"
 OFFER_LEAD = "Continuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats=[{seat_id, operation_id}])): "
 
 
-def _engine(tmp_path, monkeypatch):
+def _engine(tmp_path, monkeypatch, *, stopped_runs=("run-1",)):
     from ouroboros import delegate_custody as custody
     from tests._review_session_route_shared import FakeGateway, _terminal_detail
 
@@ -37,7 +37,7 @@ def _engine(tmp_path, monkeypatch):
 
         def get_run(self, run_id, **_kw):
             self.run_gets.append(run_id)
-            if run_id != "run-1":
+            if run_id not in stopped_runs:
                 return _terminal_detail('{"findings": []}', conformance="passed")
             stopped = _terminal_detail("PARTIAL: two of five files read", state="failed")
             stopped["summary"].update(failure={"code": "credential_pool_exhausted", "safeMessage": "Account limit reached"},
@@ -61,6 +61,90 @@ def _card_row(door, record_id):
 
 def _set_actor(door, record_id, task_id):
     review_ledger.revise_record(door.drive, record_id, lambda record: {**record, "task_id": task_id})
+
+
+def test_cached_skill_history_drops_the_offer_when_its_ledger_record_disappears(skill_door, monkeypatch, tmp_path):
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    posts = _engine(tmp_path, monkeypatch)
+    record_id = door.client.post(URL, json={}).json()["record_id"]
+    row = _card_row(door, record_id)  # warm the projection cache with a real offer
+    [offer] = row["continuable_seats"]
+    index = review_ledger.index_path(door.drive)
+    original_index = index.read_bytes(), index.stat().st_mtime_ns
+    path = review_ledger.record_path(door.drive, record_id)
+    original = path.read_bytes()
+    for content in (b"{broken", None):
+        if content is None:
+            path.unlink()
+        else:
+            path.write_bytes(content)
+        response = door.client.get("/api/extensions")
+        assert response.status_code == 200
+        current = _card_row(door, record_id)
+        assert "continuable_seats" not in current and current["status"] == row["status"]
+        [gap] = current["continuation_unavailable"]
+        assert gap["reason"] == "ledger_unavailable"
+        assert all(gap[k] == offer[k] for k in ("seat_id", "operation_id", "run_id"))
+        assert (path.read_bytes() if path.exists() else None) == content
+        assert (index.read_bytes(), index.stat().st_mtime_ns) == original_index and len(posts) == 1
+    path.write_bytes(original)
+    assert _card_row(door, record_id)["continuable_seats"] == [offer]
+
+
+def test_skill_catalog_reads_attempts_once_and_rechecks_each_seat_after_a_busy_timing_read(skill_door, monkeypatch, tmp_path):
+    from ouroboros import delegate_custody, review_state, store
+    from tests.test_skill_exec import _build_skill
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    _build_skill(door.drive / "skills" / "external", "calendar_fixture")
+    posts = _engine(tmp_path, monkeypatch, stopped_runs=("run-1", "run-2"))
+    names = {"weather": URL, "calendar_fixture": "/api/skills/calendar_fixture/review"}
+    load_state, run_timing = review_state.load_state, delegate_custody.run_timing
+    reads, timing_reads = [], []
+
+    def state(root):
+        reads.append(root)
+        return load_state(root)
+
+    def timing(root, run_id, *, window=False):
+        timing_reads.append(run_id)
+        if run_id == "run-1":
+            raise store.StoreBusy("/private/store/fixture")
+        return run_timing(root, run_id, window=window)
+
+    def listing():
+        response = door.client.get("/api/extensions")
+        assert response.status_code == 200, response.text
+        return {skill["name"]: skill["skill_review"].get("history", [])
+                for skill in response.json()["skills"] if skill["name"] in names}
+
+    monkeypatch.setattr(review_state, "load_state", state)
+    assert listing() == {name: [] for name in names} and not reads
+    first = {name: door.client.post(url, json={}).json() for name, url in names.items()}
+    assert len(posts) == 2 and first["weather"]["record_id"] != first["calendar_fixture"]["record_id"]
+    reads.clear()
+    with monkeypatch.context() as busy:
+        busy.setattr(delegate_custody, "run_timing", timing)
+        shown = listing()
+        assert reads == [door.drive] and sorted(timing_reads) == ["run-1", "run-2"]
+        [weather] = shown["weather"]
+        [other] = shown["calendar_fixture"]
+        [gap] = weather["continuation_unavailable"]
+        assert gap["reason"] == "window_unreadable" and gap["run_id"] == "run-1"
+        assert "continuable_seats" not in weather and "/private/store/fixture" not in json.dumps(shown)
+        assert other["continuable_seats"][0]["run_id"] == "run-2"
+        body = first["weather"]
+        refused = door.client.post(URL, json={
+            "review_reference": {key: body[key] for key in ("content_hash", "record_id")},
+            "continue_seats": [{key: gap[key] for key in ("seat_id", "operation_id")}],
+        }).json()
+        assert refused["status"] == "pending" and refused["continuation_unavailable"] == [gap], refused
+        assert not refused.get("continuable_seats") and len(posts) == 2
+    reads.clear()
+    shown = listing()
+    assert reads == [door.drive] and shown["weather"][0]["continuable_seats"][0]["run_id"] == "run-1"
 
 
 def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_and_nothing_else(

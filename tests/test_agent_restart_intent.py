@@ -796,6 +796,7 @@ def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch
 def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monkeypatch, receipt_status):
     from ouroboros import loop_tool_execution
     from ouroboros.observability import read_call_payload
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
     from ouroboros.tools import control_events
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_result import LegacyTextResultAdapter
@@ -842,6 +843,16 @@ def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monk
         result = row["tool_result"]
         assert result.status == expected_status
         assert row["is_error"] is not ok
+        trace = {"tool": row["fn_name"], **row["result_meta"]}
+        assert _prior_tool_allows_quota_continue(trace) is (receipt_status != "unconfirmed")
+        if receipt_status == "unconfirmed":
+            assert result.meta["operation_outcome"] == "unknown"
+            without_stamp = dict(result.meta)
+            without_stamp.pop("operation_outcome")
+            # The old producer already recorded the unknown ACK. An absent or
+            # contradictory generic outcome does not turn it into a refusal.
+            for meta in (without_stamp, {**without_stamp, "operation_outcome": "completed_no_effect"}):
+                assert not _prior_tool_allows_quota_continue({**trace, "tool_result_meta": meta})
         if ok:
             assert result.text == ("Restart requested. Reason (the caller's own words): \"finish first\"."
                                    if row is rows[0] else "Restart requested. The previously acknowledged request is unchanged.")
@@ -858,6 +869,8 @@ def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monk
     assert len(settled) == 2 and all(row["is_error"] is not ok for row in settled)
     if not ok:
         assert all(row["tool_result_meta"]["request_id"] == request_id for row in settled)
+    if receipt_status == "unconfirmed":
+        assert all(row["tool_result_meta"]["operation_outcome"] == "unknown" for row in settled)
 
 
 def evolution_completion(runtime, monkeypatch):

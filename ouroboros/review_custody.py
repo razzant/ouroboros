@@ -907,7 +907,7 @@ def _late_or_timeout_actor(
     if entry is not None:
         if released_early:
             actor.late_result_pending = True
-        elif entry.retry_state:
+        if entry.retry_state:  # a released wait may already own an exact run ID
             usage = dict(getattr(actor, "usage", None) or {})
             usage.update({
                 key: str(entry.retry_state.get(key) or "")

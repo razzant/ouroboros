@@ -1072,7 +1072,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # store refused, recorded and removed by the packing lane (``evidence_packer.drain_enrollments``; evidence-pack row).
 # 540 -> 541: the immutable review-menu capture (``context_review_menu._SOURCE_ID``), documented in its own
 # persistence row.
-EXPECTED_SCAN_PATHS = 541
+# 541 -> 542: pending answers to a particular child Resume, owned by the requesting task drive.
+EXPECTED_SCAN_PATHS = 542
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

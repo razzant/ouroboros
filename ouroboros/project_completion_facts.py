@@ -159,7 +159,9 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         result = {**result, "terminal_delivery": delivery}
     current = late_current_outcome(drive_root, result)
     late = current is not None
-    if not late and isinstance(delivery, dict):
+    recovery = result.get("finalization_recovery")
+    delivery_revised = isinstance(recovery, dict) and recovery.get("delivery_bound") is True
+    if not late and (delivery_revised or isinstance(delivery, dict)):
         current = current_card_outcome(drive_root, result)
     name = str(result.get("suggested_name") or "").strip()
     title = str(result.get("title") or "").strip()
@@ -185,7 +187,7 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         revised = (nested and (delivery or result.get("reason_code") or result.get("outcome_axes"))
                    or current is not None and carrier.get("terminal_delivery")
                    and carrier["terminal_delivery"] != current.get("terminal_delivery"))
-        if not (late or different or revised or (status and status != result["status"])):
+        if not (late or different or delivery_revised or revised or (status and status != result["status"])):
             continue
         if current is None:
             current = current_card_outcome(drive_root, result)

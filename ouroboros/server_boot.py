@@ -222,7 +222,7 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
 
     init_global_event_bus().start_loop()
     init_global_supervisor(root)
-    host_service_app = create_host_service_app(root)
+    host_service_app = create_host_service_app(root, managed_queue=True)
     host_port = host_service_port()
     # Bind before starting the asyncio task: uvicorn's bind-error SystemExit otherwise escapes
     # run_forever and kills the main server. Keep that socket, removing the former

@@ -296,7 +296,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
             "_delivery_effective_criteria", "_delivery_material_tool_indices",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
-            "_completion_observation", "_completion_held_sha256", "_completion_riding_send", "_presence_completion",
+            "_completion_observation", "_completion_held_sha256", "_completion_offered", "_completion_riding_send", "_presence_completion",
             "_presence_completion_owner_revision", "_acceptance_observation",
             "_place_message_calls", "_records_only_noted", "_restored_send_unknown",
             "_presence_forced_declaration", "_presence_forced_pending", "_presence_completion_accepted",
@@ -567,11 +567,9 @@ def worker_owner_wait(wid: int, in_q: Any, out_q: Any, ctx: Any,
     identity = {"type": "owner_wait", "worker_id": wid, "pid": os.getpid(),
                 "task_id": ctx.task_id, "task_attempt": int(ctx.task_attempt or 1),
                 "wait_id": checkpoint["wait_id"]}
-    # The existing deferred buffer must reach the supervisor before parking.
-    # Remove only a successfully submitted prefix; its final flush cannot repeat it.
-    while ctx.pending_events:
-        out_q.put({**ctx.pending_events[0], "worker_id": wid})
-        del ctx.pending_events[0]
+    # Drain the deferred prefix before the park; ambiguous child choices do not replay.
+    from ouroboros.tools.control_events import drain_pending_events
+    drain_pending_events(ctx, lambda event: out_q.put({**event, "worker_id": wid}))
     out_q.put({**identity, "phase": "park", "checkpoint": checkpoint})
     peek = OwnerMailboxPeek()
     # The bound's absolute instant; None = an unbounded wait.
@@ -918,13 +916,12 @@ def direct_owner_wait(ctx: Any, checkpoint: dict) -> str:
 
     control = ctx.model_wait_context
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    if getattr(ctx, "event_queue", None) is None:
+    if getattr(ctx, "event_queue", None) is None:  # Presence can keep events for its final flush
         from ouroboros.presence_owner_contact import flush_owner_events
         flush_owner_events(root, ctx.pending_events)
-    # Without a queue (a Presence turn may have none) the buffer keeps its events for the final flush.
-    while ctx.pending_events and getattr(ctx, "event_queue", None) is not None:
-        ctx.event_queue.put(dict(ctx.pending_events[0]))
-        del ctx.pending_events[0]
+    else:
+        from ouroboros.tools.control_events import drain_pending_events
+        drain_pending_events(ctx, lambda event: ctx.event_queue.put(dict(event)))
     wait = set_owner_wait(root, ctx.task_id, {**checkpoint, "state": "waiting", "is_direct_chat": True})
     get_direct_activity_registry().mark_parked(ctx.task_id, wait, drive_root=root)
     peek = OwnerMailboxPeek(waking_only=True)  # an inline author still hears place arrivals here
@@ -1311,7 +1308,8 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     review = {key: value for key, value in state["acceptance"].items()
               if key in {"_acceptance_pending_review_choice", "_left_review_wait", *_RESULT_REVIEW_SHOWN}}
     for key, value in {**state["route"], **state["delivery"], **review}.items():
-        setattr(ctx, key, value)
+        if key != "_completion_offered" or state.get("task_id") == ctx.task_id:
+            setattr(ctx, key, value)
     from ouroboros.loop_nudges import restore_authoring_handover
     from ouroboros.task_finalization import schedule_report_ctx
 

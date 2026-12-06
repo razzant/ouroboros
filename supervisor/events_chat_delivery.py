@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import pathlib
 import threading
@@ -421,7 +422,16 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # This copy is suppressed because the FIRST one was sent, so record
             # that durably: it also clears any pending-outbox row, which would
             # otherwise be replayed (and suppressed again) until it gave up.
-            emitted = {**evt, **remembered}
+            emitted = {**evt, **remembered, "resolved_chat_id": remembered.get("resolved_chat_id")}
+            sent_hash = emitted.pop("text_sha256", None)
+            if sent_hash is None:
+                emitted.pop("task_attempt", None)  # a cache entry without byte evidence proves no attempt
+            elif hashlib.sha256(str(emitted.get("text") or "").encode("utf-8")).hexdigest() != sent_hash:
+                original = pending.get("text")
+                if not isinstance(original, str) or hashlib.sha256(original.encode("utf-8")).hexdigest() != sent_hash:
+                    _defer_delivery(ctx, evt)  # do not resend or attest different bytes
+                    return False
+                emitted["text"] = original
             if not _register_delivered(ctx, delivery_id, emitted=emitted, task_id=str(evt.get('task_id') or '')):
                 _defer_delivery(ctx, {**evt, "emitted": emitted})
                 return False
@@ -595,7 +605,10 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # The send seam owns the final room lookup. Retain its selection,
             # never a new binding read after transport (placement can race both).
             # Legacy send-only adapters return None and keep the passed address.
+            resolved_chat = None
             if isinstance(send_facts, dict):
+                if type(send_facts.get("chat_id")) is int:
+                    resolved_chat = send_facts.get("resolved_chat_id")
                 chat_id = int(send_facts["chat_id"])
             emitted = {
                 "text": str(evt.get("text") or ""), "chat_id": chat_id, "task_id": task_id, "format": fmt,
@@ -603,6 +616,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 "sent_at": utc_now_iso(),
                 "role": str(evt.get("role") or ""), "system_type": system_type,
                 "terminal_origin": str(evt.get("terminal_origin") or ""),
+                "task_attempt": evt.get("task_attempt"),  # from the producing frame, not a current RUNNING row
+                "resolved_chat_id": resolved_chat,
                 "terminal_projection_token": publication_token,
                 "routing": {"basis": "terminal_sender_bound_project", "intended_chat_id": int(evt["chat_id"]),
                             "routed_chat_id": chat_id} if bound_chat == chat_id or chat_id != int(evt["chat_id"]) else None}
@@ -610,8 +625,10 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 emitted["presence_delivery"] = evt["presence_delivery"]
             if isinstance(evt.get("terminal_record"), str):  # a host notice's record: what recovery keeps as the result
                 emitted["terminal_record"] = evt["terminal_record"]
-            _DELIVERED_MESSAGE_IDS.append((memory_id, {k: v for k, v in emitted.items()
-                                                       if k not in ("text", "presence_delivery", "terminal_record")}))
+            cached = {k: v for k, v in emitted.items() if k not in ("text", "presence_delivery", "terminal_record")}
+            if emitted["terminal_origin"] == "model_final":
+                cached["text_sha256"] = hashlib.sha256(emitted["text"].encode("utf-8")).hexdigest()
+            _DELIVERED_MESSAGE_IDS.append((memory_id, cached))
             # Retain the physical-send fact before slower capture/ack. A failed registry
             # write is covered by the existing bounded in-process dedupe until replay.
             _defer_delivery(ctx, {**evt, "emitted": emitted, "transport_failed": False})

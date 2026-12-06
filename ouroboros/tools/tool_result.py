@@ -625,8 +625,9 @@ class ToolResult:
 
     Optional producer fact: ``meta.operation_outcome="completed_no_effect"``
     describes a pre-effect refusal or completed read; ``completed`` describes
-    a foreground process exit, including nonzero. Neither metadata nor business
-    success grants custody settlement: the host observes handler unwind/join,
+    a confirmed operation (a process can exit nonzero); ``unknown`` describes an
+    unconfirmed effect even when the wrapper returned normally. Neither metadata
+    nor business success grants custody settlement: the host observes handler unwind/join,
     while independent process, receipt, model and delegated owners retain their
     own unfinished work. Missing metadata does not keep a joined local call live.
     """

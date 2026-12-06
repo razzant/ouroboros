@@ -184,9 +184,12 @@ def test_the_final_census_withdraws_a_handoff_awake_where_it_holds_a_sleep(tmp_p
     notice = limit.messages[-1]["content"]
     assert "background handoff was not taken" in notice and "'service'" in notice and "'late'" in notice
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold"}
+    fault = {}  # the caller's own diagnostic dict: the census refuses before any save, so no stage is named
     with pytest.raises(budget_pause.ColdSleepWritersUnsettled, match="'late'"):
         budget_pause._exact_continuation_row(limit, ctx, pause_id="p2", rail=budget_pause.RAIL_MODEL_SLEEP,
-                                             scope="task", reason_text="", root_task_id="head", local={})
+                                             scope="task", reason_text="", root_task_id="head", local={},
+                                             fault=fault)
+    assert fault == {}, fault  # the verified cause is the blocking census, not a failed save
 
 
 def test_frozen_profile_survives_carrier_change_but_not_subagent_ceiling():

@@ -87,11 +87,12 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
 
     offer = offer_view(data, task_id) if task_id else None  # the short views' offer, from the whole row
     data = project_task_output_readers(data)
-    summary: Dict[str, Any] = {
-        "outcome_axes": normalize_outcome_axes(data),
-        # an adopted answer's custody beside its failed axes: delivered, owed, given up or unreadable
-        **({"finalization_recovery": dict(data["finalization_recovery"])} if isinstance(data.get("finalization_recovery"), dict) else {}),
-    }
+    summary: Dict[str, Any] = {"outcome_axes": normalize_outcome_axes(data)}
+    if isinstance(recovery := data.get("finalization_recovery"), dict):
+        from ouroboros.project_dialogue import outcome_phase
+
+        # Preserve historical axes; the same current ending as the card travels beside them.
+        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
     if stop := stop_for_reader(data.get("current_stop") or {}, data, reader):

@@ -37,7 +37,9 @@ from functools import partial
 from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros import plan_record
-from ouroboros.plan_intention_ledger import settle_ledger_seat, write_intention_record
+from ouroboros.plan_intention_ledger import (
+    continuation_offers, lost_continuation_facts, plan_roster_rows, settle_ledger_seat, write_intention_record,
+)
 from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_delivery, plan_packet
 from ouroboros.tools.plan_review_runtime import (
@@ -855,23 +857,6 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
                 log.warning("plan ask %s: undelivered completion claim could not be released", ask_id, exc_info=True)
 
 
-def continuation_offers(state_root: pathlib.Path, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Each ask's stopped session participants an explicit ``continue_seats`` may name (its ledger record's offer)."""
-    from ouroboros import review_ledger as ledger
-    from ouroboros.review_continuation import continuable_seats
-
-    offers = []
-    for ask in record.get("asks") or []:
-        if ask.get("record_id") and any(p.get("status") in ("failed", "not_dispatched") and p.get("route") == "agent_session"
-                                        for p in ask.get("participants") or []):
-            try:
-                offers += [{**offer, "ask_id": ask.get("ask_id")} for offer in continuable_seats(
-                    ledger.load_record(state_root, str(ask["record_id"])))]
-            except ValueError:
-                log.warning("plan ask %s: its ledger record is unreadable; no continuation offer", ask.get("ask_id"))
-    return offers
-
-
 def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, *, state_root: pathlib.Path,
                           task_id: str) -> Dict[str, Any]:
     """Continue chosen stopped session participants of ONE earlier ask: the same ask, revision and seat.
@@ -892,60 +877,80 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             ops = {str(participant.get("operation_id") or ""), *(str(op) for op in participant.get("superseded_operation_ids") or [])}
             found.update({seat: (ask, participant) for seat, op in chosen if seat == participant.get("seat_id") and op in ops})
     if len(found) != len(chosen) or len({str(ask.get("ask_id")) for ask, _ in found.values()}) != 1:
-        raise ContinuationRefused("unknown_seat", "each choice names a participant operation of one earlier ask",
-                                  continuation_offers(state_root, record))
+        offers = continuation_offers(ctx, state_root, task_id, record)
+        refused = ContinuationRefused("unknown_seat", "each choice names a participant operation of one earlier ask",
+                                      offers["continuable_seats"])
+        refused.unavailable = offers["continuation_unavailable"]
+        raise refused
     ask = next(iter(found.values()))[0]
-    held = ledger.load_record(state_root, str(ask.get("record_id") or "")) if ask.get("record_id") else None
+    ask_id, record_id, retry_key = str(ask["ask_id"]), str(ask.get("record_id") or ""), str(ask.get("retry_key") or "")
+    held = ledger.load_record(state_root, record_id) if record_id else None
     if not held:
-        raise ContinuationRefused("ledger_unavailable", f"ask {ask.get('ask_id')} has no review ledger record to hold the choice")
+        raise ContinuationRefused("ledger_unavailable", f"ask {ask_id} has no review ledger record to hold the choice")
 
     def carried(seat: str) -> Dict[str, Any]:
-        _now, participant = _ask_and_participant(plan_record.load_plan_record(state_root, task_id), str(ask.get("ask_id") or ""), seat)
+        _, participant = _ask_and_participant(plan_record.load_plan_record(state_root, task_id), ask_id, seat)
         return dict(participant or {})
 
     def transition(seat: str, decision: Dict[str, Any], build: Any) -> Dict[str, Any]:
-        """The participant's compare-and-swap is ``plan_record.reopen_participant`` (the plan record's own lock)."""
+        """The participant CAS is ``plan_record.reopen_participant`` (the plan record's own lock)."""
         built = build(carried(seat))
         facts = {key: value for key, value in built.items()
                  if key in ("operation_id", "operation_state", "pending_invocation_id", "late_result_pending", "recovery_binding",
                             "superseded_operation_ids", "failure_code", "reported_cause", "not_dispatched_reason")}
         facts["status"] = "not_dispatched" if built.get("operation_state") == "not_dispatched" else "pending"
-        record = plan_record.reopen_participant(state_root, task_id, ask_id=str(ask.get("ask_id") or ""), seat_id=seat,
+        record = plan_record.reopen_participant(state_root, task_id, ask_id=ask_id, seat_id=seat,
                                                 supersedes=str(decision["supersedes"]), facts=facts)
-        return dict(_ask_and_participant(record, str(ask.get("ask_id") or ""), seat)[1] or {})
+        return dict(_ask_and_participant(record, ask_id, seat)[1] or {})
 
     custody = custody_root(ctx)
-    rows = {seat: ("plan_review", {**participant, "slot_id": seat}) for seat, (_ask, participant) in found.items()}
-    outcome = arm(ctx, held, Roster(task_id=task_id, retry_key=str(ask.get("retry_key") or ""), rows=rows,
-                                    transition=transition, carried=carried), selections, drive=state_root, custody=custody)
+    roster = Roster(task_id=task_id, retry_key=retry_key, rows=plan_roster_rows(ask), transition=transition, carried=carried)
+    try:
+        outcome = arm(ctx, held, roster, selections, drive=state_root, custody=custody)
+    except ContinuationRefused as exc:  # a recorded choice is this ask's: its record answers for every seat it chose
+        exc.plan_ask = {"plan_ask_id": ask_id, "plan_ask_record": record_id}
+        raise
     from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.review_custody import _attempt_key
+    from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import recorded_review_assignment
     from ouroboros.review_substrate import run_review_request
 
     decided = {str(row.get("seat_id") or ""): row for row in outcome["record"].get("rows") or []}
-    current = plan_record.load_plan_record(state_root, task_id)
-    for item in outcome["continued"]:  # an open successor is sent under its recorded token; UNKNOWN replays the same bytes
-        _ask, participant = _ask_and_participant(current, str(ask.get("ask_id") or ""), item["seat_id"])
-        if (participant or {}).get("status") != "pending" or participant.get("operation_id") != item["operation_id"]:
-            continue  # a rejoined successor that already settled is read, never sent again
+    for item in outcome["continued"]:
+        seat, operation = item["seat_id"], item["operation_id"]
+        participant = carried(seat)
+        if (participant.get("status"), participant.get("operation_id")) != ("pending", operation) or (
+                participant.get("unresolved") or participant.get("continuation_return_lost")):
+            continue  # the ordinary read can still collect a lost return; this repeat does not POST it
         request, slot = recorded_review_assignment(custody, task_id=task_id, surface="plan_review",
-                                                   row={"operation_id": item["operation_id"], "slot_id": item["seat_id"]},
-                                                   retry_key=str(ask.get("retry_key") or ""))
+                                                   row={"operation_id": operation, "slot_id": seat}, retry_key=retry_key)
         request = replace(request, reconcile_only=True, drain_deadline=time.monotonic())
-        decision = next(entry for entry in decided[item["seat_id"]]["continuations"]
-                        if entry["operation_id"] == item["operation_id"])
+        decision = next(entry for entry in decided[seat]["continuations"] if entry["operation_id"] == operation)
         pending = getattr(ctx, "_review_pending_invocations", None)
         if not isinstance(pending, dict):
             pending = ctx._review_pending_invocations = {}
-        pending[_attempt_key(request, slot)] = {"pending_invocation_id": decision["invocation_id"],
-                                                "operation_id": decision["operation_id"]}
-        result = run_review_request(request, slots=[slot], drive_root=pathlib.Path(ctx.drive_root), llm=LLMClient(), usage_ctx=ctx)
+        pending[_attempt_key(request, slot)] = {"pending_invocation_id": decision["invocation_id"], "operation_id": operation}
+        try:
+            result = run_review_request(request, slots=[slot], drive_root=pathlib.Path(ctx.drive_root), llm=LLMClient(), usage_ctx=ctx)
+        except (ContinuationRefused, PhysicalDispatchInterrupted):
+            raise  # keep the control/refusal path distinct from a lost response
+        except (OSError, RuntimeError, ValueError) as exc:
+            if isinstance(exc, ReviewRouteUnavailable) and exc.held_before_send and not getattr(exc, "delegated_start_attempted", False):
+                raise  # a proven-unsent Pause hold can still be released
+            log.warning("plan ask %s: continuation of %s lost its dispatch return", ask_id, seat, exc_info=True)
+            facts = lost_continuation_facts(custody, request, seat, operation, decision["invocation_id"])
+            if isinstance(exc, ReviewRouteUnavailable) and exc.code:
+                facts["failure_code"] = exc.code
+            now = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat, facts=facts)
+            _, saved = _ask_and_participant(now, ask_id, seat)
+            if saved and saved.get("continuation_return_lost") and (saved.get("status"), saved.get("operation_id")) == (facts["status"], operation):
+                settle_ledger_seat(state_root, task_id, record_id, seat, facts)  # keeps an already settled ledger seat
+            continue
         for actor in result.actors:
-            record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=str(ask.get("ask_id") or ""),
-                         seat_id=item["seat_id"], row=_actor_row(actor, slot))
-    return {"record": plan_record.load_plan_record(state_root, task_id), "continued": outcome["continued"],
-            "ask_id": ask.get("ask_id")}
+            record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat, row=_actor_row(actor, slot))
+    return {"record": plan_record.load_plan_record(state_root, task_id), "continued": outcome["continued"], "ask_id": ask_id}
 
 
 def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str) -> Dict[str, Any]:

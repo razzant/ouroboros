@@ -140,7 +140,7 @@ ouroboros/ — agent core and shared runtime (§6)
   improvement_backlog.py — authored backlog full text for evolution; no host writer (§6 Post-task work)
   post_task_evolution.py — worker's durable promotion signal for supervisor idle tick (§6 Background consciousness and Evolution)
   loop.py — LLM tool loop, nudges, FINAL ANSWER candidate (§6 Task lifecycle)
-  loop_llm_call.py — single-round call, live event, usage accounting
+  loop_llm_call.py — single-round calls, retries, usage accounting
   transcript_prefix.py — prefix digests, origin breaks, signed-reasoning retirement (facts cross boundary at call time) (§6 Task lifecycle)
   loop_transport.py — transport-outage waits, provider-failure text (§6 Context fitting)
   loop_output_exhaustion.py — reply recovery and call admission (§6)
@@ -211,7 +211,7 @@ ouroboros/ — agent core and shared runtime (§6)
   send_clock.py — Main prep clocks, candidate binding
   transport_custody.py — physical-attempt transport facts, strict one-send scope, an old checkpoint's unresolved round and its exact Resume's write-ahead send (§6 Streams and transport waits)
   openrouter_attribution.py — endpoint and app identity (§7)
-  llm_observability.py — public call projections (private sidecars stripped)
+  llm_observability.py — public call/round events (private sidecars stripped)
   llm_probe.py — non-generating Provider Test (§3)
   net_transport.py — shared httpx transport: TCP keepalive, `OUROBOROS_EXTRA_CA_BUNDLE` (§7)
   model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)

@@ -324,6 +324,10 @@ def get_acceptance_fence_ack_wait_sec() -> float:
     return ACCEPTANCE_FENCE_ACK_WAIT_SEC
 
 
+# Bound the one choice-receipt wait at a voluntary cold sleep, never a retry window.
+CHILD_RESUME_CONFIRM_WAIT_SEC = 10.0
+
+
 # How long a routing verb waits for the supervisor's DURABLE admission receipt before it
 # reports an unconfirmed promote/route. Short by design: the cure for a busy supervisor is
 # the reconciliation read of the emitted admission, never a longer wait. Structural, not a

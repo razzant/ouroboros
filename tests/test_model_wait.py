@@ -13,7 +13,7 @@ from ouroboros import owner_mailbox as mailbox
 from ouroboros import dialogue_store, model_wait
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.task_results import load_task_result, write_task_result
-from tests._native_model_testing import MODEL, live_wait as live_wait, result, setup as setup
+from tests._native_model_testing import MODEL, live_wait as live_wait, main_call as main_call, result, setup as setup
 from tests.test_llm_claudexor import ledger
 from ouroboros.store import StoreError
 from tests._store_shared import result_signature, seed_result, unreadable_result
@@ -43,6 +43,103 @@ def test_revoked_wait_control_is_withheld_by_selective_reader(tmp_path):
                                 kind=mailbox.KIND_MODEL_WAIT)
     assert mailbox.revoke_owner_control(tmp_path, "task-one", "wait-action")
     assert mailbox.drain_owner_entries(tmp_path, "task-one", kinds={mailbox.KIND_MODEL_WAIT}) == []
+
+
+@pytest.mark.parametrize("source, metadata, quota_wait, other_wait", [
+    pytest.param("promote_chat_to_task", {"work_kind": "owner"}, True, True, id="owner-project"),
+    pytest.param("start_task", {"work_kind": "owner", "presence_binding_relation": {"binding_id": "p"}}, True, True,
+                 id="private-owner-work-related-to-place"),
+    pytest.param("presence_promote", {"presence": {"binding_id": "p"}}, False, True, id="work-for-place"),
+    pytest.param("continue", {"presence_binding_authority": {"binding_id": ""}}, False, True,
+                 id="narrowed-place-binding"),
+])
+def test_account_selection_wait_is_absolute_for_direct_turns_and_quota_only_for_place_work(
+        tmp_path, source, metadata, quota_wait, other_wait):
+    task = {"id": "task-one", "type": "task", "source": source, "project_id": "same-project", "metadata": metadata}
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None,
+                                          worker_slot_held=False) as control:
+        assert control.waits_allowed is True
+        assert model_wait.owner_wait_allowed(control, "quota") is quota_wait
+        assert model_wait.owner_wait_allowed(control, "auth") is other_wait
+        assert model_wait.owner_wait_allowed(control, "connection_unavailable") is other_wait
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param({"_presence_turn": True}, id="direct-presence"),
+    pytest.param({"admission_author": {"late_report_ref": "late-result-one"}}, id="bounded-program-return"),
+])
+def test_direct_presence_and_bounded_returns_never_open_account_selection(tmp_path, extra):
+    task = {"id": "task-one", "type": "task", "metadata": {"presence": {"binding_id": "p"}}, **extra}
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None,
+                                          worker_slot_held=False) as control:
+        assert control.waits_allowed is False
+        assert model_wait.owner_wait_allowed(control, "quota") is False
+        assert model_wait.owner_wait_allowed(control, "auth") is False
+
+
+class _WaitReached(Exception):
+    pass
+
+
+@pytest.mark.parametrize("task, code, context, waits", [
+    pytest.param({"id": "task-one", "metadata": {"presence": {"binding_id": "p"}}},
+                 "auth_required", {}, True, id="place-auth"),
+    pytest.param({"id": "task-one", "metadata": {"presence": {"binding_id": "p"}}},
+                 "subscription_window_exhausted", {"resetsAt": "2099-01-01T00:00:00Z"}, False, id="place-quota"),
+    pytest.param({"id": "task-one", "metadata": {"presence": {"binding_id": "p"}}},
+                 "credential_pool_exhausted", {"poolCause": "mixed"}, True, id="place-mixed"),
+    pytest.param({"id": "task-one", "metadata": {"presence": {"binding_id": "p"}}},
+                 "connection_unavailable", {}, True, id="place-connection"),
+    pytest.param({"id": "task-one", "_presence_turn": True, "metadata": {"presence": {"binding_id": "p"}}},
+                 "auth_required", {}, False, id="direct-presence-auth"),
+])
+def test_place_work_waits_only_for_non_quota_refusals(live_wait, monkeypatch, task, code, context, waits):
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, transport, client, controller, _events, _decide = live_wait
+    controller.task.update(task)
+    transport.results = [result(outcome="failed", problem={
+        "code": code, "message": "fixture resource refusal", "context": context,
+    })]
+    transport.dispatch = ["not_started"]
+
+    def reached(receiver, error, values):
+        assert receiver is client and error.code == code and values["model_role"] == "main"
+        raise _WaitReached
+
+    monkeypatch.setattr(controller, "wait", reached)
+    with pytest.raises(_WaitReached if waits else ClaudexorModelError) as caught:
+        client.chat([{"role": "user", "content": "Keep completed work"}], MODEL, model_role="main")
+    if not waits:
+        assert caught.value.code == code and caught.value.physical_attempt_capture.state == "released"
+    assert len(transport.accepted_operations) == 1
+
+
+@pytest.mark.parametrize("reason, expected", [("auth", True), ("quota", False)])
+def test_place_work_without_configured_routes_reaches_owner_wait_only_for_non_quota(
+        main_call, monkeypatch, reason, expected):
+    from ouroboros import loop, loop_model_call
+    from tests.test_model_wait_controls import _loop_tools
+
+    ctx, _gateway, controller, _events, _decide, _observations = main_call
+    controller.task["metadata"] = {"presence_binding_authority": {"binding_id": "p"}}
+    tools = _loop_tools(ctx, controller)
+    tools._ctx._deferred_resource_refusal = SimpleNamespace(
+        fact={"reason": reason, "transport_reason": reason},
+        ask_owner=lambda _waiter: {}, terminal=lambda **fields: {"reason": reason, **fields})
+    monkeypatch.setattr(loop_model_call, "_route_candidates", lambda *_a, **_k: [])
+    monkeypatch.setattr(loop, "_reconcile_transport_wait", lambda current, *_a, **_k: current)
+    calls = []
+
+    def chain(**kwargs):
+        calls.append(kwargs)
+        return None, kwargs["active_model"], False, kwargs["context_fit_plan"], "max"
+
+    monkeypatch.setattr(loop, "_run_cross_model_fallback_chain", chain)
+    loop_model_call._recover_failed_round(
+        ctx, tools, None, None, context_fit_plan=ctx.context_fit_plan,
+        active_context_mode="max", emit_progress=lambda *_a, **_kw: None)
+    assert bool(calls) is expected
 
 
 def test_task_retry_retires_old_wait_control_and_keeps_owner_text(tmp_path):
@@ -288,10 +385,11 @@ def test_dated_pool_of_unknown_cause_waits_visibly_as_unavailable_never_as_quota
 
 @pytest.mark.parametrize(("code", "context", "reason"), [
     ("subscription_window_exhausted", {"resetsAt": "2099-01-01T00:00:00Z"}, "quota"),
+    ("credential_pool_exhausted", {"poolCause": "quota"}, "quota"),
     ("auth_required", {"resetsAt": "2099-01-01T00:00:00Z"}, "auth"),
     ("credential_pool_exhausted", {"poolCause": "mixed", "resetsAt": None}, "auth_quota"),
     ("credential_pool_exhausted", {"resetsAt": "2099-01-01T00:00:00Z"}, "unavailable"),
-], ids=["quota", "auth", "combined", "unavailable"])
+], ids=["quota", "pool-quota", "auth", "combined", "unavailable"])
 def test_a_live_wait_row_carries_what_its_confirmed_refusal_proved_for_the_card(elapsed_quota_wait, code, context, reason):
     """The card words the wait and offers sign-in from ``access_reason`` (model_wait.js): the engine's own typed refusal,
     with its custody confirmed, proves exactly its admission reason, on every row of the wait through its resolution."""

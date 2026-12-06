@@ -86,7 +86,7 @@ BOUNDARIES = ("ready", "pre_effect", "post_batch", "candidate")
 RESUMED = "resumed"
 _MODEL_CALL = contextvars.ContextVar("working_model_call", default=None)
 HOLD_UNWRITABLE = "working_checkpoint_unwritable"
-_TRANSIENT_USAGE = ("execution_status", "reason_code", "_best_effort_extracted", "budget_pause_hold",
+_TRANSIENT_USAGE = ("_quota_round", "execution_status", "reason_code", "_best_effort_extracted", "budget_pause_hold",
                     "_llm_round_started", "working_checkpoint", "_round_refusals")  # the last: ``ROUND_REFUSALS_KEY``
 
 
@@ -488,6 +488,12 @@ def live_park(root: Any, task_id: str, attempt: Optional[int] = None, *, verify_
     return kind
 
 
+def registered_answer(root: Any, task_id: str, *, attempt: int | None = None) -> dict:
+    from ouroboros.terminal_outbox import registered_answer as read_registered_answer
+
+    return read_registered_answer(root, task_id, attempt=attempt)
+
+
 def final_answer_registered(root: Any, task_id: str) -> bool:
     """An answer the host owes or recorded as sent must not be generated again.
 
@@ -505,107 +511,61 @@ REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
 def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZATION_INCOMPLETE) -> str:
-    """The display cause of an adopted answer (owner, 15.11): the model's own final that reached the chat before
-    its task's finalization was cut reads Done with this cause, the stored row keeps ``failed``/``infra_failed``.
-    ``""`` for every other record: a salvage receipt, an owed, given-up or unproven answer keep their word."""
+    """Display an adopted final's proven delivery, preserving the legacy display only for already stored records."""
     recovery = record.get("finalization_recovery")
     delivered = (reason == REASON_FINALIZATION_INCOMPLETE == str(record.get("reason_code") or "")
-                 and str(record.get("terminal_origin") or "") == "model_final"
-                 and isinstance(recovery, dict) and recovery.get("answer") == "delivered")
+                 and str(record.get("terminal_origin") or "") == "model_final" and isinstance(recovery, dict)
+                 and recovery.get("delivery_bound", recovery.get("answer") == "delivered") is True)
     return f"{REASON_FINALIZATION_INCOMPLETE}_delivered" if delivered else ""
-
-
-def registered_answer(root: Any, task_id: str) -> Dict[str, Any]:
-    """The answer the host already holds for this task, read from the outbox owner; ``{}`` when none.
-
-    ``basis`` names the custody: ``owed`` (a pending outbox row the replay still
-    sends — its exact text travels), ``exhausted`` (the host gave up sending it; its
-    text and any preserved copy's ``preserved_path`` travel), ``delivered`` (a retained
-    receipt whose bytes are re-read; a legacy id proves no bytes, so ``text`` may be
-    empty) or ``unreadable`` (the registry could not be read: an answer may exist, which
-    is not permission to regenerate). Never the task result's prose. A Presence root's
-    final also carries its conversation's own delivery (``presence_delivery``).
-    """
-    from supervisor.terminal_delivery import terminal_answer_receipts
-
-    def carried(source: Dict[str, Any]) -> Dict[str, Any]:
-        delivery = source.get("presence_delivery")
-        return {"presence_delivery": dict(delivery)} if isinstance(delivery, dict) else {}
-
-    receipts = terminal_answer_receipts(root, task_id)
-    if receipts.get("registry") == "unreadable":
-        return {"basis": "unreadable", "text": "", "delivery_id": "", "terminal_origin": ""}
-    for basis in ("owed", "exhausted"):  # a row the replay still sends outranks one it gave up
-        rows = [row for row in (receipts.get(basis) or []) if isinstance(row, dict)]
-        if rows:
-            row = max(rows, key=lambda item: str(item.get("registered_at") or ""))
-            return {"basis": basis, "text": str(row.get("terminal_record") or row.get("text") or ""), "delivery_id": str(row.get("delivery_id") or ""),
-                    "terminal_origin": str(row.get("terminal_origin") or ""), **carried(row),
-                    **({"preserved_path": str(row["preserved_path"])} if row.get("preserved_path") else {})}
-    delivered = [row for row in (receipts.get("delivered") or []) if isinstance(row, dict)]
-    if delivered:
-        receipt = max(delivered, key=lambda item: str(item.get("sent_at") or ""))
-        text, origin, record = "", "", {}
-        try:
-            from ouroboros.artifacts import read_actor_source_bytes
-
-            record = json.loads(read_actor_source_bytes(root, task_id, receipt.get("source_ref")).decode("utf-8"))
-            if isinstance(record, dict):
-                text, origin = str(record.get("terminal_record") or record.get("text") or ""), str(record.get("terminal_origin") or "")
-        except Exception:
-            log.debug("Retained terminal answer of %s could not be re-read", task_id, exc_info=True)
-        return {"basis": "delivered", "text": text, "delivery_id": str(receipt.get("delivery_id") or ""),
-                "terminal_origin": origin, **(carried(record) if isinstance(record, dict) else {})}
-    unverified = [str(did) for did in (receipts.get("unverified_delivery_ids") or [])]
-    if unverified:
-        return {"basis": "delivered", "text": "", "delivery_id": unverified[-1], "terminal_origin": ""}
-    return {}
 
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
                             registry_root: Any = None) -> Optional[Dict[str, Any]]:
     """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
 
-    Timeout reaping and dead-worker recovery consult this before admitting a fresh
-    model attempt, cancellation custody before settling a direct boot fence. With
-    the answer out before the result store (owner 1A(1)) a death inside the store is
-    an ordinary window; the authored answer must not be generated a second time.
-    A registered answer — owed, exhausted,
-    delivered, or merely unreadable evidence — terminalizes the attempt in the
-    lifecycle-fault vocabulary: lifecycle ``failed``, execution ``infra_failed``,
-    reason ``finalization_incomplete``, the outbox's own text as the result and a
-    host notice naming what stayed incomplete. An owed row keeps replaying through
-    the outbox; an exhausted one is named as given up. Returns the stored terminal row, or None when no answer is
-    registered (the ordinary retry proceeds). Storage errors propagate; the
-    monotonic writer may instead return an already-settled row. Neither permits a new model run.
+    Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
+    Answer-first (owner 1A(1)) can leave owed, exhausted, delivered or unreadable outbox evidence before the store.
+    Keep its text and the cause of the interrupted finalization (``failed``, ``infra_failed``,
+    ``finalization_incomplete``); owed delivery still replays, exhaustion names the given-up send.
+    Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
+    answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
+    reason for a caller to write another ending. A registered answer cannot authorize a new model run.
     """
-    answer = registered_answer(registry_root if registry_root is not None else root, task_id)
+    answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt)
     if not answer:
         return None
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
     from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE
     from ouroboros.task_results import STATUS_FAILED, write_task_result
+    from ouroboros.terminal_projection import bind_recovered_answer_delivery
 
     # Only causes whose phrase claims no retry name themselves; the rest stay typed.
     ended = _CAUSES[cause] if cause in {"worker_crash", "app_stop"} else f"its attempt was stopped ({cause or 'unknown cause'})"
     copy = f"; its copy is kept at {answer['preserved_path']}" if answer.get("preserved_path") else ""
-    held = {"owed": "was authored and is owed to the chat (the outbox delivers it)",
-            "exhausted": f"was authored, but sending it to the chat was given up{copy}",
-            "delivered": "was authored and delivered to the chat",
+    held = {"owed": ("was authored and is owed to the chat (the outbox delivers it)" if answer["text"]
+                     else "has an owed outbox entry, but its words could not be confirmed at recovery"),
+            "exhausted": (f"was authored, but sending it to the chat was given up{copy}" if answer["text"]
+                          else "has an exhausted outbox entry, but its words could not be confirmed at recovery"),
+            "delivered": ("was already registered with a delivery receipt" if answer["text"]
+                          else "had a recorded send but its words could not be confirmed at recovery"),
             "unreadable": "may already exist (the delivery registry could not be read)"}[answer["basis"]]
     notice = (f"Finalization did not complete: the final answer {held}, then {ended} before the "
               "result, review evidence, artifacts and cost accounting were stored. The prompt was "
               "not run again; those facts are incomplete.")
+    origin = answer.get("terminal_origin") or ""
     fields: Dict[str, Any] = {
         "reason_code": REASON_FINALIZATION_INCOMPLETE, "terminal_host_notice": notice,
         "finalization_recovery": {"cause": str(cause or ""), "answer": answer["basis"],
-                                  "delivery_id": answer["delivery_id"], "attempt": int(attempt or 0)},
+                                  "delivery_id": answer["delivery_id"], "attempt": attempt,
+                                  **({"delivery_bound": False}
+                                     if origin == "model_final" or (not origin and answer["basis"] != "unreadable")
+                                     else {})},
+        **({"_recovered_answer_source": answer["source_pending"]} if "source_pending" in answer else {}),
         "outcome_axes": terminal_outcome_axes(
             lifecycle=STATUS_FAILED, execution=EXECUTION_INFRA_FAILED,
             reason_code=REASON_FINALIZATION_INCOMPLETE, review_trigger="supervisor_terminal"),
         "result": answer["text"] or notice,
     }
-    origin = answer.get("terminal_origin") or ""
     if origin == TERMINAL_ORIGIN_HOST_SALVAGE:
         # The owed text is the short receipt; the full bytes the host preserved before the
         # send are the result an ordinary store would have written, with their path.
@@ -624,6 +584,10 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     delivery, presence = answer.get("presence_delivery"), is_presence_task(task or {})
 
     def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Dict[str, Any]:
+        # A RUNNING row may still carry an older terminal's origin. Unconfirmed
+        # bytes never inherit that source; an unnumbered legacy row stays unstamped.
+        if "terminal_origin" not in projected and "terminal_origin" in existing:
+            projected["terminal_origin"] = ""
         # A Presence root's conversation hears what its result stamped before the death, explicit
         # emptiness included; the local final's text is never its speech, so without those facts it hears none.
         metadata = dict(existing.get("metadata") or {})
@@ -637,7 +601,12 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
 
     log.warning("Task %s attempt %s: finalizing from its registered answer (%s) instead of a retry (%s)",
                 task_id, attempt, answer["basis"], cause)
-    return write_task_result(pathlib.Path(root), task_id, STATUS_FAILED, _field_projector=keep_delivery, **fields)
+    stored = write_task_result(pathlib.Path(root), task_id, STATUS_FAILED, _field_projector=keep_delivery, **fields)
+    try:  # an unreadable room rule or a busy store leaves the stored answer unbound until its settlement
+        return bind_recovered_answer_delivery(root, stored, registry_root=registry_root)
+    except Exception:
+        log.warning("Task %s: the adopted answer's delivery binding waits for its settlement", task_id, exc_info=True)
+        return stored
 
 
 def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str) -> Dict[str, Any]:

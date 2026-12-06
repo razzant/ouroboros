@@ -905,11 +905,11 @@ def attempt_record(outcome: dict, *, at: str, answered_at: str, by: dict, contro
             "answer": {key: value for key, value in outcome.items() if key != "acceptable_unknown"}}
 
 
-def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
+def resume_asked(q: Any, task_id: str, *, selected_by: str = "", request_id: str = ""):
     """Before the Resume door acts: when it was asked and the control it answers about, read as the census reads the
     task (``queue_control`` over a copy of its queue row, else the tree's own Pause over its id). Returns the keeper
     of its answer: ``answered(outcome)`` keeps it as the task's latest attempt (``ATTEMPT_KEY``) and returns it unchanged,
-    whatever happens.
+    whatever happens. A child's request id, when present, correlates this answer only.
 
     A newer stop landing while the door works is another control, so this answer is never said beside it. ``at``
     orders the attempts: an answer landing after a newer one's never replaces it. Who asked is what the call bound:
@@ -945,6 +945,8 @@ def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
     def answered(outcome: dict) -> dict:
         record = attempt_record(outcome, at=at, answered_at=utc_now_iso(), by=by, control=control,
                                 selected_by=selected_by)
+        if request_id and selected_by:
+            record["request_id"] = request_id  # observation of this request only, never authority
         written = _keep_attempt(root, task_id, record)
         if by["actor"] == "owner" or written and by["actor"] == "host":
             from ouroboros.utils import append_jsonl
@@ -959,6 +961,67 @@ def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
         return outcome
 
     return answered
+
+
+def read_resume_attempt(root: pathlib.Path, task_id: str) -> dict:
+    """Read only one child's current answer, without materializing its result or walking history."""
+    import json
+
+    from ouroboros.store import open_store
+
+    with open_store(root, write=False) as txn:
+        row = txn.conn.execute("SELECT json_extract(body, ?) FROM task_bodies WHERE task_id=?",
+                               (f"$.{ATTEMPT_KEY}", task_id)).fetchone()
+    value = json.loads(row[0]) if row and isinstance(row[0], str) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _child_resume_outcome_path(root: pathlib.Path, requester: str, request_id: str) -> pathlib.Path:
+    from ouroboros.task_results import validate_task_id
+
+    return root / "task_drives" / validate_task_id(requester) / "child_resume" / f"{validate_task_id(request_id)}.json"
+
+
+def keep_child_resume_outcome(root: pathlib.Path, requester: str, task_id: str, request_id: str, outcome: dict) -> None:
+    """Keep the exact answer outside the current-store lock; the requester consumes it separately."""
+    from ouroboros.utils import atomic_write_json
+
+    ok = outcome.get("ok")
+    if not (requester and task_id and request_id):
+        return
+    error = outcome.get("error")
+    record = {"request_id": request_id, "selected_by": requester, "target_task_id": task_id,
+              "ok": ok if type(ok) is bool else None,
+              "answer": {"error": error} if isinstance(error, str) else {}}
+    try:
+        path = _child_resume_outcome_path(root, requester, request_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, record, fsync=True)
+    except (OSError, ValueError):
+        log.warning("The child Resume answer %s for %s could not be retained", request_id, requester, exc_info=True)
+
+
+def read_child_resume_outcome(root: pathlib.Path, requester: str, task_id: str, request_id: str) -> dict:
+    """One original answer, never a projection of the child's current permissions or liveness."""
+    import json
+
+    try:
+        record = json.loads(_child_resume_outcome_path(root, requester, request_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = read_resume_attempt(root, task_id)  # the latest answer is written only AFTER the file's one write attempt
+        if type(record.get("ok")) is not bool:
+            return {}
+    else:
+        if (not isinstance(record, dict) or record.get("target_task_id") != task_id or "ok" not in record
+                or (record["ok"] is not None and type(record["ok"]) is not bool)):
+            return {}
+    if (record.get("request_id"), record.get("selected_by")) != (request_id, requester):
+        return {}
+    return record
+
+
+def retire_child_resume_outcome(root: pathlib.Path, requester: str, request_id: str) -> None:
+    _child_resume_outcome_path(root, requester, request_id).unlink(missing_ok=True)
 
 
 def _keep_attempt(root: pathlib.Path, task_id: str, record: dict) -> bool:

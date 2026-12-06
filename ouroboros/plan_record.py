@@ -343,7 +343,7 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             view["model"] = str(participant.get("model") or view["model"])
             view["request_model"] = plan_request_model(participant)
             view["status"] = str(participant.get("status") or "")
-            if participant.get("dispatched"):
+            if participant.get("dispatched") and not (awaits_dispatch(participant) or participant.get("unresolved")):
                 view["last_seen_revision"], view["last_seen_ask"] = ask.get("revision"), str(ask.get("ask_id") or "")
             if participant.get("status") == "answered" and isinstance(participant.get("reply"), dict):
                 view["last_answered_ask"] = str(ask.get("ask_id") or "")
@@ -376,6 +376,12 @@ def unroutable_asks(record: Mapping[str, Any]) -> int:
     refused = sum(1 for ask in record.get("asks") or []
                   if ask.get("participants") and all(p.get("status") == "not_dispatched" for p in ask["participants"]))
     return len(record.get("attempts") or []) + refused
+
+
+def awaits_dispatch(participant: Mapping[str, Any]) -> bool:
+    """A released wait, without a receipt for this operation, is not a start."""
+    return participant.get("status") == "pending" and not participant.get("unresolved") and not (
+        participant.get("operation_id") and participant.get("delegated_run_id"))
 
 
 def unknown_outcome_asks(record: Mapping[str, Any]) -> List[str]:
@@ -593,6 +599,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
                                                                "room_delivery", "room_read_coverage")},
                                     "request_model": plan_request_model(p),
+                                    "awaits_dispatch": awaits_dispatch(p),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
                                     "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
                                    for p in a.get("participants") or []],
@@ -699,20 +706,16 @@ def record_history(drive_root: Any, task_id: str, record: Mapping[str, Any]) -> 
                        "message": ask.get("message"), "review_record_id": ask.get("record_id"),
                        **{key: copy.deepcopy(ask[key]) for key in ("attach", "attached", "omissions") if isinstance(ask.get(key), list)},
                        "reviewers": reviewers})
-    decision_rows = []
-    for objection in fold_objections(record):
-        if objection.get("unknown_withdrawal"):
-            continue
-        decision_rows.append({
-            "decision_kind": "plan_objection", "plan_ask": objection.get("raised_in"),
-            "seat_id": objection.get("seat_id"), "objection_id": objection.get("id"), "remark": objection.get("text"),
-            "status": {"open": bool(objection.get("open")), "owner_marked": bool(objection.get("owner_marked")),
-                       "not_adjudicated": bool(objection.get("not_adjudicated")),
-                       "last_restated_in": objection.get("ask_id"), "withdrawn_in": objection.get("withdrawn_in") or ""},
-            "reason": objection.get("why") or "", "history_role": "open" if objection.get("open") else "historical",
-            "source": replies.get((str(objection.get("withdrawn_in") or objection.get("ask_id") or ""),
-                                   str(objection.get("seat_id") or ""))),
-        })
+    decision_rows = [{
+        "decision_kind": "plan_objection", "plan_ask": objection.get("raised_in"),
+        "seat_id": objection.get("seat_id"), "objection_id": objection.get("id"), "remark": objection.get("text"),
+        "status": {"open": bool(objection.get("open")), "owner_marked": bool(objection.get("owner_marked")),
+                   "not_adjudicated": bool(objection.get("not_adjudicated")),
+                   "last_restated_in": objection.get("ask_id"), "withdrawn_in": objection.get("withdrawn_in") or ""},
+        "reason": objection.get("why") or "", "history_role": "open" if objection.get("open") else "historical",
+        "source": replies.get((str(objection.get("withdrawn_in") or objection.get("ask_id") or ""),
+                               str(objection.get("seat_id") or ""))),
+    } for objection in fold_objections(record) if not objection.get("unknown_withdrawal")]
     from ouroboros.review_history_view import canonical_decision_projection
 
     # A row with a retained source is a bound decision the view addresses (an actor's note,
@@ -880,9 +883,7 @@ def append_ask(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, Any
 
 
 def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False) -> Dict[str, Any]:
-    """Merge settlement facts (status, reply, error, cost, refs…) into one participant row, HERE under the record's lock.
-    A ``pending`` echo of the barrier never re-opens a seat the custody hook settled meanwhile, nor blanks its write-ahead
-    address; ``checkpoint`` writes that address (operation, invocation) compare-and-set, never a blind overwrite."""
+    """Bind the start under the record lock; neither the barrier nor a lost return undoes a later settlement."""
     def _merge(record: Dict[str, Any]) -> Dict[str, Any]:
         ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), {})
         participant = next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == str(seat_id)), None)
@@ -892,9 +893,12 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
         if checkpoint and (not pending or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
                            or any(not facts.get(k) or participant.get(k) not in (None, "", facts[k]) for k in address)):
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: invocation conflicts with seat {seat_id!r} in ask {ask_id!r}")
-        if not checkpoint and ((facts.get("status") == "pending" and not pending) or (participant.get("superseded_operation_ids")
-                               and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""))):
-            return record  # a reopened seat takes only facts that name its successor; none is not a name
+        echo = facts.get("status") == "pending" or facts.get("continuation_return_lost")
+        unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
+        stale_echo = echo and (not pending or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))))
+        other_operation = str(facts.get("operation_id") or "") != str(participant.get("operation_id") or "")
+        if not checkpoint and (stale_echo or (participant.get("superseded_operation_ids") and other_operation)):
+            return record  # neither a stale barrier nor a superseded attempt replaces a later outcome
         participant.update(copy.deepcopy({k: v for k, v in facts.items() if v or k not in address or facts.get("status") != "pending"}))
         _ask_panel_outcomes(ask)
         return record
@@ -907,7 +911,7 @@ _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at
                       "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost",
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
-                      "host_file_read_attestation", "capability_delta")
+                      "host_file_read_attestation", "capability_delta", "continuation_return_lost")
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -976,19 +980,14 @@ def collection_pending(value: Any) -> bool:
         return False
     if not isinstance(value, dict) or value.get("schema_version") != PLAN_RECORD_VERSION:
         return True
-    asks = value.get("asks")
-    if not isinstance(asks, list):
+    if not isinstance(asks := value.get("asks"), list):
         return True
-    for ask in asks:
-        if not isinstance(ask, dict) or not isinstance(ask.get("participants"), list):
-            return True
-        for participant in ask["participants"]:
-            if not isinstance(participant, dict):
-                return True
-            status = participant.get("status")
-            if not isinstance(status, str) or status not in PARTICIPANT_STATUSES:
-                return True
-    return any(pending_participants(value))
+    return any(
+        not isinstance(ask, dict) or not isinstance(ask.get("participants"), list)
+        or any(not isinstance(p, dict) or not isinstance(status := p.get("status"), str)
+               or status == "pending" or status not in PARTICIPANT_STATUSES for p in ask["participants"])
+        for ask in asks
+    )
 
 
 def pending_participants(record: Mapping[str, Any]) -> Iterable[tuple[Dict[str, Any], Dict[str, Any]]]:

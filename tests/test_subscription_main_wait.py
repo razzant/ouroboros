@@ -12,7 +12,7 @@ import pytest
 from ouroboros import loop, model_wait, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
 from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
-from ouroboros.llm_claudexor import cache_key_for_model
+from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, cache_key_for_model
 from ouroboros.loop_model_call import _reprepare_waiting_main
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
@@ -396,9 +396,66 @@ def test_native_repair_without_main_callback_refuses_stale_physical_fit(setup):
         measurement_basis="cold_estimate", round_id="round-one", target_total_tokens=None,
         capacity_total_tokens=900_000, context_target_miss=False, automatic_pass_used=False)
     with ua.bind_physical_attempt_context(physical):
-        with pytest.raises(model_wait.ModelWaitInterrupted, match="model_wait_reprepare_required"):
+        with pytest.raises(ClaudexorModelNotDispatched) as raised:
             client.chat([result()["message"]], MODEL, model_role="main")
+    assert raised.value.code == "invalid_continuation" and raised.value.operation_id == "op-0"
     assert len(gateway.accepted_operations) == 1
+
+
+@pytest.mark.parametrize("dispatch", ["response_received", "not_started", "unknown"])
+def test_reading_child_finishes_at_round_limit_without_redialing_an_unprepared_send(main_call, monkeypatch, tmp_path, dispatch):
+    """Wrap-up binds a physical fit, outside the ordinary round's reprepare scope."""
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.test_main_authored_context import call
+
+    ctx, gateway, controller, events, _, _ = main_call
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    repo = tmp_path / "reader"
+    repo.mkdir()
+    (repo / "source.txt").write_text("A complete synthetic observation.\n", encoding="utf-8")
+    registry = ToolRegistry(repo_dir=repo, drive_root=ctx.drive_root)
+    registry._ctx.context_fit_plan = replace(ctx.context_fit_plan, model_role="subagent:reader")
+    registry._ctx.task_model_override = MODEL
+    registry._ctx.exact_model_route = True
+    registry._ctx._configured_subagent_route_kind = "api_model"
+    controller.tool_context = registry._ctx
+    # Observe the real controller's refusal, without changing the role binding.
+    reprepare, refusals = controller.reprepare, []
+
+    def observe_reprepare(role, values):
+        try:
+            return reprepare(role, values)
+        except model_wait.ModelWaitInterrupted as error:
+            refusals.append((role, error.control_reason, ua.current_physical_attempt_context() is not None))
+            raise
+
+    monkeypatch.setattr(controller, "reprepare", observe_reprepare)
+    first = {**result(), "message": call("read_file", {"path": "source.txt"}, "read")}
+    last = ({**result(), "message": {"role": "assistant", "content": "The observation was read."}}
+            if dispatch == "response_received" else _failed("auth_changed"))
+    gateway.results, gateway.dispatch = [first, last], ["response_received", dispatch]
+
+    answer, usage, trace = loop.run_llm_loop(
+        messages=list(ctx.context_fit_plan.messages_for("max")), tools=registry,
+        llm=ctx.llm, drive_logs=ctx.drive_logs, drive_root=ctx.drive_root,
+        incoming_messages=queue.Queue(), emit_progress=lambda *_a, **_k: None,
+        event_queue=events, task_id="task-one")
+
+    assert len(gateway.uploads) == len(gateway.creates) == 2
+    [read] = [m for m in gateway.uploads[-1][0]["messages"] if m.get("tool_call_id") == "read"]
+    assert "A complete synthetic observation." in read["content"]
+    assert refusals == ([("subagent:reader", "model_wait_reprepare_required", True)] if dispatch == "not_started" else [])
+    assert usage["reason_code"] == "round_limit"
+    assert trace["forced_finalization"]["reason_code"] == "round_limit"
+    if dispatch == "response_received":
+        assert answer == "The observation was read."
+        assert ledger(ctx.drive_root)[-1]["state"] == "settled"
+    else:
+        assert "MAX_ROUNDS (1)" in answer
+        assert usage["_last_llm_error_kind"] == ("bad_request" if dispatch == "not_started" else "provider_outcome_unknown")
+        assert ledger(ctx.drive_root)[-1]["state"] == ("released" if dispatch == "not_started" else "unresolved")
 
 
 def test_unknown_main_outcome_never_retries_or_waits_for_quota(main_call):

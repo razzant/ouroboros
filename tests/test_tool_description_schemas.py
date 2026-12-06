@@ -38,6 +38,8 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert schema["function"]["description"].startswith(expected + "\n\n")
     field = schema["function"]["parameters"]["properties"]["summary"]
     assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
+    digest = schema["function"]["parameters"]["properties"]["answer_sha256"]
+    assert digest["type"] == "string" and "fresh acceptance_subject.owner_source_sha256" in digest["description"]
     if dialect == "openai_function":
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
     elif dialect == "openai_custom":

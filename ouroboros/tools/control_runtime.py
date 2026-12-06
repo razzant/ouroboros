@@ -151,6 +151,7 @@ def _restart_receipt_failure(ctx: ToolContext, receipt: dict, text: str) -> str:
         status="blocked" if refused else "unavailable",
         code="LEGACY_BLOCKED" if refused else "LEGACY_UNAVAILABLE", text=text,
         meta={"request_id": receipt["request_id"], "restart_status": receipt["status"],
+              **({"operation_outcome": "unknown"} if not refused else {}),
               **({"refusal": receipt["refusal"]} if receipt.get("refusal") else {})},
     ))
 

@@ -338,6 +338,7 @@ class SkillReviewResponse(TypedDict, total=False):
     seats: List[Dict[str, Any]]
     governance: Dict[str, Any]
     continuable_seats: List[Dict[str, Any]]  # this review's stopped seats its own author may continue
+    continuation_unavailable: List[Dict[str, Any]]  # checked gaps (seat, operation, run, reason, message)
     job_id: str
     job_status: str
     group_id: str
