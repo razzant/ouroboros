@@ -72,13 +72,17 @@ class PhysicalAttemptContext:
     assembly_witnesses: InitVar[tuple] = ()
     contribution_input: InitVar[Optional[tuple]] = None
     planned_api_surface: InitVar[str] = ""  # the direct OpenAI fit, not a transport override or ledger field
+    # The opaque binding of the physical target this request resolved (``context_window.bound_target_scope``; on
+    # Claudexor the answer's row it rests on, ``llm_substitution.sought_continuation``), set where the request is built:
+    # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
+    recipient: InitVar[str] = ""
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -102,10 +106,15 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "contribution_input", contribution_input)
         if planned_api_surface:
             object.__setattr__(self, "planned_api_surface", planned_api_surface)
+        if recipient:
+            object.__setattr__(self, "recipient", recipient)
 
 
-def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:
-    return replace(context, dispatch_account=account) if context is not None and account else context
+def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,
+                          recipient: str = "") -> Optional[PhysicalAttemptContext]:
+    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved."""
+    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {})}
+    return replace(context, **named) if context is not None and named else context
 
 
 def with_sent_start(context: Optional[PhysicalAttemptContext], sent: dict) -> Optional[PhysicalAttemptContext]:

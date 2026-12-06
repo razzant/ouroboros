@@ -184,6 +184,15 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
+    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
+        """Capture this send's attempt IDs and publish its dispatch facts in observation order."""
+        def observed(capture):
+            seen.add(capture.attempt_id)
+            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
+            self.dispatched(capture)
+
+        return observed
+
     def dispatched(self, capture: Any) -> None:
         """Called by the physical observer after the ledger's mark, never by the pre-send claim."""
         from ouroboros.context_view_facts import consume_refused_sends

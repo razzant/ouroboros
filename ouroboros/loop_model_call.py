@@ -444,7 +444,8 @@ def _walk_fenced(tool_ctx: Any, usage: Dict[str, Any]) -> bool:
         kind == "provider_outcome_unknown" and not new_generation_after_unknown(tool_ctx, usage))
 
 
-from ouroboros.loop_routes import adopt_ordinary_first_contact, catalogue_optional, first_contact_guard, first_contact_route, priced_schemas, refit_unsent_api  # noqa: E402
+from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_contact, asked_max, catalogue_optional,  # noqa: E402
+                                   first_contact_guard, first_contact_route, leave_max, priced_schemas, refit_unsent_api, take_max)
 
 
 def _rebind_context_fit_plan(
@@ -475,7 +476,7 @@ def _rebind_context_fit_plan(
         )
     from ouroboros.context import _context_fit_route
     from ouroboros.context_timing import timed
-    from ouroboros.primary_route_observation import held_primary_view
+    from ouroboros.primary_route_observation import form_replay, held_primary_view
     from ouroboros.capability_evidence import carried_model_route, evidence_model_route
     from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, own_count,
                                        estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
@@ -553,6 +554,7 @@ def _rebind_context_fit_plan(
         measured_input_tokens=carried, input_anchor=anchor if carried is not None else None,
         output_reserve=output_reserve, tool_schemas=tool_schemas, start_mode=start_mode, current_messages=messages,
         room_if_narrowed=True, telling_floor=True, reasoning_effort=shape["reasoning_effort"], restoring_held=restoring_held,
+        choose_level=form_replay(tools._ctx, plan) if route_is_preference else None,  # a restore's walk keeps my forms
         tool_frames=(lambda selected: trials(selected).price()) if trials else None, unsent_start=start_unread(tools._ctx))
     mode = rebound.initial_mode
     shown = messages[0] if messages else None
@@ -676,6 +678,7 @@ class _RoundModelCallContext:
     walk_rest: Optional[list] = None  # a walk's rows after this candidate (``loop_routes.catalogue_optional``)
     refused_density: Optional[float] = None  # the size refusal in recovery: its own density, until the recovery sends
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
+    unsent_max: Any = None  # my human's Max I asked back, prepared for this call and not yet sent (``loop_routes.UnsentMax``)
 
 
 def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = ()) -> bool:
@@ -850,6 +853,8 @@ def _dispatch_round_model(
     max_tokens: Optional[int] = None,  # the strict-shrink retry's ceiling: the failed attempt's sent allowance
     carry_letter: bool = True, refitted_api: str = "",  # the target the first unsent candidate actually reached in preparation
     tell_changes: bool = True,  # False: a size retry carries the change its passes priced (``_recover_context_overflow``)
+    first_attempt: int = 0,  # a refused attempt's replacement: that attempt's own place in its call, no new budget
+    replacing_max: Any = None,  # the same call's observations and its Low-only notice, never its send authority
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait, owner_wait_allowed
     from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts, seal_refused_retry
@@ -857,7 +862,7 @@ def _dispatch_round_model(
     from ouroboros.send_clock import main_clock_policy
     from ouroboros.subagent_bootstrap import is_configured_api_child
 
-    _loop()._retire_main_reasoning(ctx)
+    (replacing_max[0].replacement_max.copy_low_reasoning if replacing_max else _loop()._retire_main_reasoning)(ctx)
     changed = tell_changes and hold_round_change(ctx)
     if append_context_facts(ctx) or changed:
         disposition = _loop()._measure_round_main_fit(
@@ -886,14 +891,16 @@ def _dispatch_round_model(
     ctx.tools._ctx._completion_observation = completion_observation(ctx.tools._ctx, trace)
 
     result, admitted = (None, 0.0), {}
-    with first_contact_guard(ctx) as hint, contextlib.ExitStack() as binding, _presend_context_fit(ctx, admitted) as admit:
+    with (first_contact_guard(ctx, replacing=replacing_max) as hint, contextlib.ExitStack() as binding,
+          _presend_context_fit(ctx, admitted) as admit):
         deferral = None
         if waiter is not None:
             from ouroboros.loop_llm_call import classify_llm_exception
             resource_reason = (lambda error: {"auth_error": "auth", "quota_exhausted": "quota"}.get(
                 classify_llm_exception(error).kind, "")) if getattr(ctx.tools._ctx, "route_wait_on_primary", False) else None
             binding.enter_context(waiter.register_reprepare(
-                role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens), resource_reason=resource_reason, owner_model_wake=True))
+                role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint),
+                resource_reason=resource_reason, owner_model_wake=True))
             if ((not waiter.waits_allowed or getattr(waiter, "place_bound", False) or _fallback_route_follows(ctx))
                     if primary else ctx.defer_resource_wait):
                 deferral = binding.enter_context(waiter.defer_resource_wait(role))
@@ -906,11 +913,11 @@ def _dispatch_round_model(
                 use_local=ctx.active_use_local,
                 deadline_ts=_loop()._task_deadline_epoch(ctx.tools),
                 transport_reserve_sec=task_pacing.get_finalization_grace_sec(),
-                attempt_cap=attempt_cap,
+                attempt_cap=attempt_cap, first_attempt=first_attempt,
                 owner_input_check=(lambda: sorted(_pending_owner_input_kinds(ctx.tools._ctx, ids=True))) if attempt_cap is None else None,
                 allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
                 physical_context=(with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage) if disposition is not None else None),
-                candidate_predicate=candidate_predicate, physical_fit_predicate=hint(admit), model_role=role,
+                candidate_predicate=candidate_predicate, physical_fit_predicate=hint.for_low(hint(admit), hint.prior_max), model_role=role,
                 model_account_override=return_account(ctx, account),
                 **({"processing_preference": return_processing_preference(ctx)} if restricted else send_processing_options(
                     getattr(ctx.tools._ctx, "task_metadata", {}), ctx.active_model, ctx.active_use_local, role,
@@ -933,18 +940,33 @@ def _dispatch_round_model(
             if (hint.api_moved or letter is None or restricted or (letter.claim is not None
                     and (getattr(denied, "state", None) != "released" or denied.attempt_id != letter.claim["attempt_id"]))):
                 raise
-            # An unsent optional candidate may give way to an independently prepared plain request.
-            letter_skipped = True
+            letter_skipped = True  # an unsent optional candidate may give way to an independently prepared plain request
     if not letter_skipped:
         ctx.accumulated_usage.pop(REBOUND_PHYSICAL_CONTEXT_KEY, None)
         emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))
-    if hint.api_moved or hint.rebound or letter_skipped:
-        if hint.api_moved and refitted_api:
-            raise hint.repeated_move(refitted_api, role=role, ordinary=primary and candidate_predicate is None)
-        fit = (refit_unsent_api(ctx, disposition) if hint.api_moved else
-               adopt_ordinary_first_contact(ctx, disposition) if hint.rebound else disposition)
-        return _dispatch_round_model(ctx, fit, attempt_cap=attempt_cap, candidate_predicate=candidate_predicate,
-            max_tokens=max_tokens, carry_letter=False, tell_changes=tell_changes, refitted_api=hint.api_moved[1] if hint.api_moved else refitted_api)
+    repeat = TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
+    if hint.rebound and repeat:
+        # Restore the refused view, but this allowance can repeat only its original input.
+        adopt_ordinary_first_contact(ctx, disposition)
+    if (hint.api_moved or hint.rebound or letter_skipped) and not repeat:
+        replacement = None
+        if hint.api_moved:
+            if refitted_api:
+                raise hint.repeated_move(refitted_api, role=role, ordinary=primary and candidate_predicate is None)
+            disposition = refit_unsent_api(ctx, disposition)
+            if hint.left:  # the old shape never went: decide my ask on the refit, with its own tools and reserve
+                disposition = take_max(ctx, disposition)
+        elif letter_skipped and hint.left:
+            disposition = take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False))
+        elif hint.rebound or (letter_skipped and hint.refused):
+            disposition = adopt_ordinary_first_contact(ctx, disposition)
+            if hint.rebound and hint.replacement_max is not None:
+                replacement = (hint, ctx.messages[-1])  # ``leave_max`` appended this replacement's own notice
+        return _dispatch_round_model(ctx, disposition, attempt_cap=attempt_cap,
+            first_attempt=hint.position if hint.api_moved or hint.rebound else first_attempt,
+            candidate_predicate=candidate_predicate, max_tokens=max_tokens, carry_letter=False, tell_changes=tell_changes,
+            refitted_api=hint.api_moved[1] if hint.api_moved else refitted_api,
+            replacing_max=replacement)
     capture = _loop().last_physical_attempt_capture()  # the answer's own receipt, as ``send_clock`` reads it
     if result[0] is not None:  # an accepted request is this conversation's next size anchor: the bytes it answered
         for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY):  # an answer ends the round's refusal (review r2)
@@ -990,11 +1012,13 @@ def _dispatch_round_model(
     return result
 
 
-def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_tokens: Optional[int] = None):
+def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_tokens: Optional[int] = None, *,
+                            hint: Optional[_FirstContactHint] = None):
     """Rebuild from the same immutable core; never replay completed tools/review, nor the last route's reply ask."""
     from ouroboros.model_wait import PreparedModelCall, current_model_wait
     from ouroboros.usage_accounting import current_physical_attempt_predicate, bind_physical_attempt_context
 
+    leave_max(ctx)  # the call goes on: the new request starts from the Low fold and decides my ask again; a sent one stays told
     model, use_local = kwargs["model"], kwargs.get("use_local", False)
     previous_model = str(ctx.active_model or "")
     role = kwargs["model_role"]
@@ -1053,10 +1077,26 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         ctx.tools._ctx._pending_handover_reason = "model_wait"
     _project_wake_input(ctx)
     # The physical pre-send predicate rechecks this newly adopted route before dispatch.
-    from ouroboros.loop_messages import append_context_facts, seal_refused_retry
+    from ouroboros.loop_messages import _unsent_facts_row, append_context_facts, seal_refused_retry
 
-    _loop()._retire_main_reasoning(ctx)
-    append_context_facts(ctx)
+    # My ask is decided anew on this request before its reasoning is retired and its facts row written, so its system
+    # row, both and the mode they state are the view it carries, as on a round's own call (``_call_round_model_once``).
+    start = len(ctx.messages)
+    asked = asked_max(ctx)
+    if asked:  # without an ask, this request is measured once, below
+        take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False))
+    prior_max = next(reversed(hint.went.values()), None) if hint is not None else None
+    early_low = prior_max if (prior_max is not None and prior_max.kept and ctx.active_context_mode == "low"
+                              and (asked or prior_max.reprepared_low_rows)) else None
+    if early_low is not None:  # retires its own copies, reported only once it goes (``UnsentMax.copy_low_reasoning``)
+        early_low.reprepared_low_rows.extend(ctx.messages[start:])  # only a refusal notice from take_max
+    (early_low.copy_low_reasoning if early_low is not None else _loop()._retire_main_reasoning)(ctx)
+    old_at = _unsent_facts_row(ctx.messages, ctx.accumulated_usage, ctx.round_idx) if early_low is not None else None
+    old_facts = ctx.messages[old_at] if old_at is not None else None
+    if append_context_facts(ctx) and early_low is not None:
+        at = _unsent_facts_row(ctx.messages, ctx.accumulated_usage, ctx.round_idx)
+        if at is not None and ctx.messages[at] is not old_facts:
+            early_low.reprepared_low_rows.append(ctx.messages[at])
     disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
     seal_refused_retry(ctx, disposition)
     # The send's leave follows the route taken (a walk's candidate keeps its rest): the wire reads it after its waits
@@ -1091,7 +1131,8 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     physical = with_attempt_prefix(_physical_context_for_fit(disposition, ctx.context_fit_plan), ctx.accumulated_usage) if disposition else None
     if physical is not None:
         physical = ctx.accumulated_usage[REBOUND_PHYSICAL_CONTEXT_KEY] = bind_contribution_input(physical, kwargs, ctx.messages, ctx.tools._ctx)
-    return PreparedModelCall(kwargs, physical, current_physical_attempt_predicate())
+    predicate = current_physical_attempt_predicate()
+    return PreparedModelCall(kwargs, physical, hint.for_low(predicate, early_low) if hint is not None else predicate)
 
 
 def map_at_parts(view: Any) -> bool:
@@ -1321,7 +1362,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     from ouroboros.project_placement import append_placement_notice
     append_placement_notice(ctx.tools._ctx, ctx.messages)
     _project_wake_input(ctx)
-    disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
+    disposition = take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False))  # my ask, decided here
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode  # the view this round sends
     msg, cost = _loop()._dispatch_round_model(
         ctx,
