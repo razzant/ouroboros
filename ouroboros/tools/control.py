@@ -180,10 +180,11 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing start folder (default: yours; omit for genesis; with external_workspace must match "
-    "write_root if both set; self_worktree needs a Git worktree root). Only owner picks computer. Read-only input_files: file/git_range. "
+    "workspace_root: existing start folder (default: yours; omit for genesis; self_worktree needs a Git worktree "
+    "root). Only owner picks computer. Read-only input_files: file/git_range. "
     "ACTING write_surface: self_worktree isolates eligible Git files, uncommitted too (integrate_subagent_patch); "
-    "external_workspace writes shared files (write_root, else workspace_root, else new Git tree); "
+    # One clause holds both external_workspace folders: their precedence and that two given must match (#4951).
+    "external_workspace writes shared files (write_root, else workspace_root, else new Git tree; both set must match); "
     "genesis: own empty durable Git repo. Private harness snapshots: integrate_delegated_patch. "
     "Non-acting sessions keep configured access in private evidence-only copies; access='readonly' forces read-only. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
@@ -325,7 +326,8 @@ def get_tools() -> List[ToolEntry]:
                 "Inspect any model route (current acting route by default, or named route, role, or configured subagent_id): "
                 "active serving controls & floors, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
                 "uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
-                "effective $/M, cache hit %, upstream switches, p50/p90 latency/TTFT, errors), cold/warm counterfactual cost, "
+                "effective $/M, cache hit %, cache-base provenance (previous answer's upstream), p50/p90 latency/TTFT, "
+                "accepted/failed/unresolved calls), cold/warm counterfactual cost, "
                 "and passive subscription quota/computer facts for Claudexor subagents. Zero OpenRouter HTTP calls on non-OpenRouter lanes."
             ),
             "parameters": {"type": "object", "properties": {

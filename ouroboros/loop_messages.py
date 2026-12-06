@@ -1032,20 +1032,12 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
             from ouroboros.config import get_runtime_mode
             from ouroboros.consciousness_authority import effective_runtime_mode
             from ouroboros.llm_routing import openrouter_chat_routing, resolve_target
+            from ouroboros.serving_preferences import work_route_state
+
             _t = resolve_target(ctx.active_model)
-            _wopts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
-            _wroute = str(getattr(tool_ctx, "active_route_options_route", "") or "") if _wopts is not None else ""
-            _wby = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind") if _wopts is not None else "mind"
-            if _wopts is None and tool_ctx is not None:
-                _sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
-                if isinstance(_sub_cfg, dict) and isinstance(_sub_cfg.get("route_options"), dict):
-                    _wopts = _sub_cfg["route_options"]
-                    _wroute = str(_sub_cfg.get("route_options_route") or "")
-            if _wopts is not None:
-                from ouroboros.serving_preferences import canonical_route_key
-                if not _wroute or canonical_route_key(_wroute) == canonical_route_key(ctx.active_model):
-                    _t["work_route_options"] = dict(_wopts)
-                    _t["work_route_options_by"] = _wby
+            if tool_ctx is not None and (_work := work_route_state(tool_ctx).choice(ctx.active_model)) is not None:
+                _t["work_route_options"] = _work.options
+                _t["work_route_options_by"] = _work.by
             if tool_ctx is not None:
                 _t["effective_runtime_mode"] = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {})
             _droot = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None) if tool_ctx is not None else None

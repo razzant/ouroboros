@@ -182,13 +182,15 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
                 fact, row["prompt_cache_ttl"], _epoch(row.get("ts_dispatched")), served_by=upstream or None,
             )
 
-            # Uncached input by what preceded it: gated strictly on cached_tokens is not None and remote routes,
-            # never double-counting writes and staying quiet on local-only installs (Fork 5A).
+            # Uncached input by what preceded it, on remote routes (Fork 5A): the same disjoint split as the
+            # model's own ``uncached_input`` (``usage_store.period_models``), so only a call that reported both
+            # its cache reads and its cache writes is counted. An absent write count is unknown, never zero.
             if (str(row.get("provider") or "").strip().lower() != "local"
-                    and row.get("cached_tokens") is not None and not row.get("cache_write_tokens_invalid")):
+                    and row.get("cached_tokens") is not None and row.get("cache_write_tokens") is not None
+                    and not row.get("cache_write_tokens_invalid")):
                 prompt_n = max(0, int(row.get("prompt_tokens") or 0))
                 cached_n = max(0, int(row["cached_tokens"]))
-                written_n = max(0, int(row.get("cache_write_tokens") or 0))
+                written_n = max(0, int(row["cache_write_tokens"]))
                 uncached_n = max(0, prompt_n - cached_n - written_n)
                 if uncached_n > 0:
                     uc = uncached_causes.setdefault((cause_name, cause_detail), {

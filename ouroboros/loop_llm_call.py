@@ -1169,19 +1169,16 @@ def _send_main_candidate(
     from ouroboros.config import get_runtime_mode
     from ouroboros.consciousness_authority import effective_runtime_mode
     from ouroboros.llm_routing import with_work_route_options
+    from ouroboros.serving_preferences import work_route_state
 
-    work_opts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
-    work_route = str(getattr(tool_ctx, "active_route_options_route", "") or "") if work_opts is not None else ""
-    work_by = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind") if work_opts is not None else "mind"
-    if work_opts is None and tool_ctx is not None:
-        sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
-        if isinstance(sub_cfg, dict) and isinstance(child_opts := sub_cfg.get("route_options"), dict):
-            work_opts, work_route = child_opts, str(sub_cfg.get("route_options_route") or "")
+    # This candidate's own route: a fallback candidate takes its own work options, never another route's.
+    work = work_route_state(tool_ctx).choice(model) if tool_ctx is not None and not use_local else None
     eff_rt_mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {}) if tool_ctx is not None else ""
     route_scope = (
         contextlib.nullcontext()
-        if work_opts is None and not eff_rt_mode
-        else with_work_route_options(work_opts, route=work_route, by=work_by, runtime_mode=eff_rt_mode)
+        if work is None and not eff_rt_mode
+        else with_work_route_options(work.options if work else None, route=model,
+                                     by=work.by if work else "mind", runtime_mode=eff_rt_mode)
     )
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
     with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(

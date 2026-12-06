@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ouroboros._usage_response import (
     _reported_token_count, cache_write_split, cache_write_total, chat_usage_receipt, nontext_counts, observed_processing_mode,
-    processing_receipt, provider_cost_value, provider_token_counts, text_token_counts,
+    physical_timing_fields, processing_receipt, provider_cost_value, provider_token_counts, text_token_counts,
 )
 
 
@@ -213,6 +213,12 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                       estimate_cache_ttl: Optional[str] = None, token_source: Any = None) -> Dict[str, Any]:
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
+    # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
+    # Without a carrier there is nothing to bind, so the reservation's id is never read (as for a token witness).
+    normalized.pop("duration_ms", None)
+    normalized.pop("ttft_ms", None)
+    if token_source is not None:
+        normalized.update(physical_timing_fields(token_source, reservation.attempt_id))
     evidence = copy.deepcopy(normalized.get("cost_evidence") or {})
     if not isinstance(evidence, dict):
         evidence = {"provider_evidence": evidence}
