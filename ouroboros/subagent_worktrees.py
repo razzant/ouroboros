@@ -1181,6 +1181,28 @@ def _copy_payload_inventory(target: Path, dest: Path, *, manifest_entry: str = "
     return copied
 
 
+def _initialize_standalone_baseline(path: Path, paths: Any, message: str) -> tuple[str, str, str]:
+    """Private Git baseline from bytes, independent of the operator's config and templates."""
+    env = isolated_git_env()
+    _git(path, "init", "--template=", env=env)
+    stage_raw_payload_inventory(path, paths, env)
+    _git(path, "-c", "user.email=ouroboros@localhost", "-c", "user.name=Ouroboros",
+         "commit", "--allow-empty", "-m", message, env=env)
+    commit = _git(path, "rev-parse", "HEAD", env=env).stdout.strip()
+    tree = _git(path, "rev-parse", "HEAD^{tree}", env=env).stdout.strip()
+    manifest = _git_env(path, "ls-tree", "-r", "-z", tree, env=env).stdout
+    return commit, tree, hashlib.sha256(manifest).hexdigest()
+
+
+def provision_input_snapshot(*, prepared: Path, task_id: str, snapshot_id: str) -> ExecutionSnapshotHandle:
+    """Empty Git landing area for evidence; prepared inputs travel separately as data."""
+    def empty(_source, dest):
+        dest.mkdir(parents=True, exist_ok=False)
+        return [], ""
+
+    return _provision_standalone(prepared, task_id, snapshot_id, None, None, "dlg", empty)
+
+
 def provision_payload_snapshot(
     *,
     target_root: Any,
@@ -1189,31 +1211,29 @@ def provision_payload_snapshot(
     worktree_root: Optional[Any] = None,
     data_dir: Optional[Any] = None,
 ) -> ExecutionSnapshotHandle:
-    """Snapshot ONE non-Git skill payload into a private STANDALONE Git repo (R1 §9.2).
-
-    The live payload is NEVER initialized as Git and never touched: the
-    loader-visible inventory is copied into a private directory under the
-    delegated snapshot root (outside repo/data), Git is initialized only THERE,
-    and the copied payload becomes the synthetic baseline commit. The pre-copy
-    skill-loader content hash is recomputed after the copy — a changed hash
-    means the snapshot raced another writer, so it is removed and the run must
-    not start. Registered durably (``standalone=true``) BEFORE any start intent.
-    """
+    """Copy the loader-visible payload; a changed content hash refuses the start."""
+    from ouroboros.skill_loader import _iter_payload_files
     from ouroboros.tools.delegate_integration import payload_content_hash
 
+    def copy(target, dest):
+        source_hash = payload_content_hash(target)
+        _copy_payload_inventory(target, dest)
+        return [p.relative_to(dest).as_posix() for p in _iter_payload_files(dest)], source_hash
+
+    return _provision_standalone(target_root, task_id, snapshot_id, worktree_root, data_dir, "dlgp", copy,
+                                 verify=payload_content_hash)
+
+
+def _provision_standalone(target_root, task_id, snapshot_id, worktree_root, data_dir, prefix, copy, *, verify=None):
+    """Mint and register a private Git baseline; never initialize its source directory."""
     target = Path(target_root).resolve()
     if not target.is_dir():
-        raise ValueError(f"skill payload {target} does not exist")
+        raise ValueError(f"snapshot source {target} does not exist")
     if (target / ".git").exists():
-        raise ValueError(
-            f"skill payload {target} unexpectedly contains .git; refusing to snapshot")
+        raise ValueError(f"snapshot source {target} unexpectedly contains .git")
     root = _resolve_root(worktree_root)
     if _is_within(root, target) or _is_within(target, root):
         raise ValueError(f"subagent worktree root {root} overlaps the snapshot target {target}")
-    # The TARGET legitimately lives inside runtime data (data/skills/...), but
-    # the snapshot ROOT itself must stay outside BOTH the system repo and the
-    # runtime data root — a snapshot under data/ would put a child-writable
-    # Git repo inside live state (reproduced by review).
     _assert_root_isolated(root, Path(__file__).resolve().parents[1], _data_dir(data_dir))
     snap = str(snapshot_id or "").strip()
     if not snap:
@@ -1221,43 +1241,18 @@ def provision_payload_snapshot(
     safe_snap = _safe_name(snap)
     task = str(task_id or "")
     started = time.monotonic()
-    wt_path = copy_path(root, f"dlgp_{_safe_name(task_id)}_{safe_snap[:16]}").resolve()
-    _record_at(wt_path, data_dir, op="provision_payload_snapshot")  # an unreadable record refuses before the copy
+    wt_path = copy_path(root, f"{prefix}_{_safe_name(task_id)}_{safe_snap[:16]}").resolve()
+    if not _deletable(wt_path, root):
+        raise ValueError("standalone snapshot path is outside its copy root")
+    _record_at(wt_path, data_dir, op="provision_standalone")
     root.mkdir(parents=True, exist_ok=True)
-    if _deletable(wt_path, root) and wt_path.exists():
+    if wt_path.exists():
         _force_rmtree(wt_path)  # idempotent re-provision of the SAME snapshot id
-    source_hash = payload_content_hash(target)
-    env = isolated_git_env()
     try:
-        # The standalone snapshot's .git is private, so its only shared metadata
-        # is its own record, written at the end.
-        entry_count = _copy_payload_inventory(target, wt_path)
-        # Fully config-isolated baseline: empty template dir (no user hooks),
-        # no global/system config (Fable F1). RAW staging instead of `git
-        # add` (Sol P1 modes/filters): a payload .gitattributes (eol/clean)
-        # must not normalize the recorded baseline away from the live raw
-        # bytes, and the baseline records the REAL file modes.
-        _git(wt_path, "init", "--template=", env=env)
-        from ouroboros.skill_loader import _iter_payload_files
-
-        stage_raw_payload_inventory(
-            wt_path,
-            (p.relative_to(wt_path).as_posix() for p in _iter_payload_files(wt_path)),
-            env)
-        _git(
-            wt_path,
-            "-c", "user.email=ouroboros@localhost", "-c", "user.name=Ouroboros",
-            "commit", "--allow-empty", "-m",
-            f"ouroboros: delegated payload baseline {snap}", env=env,
-        )
-        baseline_sha = _git(wt_path, "rev-parse", "HEAD", env=env).stdout.strip()
-        baseline_tree = _git(wt_path, "rev-parse", "HEAD^{tree}", env=env).stdout.strip()
-        manifest_raw = _git(wt_path, "ls-tree", "-r", "-z", baseline_tree, env=env).stdout
-        import hashlib
-
-        manifest_digest = hashlib.sha256(
-            manifest_raw.encode("utf-8", errors="surrogateescape")).hexdigest()
-        if payload_content_hash(target) != source_hash:
+        paths, source_hash = copy(target, wt_path)
+        baseline_sha, baseline_tree, manifest_digest = _initialize_standalone_baseline(
+            wt_path, paths, f"ouroboros: delegated {'payload' if verify else 'input'} baseline {snap}")
+        if verify and verify(target) != source_hash:
             raise RuntimeError(
                 "the live payload changed while it was being snapshotted "
                 "(another writer raced the copy); retry the delegation")
@@ -1272,9 +1267,10 @@ def provision_payload_snapshot(
             manifest_digest=manifest_digest,
             target_head="",
             created_at=time.time(),
-            entry_count=entry_count,
+            entry_count=len(paths),
             standalone=True,
             payload_hash=source_hash,
+            git_dir="" if verify else str(wt_path / ".git"),
             provisioning_sec=round(time.monotonic() - started, 3),
         )
         # Record write INSIDE the cleanup scope: an unrecorded snapshot

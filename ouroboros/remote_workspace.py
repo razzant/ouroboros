@@ -107,8 +107,6 @@ _NEUTRAL = ("-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "cor
 # keyed by its invocation: a sweep never repeats an SSH command that just failed. Process-local; the next asks once.
 _RETIRE_RETRY_SEC, _RETIRE_RETRY_MAX_SEC = 300.0, 6 * 3600.0
 _RETIRE_DUE: Dict[str, Tuple[float, float]] = {}
-
-
 _unavailable = ClaudexorUnavailable  # (code, message)
 
 
@@ -697,8 +695,8 @@ def _workspace_request(gateway: Any, request: Dict[str, Any], folder: str, key: 
             raise _changed(name, inputs_folder)
         path_map += input_map
         staged["_staged_folder"] = {"folder": inputs_folder, "created": created}
-    staged.pop("_host_inputs", None)
-    staged.pop("_prepared_copy", None)
+    for key_ in ("_host_inputs", "_prepared_copy", "_host_scratch"):
+        staged.pop(key_, None)
     note = (f"\n\nREMOTE ENGINE (host fact): this run works directly in the remote workspace {folder} on the engine "
             f"{name!r}; its tools run on that host and what you change there stays there.") + _path_map_note(path_map)
     staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
@@ -743,7 +741,6 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     binding = staged.pop("_prepared_copy", None)
     if binding is not None:
         from ouroboros.remote_returns import bound_copy
-
         copy_root = bound_copy(binding, local, top)
     elif top is not None and local != top and str(staged.get("access") or "readonly") != "readonly":
         raise _unavailable("remote_snapshot_mismatch", "This writable start names no prepared copy for its Git "
@@ -757,18 +754,21 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     remote_source = work if inside in ("", ".") else posixpath.join(work, inside)
     aux = [str(path) for path in execution.get("auxiliaryWritableRoots") or [] if path]
     remote_aux = [posixpath.join(folder, "aux", str(index)) for index in range(len(aux))]
+    scratch = str(staged.pop("_host_scratch", "") or "")
+    scratch_map = [(scratch, posixpath.join(folder, "scratch"))] if scratch and scratch not in aux else []
+    mkdirs = [*remote_aux, *(remote for _, remote in scratch_map)]
     entries, input_map = _input_entries(staged, folder, [str(copy_root)], staged_files=set(files))
     staged.pop("_host_inputs", None)
     manifest = b"".join(path + b"\0" for path in sorted(rel.encode("utf-8", "surrogateescape") for rel in files))
     index = _expected_index(copy_root, files, git=top is not None and not selected_only)
     meta = _inputs_meta(entries)
     identity = _identity(b"work", manifest, index, inside.encode("utf-8", "surrogateescape"),
-                         json.dumps(remote_aux).encode("utf-8"), *(meta[key] for key in sorted(meta)))
+                         json.dumps(mkdirs).encode("utf-8"), *(meta[key] for key in sorted(meta)))
     baseline, seen = _marker_facts(_read_marker(facts, posixpath.join(folder, STAGED_MARKER),
                                                 f"Reading the staged copy on {name}"))
     created = not baseline
     if created:
-        baseline, seen = _marker_facts(_send(facts, _stage_script(folder, remote_aux, raw_index=selected_only), _tar_feed(
+        baseline, seen = _marker_facts(_send(facts, _stage_script(folder, mkdirs, raw_index=selected_only), _tar_feed(
             copy_root, files, [("manifest", manifest), ("index", index), *meta.items(),
                                ("identity", identity.encode())], members=entries), f"Staging the run copy on {name}"))
         if not baseline:
@@ -777,7 +777,7 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     if seen != identity:
         raise _changed(name, folder)
     path_map = [(str(copy_root), work), (str(local), remote_source), (source, remote_source),
-                *zip(aux, remote_aux), *input_map]
+                *zip(aux, remote_aux), *scratch_map, *input_map]
     note = remote_note(name, work, excluded) + _path_map_note(path_map)
     staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
     if staged.get("continueFrom"):  # a resumed session may keep its first instructions: its prompt names THIS copy

@@ -84,7 +84,7 @@ DISPOSABLE_SCRATCH = (
     "tree; a later session rebuilds its environment")
 
 
-def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
+def scratch_fact(*, launcher: bool = False, granted: str = "", remote: bool = False) -> str:
     """Where disposable process state may go on this host: safe_test's own default parent,
     judged by the launcher's own predicate, so the instruction and its guard cannot disagree.
 
@@ -95,6 +95,9 @@ def scratch_fact(*, launcher: bool = False, granted: str = "") -> str:
     engine or, at full access, merely named: then it is the one place named."""
     if granted:
         return f"{'pass --temp-parent ' if launcher else 'in '}{granted}, this run's disposable scratch"
+    if remote:
+        return ("pass safe_test --temp-parent with a remote temp directory outside every Git working tree"
+                if launcher else "choose a temp directory on the remote host outside every Git working tree")
     from pathlib import Path
 
     from ouroboros.test_environment import default_temp_parent, git_ancestor
@@ -153,7 +156,8 @@ def scratch_ancestry(granted: str) -> str:
     return ""
 
 
-def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "") -> str:
+def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "",
+                                 remote: bool = False) -> str:
     """Where a session's own checks put scratch and evidence (#2070).
 
     Work product stays in the private copy; disposable process state is the
@@ -169,7 +173,7 @@ def disposable_state_instruction(evidence_root: str, *, investigation: bool = Fa
     own launcher is named in its environment facts. ``granted`` is the engine-granted
     scratch, named instead of the host's default temp parent (``scratch_fact``).
     """
-    scratch = scratch_fact(granted=granted)
+    scratch = scratch_fact(granted=granted, remote=remote)
     if not evidence_root and investigation:
         return (f"This copy is itself your retained evidence, so keep {CHECK_BYPRODUCTS} out of it; disposable "
                 f"process state you keep outside this copy goes outside every Git working tree ({scratch}).")
@@ -275,7 +279,8 @@ def execution_binding_fingerprint(execution_root: str, authority_root: str,
 
 def execution_binding_text(execution_root: str, authority_root: str,
                            binding_sha256: str = "", *, evidence_root: str | None = None,
-                           granted_scratch: str = "") -> str:
+                           granted_scratch: str = "", standalone_investigation: bool = False,
+                           remote: bool = False) -> str:
     """The binding names one work-product root, never every process write.
 
     The contract's stable authority/project root remains the integration identity.
@@ -297,13 +302,16 @@ def execution_binding_text(execution_root: str, authority_root: str,
         f"work order remains byte-identical; sha256={digest}): "
         f"the private execution root for this run is {execution}: your work product — every file "
         "and patch change you make — goes only under it, by relative paths or absolute paths under it. "
-        + ("This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
+        + ("This is a standalone worktree, not a copy of the author's repository. " if standalone_investigation else
+           "This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
            "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
            "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
            "captured: `git add -f` an ignored file you must deliver. " if evidence_root is None else "")
-        + disposable_state_instruction(evidence, granted=granted_scratch) + " The stable authority/project root "
-        f"{authority or '(unknown)'} is a read-only identity/reference until the "
-        "parent explicitly integrates the captured result. Do not write, patch, "
+        + disposable_state_instruction(evidence, granted=granted_scratch, investigation=standalone_investigation,
+                                       remote=remote)
+        + (" The worktree is for evidence only; nothing is applied to the project. " if standalone_investigation else
+           f" The stable authority/project root {authority or '(unknown)'} is a read-only identity/reference until the "
+           "parent explicitly integrates the captured result. ") + "Do not write, patch, "
         "stage, reset, clean, or commit the authority root, another checkout or the operator's "
         "files. Compare only the directory your harness started this run in, physically: another "
         "spelling of it, such as through a symlink, matches, and a later cd changes nothing. If it is "

@@ -125,6 +125,9 @@ Host-derived **mutation authority** (`tools/delegate_integration._mutation_autho
 | `readonly` | active root (nothing to write) | `none` |
 | `investigation` | active root, provenance only | `evidence` |
 
+Remote folderless investigations reuse the Git transport with an empty evidence worktree and prepared
+inputs alongside it, not the task's live scratch. See DELEGATED_ADMISSION §2.
+
 `subagent_worktrees.provision_payload_snapshot` gives Git-free payloads private Git snapshots; undisposed captures never cap starts. `integrate_payload_patch` locks target CAS, apply and publication. Drift conflicts, equality is idempotent, `blocked_reserved_paths` refuses all, baseline-equal `apply_no_op` proves no write, other hashes keep ambiguity. Success calls `request_extension_reconcile` and stales review; mode-only changes refuse `unreviewable_metadata_change`.
 
 #### Snapshots, capture and disposition
