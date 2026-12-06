@@ -607,7 +607,7 @@ def test_legacy_reader_keeps_neighbours_first_page_shared_blob_until_exact_outco
             assert "legacy_plan_reader" not in {row["name"] for row in txn.conn.execute("PRAGMA table_info(tasks)")}
         upgrade_current_schema(root)
         with store.open_store(root, write=False) as txn:
-            assert txn.meta("schema_version") == 16
+            assert txn.meta("schema_version") == store.SCHEMA_VERSION
             indexes = {row["name"] for row in txn.conn.execute("PRAGMA index_list(tasks)")}
             assert {"tasks_underived_legacy_plan_reader", "tasks_legacy_plan_readers"} <= indexes
             assert txn.row(owner, "legacy_plan_reader") is None and txn.body_text(owner) == old_body
