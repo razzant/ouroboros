@@ -397,13 +397,19 @@ def queue_control(drive_root: Any, row: dict, fences: dict, *, running: bool = F
 def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
     """What a restored queue row needs, read as the work projection reads it (``queue_control``): ``paused`` (an
     owner, money or authority pause stands), ``resume`` (another stop or a refusal holds it until a Resume),
-    ``continues`` (only admission or a wait stands before it), ``expired`` (stopped past its hard deadline: Resume
-    refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it needs is unreadable)."""
+    ``continues`` (only admission or a wait stands before it), ``not_starting`` (its Project hold promises no start:
+    ``project_admission.HOLD_LABELS``, or its host is retrying the write of its outcome), ``expired``
+    (stopped past its hard deadline: Resume refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it
+    needs is unreadable)."""
+    from ouroboros.project_admission import HOLD_LABELS, project_hold_fact
+
     control = queue_control(drive_root, row, fences)
     if control["phase"] == "unknown":
         return "unknown"
     if control["phase"] == "queued" or control["view"].get("waiting"):
-        return "continues"
+        if isinstance(row.get("_terminalization_retry"), dict):  # only the result write is retried
+            return "not_starting"
+        return "not_starting" if project_hold_fact(row).get("reason") in HOLD_LABELS else "continues"
     cause = (control["view"].get("stop") or {}).get("cause")
     if (deadline := task_deadline(row)) is not None and deadline <= datetime.now(timezone.utc):
         return "expired"
@@ -429,8 +435,8 @@ def restored_rows_text(drive_root: Any, pending: Any, fences: dict) -> str:
     except Exception:
         log.warning("Restored queue rows were not classified; the startup notice keeps its count alone", exc_info=True)
         return ""
-    words = {"continues": "continuing by themselves", "resume": "waiting for Resume", "paused": "still paused",
-             "expired": "deadline expired"}
+    words = {"continues": "continuing by themselves", "not_starting": "not starting by themselves",
+             "resume": "waiting for Resume", "paused": "still paused", "expired": "deadline expired"}
     parts = "; ".join(f"{text}: {classes.count(key)}" for key, text in words.items() if key in classes)
     return f"{parts[0].upper()}{parts[1:]}." if parts and "unknown" not in classes else ""
 
@@ -801,13 +807,20 @@ def unsafe_replay_response(observation: dict) -> dict:
 
 
 def resume_outcome(outcome: dict) -> dict:
-    """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted
-    Resume also names the damaged records its Pause did not wait for (``membership_gaps``)."""
+    """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted Resume also names
+    the Project hold it leaves and the damaged records its Pause did not wait for (``membership_gaps``), and a
+    Resume refused as not paused names the Project hold that keeps it queued instead."""
+    from ouroboros.project_admission import hold_after_resume
+
+    hold = outcome.get("project_admission_hold")
+    if held := hold_after_resume(hold):  # its words ride beside its label, said whole by every door
+        outcome = {**outcome, "project_admission_hold": {**hold, "explanation": held.strip()}}
     if outcome.get("ok"):
-        if not outcome.get("membership_gaps"):
-            return outcome
         from ouroboros.pause_notices import gap_words
-        return {**outcome, "message": "Resume accepted." + gap_words(outcome["membership_gaps"])}
+        words = held + gap_words(outcome.get("membership_gaps"))
+        return {**outcome, "message": "Resume accepted." + words} if words else outcome
+    if held and outcome.get("error") == "task_not_budget_paused":  # the code stays; the words name what holds it
+        return {**outcome, "message": "Resume refused: it is not paused." + held}
     if outcome.get("runs") and not outcome.get("blockers"):
         outcome = {**outcome, "blockers": [{"kind": "delegated_run", **run} for run in outcome["runs"]]}
     error = str(outcome.get("error") or "")

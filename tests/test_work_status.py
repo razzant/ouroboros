@@ -494,6 +494,35 @@ def test_held_continue_waiting_on_external_runs_or_on_nothing_visible():
     assert alone["release"] == "self"
 
 
+@pytest.mark.parametrize("cause", ["project_assignment_unproven", "project_dispatch_unconfirmed",
+                                   "project_routing_fence_lookup_failed", "ending"])
+def test_a_project_hold_a_resume_left_is_said_beside_the_writer_wait(cause):
+    """Both waits outlive an accepted Resume, so the work says both, the Project hold first: while it stands no
+    settling of the earlier attempt starts the Continue, so no "Continue starts when..." sentence is made of the writer
+    wait (its subagents stay tails), whether the hold promises no start, is retried by itself or is already ending.
+    A real Pause keeps its own word first."""
+    from ouroboros.project_admission import project_hold_fact
+
+    held = {"_project_admission_restore_hold": {"reason": "deadline" if cause == "ending" else cause,
+                                                "detail": "recorded"},
+            **({"_terminalization_retry": {"status": "failed", "trigger": "deadline"}} if cause == "ending" else {})}
+    hold = project_hold_fact(held)
+    current = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                 {"hold": {"reason": "continuation_writer_unsettled"}})
+    said = [(entry["code"], entry["text"]) for entry in current["reasons"]]
+    wait = ("earlier_work_unconfirmed", ws.REASON_TEXT["earlier_work_unconfirmed"])
+    assert current["activity"] == "waiting" and said == [("project_admission", hold["label"]), wait]
+    work = ws.roll_up_work("p", [current, *_helpers(2)], episode={"task_id": "c", "state": current})
+    codes = [entry["code"] for entry in work["because"]]
+    assert work["activity"] == "waiting" and codes == ["project_admission", "earlier_work_unconfirmed"]
+    assert work["because"][0]["text"] == hold["label"] and work["tails"]  # its subagents are still said
+    paused = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                {"hold": {}})
+    assert paused["activity"] == "paused" and paused["reasons"][-1] == {**ws.reason("project_admission"),
+                                                                        "text": hold["label"]}
+    assert paused["reasons"][0]["code"] != "project_admission"
+
+
 def test_helpers_of_an_ended_attempt_keep_the_work_working_with_its_outcome():
     work = ws.roll_up_work("p", _helpers(2), episode={"task_id": "p"}, outcome="failed")
     assert work["activity"] == "working" and work["outcome"] == "failed" and work["live"] is True
@@ -1493,15 +1522,18 @@ def test_a_technical_pause_is_said_in_the_hosts_words_only():
     assert said["reason"] == "After a technical problem" and said["reason_code"] == "technical_pause"
 
 
-def test_a_project_holds_three_labels_are_told_apart_by_their_text(monkeypatch):
+def test_a_project_holds_labels_are_told_apart_by_their_text(monkeypatch):
     from ouroboros import project_admission as admission
 
     labels = set()
     for unscoped in (True, False):
         monkeypatch.setattr(admission, "host_unscoped", lambda _task, value=unscoped: value)
         labels |= {admission.project_hold_fact({"_project_admission_restore_hold": {"reason": cause}})["label"]
-                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed")}
-    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"])
+                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed",
+                                 admission.ASSIGNMENT_UNPROVEN)}
+        labels.add(admission.project_hold_fact({"_project_admission_restore_hold": {"reason": "deadline"},
+                                                "_terminalization_retry": {"status": "failed"}})["label"])
+    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"]) and len(labels) == 5
 
 
 @pytest.mark.parametrize("kind,raw,marked", [("presence", {}, True), ("managed_task", {"_presence_turn": True}, True),

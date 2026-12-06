@@ -31,6 +31,7 @@ from ouroboros.task_status import (
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
+from ouroboros.project_admission import holds_for_reader
 from ouroboros.work_stop import stop_for_reader, task_current_stop
 from ouroboros.cost_projection import current_cost, current_costs
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
@@ -95,8 +96,7 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
         summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
-    if stop := stop_for_reader(data.get("current_stop") or {}, data, reader):
-        summary["current_stop"] = stop  # what holds it now, beside the historical axes
+    summary.update(holds_for_reader(data, reader))  # what holds it now, beside the historical axes
     if offer is not None:  # a root's Continue, read afresh like current_stop; a child names none
         summary["continuation_offer"] = offer
     if isinstance(data.get("swarm_receipt"), dict):
@@ -518,7 +518,7 @@ def _get_task_result(
             outcome_summary=outcome_summary,
             capability_delta=disclosable_capability_delta(data),
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            current_stop=stop_for_reader(data.get("current_stop") or {}, data, reader),
+            holds=holds_for_reader(data, reader),  # the same current facts the full view carries
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
@@ -758,8 +758,8 @@ def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str
             "wait_tasks(any_terminal) to absorb whichever finishes first instead of waiting one at a time."
         )
     if held:
-        extra += (f"\n\n[ADVISORY] {len(held)} other child(ren) held by a current stop ({', '.join(held)}): "
-                  "none reaches a terminal state until its stop is released; get_task_result shows its current_stop.")
+        extra += (f"\n\n[ADVISORY] Other held children ({len(held)}): {', '.join(held)}. "
+                  "get_task_result shows which current_stop or project_admission_hold remains.")
     if window:
         extra += f"\n\n[WAIT_WINDOW] {json.dumps(window)}"
     tasks = waited.get("tasks") if isinstance(waited.get("tasks"), dict) else {}
@@ -1045,8 +1045,8 @@ def await_messages_entry() -> ToolEntry:
             "continuation and releases the process only after the body accepts custody of your bound external runs "
             "(its wake re-reads everything past the leading system items; local services need warm). Retained "
             "external runs and live children keep your tree's project lane. A source already ready answers at once; "
-            "so does a selected task or sender held by a current stop you have not yet been shown (dependency_held, "
-            "with its current_stop): the same request then sleeps. Sleep is not execution time; an explicit deadline "
+            "so does a selected task or sender, unseen by you, held by a stop or a lasting Project "
+            "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
             "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
             "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
             "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
@@ -1082,8 +1082,8 @@ def _count_live_sibling_children(ctx: ToolContext, status_drive_root: Path, *, e
 
     Select indexed, stored row facts in any role, without decoding task bodies.
     The typed parent identity applies even when its body is padded or unreadable.
-    ``held`` receives those a current stop holds (``work_stop.task_current_stop``: the
-    queue snapshot and control facts).
+    ``held`` receives those a current stop (``work_stop.task_current_stop``: the queue
+    snapshot and control facts) or a Project hold (``project_hold_fact``) keeps.
     """
     parent_id = str(getattr(ctx, "task_id", "") or "").strip()
     if not parent_id:
@@ -1100,11 +1100,12 @@ def _count_live_sibling_children(ctx: ToolContext, status_drive_root: Path, *, e
             status_drive_root, where="parent_task_id=? AND task_id<>? AND status IN (?,?,?)",
             params=(parent_id, exclude_task_id, STATUS_RUNNING, STATUS_SCHEDULED, STATUS_REQUESTED))
         if held is not None and rows:
-            from ouroboros.task_status import _load_queue_snapshot
+            from ouroboros.project_admission import project_hold_fact
+            from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
 
             snapshot = _load_queue_snapshot(status_drive_root)
-            held.extend(tid for tid in sorted(rows) if task_current_stop(
-                status_drive_root, snapshot, tid).get("state") == "held")
+            held.extend(tid for tid in sorted(rows) if task_current_stop(status_drive_root, snapshot, tid).get(
+                "state") == "held" or project_hold_fact(_queue_task_status(snapshot, tid)[1]))
         return len(rows)
     except Exception:
         return 0
@@ -1196,7 +1197,6 @@ def _children_roster_projection(
         if not isinstance(row, dict):
             continue
         _cost = cost_projection(row)
-        stop = stop_for_reader(row.get("current_stop") or {}, row, my_id)
         roster.append({
             "task_id": str(row.get("task_id") or row.get("id") or ""),
             "status": row.get("status"),
@@ -1205,7 +1205,7 @@ def _children_roster_projection(
             "outcome_axes": normalize_outcome_axes(row),
             **({"execution_observation": dict(row["execution_observation"])}
                if isinstance(row.get("execution_observation"), dict) else {}),
-            **({"current_stop": stop} if stop else {}),
+            **holds_for_reader(row, my_id),
         })
     return disclosed_list_projection(
         roster, key="children_roster", limit=max(1, int(limit)), item=lambda entry: entry,
@@ -1234,8 +1234,7 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -
     }
     if isinstance(data.get("execution_observation"), dict):
         projected["execution_observation"] = dict(data["execution_observation"])
-    if isinstance(data.get("current_stop"), dict) and data["current_stop"]:
-        projected["current_stop"] = dict(data["current_stop"])  # a current fact: it outlives result suppression
+    projected.update(holds_for_reader(data))  # current facts: they outlive result suppression
     # The result hash binds this limitation too; keep its host authorship
     # separate from the unchanged model answer, including an empty answer.
     from ouroboros.task_finalization import terminal_host_notice_text

@@ -11,7 +11,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    memberState, openWorkControls, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -565,7 +565,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers) : '';
             const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type && q.type !== 'task' ? ` · ${esc(q.type)}` : ''}${rt}`;
             const hold = hideQueueFacts ? null : t.project_admission_hold;
-            const projectWait = hold?.label ? ` · ${esc(hold.label)}: ${esc(hold.detail || hold.reason)}` : '';
+            const holdDetail = hold?.detail || hold?.reason || '';
+            const said = secondary ? lineReason(shown) : null;  // the one reason its line says, as workLine chose it
+            const labelShown = said?.code === 'project_admission' && said.text === hold?.label;
+            const projectWait = hold?.label && (!labelShown || holdDetail)
+                ? ` · ${esc([labelShown ? '' : hold.label, holdDetail].filter(Boolean).join(': '))}` : '';
             // The trigger says what the press offers: a root's work controls, else the card-state set (click handler).
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;

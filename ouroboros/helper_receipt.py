@@ -247,8 +247,12 @@ def task_result_line(data: Mapping[str, Any]) -> str:
         differences.append(f"access={asked!r} asked; the row's {row_access} stood (access only lowers) [{REQUESTED}]")
     rows = data.get("prepared_input_files")
     intent = data.get("resource_intent") if isinstance(data.get("resource_intent"), Mapping) else {}
-    if session and rows and intent.get("kind") != "explicit_none":
-        differences.append(_outside(len(rows), past=True, when=" at scheduling"))
+    if session and rows:
+        from ouroboros.dialogue_provenance import presence_task_binding
+
+        # A place's child keeps its default even with an explicit no-folder intent (folderless_scratch_dir).
+        if intent.get("kind") != "explicit_none" or presence_task_binding(data) is not None:
+            differences.append(_outside(len(rows), past=True, when=" at scheduling"))
     return result_line(differences)
 
 

@@ -1027,6 +1027,9 @@ class TaskResumeResponse(TypedDict, total=False):
     # The still-closed Pause's census settled without these unreadable rows nothing ties to the task:
     # {"rows": [{"task_id", "reason"}] (at most 20), "count"}; ``message`` words them.
     membership_gaps: Dict[str, Any]
+    # The Project hold it left or that keeps it queued (``project_hold_fact``) with ``explanation``, its whole
+    # sentence; ``message`` says it (``work_stop.resume_outcome``).
+    project_admission_hold: Dict[str, Any]
     message: str
 
 

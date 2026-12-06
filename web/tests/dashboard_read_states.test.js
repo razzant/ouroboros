@@ -1591,6 +1591,36 @@ test('Activity keeps a queue row\'s own wait beside its known outcome and shows 
         'restart-root': '1', 'pending-root': undefined });
 });
 
+test('A Project hold beside another reason: the visible line says each once, before and after Resume and past its deadline', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const hold = { reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification',
+        detail: 'binding unavailable' };
+    const admission = { code: 'project_admission', text: hold.label };
+    const byOwner = { code: 'paused_by_owner', text: 'You paused it' };
+    const root = (id) => ({ id, type: 'task', task: { id, root_task_id: id, title: `Held ${id}`, project_admission_hold: hold } });
+    routes.set(queueUrl, response({ queue: { running: [], pending: ['before', 'after', 'expired'].map(root) } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [],
+        active_chat_activities_complete: true, works: [
+            // Before Resume: the owner's Pause speaks; the hold it will leave is its second reason.
+            projectedWork('before', 'paused', { because: [byOwner, admission] }),
+            // After Resume: the hold is said first (``classify_member``); the earlier attempt's helpers stay tails.
+            projectedWork('after', 'waiting', { because: [admission, { code: 'earlier_work_unconfirmed',
+                text: "Continue starts when the earlier attempt's work is confirmed finished" }],
+            tails: [{ code: 'helpers_running', count: 2, text: '2 subagents still working' }] }),
+            // Past its deadline the line says who paused it; the hold is not one of those reasons.
+            projectedWork('expired', 'paused', { because: [{ code: 'deadline_expired', text: 'Deadline expired' }, byOwner,
+                admission], controls: [{ action: 'stop', target: 'expired' }] })] }));
+    await initActivity({ mount, ws }).refresh();
+    const times = (id, words) => rowOf(mount, id).querySelector('.activity-sub').textContent.split(words).length - 1;
+    for (const id of ['before', 'after', 'expired']) assert.equal(times(id, hold.label), 1, id);
+    assert.equal(times('before', 'You paused it'), 1);
+    assert.equal(times('expired', 'You paused it'), 1);
+    assert.equal(times('expired', 'Deadline expired'), 1);
+    assert.equal(times('after', '2 subagents still working'), 1);
+    assert.equal(times('after', 'Continue starts'), 0, 'no start is promised while its Project check stands');
+});
+
 test('A retried row says only what the read of its current attempt says, and keeps its control', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);

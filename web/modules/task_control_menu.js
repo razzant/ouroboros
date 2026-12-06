@@ -395,8 +395,16 @@ async function resumeWithoutUnknown(id, refusal, { resume, askOwner }) {
 export function resumeAcceptedWords(ack) {
     // An answered root's late work (D10) continues in place; its answer stays delivered. A Continue whose earlier
     // attempt's work still runs waits for it, as its Continue did: it starts by itself once that work settles.
-    const words = ack?.held ? `Resume accepted; it starts by itself when the earlier attempt's work finishes: ${
-        heldWorkFacts(ack.blockers) || 'earlier work is not proven settled'}.`
+    // A Project hold the Resume did not lift is said whole, as the server words it (`work_stop.resume_outcome`):
+    // its label and what follows from it, never "returns" and never a start promised after one check. With both, each
+    // obstacle is said and no start is promised once the earlier work settles: the hold still keeps it.
+    const hold = ack?.project_admission_hold;
+    const held = typeof hold?.explanation === 'string' && hold.explanation ? hold.explanation
+        : typeof hold?.label === 'string' && hold.label ? `${hold.label}.` : '';
+    const earlier = heldWorkFacts(ack?.blockers) || 'earlier work is not proven settled';
+    const words = ack?.held && held ? `Resume accepted. It waits for the earlier attempt's work: ${earlier}. ${held}`
+        : ack?.held ? `Resume accepted; it starts by itself when the earlier attempt's work finishes: ${earlier}.`
+        : held ? `Resume accepted. ${held}`
         : ack?.tree_only ? 'Resumed. Ouroboros or you choose which subagents continue.'
         : ack?.late_phase ? 'Resuming: the work left after the delivered answer continues.'
         : 'Resuming: the task returns to the queue.';
