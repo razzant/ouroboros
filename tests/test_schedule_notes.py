@@ -262,14 +262,18 @@ def test_history_shows_the_row_and_only_live_frames_ring(host):
 
 
 def test_the_next_turn_reads_the_note_as_a_host_fact(host):
+    from ouroboros.chat_chain import resolve_row
     from tests._memory_view_context import room_text
 
     _note(host.queue)
     host.queue.check_scheduled_tasks()
     rendered = room_text(host.root)  # the room of Main's next turn: a notice shows by its words
     [line] = [line for line in rendered.splitlines() if "Reminder · Ouroboros · written " in line]
-    assert line.startswith("[") and "; host" in line.split("]", 1)[0], line
-    assert "Call mother" in rendered and "; Ouroboros;" not in line  # a host fact, never my speech
+    header, title = line.split("] ", 1)
+    assert header.startswith("[host; row:1@"), line  # host fact, never my speech
+    row, _ = resolve_row(host.root, header.removeprefix("[host; "))
+    assert row is not None and (row["direction"], row["type"], row["source"]) == ("system", "reminder", "Ouroboros")
+    assert row["text"] == f"{title}\nCall mother" and "Call mother" in rendered
 
 
 def test_a_note_never_becomes_a_model_task(host):

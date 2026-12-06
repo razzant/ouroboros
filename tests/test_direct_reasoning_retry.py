@@ -13,9 +13,12 @@ import requests
 
 from ouroboros import request_wire_contract as wire
 from ouroboros.anthropic_native_custody import (
+    ANTHROPIC_CONSUMED_RECEIPTS_KEY,
     ANTHROPIC_NATIVE_RECEIPT_KEY,
+    native_tool_unit_active,
     retain_native_assistant_content,
 )
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import ProcessingNotStarted, ProviderPolicyRefusal
 from ouroboros.llm_stream import ProviderStreamError
@@ -130,8 +133,15 @@ def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stre
 
 
 @pytest.mark.parametrize(("kind", "asynchronous"), [("thinking", False), ("redacted_thinking", True)])
-def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission(lane, asynchronous, kind):
+@pytest.mark.parametrize("settled", [False, True], ids=["active", "settled"])
+def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission(lane, asynchronous, kind, settled):
     messages = _history(kind)
+    if settled:
+        digest = messages[2][ANTHROPIC_NATIVE_RECEIPT_KEY]["content_sha256"]
+        messages.extend([{"role": "assistant", "content": "Both results were read.",
+                          ANTHROPIC_CONSUMED_RECEIPTS_KEY: [digest]},
+                         {"role": "user", "content": "Check the conclusion again."}])
+    assert native_tool_unit_active(messages, 2, 4) is (not settled)
     expected = LLMClient._strip_openrouter_roundtrip_metadata(messages, keep_reasoning_content=True)
     lane.script[:] = [_Response(400), _Response(), _Response()]
     result, omitted = _run(lane, messages, asynchronous=asynchronous, adopt=True)
@@ -140,18 +150,25 @@ def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omi
     assert len(lane.sent) == 2 and len(lane.builds) == 2
     assert [block["type"] for block in _thinking(lane.sent[0])] == [kind]
     assert _thinking(lane.sent[1]) == []
-    assert lane.builds[1] == messages == expected
+    assert lane.builds[1] == expected
+    # The canonical row remembers the pending exchange; if already consumed,
+    # only the loss of the native visible order remains. Neither mark goes on the wire.
+    accepted = copy.deepcopy(expected)
+    accepted[2][NATIVE_TOOL_FOLD_HOLD_KEY] = "partial" if settled else True
+    assert messages == accepted
+    assert native_tool_unit_active(messages, 2, 4) is (not settled)
     assert ANTHROPIC_NATIVE_RECEIPT_KEY not in messages[2]
     assert "reasoning" not in messages[2] and "reasoning_details" not in messages[2]
     assert messages[2]["reasoning_content"] == "foreign direct-route echo"
     assert "future_tool_field" in json.dumps(lane.sent[0])
-    assert "future_tool_field" not in json.dumps(lane.sent[1]), "The retry must rebuild from the adopted canonical view."
-    assert messages[-2:] == _tool_results()
+    assert "future_tool_field" not in json.dumps(lane.sent[1]), "The retry must rebuild without the native receipt."
+    assert messages[3:5] == _tool_results()
     messages.extend([result[0], {"role": "user", "content": "Continue with the same sources."}])
     following, omitted_again = _run(lane, messages, asynchronous=asynchronous, adopt=True)
     assert not isinstance(following, BaseException), following
     assert len(lane.sent) == 3 and not lane.script and omitted_again is False
     assert _thinking(lane.sent[2]) == []
+    assert all(NATIVE_TOOL_FOLD_HOLD_KEY not in json.dumps(payload) for payload in lane.sent)
     assert lane.sent[2]["messages"][:len(lane.sent[1]["messages"])] == lane.sent[1]["messages"]
 
 
