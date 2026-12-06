@@ -1632,7 +1632,7 @@ wheels = [
 
 [[package]]
 name = "ouroboros"
-version = "7.13.3"
+version = "7.13.4a0"
 source = { editable = "." }
 dependencies = [
     { name = "croniter" },
