@@ -285,14 +285,41 @@ def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
         _PREPARED_ROOT_BILLING.reset(token)
 
 
-def bindings_before_q(root: Any = None):
+@contextlib.contextmanager
+def bindings_before_q(root: Any = None, *, fresh: bool = False):
     """The task bindings an admission or a launch reads under Q, read once before Q (``store_bindings.read_before``,
     within one acquisition slice): under Q they are served from that read, so a held store delays no queue reader
-    and opens nothing under Q; a failure is the admission's typed contention, raised where it reads them."""
+    and opens nothing under Q; a failure is the admission's typed contention, raised where it reads them. ``fresh``:
+    a read of its own, never an enclosing operation's earlier one (a new child's put under the placement lock)."""
     from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
-    from ouroboros.store_bindings import read_before
+    from ouroboros import store_bindings
 
-    return read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC)
+    token = store_bindings._ONE_READ.set(None) if fresh else None
+    try:
+        with store_bindings.read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC):
+            yield
+    finally:
+        if token is not None:
+            store_bindings._ONE_READ.reset(token)
+
+
+# The exact row its host readmits right now (``host_readmission``): (task id, kind).
+_HOST_READMISSION: contextvars.ContextVar = contextvars.ContextVar("host_readmission", default=None)
+
+
+@contextlib.contextmanager
+def host_readmission(task_id: str, kind: str):
+    """The host's own readmission of one row it already admitted: ``"crash_retry"`` (``worker_health``, the same
+    RUNNING row after its worker died) or ``"accepted_republish"`` (``schedule_occurrence``, an accepted receipt's
+    frozen row). Inside, an ``enqueue_task`` of exactly that id keeps the row's attested absence of a Project, as
+    restore does, and reads its own room alone; a row with neither mark gets none minted and is refused when its
+    lineage names a room now. A caller's own mark still proves nothing; the call shape stays ``enqueue_task(task,
+    front)``."""
+    token = _HOST_READMISSION.set((str(task_id or "").strip(), kind))
+    try:
+        yield
+    finally:
+        _HOST_READMISSION.reset(token)
 
 
 def enqueue_task(
@@ -312,6 +339,7 @@ def enqueue_task(
     ``continuation_of``) — a named continuation is not a spontaneous start, so it is
     outside the consciousness concurrency cap; money (the allowance) still applies."""
     t = dict(task)
+    readmitted = (_HOST_READMISSION.get() or ("",))[0] == str(t.get("id") or "").strip() != ""
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.server_restart import agent_restart_pending
     from ouroboros.route_choice import capture_lead, start_refusal
@@ -319,7 +347,8 @@ def enqueue_task(
     metadata["work_kind"] = work_kind({"origin_message_ref": t.get("origin_message_ref"), **metadata})
     t["metadata"] = metadata
     if not restoring_snapshot:
-        t.pop("_project_scope_none", None)  # A caller's mark proves nothing: this admission attests absence anew.
+        if not readmitted:  # A caller's mark proves nothing: this admission attests absence anew.
+            t.pop("_project_scope_none", None)
         t.pop("_consciousness_continuation", None)  # never a caller-supplied marker
         if continuation:
             t["_consciousness_continuation"] = True
@@ -357,6 +386,7 @@ def enqueue_task(
     with bindings_before_q(), _queue_lock:  # a caller already holding Q read them before it (prepared_root_billing)
         require_unique_id = bool(t.pop("_require_unique_task_id", False))
         require_worker_pool = bool(t.pop("_require_worker_pool", False))
+        prepared_lineage = t.pop("_prepared_lineage", None)  # refuses a move; keeps its room (``events_schedule_task``)
         admission_token = str(t.pop("_admission_token", "") or "")
         task_id = str(t.get("id") or "").strip()
         reserved_token = str(ADMISSION_RESERVATIONS.get(task_id) or "")
@@ -458,7 +488,7 @@ def enqueue_task(
             t["_admission_owner_token"] = admission_token
         from contextlib import nullcontext
         from supervisor.followup_policy import scheduled_start
-        from ouroboros.project_admission import host_unscoped
+        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, host_unscoped, own_room
         from ouroboros.projects_registry import (
             ProjectAdmissionError, project_admission_guard, project_admission_view,
             task_project_membership, validate_project_admission,
@@ -472,6 +502,15 @@ def enqueue_task(
 
             with acquisition_budget(ACQUISITION_SLICE_SEC):  # under Q: a busy store refuses typed, never a full wait
                 bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
+            if isinstance(prepared_lineage, list) and not restoring_snapshot:
+                from ouroboros.project_admission import lineage_project
+
+                # Its drive and inputs were prepared for the room it names; a move since refuses it, never re-glued.
+                bound = lineage_project(DRIVE_ROOT, prepared_lineage, bindings_snapshot=bindings_snapshot)
+                if bound not in ("", project_id):
+                    raise ProjectAdmissionError(
+                        "project_routing_fence_changed", "The Project of this work changed while the subagent was "
+                        "prepared; scheduling it again prepares it for the current one.")
             if task_id not in RUNNING:
                 from ouroboros.project_placement import pending_placement, refresh_pending_placement
 
@@ -485,13 +524,32 @@ def enqueue_task(
             if has_project_admission:
                 validate_project_admission(project_admission)
             if project_admission is None or project_admission["project"] is None:
-                unscoped = restoring_snapshot and host_unscoped(t)
-                project_id, known_room = task_project_membership(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
+                unscoped = (restoring_snapshot or readmitted) and host_unscoped(t)
+                # Host-attested absence is the admitted scope, read against the row's own room alone: a room bound
+                # to its lineage since neither retargets nor refuses it, its own binding since does (hold release
+                # applies the same rule). A host readmission of a row with neither mark mints nothing and is refused
+                # when its lineage names a room it has none of (its scope was never recorded). A prepared child keeps
+                # its prepared room, or none: its intent or lineage never chooses another (the reread above refuses).
+                project_id, known_room = (own_room(t, bindings_snapshot) if unscoped or readmitted else
+                                          (project_id, False) if isinstance(prepared_lineage, list) else
+                                          task_project_membership(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot))
                 if project_id and unscoped:
-                    # Host-attested absence is the admitted scope: a later binding
-                    # never retargets it (hold release applies the same rule).
                     raise ProjectAdmissionError("project_routing_fence_changed",
                                                 "The task's original unscoped assignment changed.")
+                if readmitted and not (unscoped or project_id or project_admission) and task_project_membership(
+                        DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)[0]:
+                    raise ProjectAdmissionError("project_routing_fence_changed", "The task's Project at admission "
+                                                "was not recorded, and its lineage is in a room now.")
+                if project_id and project_admission is None and restoring_snapshot:
+                    # A saved row with no basis keeps only its own room (a lineage's or intent's, perhaps bound
+                    # since, is never borrowed; none: no room, never read as Main work) and waits held as unproven:
+                    # its recaptured basis is a record, no reread releases it and nothing dispatches it. A possible
+                    # earlier run it was held for stays named first (``revalidate_project_holds`` keeps that order).
+                    project_id, known_room = own_room(t, bindings_snapshot)
+                    if (t.get("_project_admission_restore_hold") or {}).get("reason") != "project_dispatch_unconfirmed":
+                        t["_project_admission_restore_hold"] = {
+                            "reason": ASSIGNMENT_UNPROVEN, "detail": "No admitted Project basis is recorded for this "
+                            "saved task; automatic recovery is not authorized."}
                 if project_id:
                     t["project_id"] = project_id
                     if project_admission is None:
@@ -517,7 +575,7 @@ def enqueue_task(
                         t["_project_admission"] = {key: value for key, value in project_admission.items()
                                                    if key != "workspace_claims"}
                         t["_project_admission"]["frozen"] = True
-                    elif not restoring_snapshot and not has_project_admission:
+                    elif not (restoring_snapshot or readmitted or has_project_admission):
                         t["_project_scope_none"] = True
                     if subagents_settings is not None:
                         from ouroboros.settings_integrity import record_subagents_admission

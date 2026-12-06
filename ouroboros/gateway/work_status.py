@@ -38,6 +38,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS
+from ouroboros.project_admission import ENDING_LABEL, HOLD_LABELS
 from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
 
 ACTIVITY_ORDER = ("working", "queued", "waiting", "paused", "unknown")
@@ -323,6 +324,10 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
     if phase == "unknown":
         state["confirmed"] = False
         return state
+    hold = row.get("project_admission_hold")
+    project_reason = reason("project_admission") if isinstance(hold, dict) and hold else None
+    if project_reason and hold.get("label"):
+        project_reason["text"] = str(hold["label"])
     if phase in {"budget_paused", "budget_pausing"}:
         view = activity_stop_view(dict(row), dict(raw))
         state["stop"], state["refusal"] = view["stop"], view["refusal"]
@@ -334,6 +339,11 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
             state["last_resume"] = attempt
             if view["waiting"] and attempt["by"]["actor"] == "host":
                 state["reasons"] = [reason("start_refused", since=attempt["at"])]
+        if project_reason:
+            # A writer's exit alone cannot start this Continue. The earlier helpers remain visible as tails.
+            ahead = view["waiting"] and (state["reasons"][0]["code"] == "earlier_work_unconfirmed"
+                                         or hold.get("reason") in HOLD_LABELS or hold.get("ending"))
+            state["reasons"].insert(0 if ahead else len(state["reasons"]), project_reason)
         state["activity"] = "waiting" if view["waiting"] else "paused"
         if point is not None:
             state["waits_on"] = _waits_on(point.get("sleep"))
@@ -410,14 +420,9 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
         if phase == "finalizing":
             state["transition"] = "finalizing"
         return state
-    hold_fact = row.get("project_admission_hold") if isinstance(row.get("project_admission_hold"), dict) else {}
-    if hold_fact:
-        label = str(hold_fact.get("label") or "")
+    if project_reason:
         state["activity"] = "waiting"
-        entry = reason("project_admission")
-        if label:
-            entry["text"] = label
-        state["reasons"].append(entry)
+        state["reasons"].append(project_reason)
         return state
     if phase == "queued":
         state["activity"] = "queued"
@@ -680,7 +685,7 @@ def roll_up_work(work_id: str, members: List[Dict[str, Any]], *, episode: Mappin
     held = current is not None and any(entry.get("code") == "earlier_work_unconfirmed" for entry in current["reasons"])
     named = set()  # tails a held Continue already names in its own sentence
     speaker = current  # the member whose reason the work says carries its dated Resume attempt beside it
-    if current is not None and held and (helper_ids or live_runs):
+    if held and (helper_ids or live_runs) and current["reasons"][0]["code"] != "project_admission":
         # A Continue held for its earlier attempt says what it waits for: those helpers or runs (owner's 17.10 words).
         sentence = (reason("earlier_attempt_finishing", count=len(helper_ids), ids=helper_ids) if helper_ids
                     else reason("earlier_runs_finishing", count=len(live_runs)))
@@ -906,10 +911,10 @@ ACTIVITY_CHIP_KEYS = {"working": "task.chip.working", "finalizing": "task.chip.f
                       "unknown": "task.chip.activity_unconfirmed"}
 
 
-# Sentences several of which share one catalogue code in the window (a Project hold's three labels,
+# Sentences several of which share one catalogue code in the window (a Project hold's labels,
 # ``project_admission.project_hold_fact``; a peer without a name): told apart by their exact text.
 _SHARED_CODE_TEXTS = {"project_admission": ("Waiting for Project verification", "Waiting for task scope verification",
-                                            "Waiting: previous run unconfirmed"), "peer_answer": (PEER_ANSWER,)}
+                                            *HOLD_LABELS.values(), ENDING_LABEL), "peer_answer": (PEER_ANSWER,)}
 
 
 def _clause_parts(wake: Mapping[str, Any]) -> Any:

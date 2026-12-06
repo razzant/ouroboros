@@ -916,7 +916,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     if intent:
         record["task"]["metadata"]["resource_intent"] = intent
     # The same Presence carrier a promote keeps: a speaker's metadata, or the binding a
-    # promoted descendant root acts for; the ceiling rides by value and no Project is chosen.
+    # promoted descendant root acts for; the ceiling rides by value and no Project is chosen,
+    # so no room's default rides either (an older record's is ignored: ``task_project_membership``).
     # A new root authors its own objective, context and acceptance premises;
     # only the origin's authority and general constraints survive by value. The
     # origin's own predecessor is not this root's: it reads its direct origin
@@ -930,6 +931,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
             if key not in {"objective", "context", "expected_output", "acceptance_claims", "success_criteria",
                            "predecessor_authority", "context_requires_development"}}
         record["task"].pop("project_id", None)
+        if intent.get("kind") == "room_default":  # its origin room's default would contradict the place's scope
+            record["task"]["metadata"].pop("resource_intent", None)
     elif not carrier:
         # The owner's own work related to a place: an ordinary follow-up keeping only the relation.
         record["task"]["metadata"].update(presence_root_relation(metadata_src))

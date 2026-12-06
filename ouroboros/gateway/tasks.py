@@ -1475,7 +1475,7 @@ async def api_task_resume(request: Request) -> JSONResponse:
     # Only a task the queue does not hold is Not Found; every other answer is a typed refusal of a task that
     # exists (Panic's owner-only hold, an unresumable stop, a selection still to observe, money, custody...).
     payload = {"error": error or "resume_outcome_unknown", "task_id": task_id,
-               **{k: result[k] for k in ("action", "blockers", "message", "refusal_basis",
+               **{k: result[k] for k in ("action", "blockers", "message", "refusal_basis", "project_admission_hold",
                                          "acceptable_unknown", "accepted_start_risks") if result.get(k)}}
     if not error:  # an undefined outcome is unknown, never a confirmed refusal (#3891)
         return JSONResponse({**payload, "reason_code": "resume_outcome_unknown"}, status_code=503)

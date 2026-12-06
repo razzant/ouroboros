@@ -575,7 +575,7 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
     # SSOT cost projection (C2): a missing/unknown cost says "unknown", never a
     # confident $0.00, and an open amount is labelled as the upper bound it is.
     from ouroboros.cost_projection import cost_display, current_cost
-    from ouroboros.work_stop import stop_for_reader
+    from ouroboros.project_admission import holds_for_reader
 
     data = current_cost(data, status_drive_root)
     parts = [
@@ -583,8 +583,8 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
         f"child_result_sha256={_child_result_sha256(data)}",
     ]
     # A queued status is no permission to run: what holds the task now, and who may release it.
-    if stop := stop_for_reader(data.get("current_stop") or {}, data, str(getattr(ctx, "task_id", "") or "")):
-        parts.append("current_stop=" + json_dumps_utf8(stop, ensure_ascii=False, sort_keys=True))
+    parts += [f"{key}=" + json_dumps_utf8(fact, ensure_ascii=False, sort_keys=True)
+              for key, fact in holds_for_reader(data, str(getattr(ctx, "task_id", "") or "")).items()]
     # Latest beacons this child posted to the shared ledger (partial_finding / blocker /
     # question / milestone), newest last.
     try:
@@ -931,8 +931,8 @@ def get_tools() -> list[ToolEntry]:
                            "need, with a reason. The supervisor validates money, Stop/cancel intent, deadline and "
                            "finite lifetime through the same seam the owner's Resume uses; the typed outcome is "
                            "recorded as a budget_resume_child_outcome event. A held child reads status scheduled "
-                           "with a current_stop whose door is this tool; a grant removes that current_stop, so "
-                           "the child waits for a worker, then runs. Cancelled, completed or otherwise-stopped "
+                           "with a current_stop whose door is this tool. A grant removes only that stop; "
+                           "peek_task names any remaining project_admission_hold. Cancelled, completed or otherwise-stopped "
                            "children are never revived; a child under a root that is still paused is refused. "
                            "A following voluntary cold sleep checks the original selection without resending it.",
             "parameters": {"type": "object", "properties": {

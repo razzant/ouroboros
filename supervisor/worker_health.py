@@ -811,7 +811,9 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
         try:
             if lane_turn:
                 return readmit_after_crash(task, meta)
-            with automatic_acquisitions() if scheduled else nullcontext():
+            # The host's own readmission of this same row: its attested absence of a Project stays.
+            with (automatic_acquisitions() if scheduled else nullcontext(),
+                  queue.host_readmission(task_id, "crash_retry")):
                 admitted = queue.enqueue_task(candidate, front=True)
             if (scheduled and isinstance(admitted, dict) and admitted.get("_admission_blocked")
                     and admitted.get("_admission_contention") is True

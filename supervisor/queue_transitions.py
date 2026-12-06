@@ -416,11 +416,9 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
     if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
-    member_id = str(member.get("id") or "")
     cost_fields = q.reconstruct_task_cost(
-        member_id, fields=True,
-        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT),
-    )
+        str(member.get("id") or ""), fields=True,
+        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))
     if cost_fields.get("cost_accounting_status") != "available":
         return False, "accounting_unavailable", ""
     retry_lineage = bool(
@@ -440,6 +438,7 @@ def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_p
     from ouroboros.delegate_resume import with_resume_decisions
     from ouroboros.pause_notices import gap_fact
     from ouroboros.work_stop import resume_asked, resume_outcome
+    from supervisor.task_admission import remaining_project_hold
 
     gap = paused_gap(_queue_module().DRIVE_ROOT, task_id)  # read before this Resume ends that Pause
     answered = resume_asked(_queue_module(), task_id, selected_by=selected_by, request_id=request_id)
@@ -448,6 +447,8 @@ def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_p
         task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id),
         child=bool(selected_by), panic_selection=bool(expected_panic_hold_id))
     gap = {"membership_gaps": gap_fact(seen, gap.get("membership_gaps"))} if seen else gap
+    if outcome.get("ok") or outcome.get("error") == "task_not_budget_paused":
+        outcome = {**outcome, **remaining_project_hold(task_id)}
     outcome = resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome)
     if record_child_answer is not None:
         record_child_answer(outcome)  # before the target's latest answer becomes a readable fallback

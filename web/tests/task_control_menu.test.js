@@ -21,6 +21,7 @@ import {
     pauseTaskAction,
     requestHurry,
     requestStop,
+    resumeAcceptedWords,
     resumeEligible,
     resumeTaskAction,
     stopPolicyFor,
@@ -566,6 +567,43 @@ test('a Resume over earlier work that still runs is accepted into its wait and s
         toast: (text, kind) => toasts.push([text, kind]) });
     assert.deepEqual(toasts, [["Resume accepted; it starts by itself when the earlier attempt's work finishes: "
         + 'delegated run run-leaf is running.', 'info']]);
+});
+
+test("an accepted Resume names the Project hold it did not lift by that hold's own label", async () => {
+    const UNPROVEN = 'Held: original Project not recorded. Nothing on record proves its original Project, so it does '
+        + 'not start by itself: it waits until you stop it or its deadline passes. To go on, stop it and give again '
+        + 'only what it has not finished.';
+    const toasts = [];
+    const labels = ['Waiting for Project verification', 'Held: original Project not recorded',
+        'Waiting: previous run unconfirmed'];
+    for (const [index, label] of labels.entries()) {
+        await resumeTaskAction(`held-${index}`, { resume: async () => ({ ok: true, project_admission_hold: {
+            reason: 'recorded', label } }), toast: (text, kind) => toasts.push([text, kind]) });
+    }
+    assert.deepEqual(toasts, labels.map((label) => [`Resume accepted. ${label}.`, 'info']));
+    // The server's whole explanation, as written: never a promise the label alone would leave out.
+    const explanation = 'Waiting for Project verification. Ouroboros checks it again by itself.';
+    const said = [];
+    await resumeTaskAction('held-x', { resume: async () => ({ ok: true, project_admission_hold: {
+        reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification', explanation } }),
+    toast: (text, kind, action) => said.push([text, kind, action]) });
+    assert.deepEqual(said, [[`Resume accepted. ${explanation}`, 'info', undefined]]);
+    // Earlier work and a Project hold both keep it: each is said, and its settling promises no start.
+    const both = resumeAcceptedWords({ ok: true, held: true, blockers: [RUNNING], project_admission_hold: {
+        reason: 'project_assignment_unproven', label: 'Held: original Project not recorded',
+        explanation: UNPROVEN } });
+    assert.equal(both, "Resume accepted. It waits for the earlier attempt's work: delegated run run-leaf is running. "
+        + UNPROVEN);
+    // Resume of a row its Project hold keeps, with no Pause to lift: the server's whole refusal, nothing more.
+    const refused = [];
+    const message = `Resume refused: it is not paused. ${UNPROVEN}`;
+    await resumeTaskAction('held-y', { resume: async () => { throw Object.assign(new Error('task_not_budget_paused'),
+        { status: 409, body: { error: 'task_not_budget_paused', task_id: 'held-y', message } }); },
+    toast: (...args) => refused.push(args) });
+    assert.deepEqual(refused, [[message, 'error']]);
+    // No hold left: the ordinary words, never a hold's.
+    assert.equal(resumeAcceptedWords({ ok: true, project_admission_hold: {} }),
+        'Resuming: the task returns to the queue.');
 });
 
 test('a Resume held only by calls of unknown outcome asks once, then resumes naming them', async () => {

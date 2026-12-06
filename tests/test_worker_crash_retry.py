@@ -1076,6 +1076,8 @@ def test_retry_queue_transition_is_atomic_and_failure_retains_binding(tmp_path, 
         assert q._queue_lock._is_owned()
         assert job['task_id'] not in W.RUNNING
         assert job['worker'].reaping and task['_attempt'] == 2 and front
+        # The reaper's own readmission of exactly this row: its attested scope stays (``host_readmission``).
+        assert q._HOST_READMISSION.get() == (job['task_id'], 'crash_retry')
         calls.append(task)
         if enqueue_raises:
             raise RuntimeError('fixture enqueue failure')
@@ -1092,6 +1094,7 @@ def test_retry_queue_transition_is_atomic_and_failure_retains_binding(tmp_path, 
         assert job['task_id'] not in W.RUNNING
         W.respawn_worker.assert_called_once_with(0, expected_worker=job["worker"])
     assert len(calls) == 1
+    assert q._HOST_READMISSION.get() is None  # nothing outlives the readmission
 
 
 @pytest.mark.parametrize('cause', ['owner_wait', 'inactive_owner', 'evolution_stopped'])
