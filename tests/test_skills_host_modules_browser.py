@@ -28,6 +28,7 @@ CONTRIBUTIONS = {
     }],
     "offers": {}, "preferences": {}, "voice": {}, "icons": [], "problems": {},
 }
+DEMO_CARD = '.skills-card[data-skill="demo"]'
 # A "Start it" a person can see anywhere on the page: the notice's, the skill card's, the Skills card's, Settings'.
 VISIBLE_START_IT = ("() => [...document.querySelectorAll('button')]"
                     ".filter((button) => button.textContent.trim() === 'Start it' && button.getClientRects().length > 0).length")
@@ -144,9 +145,14 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
                 page.locator('#skills-installed-search').fill("nothing is called this")
                 assert not card.is_visible()
                 assert case.is_visible()
-                case.locator('button').click()
-                page.wait_for_function("() => { const card = document.querySelector('.skills-card[data-skill=\"demo\"]'); return card && !card.hidden; }")
+                # By keyboard: Open lands on the skill's own card, which is on the page, so nothing is read again.
+                reads = len(skills.requests)
+                case.locator('button').focus()
+                page.keyboard.press("Enter")
+                page.wait_for_function(f"() => !!document.activeElement?.closest({DEMO_CARD!r})", timeout=5_000)
+                assert card.is_visible()
                 assert page.locator('#skills-installed-search').input_value() == "demo"
+                assert skills.requests[reads:] == [], "the card was on the page: nothing is fetched for it"
             else:
                 start = card.locator('[data-skill-action="start_host_module"]')
                 start.click()
@@ -203,10 +209,12 @@ def test_facts_reach_skills_and_the_settings_home_already_on_screen(skills_brows
         assert home.locator('[data-settings-open="page:skills"] .settings-door-mark').get_attribute("data-hue") == "owner"
         assert home.locator('[data-being-count]').inner_text().strip() == "One thing needs you"
 
-        # Settings' Open lands on the affected skill's own card on Skills.
+        # Settings' Open, by keyboard, lands on the affected skill's own card on Skills: the focus is on that card.
         page.locator('#skills-installed-search').fill("nothing is called this")
-        entry.locator('[data-need-action]').click()
-        page.wait_for_function("() => { const card = document.querySelector('.skills-card[data-skill=\"demo\"]'); return card && !card.hidden; }")
+        entry.locator('[data-need-action]').focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function(f"() => !!document.activeElement?.closest({DEMO_CARD!r})", timeout=5_000)
+        assert page.locator(DEMO_CARD).is_visible()
         page.locator('.toast', has_text="Demo module (Demo) stopped working").wait_for(state="detached", timeout=20_000)
         assert entry.is_visible(), "the notice left; the case stays"
         assert not skills.posts

@@ -1372,17 +1372,14 @@ export function initSkills(ctx = {}) {
     const onToggle = (event) => fillFindingsOnOpen(event.target, snapshot?.rawSkills);
     const onSearch = () => { requestedSkill = ''; applyInstalledFilter(); };
 
+    // Answers whether the requested skill's own card was on the page, brought into view and under the keyboard.
     function revealRequestedSkill() {
-        if (!requestedSkill || !visible || document.hidden || activeTab !== 'installed') return;
+        if (!requestedSkill || !visible || document.hidden || activeTab !== 'installed') return false;
         // The folder's own card is the skill asked for, and only it moves the owner's search and filter. An attempt of
         // the name alone is a queue record with nothing installed yet: it is brought into view where it stands.
         const entry = `.skills-card[data-skill="${CSS.escape(requestedSkill)}"]`;
         const card = container.querySelector(`${entry}:not([data-lifecycle-virtual])`);
-        if (!card) {
-            const attempt = container.querySelector(entry);
-            if (attempt && !attempt.hidden) attempt.scrollIntoView({ block: 'nearest' });
-            return;
-        }
+        if (!card) return void container.querySelector(`${entry}:not([hidden])`)?.scrollIntoView({ block: 'nearest' });
         if (card.hidden) {
             searchInput.value = requestedSkill;
             applyInstalledFilter();
@@ -1393,15 +1390,18 @@ export function initSkills(ctx = {}) {
             }
         }
         card.scrollIntoView({ block: 'nearest' });
+        card.querySelector('.skills-card-name')?.focus({ preventScroll: true });  // a sign-in sheet below takes it on
         if (requestedService) openInstalledSheet(requestedSkill, card, { service: requestedService, account: null, begin: true });
+        return true;
     }
 
-    // Opening Skills may already have started a fresh read. A read started before this request
-    // cannot settle it: the requested card may just have been installed. (`beforeOpen` is the read that was the
-    // newest when the request began: each listing read has its own controller.)
+    // A card already on the page is revealed at once and nothing is read for it (a sign-in still waits for a fresh read).
+    // Otherwise opening Skills may already have started a read; one started before this request cannot settle it: the
+    // card may just have been installed. (`beforeOpen` is the newest read when the request began: each has its controller.)
     function requestInstalledSkill(name, beforeOpen) {
         requestedSkill = name;
-        void readInstalled({ quiet: true, join: listingReadController !== beforeOpen });
+        if (!requestedService && revealRequestedSkill()) requestedSkill = '';
+        else void readInstalled({ quiet: true, join: listingReadController !== beforeOpen });
     }
 
     // ---- Browse and Sources ---------------------------------------------------------------------
