@@ -231,7 +231,7 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
     return current or {}
 
 
-def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> dict:
+def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, drive_root=None) -> dict:
     """What a row of the stored result's own attempt, or of a wholly unnumbered legacy pair, shows of that result.
 
     ``current`` is ``attach_current_outcomes``'s answer for the page: a delivery warning there revises the
@@ -256,7 +256,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
         "outcome_axes": axes, "_is_direct_chat": bool(result.get("_is_direct_chat")),
         "outcome_phase": phase, "outcome_final": final,
         **({"terminal_delivery": delivery} if delivery else {}),
-        **initiator_meta(result), **card_role_meta(result)}  # + the origin label and card role, from the persisted metadata
+        **initiator_meta(result), **card_role_meta(result, drive_root=drive_root)}  # + the origin label and card role, from the persisted metadata
     if final:
         ending.update(provider_completion_fields({**result, "outcome_axes": axes, "terminal_delivery": delivery or {}}))
     for key in ("model_execution", "cancel_origin", "review_projection", "review_overrides", "finalization_recovery"):

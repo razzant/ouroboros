@@ -74,12 +74,15 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
-def convertible_to_project(record: Any, *, main_room: bool | None = None, bound: bool = False) -> bool:
+def convertible_to_project(
+    record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+) -> bool:
     """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
 
     True iff ``record`` is an unbound Main root that is not a Place/Presence turn, own-clock/focus
     wake, or scheduled run, AND positively holds a 1-click naming source matching ``_prepare_conversion``
-    (explicit ``title``, matched ``model_coined_name``, valid ``origin_message_ref``, or API admission).
+    (explicit ``title``, matched ``model_coined_name``, valid ``origin_message_ref``, or API admission;
+    for a verified Continue successor when ``drive_root`` is supplied, Episode 1's naming authority).
     """
     from collections.abc import Mapping
 
@@ -133,6 +136,23 @@ def convertible_to_project(record: Any, *, main_room: bool | None = None, bound:
     if (metadata.get("work_kind") == "owner"
             and (record.get("_admission_token") or metadata.get("source") == "api_task")):
         return True
+    if is_continuation and drive_root is not None:
+        task_id = str(record.get("task_id") or record.get("id") or "").strip()
+        if task_id:
+            try:
+                from supervisor.continuation_admission import verified_work_episodes
+
+                episodes = verified_work_episodes(drive_root, task_id)
+            except Exception:
+                episodes = ()
+            if episodes and episodes[0] != task_id:
+                if _work_binding(drive_root, task_id, episodes).get("project_id"):
+                    return False
+                from ouroboros.task_results import load_task_result
+
+                first_rec = load_task_result(drive_root, episodes[0], strict=False)
+                if isinstance(first_rec, Mapping):
+                    return convertible_to_project(first_rec, main_room=main_room, bound=bound)
     return False
 
 
@@ -161,11 +181,17 @@ def _had_main_delivery(record: Any) -> bool:
     return False
 
 
-def card_role_meta(record: Any, *, main_room: bool | None = None, bound: bool = False) -> dict:
+def card_role_meta(
+    record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+) -> dict:
     """Read-time card facts projected onto history rows and live frames beside ``initiator_meta``."""
     if not isinstance(record, dict):
         return {}
-    facts: dict = {"convertible_to_project": convertible_to_project(record, main_room=main_room, bound=bound)}
+    facts: dict = {
+        "convertible_to_project": convertible_to_project(
+            record, main_room=main_room, bound=bound, drive_root=drive_root,
+        )
+    }
     if _had_main_delivery(record):
         facts["main_message_sent"] = True
     return facts

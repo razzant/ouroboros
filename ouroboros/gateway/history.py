@@ -506,7 +506,7 @@ def _annotate_terminal_task_truth(
                 # An answered open result is its task's current truth too (its rows carry it with
                 # outcome_final False); an unread one stays unknown — no axis is invented for it.
                 terminal_truth_by_task[task_id] = same_attempt_ending(
-                    result, current, offer, final=has_ending and task_id not in finalizing_tasks)
+                    result, current, offer, final=has_ending and task_id not in finalizing_tasks, drive_root=data_dir)
             if has_ending:
                 envelope = result.get("subagent_envelope")
                 evidence = (

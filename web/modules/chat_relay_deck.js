@@ -77,13 +77,30 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     const isMember = (el) => isNote(el) || isBgCard(el);
     const actOf = (el) => (isNote(el) ? el.__relayNote.head.act : el.__bgDeckCard?.act || null);
 
+    function selectionTouches(sel, el) {
+        if (!sel || sel.isCollapsed) return false;
+        if (el.contains?.(sel.anchorNode) || el.contains?.(sel.focusNode)) return true;
+        if (typeof sel.containsNode === 'function') {
+            try { if (sel.containsNode(el, true)) return true; } catch { /* detached/mock */ }
+        }
+        const count = Number(sel.rangeCount || 0);
+        for (let i = 0; i < count; i += 1) {
+            const range = sel.getRangeAt?.(i);
+            if (!range) continue;
+            if (typeof range.intersectsNode === 'function') {
+                try { if (range.intersectsNode(el)) return true; } catch { /* detached/mock */ }
+            }
+            if (el.contains?.(range.startContainer) || el.contains?.(range.endContainer)) return true;
+        }
+        return false;
+    }
+
     function memberBusy(el) {
         if (!el) return false;
         if (el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
         const active = globalThis.document?.activeElement;
         if (active && el.contains?.(active) && active !== actOf(el)) return true;
-        const sel = globalThis.document?.getSelection?.();
-        if (sel && !sel.isCollapsed && el.contains?.(sel.anchorNode)) return true;
+        if (selectionTouches(globalThis.document?.getSelection?.(), el)) return true;
         if (isNote(el)) return el.dataset?.raw === '1' && !el.__relayFoldedRaw;
         if (el.dataset?.expanded === '1') return true;
         return Boolean(el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]'));
@@ -321,8 +338,8 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             if (act) {
                 if (stack) {
                     act.hidden = false;
-                    const count = atTopEdge ? `${n}+` : n;
-                    act.textContent = relayOnly ? fmt('{n} notes', { n }) : fmt('{n} updates', { n: count });
+                    act.textContent = relayOnly ? fmt('{n} notes', { n })
+                        : atTopEdge ? fmt('{n}+ updates', { n }) : fmt('{n} updates', { n });
                     act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n })
                         : atTopEdge ? fmt('Show at least {n} updates', { n }) : fmt('Show {n} updates', { n }));
                     act.setAttribute('aria-expanded', 'false');
@@ -511,8 +528,8 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     }
 
     /* ---- the feed ------------------------------------------------------------------------------------------------ */
-    // Runs of consecutive notes and clean completed background cards in feed order: hidden rows and the typing row are
-    // transparent, any other row ends a run. The presence of the owner's words never splits a run.
+    // Runs of consecutive notes and clean completed background cards in feed order: hidden, chrome, ephemeral, and
+    // typing rows are transparent, any other row ends a run. The presence of the owner's words never splits a run.
     function runs() {
         const out = [];
         let run = [];

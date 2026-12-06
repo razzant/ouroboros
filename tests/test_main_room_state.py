@@ -360,3 +360,63 @@ def test_main_room_part_scope_and_change_only_semantics(tmp_path):
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:30:00Z", "chat_id": 1, "direction": "in", "text": "ping"})
     updated, updated_sig = main_room_part(_ctx(42, {"work_kind": "owner", "project_id": "p1"}, messages=existing))
     assert updated is not None and "last_human=2026-12-06T10:30:00Z" in updated and updated_sig != sig
+
+
+def test_non_web_stale_ignores_card_row_subagent_relay_secret_and_fails_closed_on_unknown(tmp_path, monkeypatch):
+    """card_row timeline/reviews (custody_notice), subagent proactive_message, relay_entry, and
+    secret_allow_result are feed=False and must never mask stale_non_web_activity; unknown
+    last_human_channel with unread > 0 and scan-cap exhaustion must fail closed to 'unknown'."""
+    from ouroboros import main_room_state as mrs
+
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True)
+    _write_prefs(tmp_path, {"main_seen_revision": 1})
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:00Z", "chat_id": 999888, "direction": "in", "text": "dm"})
+    # Feed=False rows written on chat_id=1 after the DM (must NOT count as Main feed revisions!):
+    ds.append(
+        tmp_path,
+        "chat",
+        {"ts": "2026-12-06T11:00:01Z", "chat_id": 1, "direction": "system", "type": "custody_notice", "card_row": "timeline", "text": "Saved"},
+        feed=False,
+    )
+    ds.append(
+        tmp_path,
+        "chat",
+        {
+            "ts": "2026-12-06T11:00:02Z",
+            "chat_id": 1,
+            "direction": "out",
+            "type": "proactive_message",
+            "parent_task_id": "root-1",
+            "delegation_role": "subagent",
+            "text": "Child progress",
+        },
+        feed=False,
+    )
+    ds.append(
+        tmp_path,
+        "chat",
+        {"ts": "2026-12-06T11:00:03Z", "chat_id": 1, "direction": "out", "type": "relay_entry", "text": "Relay copy"},
+        feed=False,
+    )
+    ds.append(
+        tmp_path,
+        "chat",
+        {"ts": "2026-12-06T11:00:04Z", "chat_id": 1, "direction": "system", "type": "secret_allow_result", "text": "Secret ok"},
+        feed=False,
+    )
+    # One genuine feed=True reply -> raw_unread = 1, after_feed_seqs = 1 <= 1 -> stale_non_web_activity!
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True)
+    assert main_room_snapshot(tmp_path)["web_unread"] == "stale_non_web_activity"
+
+    # Unknown last_human channel with unread > 0 must fail closed to "unknown" (never numeric "1");
+    # unread == 0 stays "0" because Web SPA acknowledged the latest revision.
+    assert mrs._web_unread(tmp_path, "unknown", None, None) == "unknown"
+    _write_prefs(tmp_path, {"main_seen_revision": 2})
+    assert mrs._web_unread(tmp_path, "unknown", None, None) == "0"
+
+    # Hot-path scan cap: when raw_unread + 1 exceeds cap and unstamped rows fill the cap, fail closed to None -> "unknown".
+    _write_prefs(tmp_path, {"main_seen_revision": 0})
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:06Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:07Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True)
+    monkeypatch.setattr(mrs, "_NON_WEB_FEED_SCAN_CAP", 2)
+    assert main_room_snapshot(tmp_path)["web_unread"] == "unknown"

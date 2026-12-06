@@ -18,10 +18,12 @@ log = logging.getLogger(__name__)
 _PREFIX = "main_room (partial facts, not proof): "
 _INBOUND_PAGE_SIZE = 32
 _INBOUND_MAX_PAGES = 16
+_NON_WEB_FEED_SCAN_CAP = 512
 # Non-feed chat row kinds on chat_id=1 that never advance rooms.revision (message_bus.py:1351-1355).
 _NON_FEED_CHAT_KINDS = (
     "task_summary", "project_started", "project_handoff", "routing_options",
     "skill_review", "quiz_answer", "quiz_closed", "task_model_wait",
+    "relay_entry", "secret_allow_result",
 )
 
 
@@ -207,9 +209,15 @@ def _non_web_after_seen(
     if last_human_seq is None or last_human_seq < 0:
         return None
     from ouroboros import dialogue_store as ds
+    from ouroboros.project_dialogue import SUBJECT_ROW_TYPES
+    from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, DELIVERY_KINDS
 
     non_feed_sql = ", ".join(f"'{k}'" for k in _NON_FEED_CHAT_KINDS)
-    limit = raw_unread + 1
+    card_rows_sql = ", ".join(f"'{k}'" for k in CARD_ROW_PLACEMENTS)
+    delivery_sql = ", ".join(f"'{k}'" for k in DELIVERY_KINDS)
+    child_ok_sql = ", ".join(f"'{k}'" for k in sorted(set(DELIVERY_KINDS) | set(SUBJECT_ROW_TYPES)))
+    needed = raw_unread + 1
+    scan_limit = min(needed, _NON_WEB_FEED_SCAN_CAP)
     with ds.transaction(root, write=False) as conn:
         # 1. Exact check against any row carrying room_revisions["1"] on chat_id=1 or room_appearances("room:1").
         has_app = bool(conn.execute(
@@ -225,10 +233,12 @@ def _non_web_after_seen(
             "WHERE stream='chat' AND chat_id=1 AND seq>? AND direction != 'in' "
             f"AND (kind IS NULL OR kind NOT IN ({non_feed_sql})) "
             "AND coalesce(json_extract(body, '$.is_progress'), 0) != 1 "
-            "AND (kind IS NOT NULL OR (parent_task_id IS NULL "
-            "AND trim(coalesce(json_extract(body, '$.text'), '')) NOT IN ('', char(8203)))) "
+            f"AND coalesce(json_extract(body, '$.card_row'), '') NOT IN ({card_rows_sql}) "
+            f"AND (kind IN ({delivery_sql}) OR trim(coalesce(json_extract(body, '$.text'), '')) NOT IN ('', char(8203))) "
+            f"AND (kind IN ({child_ok_sql}) OR (parent_task_id IS NULL "
+            "AND lower(coalesce(json_extract(body, '$.delegation_role'), '')) != 'subagent')) "
             "ORDER BY seq DESC LIMIT ?",
-            (last_human_seq, limit),
+            (last_human_seq, scan_limit),
         ).fetchall()
         for seq_val, rev1 in rows_after:
             after_feed_seqs.add(int(seq_val))
@@ -253,7 +263,7 @@ def _non_web_after_seen(
                 "WHERE a.key='room:1' AND a.stream='chat' AND a.seq>? "
                 "AND json_extract(d.body, '$.room_revisions.\"1\"') IS NOT NULL "
                 "ORDER BY a.seq DESC LIMIT ?",
-                (last_human_seq, limit),
+                (last_human_seq, scan_limit),
             ).fetchall()
             for seq_val, rev1 in app_after:
                 after_feed_seqs.add(int(seq_val))
@@ -274,6 +284,8 @@ def _non_web_after_seen(
             return False
         if rev_before_vals and max(rev_before_vals) >= seen_int:
             return True
+        if needed > scan_limit and len(after_feed_seqs) >= scan_limit:
+            return None
         return len(after_feed_seqs) <= raw_unread
 
 
@@ -320,12 +332,15 @@ def _web_unread(
             if clipped_lo <= clipped_hi:
                 ahead += clipped_hi - clipped_lo + 1
         unread = max(0, raw - ahead)
-        if unread > 0 and last_human_channel == "non_web":
-            after = _non_web_after_seen(root, seen_int, raw, last_human_seq, last_human_main_rev)
-            if after is None:
+        if unread > 0:
+            if last_human_channel == "unknown":
                 return "unknown"
-            if after:
-                return "stale_non_web_activity"
+            if last_human_channel == "non_web":
+                after = _non_web_after_seen(root, seen_int, raw, last_human_seq, last_human_main_rev)
+                if after is None:
+                    return "unknown"
+                if after:
+                    return "stale_non_web_activity"
         return str(unread)
     except Exception:
         log.debug("Main web_unread read failed", exc_info=True)
@@ -340,9 +355,7 @@ def _open_main_questions(
     canonical display-room & mirror rules as ``gateway/main_decisions.py`` (native Main questions,
     private Presence Main questions, and mirrored bound Project questions). Fails closed to ``unknown``
     when source/publication/room proof is unavailable."""
-    from ouroboros.chat_references import telegram_chat_row
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.gateway.main_decisions import question_display_rooms
     from ouroboros.obligations import members
     from ouroboros.owner_quiz import current_question
@@ -367,7 +380,6 @@ def _open_main_questions(
             if not current_blocks:
                 continue
             proof = question_display_rooms(root, task_id, current_blocks, rooms=resolver, project_ids=project_ids)
-            meta = result.get("metadata") if isinstance(result.get("metadata"), Mapping) else {}
             for quiz_id, block in current_blocks.items():
                 pub = block.get("publication_chat_id")
                 has_ev = block.get("publication_evidence") in {"pre_exposure", "history"}
@@ -387,11 +399,6 @@ def _open_main_questions(
                 if room_chat == WEB_UI_CHAT_ID and not room.get("project_id"):
                     counted.add((task_id, str(quiz_id)))
                 elif _is_canonical_main_chat(room_chat, project_chats, placed):
-                    counted.add((task_id, str(quiz_id)))
-                elif (isinstance(room_chat, int) and not isinstance(room_chat, bool) and room_chat in project_chats
-                      and OWNER_ROOMS[0] <= room_chat <= OWNER_ROOMS[1]
-                      and telegram_chat_row(meta.get("source") or result.get("source"), room_chat,
-                                            meta.get("client_message_id") or result.get("client_message_id"))):
                     counted.add((task_id, str(quiz_id)))
         return str(len(counted))
     except Exception:

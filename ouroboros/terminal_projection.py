@@ -486,6 +486,7 @@ def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     role_meta = card_role_meta(
         {**event, **row},
         bound=bool(resolve_project_id(row) or event.get("project_id")),
+        drive_root=root,
     )
     view = {**provider_completion_fields(row), **event, **role_meta}
     recovery = row.get("finalization_recovery")
@@ -543,7 +544,9 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
         return event
 
 
-def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None) -> dict:
+def _project_row(
+    tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None, drive_root: Any = None,
+) -> dict:
     from ouroboros import project_dialogue as dialogue
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_naming import summary_name_word
@@ -597,7 +600,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "summary_kind": "terminal_root_projection" if is_root else "terminal_result_projection",
         "task_id": tid, "parent_task_id": parent, "root_task_id": lineage["root_task_id"],
         "project_id": pid, "chat_id": chat_id,
-        **card_role_meta(row, bound=bool(pid)),
+        **card_role_meta(row, bound=bool(pid), drive_root=drive_root),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
@@ -708,7 +711,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
         delivery = current_answer_delivery(root, stored, receipts=receipts)
     clock = ready.get("terminal_time") or terminal_time_fact(stored)
     row = _project_row(tid, effective, {key: event[key] for key in ("ts", "chat_id") if key in event},
-                       {**ready, "terminal_time": clock}, delivery=delivery)
+                       {**ready, "terminal_time": clock}, delivery=delivery, drive_root=root)
     appended = False
     # A readiness minted in this very call has no row yet: nothing to scan for.
     existing_row = None if minted_now or not is_root else _already_in_chat(root, row)
@@ -1010,10 +1013,13 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
             from ouroboros.task_finalization import quiet_finish
 
-            source_delivery = current_answer_delivery(
-                drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,
-            )
-            if quiet_finish(stored) or _main_mirror_already_delivered(stored, done, delivery=source_delivery):
+            already_quiet = quiet_finish(stored)
+            if not already_quiet:
+                source_delivery = current_answer_delivery(
+                    drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,
+                )
+                already_quiet = _main_mirror_already_delivered(stored, done, delivery=source_delivery)
+            if already_quiet:
                 disposition = dialogue.MAIN_MIRROR_INELIGIBLE
             else:
                 disposition, _queued = dialogue.project_completion_delivery_outcome(

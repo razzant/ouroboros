@@ -766,6 +766,42 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         await settle();
         assert.equal(focusNote.dataset.deck, 'open');
         assert.equal(focusNote.dataset.deckTucked, undefined);
+
+        // 4. Cross-row selection starting outside the exposed card and ending inside it (focusNode inside)
+        //    AND selection spanning across the whole card (intersectsNode) both prevent auto-tucking!
+        const prevOwner = f.row('owner-before-sel');
+        const selCard = bgCard('bg-sel-1', 'Card with cross-row selection');
+        await settle();
+        const origSel = globalThis.document.getSelection;
+        globalThis.document.getSelection = () => ({
+            isCollapsed: false,
+            anchorNode: prevOwner,
+            focusNode: selCard.querySelector('.chat-live-summary'),
+            rangeCount: 0,
+        });
+        const selJoin = bgCard('bg-sel-2', 'Arrival during cross-row selection');
+        await settle();
+        assert.equal(selCard.dataset.deck, 'open', 'cross-row selection ending inside card must not be tucked');
+        assert.equal(selCard.dataset.deckTucked, undefined);
+        assert.equal(selJoin.dataset.deck, 'open');
+
+        // Selection spanning completely across an exposed card via range.intersectsNode(el):
+        const afterOwner = f.row('owner-after-sel');
+        const spanCard = bgCard('bg-span-1', 'Card spanned by selection');
+        await settle();
+        globalThis.document.getSelection = () => ({
+            isCollapsed: false,
+            anchorNode: prevOwner,
+            focusNode: afterOwner,
+            rangeCount: 1,
+            getRangeAt: () => ({ intersectsNode: (target) => target === spanCard }),
+        });
+        const spanJoin = bgCard('bg-span-2', 'Arrival during spanning selection');
+        await settle();
+        assert.equal(spanCard.dataset.deck, 'open', 'selection spanning across card must not be tucked');
+        assert.equal(spanCard.dataset.deckTucked, undefined);
+        assert.equal(spanJoin.dataset.deck, 'open');
+        globalThis.document.getSelection = origSel;
     } finally { f.close(); }
 });
 

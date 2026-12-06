@@ -359,7 +359,7 @@ def _record_task_facts(env: Any, task: Dict[str, Any], usage: Dict[str, Any],
             # The chat block reads its chrome, the addressing fact and the
             # origin label from this row when the task result has been pruned.
             "_is_direct_chat": bool(task.get("_is_direct_chat")), **initiator_meta(task),
-            **card_role_meta({**task, **stored_result}, bound=bool(task.get("project_id"))),
+            **card_role_meta({**task, **stored_result}, bound=bool(task.get("project_id")), drive_root=canonical_root),
             **({"typed_routing_action": str(usage["typed_routing_action"])} if usage.get("typed_routing_action") else {}),
             "text": "", **task_tool_metrics(llm_trace),
             "rounds": usage.get("rounds"),

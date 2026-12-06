@@ -245,6 +245,63 @@ def test_real_bound_project_main_notice_and_later_project_send(tmp_path):
     assert getattr(ctx, "_main_message_sent", False) is True
     assert getattr(ctx, "_main_message_sent_latest", True) is False
 
+    # Non-text Project deliverable (send_document) after live main_notice also clears _main_message_sent_latest!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 2", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    mode_doc = deliver_owner_event(
+        ctx,
+        {"type": "send_document", "chat_id": proj["chat_id"], "file_path": "/tmp/report.pdf", "caption": "Report"},
+        retain_dialogue=False,
+    )
+    assert mode_doc == "live"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+
+    # Sticky-deferred Main send_message after live main_notice clears _main_message_sent_latest!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 3", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    from ouroboros.tools import owner_delivery as od
+
+    setattr(ctx, od._STICKY_ATTR, True)
+    mode_def = deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Deferred final", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert mode_def == "deferred"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+    setattr(ctx, od._STICKY_ATTR, False)
+
+    # Transient room-resolution failure on a newly accepted send clears _main_message_sent_latest (fail safe)!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 4", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    orig_resolved = od._resolved_room
+    try:
+        od._resolved_room = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("transient contention"))
+        mode_err = deliver_owner_event(
+            ctx,
+            {"type": "send_message", "chat_id": proj["chat_id"], "text": "Real answer during lock"},
+            retain_dialogue=False,
+        )
+    finally:
+        od._resolved_room = orig_resolved
+    assert mode_err == "live"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+
     # Bound Presence send_quiz with presence_contact marks _main_message_sent even though task is bound.
     ctx_quiz = SimpleNamespace(
         drive_root=tmp_path,
@@ -392,3 +449,64 @@ def test_works_snapshot_convertible_to_project_live_dm_and_presence(tmp_path):
         release_post_task_synthesis(held)
     upkeep_by_id = {w["work_id"]: w for w in upkeep_snap["works"]}
     assert upkeep_by_id["upkeep-owner-1"]["convertible_to_project"] is True
+
+
+def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_live_terminal(tmp_path, monkeypatch):
+    """A finished Continue of an unbound Main API task (no origin_message_ref on successor) keeps
+    convertible_to_project=True on card_role_meta, history same_attempt_ending, and live_terminal_event
+    even after leaving the active work census, and flips False once the family is bound to a Project."""
+    from ouroboros.project_completion_facts import same_attempt_ending
+    from ouroboros.task_results import STATUS_CANCELLED, load_task_result, stamp_task_result_schema
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import live_terminal_event
+    from supervisor.continuation_admission import admit_continuation, verified_work_episodes
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _install_queue(tmp_path, monkeypatch)
+    write_task_result(
+        tmp_path,
+        "api-ep1",
+        STATUS_CANCELLED,
+        chat_id=1,
+        project_id="",
+        root_task_id="api-ep1",
+        title="Nightly API audit",
+        description="Audit the release pipeline.",
+        result="interrupted",
+        cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+        deadline_at="2099-01-01T00:00:00+00:00",
+        billing_group={
+            "billing_group_id": "api-ep1",
+            "billing_group_limit_usd": 20.0,
+            "billing_group_limit_source": "initial_task_admission",
+            "billing_group_limit_revision": "admission-1",
+        },
+        api_admission={"status": "accepted", "token": "adm-1"},
+        metadata={"work_kind": "owner", "client_surface": {"channel": "api_task"}},
+    )
+    ack = admit_continuation("api-ep1", action_nonce=NONCE)
+    assert ack["ok"], ack
+    succ_id = ack["successor_task_id"]
+    assert verified_work_episodes(tmp_path, succ_id) == ("api-ep1", succ_id)
+
+    # Settle successor cleanly on disk with Continue: title and no origin_message_ref/api_admission of its own.
+    patch_document(
+        tmp_path,
+        succ_id,
+        lambda cur: stamp_task_result_schema({**cur, "status": "completed", "title": "Continue: Nightly API audit"}),
+    )
+    succ = load_task_result(tmp_path, succ_id, strict=True)
+    assert succ is not None and not succ.get("origin_message_ref") and not succ.get("api_admission")
+
+    # All three carriers agree: convertible_to_project=True even with empty active work census!
+    assert card_role_meta(succ, drive_root=tmp_path)["convertible_to_project"] is True
+    ending = same_attempt_ending(succ, {}, None, final=True, drive_root=tmp_path)
+    assert ending["convertible_to_project"] is True
+    live = live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ)
+    assert live["convertible_to_project"] is True
+
+    # Once Episode 1 is bound to a Project, the settled successor loses convertibility.
+    proj = create_project(tmp_path, "bound-api", name="Bound API", origin="owner_ui")
+    bind_task_to_project(tmp_path, "api-ep1", proj["id"], origin={"absent": "system"})
+    assert card_role_meta(succ, drive_root=tmp_path)["convertible_to_project"] is False
