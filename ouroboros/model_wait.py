@@ -1433,9 +1433,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             # Capture before the logical retry loop, including callers without
             # a task owner. Re-entering after a quota wait never rereads settings.
             values["processing_preference"] = resolve_processing_preference(
-                str(values.get("model_role") or ""),
-                override=values.get("processing_preference"),
-            )
+                str(values.get("model_role") or ""), override=values.get("processing_preference"))
         return receiver, values
 
     def prepare(context, values):
@@ -1465,6 +1463,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if not (context and not context.closed and values.get("model_role") and reason
                 and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(error))):
             return False
+        if getattr(current_usage_scope(), "review_skill", "") and reason in {"auth", "connection_unavailable"}:
+            return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks
         deferral = _deferral(values["model_role"])
         # Account rotation, then every configured route, then the owner: sign-in too, so a
         # healthy configured route keeps working while the refused account awaits repair.

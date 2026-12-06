@@ -16,7 +16,7 @@ from ouroboros.configured_subagents import SUBAGENTS_SETTING
 from ouroboros.gateway import settings as settings_mod
 from ouroboros.subagent_runtime import COST_UNKNOWN_HINT, review_facts_block
 from tests._usage_store_testing import ledger_rows, root, write_journal  # noqa: F401 -- the fixture
-from tests.test_review_price import MODEL, _history
+from tests.test_review_price import MODEL, _attempt, _history
 
 REPO = Path(__file__).resolve().parents[1]
 RENDER = """
@@ -34,7 +34,9 @@ def _row(row_id, target, **extra):
 
 @pytest.fixture
 def pool(root, monkeypatch):  # noqa: F811
-    write_journal(root, _history())
+    from ouroboros.review_price import SKILL_USAGE_CATEGORY
+    write_journal(root, _history() + _attempt(45, wave="skill", row="only-skill", model=MODEL, cost=0.68,
+                                             review_skill="weather", category=SKILL_USAGE_CATEGORY))
     ledger_rows(root)  # the server's one-time import
     monkeypatch.setattr(settings_mod, "DATA_DIR", root)
     for key in ("OUROBOROS_REVIEWER_SLOTS", "OUROBOROS_REVIEW_MAX_TOKENS", "OUROBOROS_PROCESSING_PREFERENCE"):
@@ -60,11 +62,12 @@ def _settings_texts(costs: dict, rows: list) -> list:
 
 
 def test_one_row_shows_one_measured_price_in_settings_and_in_review(pool):
-    rows = pool([_row("critic", MODEL), _row("newcomer", MODEL, delivery="packet")])
+    rows = pool([_row("critic", MODEL), _row("newcomer", MODEL, delivery="packet"), _row("only-skill", MODEL)])
     costs = settings_mod.review_pool_payload()["row_costs"]
     shown, hints = _settings_texts(costs, rows), _seat_hints()
-    assert shown == [hints["critic"], hints["newcomer"]], "Settings and ## Review show one row differently"
-    assert shown[0] == "≈$0.91 per review (median of 4 measured, $0.31–$2.52)"
+    assert shown == [hints["critic"], hints["newcomer"], hints["only-skill"]], "Settings and ## Review show one row differently"
+    assert shown[0] == "≈$0.91 per commit review (median of 4 measured, $0.31–$2.52) · skill review cost unknown"
+    assert shown[2] == "commit review cost unknown · ≈$0.68 per skill review (1 measured)"
     assert shown[1] == COST_UNKNOWN_HINT, "a row without measured reviews has no price, never a one-call guess"
 
 

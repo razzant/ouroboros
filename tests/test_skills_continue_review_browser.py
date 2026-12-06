@@ -1,7 +1,7 @@
 """The Skills page continues its own stopped reviewer through the existing card tray (no running backend).
 
 The card row is what the real server projects after a Skills-page review whose session seat stopped with
-continuable work (``skill_review_runner._ledger_history_rows``; the end-to-end door is
+continuable work (``skill_review_history.ledger_history_rows``; the end-to-end door is
 ``test_skill_review_continuation_api``): the job failed without a verdict, its record's history row offers
 the seat. The tray keeps a new review (Try again, ``{}``) and the continuation of that saved work as two
 choices; only the latter posts ``SkillReviewRequest``, exactly the offered record, bytes and seat.

@@ -241,34 +241,44 @@ def test_the_skills_step_is_offered_only_where_completion_honors_the_ticks(monke
 
 @pytest.mark.parametrize("job", [None, "this", "other"])
 def test_a_reset_landing_is_done_only_once_its_review_is_recorded(tmp_path, monkeypatch, job):
-    """F8 (installer): the review owner's durable job for this exact release completes the item; else it stays pending."""
+    """F8 (installer): the review owner's durable job for this exact release completes the item; else it stays pending.
+    Only the review runner stands in: the real worker stays registered while it lives, and a checkpoint of this
+    release completes the landing before that worker ends."""
+    import threading
+
     from ouroboros import skill_starter
+    from ouroboros.skill_lifecycle_queue import _review_deliveries, local_skill_reviews_settled
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
 
     landed = {"name": "notes", "basis": "review", "needs_review": True, "digest": "sha256:this",
               "starter_reset_id": "reset-a"}
     monkeypatch.setattr(skill_starter, "_install_ticked", lambda *a, **k: dict(landed))
     monkeypatch.setattr("ouroboros.skill_source_install.run_in_lane", lambda _d, _kind, _item, run, **_k: run())
-    started = []
+    release, started, workers = threading.Event(), [], []
 
-    def review(drive, name, **_k):
-        import threading
-
-        started.append(name)
-
+    def review(_ctx, name, *, expected_update_digest, **_k):
+        workers.append(threading.current_thread())
+        started.append((name, expected_update_digest, workers[0] in _review_deliveries))
         if job:
-            from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+            _write_review_job(review_job_state_path(tmp_path, name), {"status": "running", "skill": name,
+                                                                      "job_id": "fixture", "content_hash": f"sha256:{job}"})
+        if job == "this":
+            assert release.wait(30)  # the worker lives on past the landing's handoff
+        return {"job_id": "fixture"}  # a finished worker, including one that left no matching job
 
-            _write_review_job(review_job_state_path(drive, name), {"status": "running", "skill": name,
-                                                                   "job_id": "fixture", "content_hash": f"sha256:{job}"})
-        return threading.Thread()  # finished worker, including one that left no matching job
-
-    monkeypatch.setattr("ouroboros.skill_source_install.start_review", review)
-    outcome = skill_starter._install_one(tmp_path, "ouroboros-community/notes", [], None)
-    assert started == ["notes"]
+    monkeypatch.setattr("ouroboros.skill_review_runner.run_skill_review_lifecycle_blocking", review)
+    try:
+        outcome = skill_starter._install_one(tmp_path, "ouroboros-community/notes", [], None)
+        registered = not local_skill_reviews_settled()
+    finally:
+        release.set()
+    assert started == [("notes", "sha256:this", True)]
     if job == "this":
-        assert outcome == {"status": "installed", "name": "notes", "basis": "review"}
+        assert outcome == {"status": "installed", "name": "notes", "basis": "review"} and registered
     else:
-        assert (outcome["status"], outcome["code"]) == ("pending", "review_handoff")
+        assert (outcome["status"], outcome["code"]) == ("pending", "review_handoff") and not registered
+    workers[0].join(30)
+    assert not workers[0].is_alive() and local_skill_reviews_settled()
 
 
 def test_handoff_checks_the_record_once_more_when_the_worker_finishes(tmp_path):

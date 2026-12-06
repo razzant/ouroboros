@@ -109,12 +109,7 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
         raise unavailable(route, "kind_mismatch" if named_elsewhere else "missing")
     if not _enabled(row):
         raise unavailable(route, "disabled")
-    if not _ready(route.kind, row.get):
-        if _keyed(route.kind):
-            from ouroboros.credential_refusal import CredentialMissing
-
-            raise CredentialMissing(route.kind, route.connection, route.model)
-        raise unavailable(route, "missing")
+    require_connection_credential(route, read, rows)
     return lambda field, default="": row.get(field, default)
 
 
@@ -127,6 +122,17 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
     return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+
+
+def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
+    """Raise the connection's typed refusal for an absent credential or endpoint."""
+    if _has_credential(route, read, rows):
+        return
+    if _keyed(route.kind):
+        from ouroboros.credential_refusal import CredentialMissing
+
+        raise CredentialMissing(route.kind, route.connection, route.model)
+    raise unavailable(route, "missing")
 
 
 def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:

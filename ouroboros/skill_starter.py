@@ -383,11 +383,11 @@ def _install_one(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str, An
         return {"status": "skipped", "code": "retained_not_adopted", "name": name, "basis": result.get("basis", ""),
                 "error": "A copy kept from before the Reset was left as it is; nothing was accepted or turned on."}
     if result.get("needs_review"):
-        thread = start_review(drive_root, name, repo_dir=repo_dir)
+        digest = str(result.get("digest") or "")
+        thread = start_review(drive_root, name, digest=digest, repo_dir=repo_dir)
         # A Reset landing is done only once its review job is durably recorded for exactly this release; a stop
         # before that leaves the item pending, and the next start resumes the landing instead of skipping review.
-        if result.get("starter_reset_id") and not _review_recorded(
-                drive_root, name, str(result.get("digest") or ""), thread):
+        if result.get("starter_reset_id") and not _review_recorded(drive_root, name, digest, thread):
             return {"status": "pending", "code": "review_handoff", "name": name, "basis": result.get("basis", ""),
                     "error": "The review of this release has not been recorded yet; a later start continues it."}
     return {"status": "installed", "name": name, "basis": result.get("basis", "")}
