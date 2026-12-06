@@ -766,7 +766,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
     restores that meaning. New captured-empty bindings stay ``""``. Evidence, never a new send.
     """
     from ouroboros.observability import read_call_payload
-    from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_review_slot, review_operation_binding
+    from ouroboros.review_dispatch import (
+        recorded_binding_conflicts, recorded_invocation_tokens, recorded_review_slot, review_operation_binding,
+    )
     from ouroboros.review_records import ReviewRequest, ReviewSlot, ReviewRouteKind
 
     if assignment is not None:
@@ -785,7 +787,10 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
     slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
-    if (manifest.get("review_operation_binding") != expected
+    saved_binding = manifest.get("review_operation_binding")
+    token = str(saved_binding.get("pending_invocation_id") or "") if isinstance(saved_binding, dict) else ""
+    if (not saved_binding or recorded_binding_conflicts(saved_binding, expected)
+            or (token and recorded_invocation_tokens(row) not in (set(), {token}))
             or not all(expected.get(key) for key in ("subject_hash", "review_contract", "roster_hash", "root_task_id"))):
         raise ValueError("original prompt operation binding mismatch")
     if (request.task_id != task_id or request.surface != surface or request.retry_key != retry_key
@@ -811,9 +816,17 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
     from ouroboros.review_records import ReviewSlot
 
     try:
-        request, slot = recorded_review_assignment(
-            root, task_id=task_id, surface=surface, row=row, retry_key=retry_key,
-            root_task_id=root_task_id, review_contract=review_contract)
+        address = dict(task_id=task_id, surface=surface, row=row, retry_key=retry_key,
+                       root_task_id=root_task_id, review_contract=review_contract)
+        try:
+            request, slot = recorded_review_assignment(root, **address)
+        except FileNotFoundError:
+            from ouroboros.review_wave import pending_without_prompt
+
+            pending = pending_without_prompt(root, **address, nudge=usage_ctx is not None)
+            if pending is not None:
+                return asdict(pending)
+            request, slot = recorded_review_assignment(root, **address)  # the writer may have just published
         actor, fact = _collect_pending_row(root, request, slot, row, usage_ctx, None)
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
@@ -1422,6 +1435,8 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
     with _ACTIVE_LOCK:
         live = _ACTIVE.get(key)
         if live is not None and live.operation_id == operation_id:
+            if usage_ctx is not None and live.save_requested is not None:
+                live.save_requested.set()  # explicit collection only nudges the original writer
             if not live.event.is_set() or live.actor is None:
                 return _frozen_actor(row, slot), DEFERRED  # its own worker settles it
             earlier_pending = bool((live.actor.usage or {}).get("earlier_answer_read_pending"))

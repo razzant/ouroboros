@@ -2,8 +2,6 @@
 reference names the subject that review covered the same way: its paths stay the default scope (#2680)."""
 from __future__ import annotations
 
-import concurrent.futures
-import contextvars
 import copy
 import json
 import os
@@ -309,17 +307,18 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     seats = []
     with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
         collector._review_wait_selection = copy.deepcopy(ctx._review_wait_selection)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(panel.seats))) as pool:
-            if continue_seats is not None:
-                ctx._commit_collection_operations = collector._review_continuation_seats
-            futures = [(seat, pool.submit(contextvars.copy_context().run, collect_recorded_commit_actor,
-                       collector, "multi_model_review", seat.slot.slot_id, attempt.review_retry_key))
-                       for seat in panel.seats]
-            for seat, future in futures:
-                raw = future.result()
-                seats.append({**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
-                              "model": raw.get("model") or raw.get("model_id"),
-                              "raw_text": raw.get("raw_text") or raw.get("text") or ""})
+        from ouroboros.review_wave import start_observed
+
+        if continue_seats is not None:
+            ctx._commit_collection_operations = collector._review_continuation_seats
+        # One observed thread per seat: an interrupted collector leaves without joining a live seat.
+        futures = [(seat, start_observed(collect_recorded_commit_actor, collector, "multi_model_review",
+                                         seat.slot.slot_id, attempt.review_retry_key)) for seat in panel.seats]
+        for seat, future in futures:
+            raw = future.result()
+            seats.append({**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
+                          "model": raw.get("model") or raw.get("model_id"),
+                          "raw_text": raw.get("raw_text") or raw.get("text") or ""})
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}
     settled = review_pause._settle_left_record(coordinates, seats, final=False)
