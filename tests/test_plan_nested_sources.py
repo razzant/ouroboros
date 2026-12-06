@@ -18,11 +18,11 @@ from ouroboros.config import CLAUDEXOR_DELEGATED_WORKSPACE_ROOT_MIN_VERSION
 from ouroboros.review_checking import session_checking, wave_checking_source
 from ouroboros.review_thread_continuity import DELEGATED_REVIEW_THREAD_MIN_VERSION
 from ouroboros.subagents import delegated_run_shape
-from ouroboros.tools import plan_ask, plan_packet
+from ouroboros.tools import plan_ask
 from ouroboros.tools.plan_delivery import reading_seats
 from tests._review_session_route_shared import FakeGateway, _terminal_detail
 from tests._review_session_route_shared import fake_route as _fake_route
-from tests.test_plan_task_tool import CLEAN, _call, _own_store, _record, _slots, _write
+from tests.test_plan_task_tool import CLEAN, _call, _own_store, _record, _slots, _user_text, _write
 from tests.test_plan_task_tool import harness as _harness
 
 harness, fake_route = _harness, _fake_route
@@ -101,6 +101,7 @@ def test_first_reading_copies_outer_tree_and_delivers_only_exact_attachment_scop
     rows = record["asks"][0]["attached"]
     request = transport.calls[0]["request"]
     assert request.session_root == str(p)
+    assert "retained attachment address in your checking instructions" in request.slot_session_tasks[slot.slot_id]
     assert rows[0]["sha256"] == rows[0]["ref"]["sha256"] == sha256(project.b).hexdigest()
     assert rows[1]["ref"]["sha256"] == sha256(b"public selection B\n").hexdigest()
 
@@ -144,6 +145,8 @@ def test_first_reading_copies_outer_tree_and_delivers_only_exact_attachment_scop
     packet_slot, = _slots(("packet", "m/a"))
     harness.state["slots"] = [packet_slot]
     _call(ctx, ask="council", attach=[f"{stored}::tail=20"])
+    packet = transport.calls[1]["request"].slot_messages["packet"][-1]["content"]
+    assert "No file tools: ask for ranges" in _user_text(packet)
     [later] = _record(harness)["asks"][1]["attached"]
     assert later["sha256"] == sha256(project.b).hexdigest()
     assert later["ref"]["sha256"] == sha256(project.b[-20:]).hexdigest()
@@ -202,6 +205,7 @@ def test_a_first_ask_reaches_a_writable_thread_seat_through_the_coordinator(harn
     The seat's copy holds outer edits and the recorded gitlink, never an unregistered repository's files; its
     instructions name what was left out and where this ask's exhibits are, whose bytes are exactly the retained ones;
     the long prompt is paged into the copy; the author's indexes and shared info/exclude stay as they were."""
+    from ouroboros import delegate_custody as custody
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
     from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS
@@ -229,6 +233,10 @@ def test_a_first_ask_reaches_a_writable_thread_seat_through_the_coordinator(harn
     assert json.JSONDecoder().raw_decode(told, told.index(marker) + len(marker))[0] == project.excluded
     exhibits = [_delivered(told, row["ref"]).relative_to(area.resolve()).as_posix() for row in rows]
     assert [files[name] for name in exhibits] == [project.b, b"public selection B\n"]
+    key, = engine.keys  # the start's work order, saved before its send, records the same exhibits as placed
+    recorded = custody.invocation_record(harness.drive, key)["work_order_source_request"]["plan_attachments"]
+    assert [(saved["sha256"], saved["status"], Path(saved["path"])) for saved in recorded] == [
+        (row["ref"]["sha256"], "ready", _delivered(told, row["ref"])) for row in rows]
     paged = re.search(r"\.review-drive/\S+?\.txt", prompt).group(0)
     assert paged not in exhibits and "public selection B" in files[paged].decode("utf-8")
     assert _author_state(p, project.app) == project.before and not (p / ".review-drive").exists()
@@ -370,13 +378,13 @@ def test_a_native_reader_reads_retained_cr_text_exactly_with_its_own_read_file(h
             + chr(34) + chr(92) + lf + "last line")
     raw = text.encode("utf-8")
     (drv / "mixed.log").write_bytes(raw)
-    harness.state["slots"] = _slots(("p1", "m/a"))
-    harness.install({})
+    native, = _slots(("n1", "m/native"))
+    harness.state["slots"] = [replace(native, subagent_id="native-reader", native_retrieval_override=True)]
+    transport = harness.install({})
     _write(ctx, ask="council", attach=[f"{drv / 'mixed.log'}::bytes=0-{len(raw) - 1}"])
     row, = _record(harness)["asks"][0]["attached"]
     assert read_actor_source_bytes(harness.drive, ctx.task_id, row["ref"]) == raw
-    told = plan_packet.render_evidence({"declared": [row["locator"]], "attached": [{**row, "kind": "path"}]},
-                                       delivery="native")
+    told = transport.calls[0]["request"].slot_session_tasks[native.slot_id]
     assert row["exact_ref"]["path"] in told and row["ref"]["path"] not in told
     registry = ToolRegistry(repo_dir=harness.system, drive_root=harness.drive)
     registry.set_context(ctx)
