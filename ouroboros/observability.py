@@ -332,7 +332,9 @@ def read_call_manifest_ref(
     Source-facing readers can additionally bound every physical read, apply
     their own resource admission before a loose file or pack is opened, and
     constrain the decoded call family.  An admission refusal propagates and is
-    never reinterpreted as a missing placement. Retention can also take the exact
+    never reinterpreted as a missing placement; only ``admit``'s own refusal leaves
+    as ``PermissionError``, while the file system's (EACCES) is a read that failed
+    now, a plain ``OSError`` naming no path. Retention can also take the exact
     verified bytes with the decoded value, without a second read or reserialization.
     """
     call_id = str(ref.get("call_id") or "")
@@ -346,14 +348,20 @@ def read_call_manifest_ref(
     if not expected_sha:
         raise ValueError("observability call manifest ref has no sha256")
     admission_refused = False
+
+    def admitted(target: pathlib.Path) -> None:  # marks admit's own refusal, here and in the version fallback
+        nonlocal admission_refused
+        try:
+            admit(target)
+        except PermissionError:
+            admission_refused = True
+            raise
+
+    checked = None if admit is None else admitted
     try:
         path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json")
-        if admit is not None:
-            try:
-                admit(path)
-            except PermissionError:
-                admission_refused = True
-                raise
+        if checked is not None:
+            checked(path)
         if max_bytes is None:
             raw = path.read_bytes()
         else:
@@ -372,11 +380,16 @@ def read_call_manifest_ref(
         try:
             raw = blob_bytes(
                 pathlib.Path(drive_root), manifest_version_ref(pathlib.Path(drive_root), expected_sha),
-                expected_kind="txt", max_bytes=max_bytes, admit=admit, task_id=str(task_id),
+                expected_kind="txt", max_bytes=max_bytes, admit=checked, task_id=str(task_id),
             )
-        except PermissionError:
-            raise
+        except PermissionError as exc:
+            if admission_refused:
+                raise
+            # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
+            raise OSError("observability call manifest is unreadable now: PermissionError") from exc
         except FileNotFoundError:
+            if isinstance(original_error, PermissionError):
+                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
             raise original_error
     manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or str(manifest.get("task_id") or "") != str(task_id) or str(manifest.get("call_id") or "") != call_id:

@@ -636,7 +636,8 @@ def test_result_review_reads_the_receipt_of_what_ran_before_the_refusal_and_noth
     monkeypatch.setattr(execution, "persist_call", lambda *a, **k: {})
     rows = []
     for call_id, result in (("call-partial", partial), ("call-raised", raised)):
-        registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), execute_result=lambda *a, result=result: result)
+        registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), execute_result=lambda *a, result=result: result,
+                                   get_schema_by_name=lambda _name: None)
         rows.append(execution._execute_single_tool(
             registry, {"id": call_id, "function": {"name": NAME, "arguments": "{}"}}, drive / "logs", ctx.task_id))
     trace = {"tool_calls": []}

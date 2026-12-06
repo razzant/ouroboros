@@ -15,6 +15,7 @@ The tool namespaces and the catalog/name-miss renderings live here too.
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Protocol, Sequence
@@ -678,6 +679,64 @@ def name_miss_guidance(
         lines.append(hint if sum(map(len, lines)) + len(hint) <= NAME_MISS_INLINE_CHARS
                      else (f"Naming-rule identity is ambiguous; inspect {select} for the {len(identity)} callable names."
                            if discovery else "Naming-rule identity is ambiguous; discovery is unavailable."))
+    return lines
+
+
+# One bare token of the tool-name grammar MCP gives (SEP-986: 1-128 of A-Z a-z 0-9 _ - .). It words the
+# answer to a miss only: nothing is admitted, refused or resolved by it.
+_BARE_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def bare_tool_name(name: str) -> bool:
+    """Whether a requested name is one bare token of that grammar."""
+    return bool(_BARE_TOOL_NAME.fullmatch(str(name or "")))
+
+
+def miss_label(name: str) -> str:
+    """How an answer names a request it did not run: quoted when it is one bare token, else by its length
+    alone, since what makes a requested name no bare token is most often the call's own argument values."""
+    if bare_tool_name(name):
+        return repr(name)
+    return f"<a {len(str(name or ''))}-character name, not one bare token; not repeated>"
+
+
+def call_label(name: str) -> str:
+    """How a host text about a call writes its name: a bare token as sent, any other as ``miss_label``."""
+    return name if bare_tool_name(name) else miss_label(name)
+
+
+def miss_namespace(name: str) -> str | None:
+    """The namespace a missed name's shape addresses, or ``None``: a name that is no bare token, or one with
+    an extension or MCP prefix that does not parse, addresses none, and is never read as a built-in."""
+    namespace = tool_namespace(name) if bare_tool_name(name) else None
+    return None if namespace == BUILTIN_NAMESPACE and name.startswith(("ext_", "mcp_")) else namespace
+
+
+def call_form_line(gateway: bool) -> str:
+    """How a call names one tool, told to a name that is no bare token: through ``call_tool`` where
+    ``gateway`` says that door is callable, else by the tool's bare name itself."""
+    form = (f'{TOOL_GATEWAY_NAME}(name="<tool name>", arguments={{...}})' if gateway
+            else "the tool's bare name as the call's name, its arguments as that call's JSON object")
+    return ("A call names one tool by its bare callable name (letters, digits, '_', '-', '.') and passes "
+            f"its arguments separately, as one JSON object, never inside the name: {form}.")
+
+
+def miss_form(name: str, separator: str = " ") -> str:
+    """What ends a host refusal that names ``name`` (``miss_label``) before any catalog lookup: nothing for a bare
+    token, else ``separator`` and the call's form by the tool's own bare name (``call_form_line(False)``)."""
+    return "" if bare_tool_name(name) else separator + call_form_line(False)
+
+
+def unaddressed_miss_guidance(name: str, registry: Any, *, refused: bool = False) -> List[str]:
+    """What follows a miss whose name addresses no namespace (``miss_namespace``): no catalog is read from
+    the name and nothing is guessed from it. A name that is no bare token gets the call's form first; beside
+    a source's own refusal (``refused``) that form is all, since what the name addresses is the source's to say."""
+    callable_builtins = {row["name"] for row in registry.callable_rows(BUILTIN_NAMESPACE) or ()}
+    lines = [] if bare_tool_name(name) else [call_form_line(TOOL_GATEWAY_NAME in callable_builtins)]
+    if not refused:
+        lines.append("The name addresses no namespace of the current catalog"
+                     + ("; list_available_tools() lists the callable namespaces."
+                        if "list_available_tools" in callable_builtins else "."))
     return lines
 
 

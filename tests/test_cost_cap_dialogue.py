@@ -747,3 +747,51 @@ def test_a_cap_reading_is_kept_by_its_bound_decision_and_other_calls_by_their_ar
     letter = {"peer_letter": {"letter_id": "letter-1", "operation": "assigns work"}}
     assert call_subject("delegate_to_ouroboros", args, letter) is args
     assert call_subject("write_file", args, None) is args
+
+
+@pytest.mark.parametrize(("mode", "args", "error", "missing"), [
+    ("low", {}, "invalid_task_id", True),
+    ("max", {}, "invalid_task_id", True),
+    ("nano", {}, "invalid_task_id", True),
+    ("low", {"task_id": "work-a"}, "invalid_basis", True),
+    ("low", {"task_id": "work-a", "reason": "Owner's choice"}, "invalid_limit", True),
+    ("low", {"task_id": "work-a", "limit_usd": None, "reason": "Owner's choice"}, "invalid_limit", False),
+    ("low", {"task_id": "work-a", "limit_usd": 0, "reason": "Owner's choice"}, "invalid_limit", False),
+])
+def test_a_cap_call_that_left_out_a_required_key_gets_the_schema_on_every_entry(
+        data_root, listed_rooms, supervisor, monkeypatch, mode, args, error, missing):
+    """#4830: the binding answers a left-out required key with its own typed failure (TOOL_REPORTED_FAILURE, never an
+    argument code). Through ``call_tool``, the loop's unwrapped gateway call and the loop's direct call of the cold
+    tool, that failure then carries the schema after its unchanged JSON; the tool's own direct result stays its JSON.
+    An explicit null and a complete call's business failure are no left-out key."""
+    from ouroboros.loop import _setup_dynamic_tools
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+    _work(data_root, "work-a", chat_id=listed_rooms["work-a"]["chat_id"])
+    ctx = _decision_context(data_root, data_root, monkeypatch)
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    _setup_dynamic_tools(registry, initial_tool_schemas(registry, context_mode=mode), [], context_mode=mode, gateway=True)
+    name, logs = "set_task_cost_cap", data_root / "logs"
+    logs.mkdir(exist_ok=True)
+    with invocation_scope({"tool_call_id": "choose-cap"}):  # the loop's worker runs each call in its own scope
+        raw = registry.execute_result(name, dict(args))
+        results = [registry.execute_result("call_tool", {"name": name, "arguments": dict(args)})]
+        for call_name, call_args in (("call_tool", {"name": name, "arguments": args}), (name, args)):
+            call = {"id": "choose-cap", "type": "function",
+                    "function": {"name": call_name, "arguments": json.dumps(call_args)}}
+            results.append(_execute_single_tool(registry, resolve_gateway_call(call, tools=registry), logs,
+                                                ctx.task_id)["tool_result"])
+    assert (raw.status, raw.code, raw.meta["reason_code"]) == ("error", "TOOL_REPORTED_FAILURE", error)
+    assert json.loads(raw.text)["error"] == error, raw.text
+    lead = f"\n\n✅ Call schemas for call_tool(name, arguments): {name}."
+    for result in results:
+        assert (result.status, result.code, result.meta) == (raw.status, raw.code, raw.meta)
+        if missing:
+            assert result.text.startswith(raw.text + lead) and result.text.count(f"\n## {name}\n") == 1, result.text
+            assert '"required": ["task_id", "limit_usd", "reason"]' in result.text
+        else:
+            assert result.text == raw.text
+    assert supervisor.calls == [], "the binding refused before Safety read anything"

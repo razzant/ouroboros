@@ -350,7 +350,12 @@ def test_frame_choices_does_not_double_filter_already_selected_frames():
 
 
 def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp_path, monkeypatch):
-    """D1: flattened outer keys never drop arguments into an empty target call; Presence outer bindings apply."""
+    """D1: flattened outer keys never drop arguments into an empty target call; Presence outer bindings apply, and
+    the target name the model wrote before them stays in the call's private record (``raw_tool``)."""
+    import gzip
+    import pathlib
+
+    from ouroboros.loop_tool_execution import _make_timeout_result
     from ouroboros.presence_authority import _digest
     from ouroboros.tools.tool_discovery import resolve_gateway_call
 
@@ -385,6 +390,30 @@ def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp
     attempt = {"id": "c3", "function": {"name": "call_tool", "arguments": json.dumps({"name": "recent_tasks", "arguments": {}})}}
     bound_resolved = resolve_gateway_call(attempt, tools=reg)
     assert bound_resolved["function"]["name"] == "list_projects" and bound_resolved["via"] == "call_tool"
+    assert bound_resolved["raw_tool"] == "recent_tasks"  # only the bound target runs; the written one is recorded
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    waited = _make_timeout_result("list_projects", "c3", False, bound_resolved, logs, 5, task_id="bound", tools=reg)
+    manifest = json.loads(pathlib.Path(waited["trace_ref"]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
+    with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
+        saved = json.load(source)
+    assert (saved["tool"], saved["raw_tool"]) == ("list_projects", "recent_tasks")
+    # An empty name sent is kept as sent; a name never sent as a string is not invented, not even from a host
+    # binding spelled otherwise than the target it resolves to (" list_projects " runs list_projects).
+    cases = (("", ""), ("recent_tasks", "recent_tasks"), ("list_projects", None), (42, None), (None, None))
+    for static in ("list_projects", " list_projects "):
+        ceiling_doc["tools"][0]["bindings"][0]["static_value"] = static
+        ceiling_doc["digest"] = _digest(ceiling_doc)
+        reg._ctx.task_contract = {"capability_ceiling": ceiling_doc}
+        for sent, kept in cases:
+            outer = {"arguments": {}} if sent is None else {"name": sent, "arguments": {}}
+            call = {"id": "c4", "function": {"name": "call_tool", "arguments": json.dumps(outer)}}
+            resolved = resolve_gateway_call(call, tools=reg)
+            assert resolved["function"]["name"] == "list_projects", (static, sent)
+            if kept is None:
+                assert "raw_tool" not in resolved, (static, sent, resolved["raw_tool"])
+            else:
+                assert resolved.get("raw_tool") == kept, (static, sent)
 
 
 def test_legacy_call_mcp_tool_nano_ceiling_subagent_and_one_way_disable(tmp_path, monkeypatch):

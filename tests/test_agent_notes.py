@@ -297,6 +297,41 @@ def test_completed_annotated_send_keeps_a_no_answer_receipt_with_a_partial_view(
     assert extension_late_result.binding_for_report(tmp_path, extension_late_result._report_id(ref))["inline"] == {"state": "none"}
 
 
+def test_a_schema_note_after_a_reported_failure_keeps_the_inline_receipt(tmp_path, monkeypatch):
+    """#4830: a send that reported its own failure after leaving out a required key gets its tool's schema as a host
+    note; its receipt still matches the producer's exact text and is acknowledged once that text was delivered."""
+    from ouroboros import working_checkpoint
+    from ouroboros.tools.extension_dispatch import _extension_completion
+    from ouroboros.tools.tool_discovery import with_gateway_schema
+
+    (tmp_path / "state").mkdir(exist_ok=True)
+    (tmp_path / "state" / "state.json").write_text("{}", encoding="utf-8")
+    origin = "aabb5678"
+    write_task_result(tmp_path, origin, "running", chat_id=1, root_task_id=origin)
+    ctx = _serving(ToolContext(repo_dir=Path(__file__).resolve().parents[1], drive_root=tmp_path,
+                               task_id=origin, task_lifecycle_bound=True))
+    monkeypatch.setattr(extension_late_result, "eligible", lambda *_args: True)
+    with extension_late_result.with_call_ref(ctx):
+        extension_late_result.bind_call_ref(ctx, "example_send", {"skill": "example-letters",
+                                                                  "content_hash": "example-build"}, {})
+        ref = extension_late_result.call_ref(ctx)
+        producer = json.dumps({"ok": False, "error": "no thread", "late_answer": {
+            "report_id": "letter-44", "label": "Lio", "text": "Original example reply."}})
+        result = _extension_completion(producer, "", ctx=ctx)
+    fact = result.meta["inline_late_result"]
+    assert (result.code, fact["state"]) == ("TOOL_REPORTED_FAILURE", "tool_result")
+    schema = {"type": "function", "function": {"name": "example_send", "description": "fixture", "parameters": {
+        "type": "object", "required": ["text", "thread"], "properties": {"text": {}, "thread": {}}}}}
+    annotated = with_gateway_schema(SimpleNamespace(_ctx=None, get_schema_by_name=lambda _name: schema),
+                                    "example_send", result, via="call_tool", args={"text": "hi"})
+    assert annotated.producer_text == producer and annotated.text == f"{producer}\n\n{annotated.host_annotations[0]}"
+    extension_late_result.acknowledge_inline_result(ctx, annotated, {"result": annotated.text})
+    working_checkpoint.save_ready(SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), messages=[], llm_trace={},
+                                                 accumulated_usage={}, owner_msg_seen=set(), round_idx=1, tool_schemas=[]))
+    assert extension_late_result.binding_for_report(tmp_path, extension_late_result._report_id(ref))["inline"] == {
+        "state": "tool_result", "digest": fact["digest"]}
+
+
 def test_wire_letter_reads_ordinary_chat_and_responses_user_text():
     """Plain request data only: the intact note counts in a provider's user input, in either supported wire shape."""
     letter = "[Local reply to a request from task example]\nThe example summary is ready."
