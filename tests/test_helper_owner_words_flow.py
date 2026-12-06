@@ -214,7 +214,7 @@ def test_a_parent_writes_one_entry_to_each_member_born_without_the_row_and_raise
 REPLIED = "Use the smaller set of regions."
 
 
-def _replied(tmp_path, root, chat=1):
+def _replied(tmp_path, root, chat=1, *, expected_destination=None):
     """My human's Reply to the root, read by it: it quotes a passage of an answer of Ouroboros and names a file."""
     from ouroboros.chat_uploads import claim_refs, store_upload
 
@@ -235,7 +235,10 @@ def _replied(tmp_path, root, chat=1):
                 quotes=[owner_quote(tmp_path, {**row, "_owner_reply_target": captured}, address=address)],
                 canonical_root=tmp_path, work_reply=True)
     _drain(root)
-    assert held_owner_messages(root)[address]["carried"] == {"went_to": "", "work_reply": True}
+    expected = {"went_to": "", "work_reply": True}
+    if expected_destination is not None:
+        expected["schedule_reply_receipt"] = {"holder": root.task_id, "destination": expected_destination}
+    assert held_owner_messages(root)[address]["carried"] == expected
     return row, address, ref
 
 
@@ -311,7 +314,8 @@ def test_a_direct_reply_is_one_context_row_in_each_first_input_of_a_helper_in_ma
         chat = int(create_project(tmp_path, "quotas", name="Quotas")["chat_id"])
         bind_task_to_project(tmp_path, "root", "quotas", chat, origin={"absent": "system"})
     root = _root(tmp_path)
-    row, address, ref = _replied(tmp_path, root, chat)
+    destination = [str(chat), "quotas"] if room else None  # a Main row alone does not establish the work's place
+    row, address, ref = _replied(tmp_path, root, chat, expected_destination=destination)
     _late_row(tmp_path, chat_id=chat)
     _drain(root)
     _e, _s, payload = _schedule(root, input_sources="declared", objective="Take a position")
