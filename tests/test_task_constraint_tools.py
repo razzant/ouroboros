@@ -3,6 +3,7 @@ from ouroboros.contracts.task_constraint import TaskConstraint, resolve_payload_
 from ouroboros.tools.core import _data_write
 from ouroboros.tools.git import _str_replace_editor
 from ouroboros.tools.registry import ToolContext
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
 
 def _ctx(tmp_path):
@@ -156,7 +157,7 @@ def test_registry_rejects_mismatched_repair_payload_root(tmp_path):
     assert "SKILL_REDIRECT_BLOCKED" in result
 
 
-def test_cross_skill_writer_uses_payload_refusal_and_keeps_selected_write(tmp_path):
+def test_cross_skill_writer_uses_payload_refusal_and_keeps_selected_write(tmp_path, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     ctx, skill = _ctx(tmp_path)
@@ -176,7 +177,7 @@ def test_cross_skill_writer_uses_payload_refusal_and_keeps_selected_write(tmp_pa
     assert (skill / "notes.txt").read_text() == "selected target", allowed
 
 
-def test_light_mode_allows_constrained_str_replace_editor_payload_edit(tmp_path, monkeypatch):
+def test_light_mode_allows_constrained_str_replace_editor_payload_edit(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     ctx, skill = _ctx(tmp_path)
@@ -204,7 +205,7 @@ def test_light_mode_allows_constrained_str_replace_editor_payload_edit(tmp_path,
     assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
 
 
-def test_light_mode_allows_normal_skill_str_replace_without_repair_constraint(tmp_path, monkeypatch):
+def test_light_mode_allows_normal_skill_str_replace_without_repair_constraint(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     repo = tmp_path / "repo"
@@ -228,7 +229,7 @@ def test_light_mode_allows_normal_skill_str_replace_without_repair_constraint(tm
     assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
 
 
-def test_light_mode_blocks_normal_skill_sidecar_str_replace(tmp_path, monkeypatch):
+def test_light_mode_blocks_normal_skill_sidecar_str_replace(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     repo = tmp_path / "repo"
@@ -252,7 +253,7 @@ def test_light_mode_blocks_normal_skill_sidecar_str_replace(tmp_path, monkeypatc
     assert sidecar.read_text(encoding="utf-8") == '{"version":"1"}\n'
 
 
-def test_review_excluded_skill_dirs_stay_blocked_in_light_mode(tmp_path, monkeypatch):
+def test_review_excluded_skill_dirs_stay_blocked_in_light_mode(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     repo = tmp_path / "repo"
@@ -291,7 +292,7 @@ def test_data_write_blocks_review_excluded_skill_dirs(tmp_path, monkeypatch):
     assert "DATA_WRITE_BLOCKED" in result
 
 
-def test_light_mode_allows_skill_payload_write_file(tmp_path, monkeypatch):
+def test_light_mode_allows_skill_payload_write_file(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     repo = tmp_path / "repo"
@@ -303,22 +304,30 @@ def test_light_mode_allows_skill_payload_write_file(tmp_path, monkeypatch):
     registry = ToolRegistry(repo_dir=repo, drive_root=drive)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
 
-    result = registry.execute(
-        "write_file",
-        {
-            "root": "skill_payload",
-            "bucket": "external",
-            "skill_name": "alpha",
-            "path": "generated.py",
-            "content": "VALUE = 1\n",
-        },
-    )
+    args = {
+        "root": "skill_payload",
+        "bucket": "external",
+        "skill_name": "alpha",
+        "path": "generated.py",
+        "content": "VALUE = 1\n",
+    }
+    target = skill / "generated.py"
+    safe_reply = safety_model_reply.return_value
+    safety_model_reply.return_value = ({"content": "not a verdict"}, {})
+    blocked = registry.execute_result("write_file", args)
+    assert (blocked.status, blocked.code) == ("unavailable", "SAFETY_UNAVAILABLE"), blocked
+    assert safety_model_reply.called
+    assert not target.exists()
+    safety_model_reply.reset_mock()
 
+    safety_model_reply.return_value = safe_reply
+    result = registry.execute("write_file", args)
+    safety_model_reply.assert_called_once()
     assert "LIGHT_MODE_BLOCKED" not in result
-    assert (skill / "generated.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
-def test_light_mode_allows_repair_edit_text_with_skill_payload_root(tmp_path, monkeypatch):
+def test_light_mode_allows_repair_edit_text_with_skill_payload_root(tmp_path, monkeypatch, safety_model_reply):
     from ouroboros.tools.registry import ToolRegistry
 
     ctx, skill = _ctx(tmp_path)
