@@ -549,10 +549,15 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
 
 def preflight_test_workload(
     repo, *, timeout=None, pytest_args=None, passes=None, agent_python=None, probe_module="", selection=None,
+    packages=None, data_root=None, lock=None,
 ) -> tuple:
-    """Effective runner inputs, with generated paths and probe names normalized."""
+    """Effective runner inputs, with generated paths and probe names normalized.
+
+    ``packages``: the identity of the managed packages a run tested ("" for none); omitted, of those a run would
+    test now under the caller's ``data_root`` by the runtime ``lock`` (``preflight_packages``; HEAD's by default).
+    Only an interpreter that has them gains this last element; every other workload keeps its shape."""
     import sys
-    from ouroboros import preflight_probe, preflight_runner as pr
+    from ouroboros import preflight_packages, preflight_probe, preflight_runner as pr
     from ouroboros.preflight_node import candidate_node_tests, resolve_node
     from ouroboros.process_containment import CONTAINMENT_ENV_PREFIX
     from ouroboros.test_environment import OUTPUT_LOCATION_KEYS, default_temp_parent
@@ -575,6 +580,7 @@ def preflight_test_workload(
                                             sort_keys=True).encode()).hexdigest()
     python = agent_python or os.environ.get("OUROBOROS_AGENT_PYTHON") or sys.executable or "python3"
     specs = passes if passes is not None else (selection_passes(selection) if selection else pr._preflight_pass_specs(pytest_args))
+    packages = preflight_packages.installed_identity(python, data_root, repo, lock) if packages is None else packages
     return (
         tuple((p.label, tuple(preflight_probe.WORKER_PROBE_MODULE if probe_module and arg == probe_module else
                              MODULE if arg.startswith(MODULE + "_") else arg
@@ -583,11 +589,12 @@ def preflight_test_workload(
         environment, _executable_identity(python),
         (_executable_identity(node), node_tests) if node_tests else (),
         preflight_probe.WORKER_PROBE_SOURCE,
-    )
+    ) + (((preflight_packages.WORKLOAD, packages),) if packages else ())
 
 
 def capture_preflight_test_subject(
     repo, *, timeout=None, pytest_args=None, passes=None, agent_python=None, probe_module="", selection=None,
+    packages=None, data_root=None, lock=None,
 ) -> PreflightTestProof | None:
     """Describe the actual checkout before execution, or decline reuse.
 
@@ -611,7 +618,8 @@ def capture_preflight_test_subject(
         head = head.stdout.strip()
         workload = preflight_test_workload(
             repo, timeout=timeout, pytest_args=pytest_args, passes=passes,
-            agent_python=agent_python, probe_module=probe_module, selection=selection,
+            agent_python=agent_python, probe_module=probe_module, selection=selection, packages=packages,
+            data_root=data_root, lock=lock,
         )
         return PreflightTestProof(tree, index_tree, workload, head, selection)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
@@ -623,27 +631,30 @@ def preflight_test_proof_matches(ctx, repo, *, require_full=True) -> bool:
     proof = getattr(ctx, "_preflight_test_proof", None)
     if not isinstance(proof, PreflightTestProof) or (require_full and proof.tier != "full"):
         return False
+    from ouroboros.preflight_packages import lock_of
+    from ouroboros.preflight_receipts import canonical_data_root
     from ouroboros.test_selection import refresh_selection
 
     selection = refresh_selection(pathlib.Path(repo), proof.selection) if proof.selection else None
-    return proof.covers(capture_preflight_test_subject(repo, selection=selection))
+    return proof.covers(capture_preflight_test_subject(repo, selection=selection, data_root=canonical_data_root(ctx),
+                                                       lock=lock_of(proof.workload)))
 
 
-def preflight_test_workload_unchanged(proof, repo, *, timeout, pytest_args) -> bool:
+def preflight_test_workload_unchanged(proof, repo, *, timeout, pytest_args, data_root=None, packages=None) -> bool:
     try:
         return (pytest_args is not None or proof.tier == "full") and proof.workload == preflight_test_workload(
-            repo, timeout=timeout, pytest_args=pytest_args)
+            repo, timeout=timeout, pytest_args=pytest_args, data_root=data_root, packages=packages)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
         return False  # inability to bind reuse is not a failed test
 
 
-def selected_workload_unchanged(proof, repo, *, timeout, selection) -> bool:
+def selected_workload_unchanged(proof, repo, *, timeout, selection, data_root=None, packages=None) -> bool:
     """Selected proof reuse is separate from the full-only managed workload check."""
     from ouroboros.test_selection import refresh_selection
 
     try:
         return selection == refresh_selection(pathlib.Path(repo), selection) and proof.workload == preflight_test_workload(
-            repo, timeout=timeout, selection=selection)
+            repo, timeout=timeout, selection=selection, data_root=data_root, packages=packages)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
         return False
 

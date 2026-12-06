@@ -15,10 +15,11 @@ import pytest
 def test_real_launcher_stop_and_next_boot_keep_panic_authority(tmp_path, server_mode, surface):
     from ouroboros.test_environment import isolated_environment
     from ouroboros.platform_layer import pid_is_alive
+    from tests._shared import suite_python
     repo = pathlib.Path(__file__).resolve().parents[1]
     env = isolated_environment(tmp_path, repo)
     root = pathlib.Path(env['OUROBOROS_DATA_DIR'])
-    command = [sys.executable, '-m', 'tests.test_launcher_panic_fallback', server_mode, surface]
+    command = [suite_python(), '-m', 'tests.test_launcher_panic_fallback', server_mode, surface]
     output = root / 'launcher-test.log'
     try:
         with output.open('w') as log:
@@ -36,7 +37,7 @@ def test_real_launcher_stop_and_next_boot_keep_panic_authority(tmp_path, server_
         with acting_as(root):  # this test launched the isolated installation
             stop_ledgered_processes(root, {'test_hung_server', 'test_work'}, timeout_sec=2)
     # A new isolated interpreter exercises the real boot consumer, never server.main.
-    boot = subprocess.run([sys.executable, '-m', 'tests.test_launcher_panic_fallback', 'next-boot'],
+    boot = subprocess.run([suite_python(), '-m', 'tests.test_launcher_panic_fallback', 'next-boot'],
                           cwd=repo, env=env, capture_output=True, text=True, timeout=20)
     assert boot.returncode == 0, boot.stdout + boot.stderr
     assert 'BOOT_CONTROLS_OFF_NO_RETURN' in boot.stdout

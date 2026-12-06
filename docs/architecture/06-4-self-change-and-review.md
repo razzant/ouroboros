@@ -58,9 +58,9 @@ Outcomes return whole with `review_reference` before Git; `shown_outcomes` names
 
 #### Hermetic preflight proof
 
-Only `preflight_runner.py` mints `ctx._preflight_test_proof` after green lanes and teardown: HEAD/tree/index, pass specs, isolated env, Python and Node. `test_selection.py` selects tests (release-only text normalizes EOLs); `preflight_inventory.py` reconciles executed IDs. Pinned `preflight_reading.py` summarizes a blocked pre-commit pass from its own artifacts without retry. Each seat gets frozen `preflight_execution`: `status` alone claims proof; `observed` carries other runs, checks and whole credential-redacted diagnoses.
+`preflight_runner.py` alone proves green lanes and teardown in `ctx._preflight_test_proof` (HEAD/tree/index, pass specs, isolated env, Python, Node). `test_selection.py` selects tests (release-only text normalizes EOLs); `preflight_inventory.py` reconciles IDs run. Pinned `preflight_reading.py` explains a blocked pre-commit pass from its artifacts: no retry, waiver or new verdict. Frozen seat `preflight_execution`: `status` alone claims proof; `observed` carries other runs, checks and full credential-redacted diagnoses.
 
-`preflight_qualification.py` uses exact-commit evidence for adoption/evolution publication. Complete runs (all lanes, two workers or the one admitted) write shared unsigned `state/preflight_receipts/<key>.json`; schema 2 records exact-commit selections, never full runs. Identity binds Git, Python metadata and loaded source, not evidence paths; forgery, other executables and unrecorded package edits are outside trust. Tiers: DEVELOPMENT §14.
+`preflight_qualification.py` checks exact commits for adoption/evolution. Complete runs (all lanes, two workers or one admitted) can write unsigned shared `state/preflight_receipts/<key>.json` (schema 2: exact-commit selections, never full runs). Identity binds Git, Python metadata, managed package bytes and loaded source, not evidence paths. Forgery, other executables and unrecorded edits elsewhere are outside trust. Tiers: DEVELOPMENT §14.
 
 #### Commit preflight
 
