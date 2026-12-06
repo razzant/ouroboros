@@ -599,7 +599,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             "seat_id": sid, "model": slot["model"], "request_model": slot["model"], "route": slot["route"],
             "retrieves": bool(slot_retrieves(participant.slot)), "owner_marked": bool(participant.owner_marked),
             "host_added": bool(participant.host_added), "dispatched": sid in base_facts and base_facts[sid]["status"] == "pending",
-            "continued": bool(prepared.continued.get(sid)), "slot": slot,
+            "continued": bool(prepared.continued.get(sid)), "continued_thread": prepared.session_threads.get(sid, ""),
+            "slot": slot,
             "delivery_ref": delivery_refs.get(sid), **base_facts[sid],
             **(_room_delivery(prepared.delivery.get("dialogue_delivery", {}).get(sid)) if base_facts[sid]["status"] == "pending" else {}),
         })
