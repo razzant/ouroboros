@@ -1,0 +1,53 @@
+name: Received review answers on Ubuntu
+on:
+  push:
+    branches: ['qual/g29-b-2e1287700865']
+permissions:
+  contents: read
+jobs:
+  save-received-answer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact product parent, then leave the QA-only commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = '58c515311b8dc5d2e48338c2ce02c57585bc9187'
+          test "$(git rev-parse HEAD^^)" = '1578ae19fda72989565244c1a786d67c31fc6da1'
+          test "$(git rev-parse 'HEAD^^{tree}')" = '2e1287700865292c4bbb18bbf7b0c81948f6b21d'
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qual-g29-save-received-answer.yml')"
+          git checkout --detach '58c515311b8dc5d2e48338c2ce02c57585bc9187'
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Install the locked test dependencies
+        shell: bash
+        run: |
+          set -eu
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/test-env" uv sync --locked --group dev --extra browser --no-install-project --python "$(command -v python)"
+      - name: Read the held answer and exercise interrupted review waits
+        shell: bash
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/test-env/bin/python"
+          "$RUNNER_TEMP/test-env/bin/ruff" check --select F --no-cache .
+          "$py" -B -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/save-proof" --timeout 600 -- env OURO_SIZE_RATCHET_BASE_REF='1578ae19fda72989565244c1a786d67c31fc6da1' "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -q \
+            tests/test_review_seat_outcome.py tests/test_review_helpers_pack.py tests/test_review_change_end_to_end.py \
+            tests/test_docs_sync.py tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree \
+            tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base
+      - name: Check the static contracts
+        shell: bash
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/test-env/bin/python"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/static-proof" --timeout 600 -- "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -q tests/test_*static*.py
