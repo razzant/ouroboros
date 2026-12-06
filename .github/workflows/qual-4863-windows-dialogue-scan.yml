@@ -1,0 +1,174 @@
+# QA ONLY. Never merged and never part of the #4863 pull request. It runs once, from a throwaway verification
+# branch named qual/4863-windows-dialogue-scan whose single extra commit adds this file as
+# .github/workflows/qual-4863-windows-dialogue-scan.yml on top of the exact candidate (README.md beside this file).
+#
+# On the post-merge Windows leg's interpreter and pass (windows-latest; setup-python 3.10 through the shared pinned
+# action, dependencies only; TEMP/TMP on the runner's work disk; four workers; scripts/run_tests.py --lane-pass
+# parallel: xdist loadgroup, --max-worker-restart=0, --timeout=300) it runs ONE test,
+#   tests/test_dialogue_threads_once.py::test_every_reader_of_a_thread_expands_it_or_never_hands_it_on,
+# and is green only when that test really ran in this run: its setup, call and teardown passed in the pass's own
+# results.json (an empty pass also exits 0: DEFAULT_PASS_EMPTY), and no worker crashed. Call duration and the ast
+# line-splitter implementation are observations, not additional gates. Red on drift: a Python other than 3.10
+# or a test file other than the candidate's. One test on an otherwise idle runner: its duration is
+# no measure of the full post-merge load.
+# Public code only: no secret, no private path. Its token can only read; it writes nothing but its own artifact
+# (setup-uv may save its usual dependency cache): no issue, comment, label, status or marker.
+name: qual-4863-windows-dialogue-scan
+run-name: "qual-4863: Windows dialogue thread scan at ${{ github.sha }}"
+
+on:
+  push:
+    branches: ['qual/4863-windows-dialogue-scan']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qual-4863-windows-dialogue-scan
+  cancel-in-progress: true
+
+jobs:
+  windows-dialogue-scan:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # As in post-merge.yml's windows leg: four workers on the runner's four vCPUs.
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: "4"
+      QA_WORKFLOW: .github/workflows/qual-4863-windows-dialogue-scan.yml
+      NODEID: tests/test_dialogue_threads_once.py::test_every_reader_of_a_thread_expands_it_or_never_hands_it_on
+      EXPECTED_TEST_SHA256: 4c74fcdce801917b1872e4d7210fad0acaa81daff0683f467f4b519cf932a10c
+      EXPECTED_PLATFORM: Windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2  # the candidate commit under this file's one commit
+          persist-credentials: false
+      - name: The branch is the candidate plus this file alone
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-status HEAD~1 HEAD)"
+          printf 'candidate %s\nverification commit %s\n%s\n' "$(git rev-parse HEAD~1)" "$(git rev-parse HEAD)" "$changed"
+          if [[ "$changed" != $'A\t'"$QA_WORKFLOW" ]]; then
+            echo "::error title=qual-4863 tree::the verification commit must add $QA_WORKFLOW and change nothing else"
+            exit 1
+          fi
+      # Test temp on the runner's work disk (D:, beside the checkout), as in post-merge.yml.
+      - name: Put Windows test temp on the work disk
+        run: |
+          set -euo pipefail
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/qual-4863-scan" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qual-4863-scan"
+          git rev-parse HEAD~1 > "$RUNNER_TEMP/qual-4863-scan/candidate-sha.txt"
+      # Dependencies only, never the project, as the post-merge leg installs them.
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: The leg's interpreter, its ast and the candidate's test file (red on drift)
+        id: conditions
+        run: |
+          python - <<'PY'
+          import ast, hashlib, inspect, json, os, pathlib, platform, sys, tempfile
+          test = pathlib.Path(os.environ["NODEID"].split("::")[0]).read_bytes()
+          try:
+              kind = "per-character loop" if "while idx < len(source)" in inspect.getsource(ast._splitlines_no_ff) else "other"
+          except (AttributeError, OSError, TypeError):
+              kind = "unknown"
+          facts = {"python": sys.version.split()[0], "implementation": platform.python_implementation(),
+                   "executable": sys.executable, "platform": platform.platform(), "cpus": os.cpu_count(),
+                   "ast_line_splitter": kind, "test_sha256": hashlib.sha256(test).hexdigest(),
+                   "test_has_cr": b"\r" in test, "tempdir": tempfile.gettempdir()}
+          pathlib.Path(os.environ["EVIDENCE"], "conditions.json").write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(facts, indent=2))
+          expected = {"test_sha256": os.environ["EXPECTED_TEST_SHA256"],
+                      "test_has_cr": False}
+          drift = {key: facts[key] for key, wanted in expected.items() if facts[key] != wanted}
+          if sys.version_info[:2] != (3, 10):
+              drift["python"] = facts["python"]
+          for key, seen in drift.items():
+              print(f"::error title=qual-4863 drift::{key} is {seen!r}: this run would not check the leg's condition")
+          sys.exit(1 if drift else 0)
+          PY
+      - name: The one test in the leg's parallel pass
+        id: scan
+        if: ${{ !cancelled() && steps.conditions.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          set +e  # keep the exit: the verdict reads it beside the pass's own results.json
+          python scripts/run_tests.py --evidence-dir "$EVIDENCE/parallel" --lane-pass parallel "$NODEID" 2>&1 | tee "$EVIDENCE/parallel.log"
+          code=${PIPESTATUS[0]}
+          printf '{"parallel": %d}\n' "$code" | tee "$EVIDENCE/pass-exit.json"
+          exit "$code"
+      - name: Verdict
+        if: ${{ always() }}
+        env:
+          CONDITIONS: ${{ steps.conditions.outcome }}
+        run: |
+          evidence="${EVIDENCE:-$RUNNER_TEMP/qual-4863-scan}"
+          mkdir -p "$evidence"
+          python - "$evidence" <<'PY'
+          import json, os, pathlib, sys
+          evidence, node = pathlib.Path(sys.argv[1]), os.environ["NODEID"]
+
+          def read(name):
+              try:
+                  return json.loads((evidence / name).read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return {}
+
+          exit_code = read("pass-exit.json").get("parallel")
+          data = read("parallel/focused/results.json")
+          identity, environment = data.get("github") or {}, data.get("environment") or {}
+          reports = [row for row in data.get("reports", []) if not row.get("is_subtest")]
+          phases = {row.get("phase"): row for row in reports if row.get("nodeid") == node}
+          call = phases.get("call", {}).get("duration_seconds")
+          log_path = evidence / "parallel.log"
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+          checks = {
+              "the leg's conditions held (Python 3.10, the candidate's LF test file)":
+                  os.environ.get("CONDITIONS") == "success",
+              "the parallel pass exited 0": exit_code == 0,
+              "results.json is this run's (sha, run id, attempt)": bool(data) and all(
+                  identity.get(key) == os.environ.get("GITHUB_" + key.upper(), "") for key in ("sha", "run_id", "run_attempt")),
+              f"it ran on {os.environ['EXPECTED_PLATFORM']} with Python 3.10":
+                  environment.get("platform") == os.environ["EXPECTED_PLATFORM"] and str(environment.get("python", "")).startswith("3.10."),
+              "one test collected, no collection failure or skip, no worker crash, session exit 0":
+                  data.get("tests_collected") == 1 and not data.get("collection_failures") and not data.get("collection_skips")
+                  and "worker_crash" not in data and data.get("session_exit_code") == 0,
+              "the pass was not empty (no DEFAULT_PASS_EMPTY in its log)": bool(log) and "DEFAULT_PASS_EMPTY" not in log,
+              "only this test reported, with setup, call and teardown passed and no crash row":
+                  len(reports) == 3 and sorted(phases) == ["call", "setup", "teardown"]
+                  and all(row.get("outcome") == "passed" for row in phases.values()),
+          }
+          facts = {"pass_exit": exit_code, "python": environment.get("python"), "platform": environment.get("platform"),
+                   "tests_collected": data.get("tests_collected"), "session_exit_code": data.get("session_exit_code"),
+                   "phases": {phase: [row.get("outcome"), row.get("duration_seconds")] for phase, row in phases.items()},
+                   "call_seconds": call}
+          verdict = {"passed": all(checks.values()), "checks": checks, "facts": facts}
+          (evidence / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+          lines = ["### qual-4863: Windows dialogue thread scan", "",
+                   f"- call: {call if call is None else round(call, 1)} s (test timeout 300 s; observed duration)"]
+          lines += [f"- {'PASS' if ok else 'FAIL'} {name}" for name, ok in checks.items()]
+          print("\n".join(lines))
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("\n".join(lines) + "\n")
+          sys.exit(0 if verdict["passed"] else 1)
+          PY
+      - name: Upload the evidence (public code, no raw JUnit)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4863-windows-dialogue-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-4863-scan
+            !${{ runner.temp }}/qual-4863-scan/**/*.xml
+          if-no-files-found: warn
+          retention-days: 14
