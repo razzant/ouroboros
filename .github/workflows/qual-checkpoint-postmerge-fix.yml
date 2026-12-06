@@ -1,0 +1,86 @@
+name: Checkpoint post-merge fix qualification (one QA ref)
+
+# One push of one QA commit: the pinned product commit plus exactly the four files named in qa-checkpoints/run.py.
+# Two serial pytest legs run only the explicit node IDs of qa-checkpoints/cases.json; nothing here selects, retries,
+# parallelises or widens them. Only each leg's bounded summary is uploaded, never raw JUnit or captured output.
+
+on:
+  push:
+    branches: [qual/checkpoint-postmerge-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint-qa:
+    if: ${{ github.run_attempt == 1 }}
+    name: checkpoint-qa (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, interpreter: shipped, boot: python3}
+          - {os: windows-latest, interpreter: setup-python, boot: python}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      LEG: ${{ matrix.os }}
+      BOOT_PY: ${{ matrix.boot }}
+    steps:
+      - name: Select this runner's temporary paths
+        run: |
+          printf 'CHECKPOINT_QA_OUT=%s/checkpoint-qa-report\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'CHECKPOINT_QA_PRIVATE=%s/checkpoint-qa-private\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'CHECKPOINT_QA_RAW=%s/checkpoint-qa-raw\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify product commit, tree, node IDs and exact QA overlay before setup
+        run: |
+          "$BOOT_PY" -I -S qa-checkpoints/run.py identity "$LEG" "$CHECKPOINT_QA_OUT" "$CHECKPOINT_QA_PRIVATE"
+      # Test temp on the runner's work disk (D:, beside the checkout), as in post-merge.yml's Windows leg.
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # Dependencies only, never the project: an installed checkout would let the tests import the project from
+      # site-packages instead of the pinned tree. Ubuntu runs the shipped interpreter (WAL, as fresh installs do),
+      # Windows setup-python's 3.10 (PERSIST, as an install updated in place does), like post-merge.yml's two legs.
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+      # The node IDs are read from cases.json inside run.py and handed to pytest in-process; they never pass a shell
+      # or a command line. One pytest process, no xdist, a 300 s limit per test as in the repository's own lanes.
+      - name: Run the explicit node IDs once, serially, in the disposable test profile
+        id: suite
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          py="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix(), end="")')"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$CHECKPOINT_QA_RAW" --timeout 2400 -- \
+            "$py" qa-checkpoints/run.py test "$LEG" "$CHECKPOINT_QA_OUT" "$CHECKPOINT_QA_PRIVATE" > "$CHECKPOINT_QA_PRIVATE/suite.log" 2>&1
+      - name: Reconcile exact node IDs, every phase and the private JUnit
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        run: |
+          "$BOOT_PY" -I -S qa-checkpoints/run.py report "$LEG" "$CHECKPOINT_QA_OUT" "$CHECKPOINT_QA_PRIVATE" "$SUITE_OUTCOME"
+      - name: Upload the bounded summary, including partial outcomes
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: checkpoint-qa-postmerge-${{ matrix.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkpoint-qa-report/
+          if-no-files-found: error
+          retention-days: 14
