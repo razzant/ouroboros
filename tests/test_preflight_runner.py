@@ -458,10 +458,10 @@ def test_the_real_spawn_lane_declares_which_tests_go_dark_when_it_skips():
 
 def test_plugin_verification_reports_an_absent_module(tmp_path):
     """...and a genuinely absent module is reported rather than assumed present."""
-    from ouroboros.preflight_runner import _probe_plugins
+    from ouroboros.preflight_runner import _preflight_env, _probe_plugins
 
     problems = _probe_plugins(
-        sys.executable, tmp_path, isolated=True,
+        sys.executable, tmp_path, env=_preflight_env(tmp_path, tmp_path / "repo", create=False, workers=1),
         spec=(("ouroboros_definitely_not_installed", "ouroboros-nonesuch", (1, 0)),),
     )
     assert problems and "ouroboros-nonesuch" in problems[0]
@@ -471,13 +471,32 @@ def test_plugin_verification_ignores_the_candidate_working_directory(tmp_path):
     """The candidate-controlled import surface is the working directory. A probe
     run from the diff-applied tree could be answered by a candidate-supplied
     `xdist.py`, which is the whole thing the probe exists to rule out."""
-    from ouroboros.preflight_runner import _probe_plugins
+    from ouroboros.preflight_runner import _preflight_env, _probe_plugins
 
     (tmp_path / "ouroboros_probe_decoy.py").write_text("VERSION = '9.9'\n", encoding="utf-8")
     spec = (("ouroboros_probe_decoy", "ouroboros-probe-decoy", (1, 0)),)
 
-    problems = _probe_plugins(sys.executable, tmp_path, isolated=True, spec=spec)
-    assert problems, "an importable file in the probe cwd satisfied the isolated probe"
+    env = _preflight_env(tmp_path, tmp_path / "repo", create=False, workers=1)
+    problems = _probe_plugins(sys.executable, tmp_path, env=env, spec=spec)
+    assert problems, "an importable file in the probe cwd satisfied the probe"
+
+
+def test_plugin_verification_ignores_a_module_only_the_operators_path_reaches(tmp_path, monkeypatch):
+    """The check imports as the passes will, in the gate's own environment: a constant module that only the
+    operator's PYTHONPATH reaches is one no pass can import, so it is reported missing, never accepted."""
+    from ouroboros import preflight_runner as pr
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "ouroboros_probe_elsewhere.py").write_text("VERSION = '9.9'\n", encoding="utf-8")
+    spec = (("ouroboros_probe_elsewhere", "ouroboros-probe-elsewhere", (1, 0)),)
+    gate = pr._preflight_env(tmp_path, tmp_path / "repo", create=False, workers=1)
+    assert pr._probe_plugins(sys.executable, tmp_path, env={**gate, "PYTHONPATH": str(elsewhere)}, spec=spec) == []
+
+    monkeypatch.setenv("PYTHONPATH", str(elsewhere))
+    monkeypatch.setattr(pr, "_REQUIRED_PREFLIGHT_PLUGINS", spec)
+    [problem] = pr._verify_preflight_plugins(sys.executable, tmp_path)
+    assert problem.startswith("ouroboros-probe-elsewhere: ouroboros_probe_elsewhere is not importable"), problem
 
 
 # ── Parallelism is real, not nominal (unit) ───────────────────────────

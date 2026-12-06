@@ -4,10 +4,13 @@ A live turn that receives the owner's answer to its private question may start t
 root a private late answer starts, with the Main answer row as its owner origin, the place's read and stop kept and
 nothing of the turn's speaker, focus or limits. Omission or a wrong selection refuses before any effect, and only
 an outward start touches the conversation's handoff. A schedule names its destination too, and the owner's work is not
-scheduled from there: that root schedules for itself (owner's decision, 5 November 2026). Real question, HTTP answer,
-drain, tool dispatch, promote handler, readers, Continue and startup check; the model, the queue row store and Safety are
-doubles (the shared ``contact_runtime``). Nothing is sent anywhere. The connector door, room and scheduler consumers:
-``test_presence_private_consumers``.
+scheduled from there: that root schedules for itself (owner's decision, 5 November 2026). The start may name its
+repository or folder (``source``, #4801): the supervisor reads the answer, prepares the source off its loop and reads
+the answer again before it admits the same owner work in that source's Project, whose own model choice, not the Main
+chat's, judges a model the start names (#4780). Real question, HTTP answer, drain, tool dispatch, promote handler,
+source preparation, readers, Continue and startup check; the model, the clone, the queue row store and Safety are
+doubles (the shared ``contact_runtime``, ``_cloning``). Nothing is sent anywhere.
+The connector door, room and scheduler consumers: ``test_presence_private_consumers``.
 """
 import json
 import queue
@@ -26,20 +29,34 @@ from tests.test_presence_owner_contact import _answer, _ask, _exercise_related_r
 from tests.test_presence_owner_contact import contact_runtime as contact_runtime  # fixture
 
 PRIVATE_START = {"objective": "Investigate the source", "title": "Source research"}
+WORDS = "Read the public context only; do not promise implementation."  # the owner's answer (``_answer``)
 SPEAKER_KEYS = {"presence", "presence_binding_authority"}
 FOCUS_KEYS = {"initiator", "usage_category", "consciousness_autonomy", "consciousness_cause", "focus", "wake_cause",
               "origin_wake_task_id", "disabled_tools", "runtime_mode_cap", "root_cost_ceiling_usd", "model", "model_role"}
 
 
-def _answered(r, ctx):
-    """The real private question, the owner's HTTP answer and this live turn's own drain: the handle it then holds."""
+def _private(handle, **args):
+    return {**PRIVATE_START, "destination": "owner", "owner_quote": handle, **args}
+
+
+def _answered(r, ctx, *, comment="", files=()):
+    """The real private question, the owner's HTTP answer (with measured ``files``, a Reply's own door) and this live
+    turn's own drain: the handle it then holds."""
+    import asyncio
+
+    from ouroboros.gateway.task_decision import answer_decision
     from ouroboros.owner_relay import held_owner_messages
 
     assert _ask(ctx).startswith("OK:")
     qid, = quiz_states(r.root, ctx.task_id)
     flush_owner_events(r.root, ctx.pending_events)
     r.pump()
-    assert _answer(r, ctx.task_id, qid).status_code == 200
+    if files:
+        status, receipt = asyncio.run(answer_decision(r.root, {
+            "decision_id": f"quiz:{ctx.task_id}:{qid}", "request_id": "owner-file", "comment": comment}, attachments=files))
+        assert status == 200, receipt
+    else:
+        assert _answer(r, ctx.task_id, qid).status_code == 200
     _drain_incoming_messages([], queue.Queue(), r.root, ctx.task_id, None, set(), owner_ctx=ctx)
     [handle] = held_owner_messages(ctx)
     return handle
@@ -53,9 +70,11 @@ def _admitting(r, monkeypatch, ctx):
     emitted, turn_events = [], ctx.event_queue
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
     atomic_write_json(r.root / "state" / "queue_snapshot.json", {"worker_total": 1, "pending": [], "running": []})
-    host = SimpleNamespace(DRIVE_ROOT=r.root, WORKERS={0: SimpleNamespace()}, PENDING=task_queue.PENDING, bridge=None,
-        append_jsonl=lambda *_a, **_kw: None, persist_queue_snapshot=lambda **_kw: True,
-        enqueue_task=task_queue.enqueue_task, load_state=lambda: {"owner_chat_id": 1})
+    # The server's event context names the system repository, which a source's attach checks keep out of reach.
+    host = SimpleNamespace(DRIVE_ROOT=r.root, REPO_DIR=workers.REPO_DIR, WORKERS={0: SimpleNamespace()},
+        PENDING=task_queue.PENDING, bridge=None, append_jsonl=lambda *_a, **_kw: None,
+        persist_queue_snapshot=lambda **_kw: True, enqueue_task=task_queue.enqueue_task,
+        load_state=lambda: {"owner_chat_id": 1})
 
     def put_nowait(event):
         if event.get("type") != "promote_chat_to_task":
@@ -67,22 +86,90 @@ def _admitting(r, monkeypatch, ctx):
     return host, emitted
 
 
+SOURCE = "https://example.test/owner/seed-ledger.git"
+PROJECT = "seed-ledger"  # the Project id ``SOURCE`` derives
+
+
+def _source_lane(r, monkeypatch, ctx, host, *, busy=False):
+    """The second pass of a start that names ``source``. Its first pass leaves the source to the real preparation in a
+    thread of its own, whose last act publishes the continuation through ``workers.get_event_q``. That event is the one
+    proof the preparation ended: ``prepared`` waits for this start's own and fails the test without it. The emit hands
+    it to the same real handler on ``host`` before it returns, so the outcome is recorded before the tool's wait begins,
+    as for a start without a source. A ``busy`` supervisor leaves it queued: the test takes it with the returned
+    ``prepared``. Every other event goes on to the turn's bus."""
+    from supervisor.events import _handle_promote_chat_to_task
+
+    bus, admit, continued = r.bus, ctx.event_queue.put_nowait, queue.Queue()
+
+    class Lane:
+        def __getattr__(self, name):
+            return getattr(bus, name)
+
+        def put(self, event, *_args, **_kwargs):
+            (continued if event.get("_source_prepared") else bus).put(event)
+
+        put_nowait = put
+
+    def prepared(task_id):
+        try:
+            continuation = continued.get(timeout=60)
+        except queue.Empty:
+            continuation = {}
+        if continuation.get("task_id") != task_id:  # not an ``Exception``: the tool's emit would absorb one
+            pytest.fail(f"the preparation of {task_id} published no continuation: {continuation}")
+        return continuation
+
+    def put_nowait(event):
+        outcome = admit(event)
+        if busy or (outcome or {}).get("status") != "preparing":
+            return outcome
+        return _handle_promote_chat_to_task(prepared(event["task_id"]), host)
+
+    ctx.event_queue = SimpleNamespace(put_nowait=put_nowait)
+    monkeypatch.setattr(workers, "get_event_q", lambda *, create=True: Lane())
+    return prepared
+
+
+def _cloning(monkeypatch, where, *, failure=(), meanwhile=None):
+    """The one double of a source start, ``project_sources.clone_project_repo``: the real folder its clone would leave
+    (under ``where``, outside the data drive and the system repository), or the typed ``(code, detail)`` failure it
+    reports. Its calls are every clone attempted; ``meanwhile`` is what happens while one runs."""
+    calls = []
+
+    def clone(git_url, dest_name=""):
+        calls.append((git_url, dest_name))
+        if meanwhile:
+            meanwhile()
+        if failure:
+            return ("", *failure)
+        folder = where / dest_name
+        folder.mkdir()
+        (folder / "README.md").write_text("Seed ledger\n", encoding="utf-8")
+        return str(folder), "", ""
+
+    monkeypatch.setattr("ouroboros.project_sources.clone_project_repo", clone)
+    return calls
+
+
 def _worker_ctx(r, row, **kw):
     return ToolContext(repo_dir=r.root, drive_root=r.root, budget_drive_root=r.root, task_id=row["id"],
                        current_chat_id=row["chat_id"], task_metadata=_pooled_metadata(row),
                        task_contract=row["task_contract"], is_direct_chat=False, **kw)
 
 
+@pytest.mark.parametrize("source", ["", SOURCE], ids=["without-source", "with-source"])
 def test_a_live_answer_starts_the_owners_private_work_like_a_late_answer_and_leaves_the_turn_as_it_was(
-        contact_runtime, monkeypatch):
+        contact_runtime, monkeypatch, tmp_path_factory, source):
     """The reported incident: a live Presence turn receives the answer and starts work. Real question, answer, drain,
     dispatch and admission; the turn stays the place's, and the root is the same ordinary owner work a late answer
-    starts: the same event shape, the same reader results and the whole related-root exerciser."""
+    starts: the same event shape, the same reader results and the whole related-root exerciser. Naming a ``source``
+    changes its room and folder, nothing else."""
     from copy import deepcopy
 
     from ouroboros.consciousness_authority import is_consciousness_origin, task_mode_capped_light, work_kind
     from ouroboros.dialogue_provenance import presence_caller_binding, run_origin
     from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.projects_registry import get_project
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.control_routing import _start_task
     from ouroboros.tools.followup import _handle_schedule_followup
@@ -90,14 +177,15 @@ def test_a_live_answer_starts_the_owners_private_work_like_a_late_answer_and_lea
 
     r, seen = contact_runtime, {}
     binding = r.admission.binding_id
+    _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
 
     def during(ctx, task, _agent):
         handle = _answered(r, ctx)
         host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
         task["metadata"]["chat_attachment_uploads"] = [{"upload": "the-place-sent-this", "name": "external.txt"}]
         before = deepcopy(task["metadata"])
-        out = ctx._consumer_tools.execute("start_task", {
-            **PRIVATE_START, "context_requires_self_body_docs": True, "destination": "owner", "owner_quote": handle})
+        out = ctx._consumer_tools.execute("start_task", _private(handle, context_requires_self_body_docs=True, source=source))
         assert out.startswith("OK: task") and "owner's private work" in out, out
         assert task["metadata"] == before and ctx.task_metadata is task["metadata"]
         assert not hasattr(ctx, "_swarm_handoff_attempt")
@@ -105,7 +193,7 @@ def test_a_live_answer_starts_the_owners_private_work_like_a_late_answer_and_lea
 
     assert _run(r, during).outcome == "silent"
     ctx, host, event, root = seen["ctx"], seen["host"], seen["event"], seen["root"]
-    words = "Read the public context only; do not promise implementation."
+    words = WORDS
 
     # The event asks for nothing of the speaker, and for nothing of its focus.
     assert not (SPEAKER_KEYS | FOCUS_KEYS | {"task_contract"}) & set(event), sorted(set(event))
@@ -132,14 +220,17 @@ def test_a_live_answer_starts_the_owners_private_work_like_a_late_answer_and_lea
             return "live", {"status": "scheduled"}
 
         scoped.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing", _late_emit)
-        _start_task(late, PRIVATE_START["objective"], title=PRIVATE_START["title"], context_requires_self_body_docs=True)
+        _start_task(late, PRIVATE_START["objective"], title=PRIVATE_START["title"], context_requires_self_body_docs=True,
+                    source=source)
     assert set(event) - {"destination", "owner_quote"} == set(seen["late"])
-    assert {key: seen["late"][key] for key in ("presence_binding_relation", "work_kind", "chat_id", "source_text")} == {
-        key: event[key] for key in ("presence_binding_relation", "work_kind", "chat_id", "source_text")}
+    same = ("presence_binding_relation", "work_kind", "chat_id", "source_text", "source", "project_id")
+    assert {key: seen["late"][key] for key in same} == {key: event[key] for key in same}
+    assert (event["source"], event["project_id"]) == (source, "")
 
     # Admitted as the owner's ordinary work: own contract, the owner's words, no limit of the focus.
-    assert root["source"] == "promote_chat_to_task" and root["chat_id"] == 1 and not root.get("actor_id")
-    assert not root.get("project_id")  # no owner project was selected; never inherit the Presence project's room
+    room = get_project(r.root, PROJECT) if source else {"id": "", "chat_id": 1}
+    assert root["source"] == "promote_chat_to_task" and root["chat_id"] == room["chat_id"] and not root.get("actor_id")
+    assert (root.get("project_id") or "") == room["id"]  # the source's Project or none; never the Presence project's room
     assert root["origin_message_ref"] == event["source_ref"] and root["origin_message_text"] == words
     assert not (SPEAKER_KEYS | FOCUS_KEYS) & set(root["metadata"]), sorted(root["metadata"])
     assert "capability_ceiling" not in root["task_contract"] and not root["task_contract"].get("disabled_tools")
@@ -253,40 +344,52 @@ def test_a_presence_start_refuses_a_missing_or_unusable_destination_before_any_e
         assert "apply only to a start from a Presence" in out and not plain.pending_events, args
 
 
-def test_admission_reads_the_private_origin_itself_before_any_project_or_source_effect(contact_runtime, monkeypatch):
+@pytest.mark.parametrize("source", [SOURCE, ""], ids=["with-source", "without-source"])
+def test_admission_reads_the_private_origin_itself_before_any_project_or_source_effect(
+        contact_runtime, monkeypatch, tmp_path_factory, source):
     """A producer's claim is not the answer: a changed reference or a carrier beside it refuses at the supervisor,
-    before the source's off-loop work; the refusal reserves no handoff and leaves a durable typed record."""
+    before the source's off-loop work, whether or not the start names a source; the refusal reserves no handoff and
+    leaves a durable typed record. The same call with its event unchanged is the control: it starts the work."""
+    from ouroboros import promotion_source
     from ouroboros.presence_owner_contact import private_start_refusal
     from ouroboros.task_results import load_task_result
 
     r, effects = contact_runtime, []
-    monkeypatch.setattr("ouroboros.promotion_source.resolve_promote_source", lambda *a, **k: effects.append(a))
+    resolve = promotion_source.resolve_promote_source
+    monkeypatch.setattr(promotion_source, "resolve_promote_source", lambda *a, **k: (effects.append(a), resolve(*a, **k))[1])
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
 
     def during(ctx, task, _agent):
         handle = _answered(r, ctx)
         host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
         admit = ctx.event_queue.put_nowait
+        start = {**PRIVATE_START, "source": source, "destination": "owner", "owner_quote": handle}
 
         for tamper, reason in ((lambda e: e["source_ref"].update(client_message_id="quiz_answer:other:other"), "private_owner_source_invalid"),
                                (lambda e: e.update(presence_binding_relation={"binding_id": "other"}), "private_owner_source_invalid"),
                                (lambda e: e.update(presence={"binding_id": r.admission.binding_id}), "private_owner_source_invalid"),
                                (lambda e: e.update(source_text="Different words."), "private_owner_source_invalid"),
+                               (lambda e: e.update(origin_message_snapshot={"placeholder_text": "Different words."}), "private_owner_source_invalid"),
                                (lambda e: e.update(chat_id=77), "private_owner_source_invalid"),
                                (lambda e: e.update(client_message_id="other"), "private_owner_source_invalid"),
                                (lambda e: e.update(attachment_uploads=[{"upload": "foreign"}]), "private_owner_source_invalid"),
                                (lambda e: e.update(work_kind="consciousness"), "private_owner_source_invalid"),
                                (lambda e: e.update(owner_quote="another-answer"), "private_owner_source_invalid"),
-                               (lambda e: e.update(source="https://example.test/repo.git"), "private_owner_source_invalid"),
                                (lambda e: e.update(task_contract={}), "private_owner_source_invalid"),
                                (lambda e: e.update(destination="place", presence={"binding_id": r.admission.binding_id}),
                                 "private_owner_source_invalid")):
             ctx.event_queue = SimpleNamespace(put_nowait=lambda event: (tamper(event), admit(event))[1])
-            out = ctx._consumer_tools.execute("start_task", {**PRIVATE_START, "source": "https://example.test/repo.git",
-                                                             "destination": "owner", "owner_quote": handle})
+            out = ctx._consumer_tools.execute("start_task", start)
             assert out.startswith("⚠️ PROMOTE_REJECTED") and "its owner answer could not be verified" in out, out
-            assert not host.PENDING and not effects and not hasattr(ctx, "_swarm_handoff_attempt")
+            assert not host.PENDING and not effects and not clones and not hasattr(ctx, "_swarm_handoff_attempt")
             assert load_task_result(r.root, emitted[-1]["task_id"])["promotion_admission"]["reason"] == reason
         ctx.event_queue = SimpleNamespace(put_nowait=admit)
+        out = ctx._consumer_tools.execute("start_task", start)
+        assert out.startswith("OK: task") and "owner's private work" in out, out
+        assert emitted[-1]["source"] == source and private_start_refusal(r.root, emitted[-1]) == ""
+        assert len(host.PENDING) == 1 and len(effects) == len(clones) == (1 if source else 0)
+        assert not hasattr(ctx, "_swarm_handoff_attempt")
         assert private_start_refusal(r.root, {"destination": "owner"}) == "private_owner_source_invalid"
         assert private_start_refusal(r.root, {"presence": {}, "source_ref": "anything"}) == ""  # not this reader's
         with monkeypatch.context() as scoped:
@@ -296,9 +399,7 @@ def test_admission_reads_the_private_origin_itself_before_any_project_or_source_
                 raise StoreBusy("record busy", reason="contention")
 
             scoped.setattr("ouroboros.project_dialogue.resolve_owner_message_source", busy)
-            busy_event = dict(emitted[0])
-            busy_event["source"] = ""
-            assert private_start_refusal(r.root, busy_event) == "private_owner_source_unavailable"
+            assert private_start_refusal(r.root, dict(emitted[-1])) == "private_owner_source_unavailable"
 
     _run(r, during)
 
@@ -531,9 +632,12 @@ def test_observe_keeps_its_dispatch_refusal_with_every_selector(contact_runtime,
     _run(r, during)
 
 
-def test_continue_and_cold_resume_keep_the_private_roots_owner_origin_and_relation(contact_runtime, monkeypatch):
+@pytest.mark.parametrize("source", ["", SOURCE], ids=["without-source", "with-source"])
+def test_continue_and_cold_resume_keep_the_private_roots_owner_origin_and_relation(
+        contact_runtime, monkeypatch, tmp_path_factory, source):
     """The saved Main answer row is the origin both ways: the startup check accepts it, a fresh worker holds it, a
-    Continue keeps the relation, the owner's words and the owner's kind, and no carrier appears on either."""
+    Continue keeps the relation, the owner's words and the owner's kind, with the room, folder and resource choice of
+    the start, and no carrier appears on either."""
     from ouroboros.agent_startup_checks import validate_task_authority_sources
     from ouroboros.dialogue_provenance import presence_caller_binding, presence_related_work
     from ouroboros.owner_relay import held_owner_messages
@@ -544,28 +648,31 @@ def test_continue_and_cold_resume_keep_the_private_roots_owner_origin_and_relati
 
     r, seen = contact_runtime, {}
     binding = r.admission.binding_id
+    _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
 
     def during(ctx, task, _agent):
         handle = _answered(r, ctx)
         host, _emitted = _admitting(r, monkeypatch, ctx)
-        ctx._consumer_tools.execute("start_task", {**PRIVATE_START, "destination": "owner", "owner_quote": handle})
+        _source_lane(r, monkeypatch, ctx, host)
+        ctx._consumer_tools.execute("start_task", _private(handle, source=source))
         seen.update(root=host.PENDING[0])
 
     _run(r, during)
     root = seen["root"]
     env = SimpleNamespace(drive_root=r.root, budget_drive_root=r.root)
     words = root["origin_message_text"]
+    assert bool(root.get("workspace_root")) is bool(root.get("project_id")) is bool(source)
 
     # Resume: a fresh worker built from the saved row passes the startup source check and holds the answer again.
     resumed = json.loads(json.dumps({key: value for key, value in root.items() if not key.startswith("_")}))
-    assert "unavailable" not in str(validate_task_authority_sources(env, resumed)), resumed
+    assert validate_task_authority_sources(env, resumed) == {}, resumed
     worker = _worker_ctx(r, resumed)
     assert presence_caller_binding(worker) is None
     assert [row["type"] for row in held_owner_messages(worker).values()] == ["quiz_answer"]
 
     # Continue: the same work, admitted from its interrupted record.
     _queue, _state, pool = _install_queue(r.root, monkeypatch)
-    write_task_result(r.root, root["id"], "running", chat_id=1, root_task_id=root["id"], delegation_role="root",
+    write_task_result(r.root, root["id"], "running", chat_id=root["chat_id"], root_task_id=root["id"], delegation_role="root",
                       origin_message_ref=root["origin_message_ref"], origin_message_text=words, metadata=root["metadata"],
                       billing_group={"billing_group_id": root["id"], "billing_group_limit_usd": 20.0,
                                      "billing_group_limit_source": "initial_task_admission",
@@ -578,10 +685,14 @@ def test_continue_and_cold_resume_keep_the_private_roots_owner_origin_and_relati
     metadata = successor["metadata"]
     assert metadata["presence_binding_relation"] == {"binding_id": binding} and metadata["work_kind"] == "owner"
     assert metadata["origin_message_ref"] == root["origin_message_ref"] and metadata["origin_message_text"] == words
+    assert (metadata["owner_corpus"][0]["source"], metadata["owner_corpus"][0]["content"]) == ("owner_quiz_answer", words)
+    for key in ("chat_id", "project_id", "workspace_root"):
+        assert (successor.get(key) or "") == (root.get(key) or ""), key
+    assert metadata["resource_intent"] == root["metadata"]["resource_intent"]
     assert not (SPEAKER_KEYS | {"initiator", "usage_category", "consciousness_autonomy", "focus"}) & set(metadata)
     assert presence_related_work(binding, successor) and "presence" not in load_task_result(r.root, successor["id"])["metadata"]
-    assert "unavailable" not in str(validate_task_authority_sources(env, {
-        **successor, "origin_message_ref": metadata["origin_message_ref"], "origin_message_text": words}))
+    assert validate_task_authority_sources(env, {
+        **successor, "origin_message_ref": metadata["origin_message_ref"], "origin_message_text": words}) == {}
 
 
 def test_the_recorded_successor_holding_the_answer_starts_it_and_a_card_row_is_an_owner_source_only_when_answered(
@@ -1097,3 +1208,420 @@ def test_restart_with_retained_approved_private_source_and_earlier_answer_puts_s
         )
         assert [row["client_message_id"] for row in held_owner_messages(worker).values()] == [
             f"quiz_answer:{seen['asker']}:{qid}"]
+
+
+def _quiet(task, ctx):
+    """The turn's own silent finish: what the place would receive from it."""
+    from ouroboros.presence_runner import build_presence_result_event
+
+    frame = build_presence_result_event(task, "Noted for the owner.", ctx, terminal_origin="model_final", silent=True)
+    return frame["outcome"], frame["work_ref"], frame["text"]
+
+
+@pytest.mark.parametrize("turn_room", ["main", "another-project"])
+def test_a_private_start_naming_a_repository_starts_the_owners_work_in_its_project(
+        contact_runtime, monkeypatch, tmp_path_factory, turn_room):
+    """The reported refusal: the owner's work starts. Its Project and folder come from the repository, also when the
+    asking turn sits in another Project; the answer's own words and file open it; nothing of the place rides along."""
+    import pathlib
+    from copy import deepcopy
+
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.conversation_lease import root_conversation_key
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.projects_registry import create_project, get_project, project_chat_for_task
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_routing import _inherited_project_scope
+    from tests.test_presence_project_activity import _move
+
+    r, seen = contact_runtime, {}
+    payload, caption = b"bed,seeds\nnorth,9\n", "Use the attached counts; read the repository only."
+    _path, ref = store_upload(payload, "seed-counts.csv", data_dir=r.root)
+    claim_refs([ref], r.root)
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
+    placed = create_project(r.root, "place-room", name="Place room")
+
+    def during(ctx, task, _agent):
+        handle = _answered(r, ctx, comment=caption, files=[ref])
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        if turn_room == "another-project":
+            _move(r.root, ctx.task_id, placed["id"])
+            assert _inherited_project_scope(ctx) == placed["id"]
+        task["metadata"]["chat_attachment_uploads"] = [{"upload": "the-place-sent-this", "name": "place-decoy.txt"}]
+        before = deepcopy(task["metadata"])
+        out = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        assert out.startswith("OK: task") and "owner's private work" in out, out
+        assert "seed-counts.csv (staged at start)" in out and "place-decoy.txt" not in out
+        assert task["metadata"] == before and not hasattr(ctx, "_swarm_handoff_attempt")
+        assert len(host.PENDING) == 1  # one call, one root
+        seen.update(event=emitted[0], root=host.PENDING[0], tid=ctx.task_id, quiet=_quiet(task, ctx))
+
+    assert _run(r, during).outcome == "silent"
+    event, root, tid = seen["event"], seen["root"], seen["tid"]
+    [qid] = quiz_states(r.root, tid)
+    project = get_project(r.root, PROJECT)
+    folder = project["working_dir"]
+
+    # One clone, into the folder of the Project the URL names; the turn's own room is left as it was.
+    assert clones == [(SOURCE, PROJECT)] and (pathlib.Path(folder) / "README.md").is_file()
+    assert (project["provenance"], project["clone_url"]) == ("cloned", SOURCE)
+    assert not get_project(r.root, placed["id"]).get("working_dir")
+
+    # The owner's ordinary work in that Project, its folder an explicit resource.
+    assert root["project_id"] == PROJECT != placed["id"]
+    assert root["chat_id"] == project["chat_id"] == project_chat_for_task(r.root, root["id"])
+    assert root["workspace_root"] == folder
+    assert root["metadata"]["resource_intent"] == {"kind": "explicit_resource", "root": folder}
+    assert not (SPEAKER_KEYS | FOCUS_KEYS) & set(root["metadata"]), sorted(root["metadata"])
+
+    # The owner's answer opens it: its exact Main row, its words and its own file, never the place's.
+    assert root["origin_message_ref"] == event["source_ref"]
+    assert root["origin_message_ref"]["client_message_id"] == f"quiz_answer:{tid}:{qid}"
+    assert root["origin_message_text"] == caption and r.event.text not in json.dumps(root)
+    first = root["metadata"]["owner_corpus"][0]
+    assert (first["source"], first["content"], first["quiz_id"], first["source_task_id"]) == (
+        "owner_quiz_answer", caption, qid, tid)
+    assert first["row_sha256"] == event["source_ref"]["row_sha256"]
+    assert first["attachments"][0]["name"] == "seed-counts.csv"
+    [staged] = root["attachments"]
+    assert (staged["status"], staged["label"]) == ("staged", "seed-counts.csv")
+    assert pathlib.Path(staged["abs_path"]).read_bytes() == payload and "place-decoy.txt" not in json.dumps(root)
+
+    # Durably admitted with its reservation released; no conversation of the place reads it, and the turn said nothing.
+    stored = load_task_result(r.root, root["id"])
+    assert stored["status"] == "scheduled" and stored["promotion_admission"]["status"] == "scheduled"
+    assert (stored["project_id"], stored["workspace_root"]) == (PROJECT, folder)
+    assert stored["promotion_admission"]["source_note"].startswith(f"cloned {SOURCE} -> ")
+    assert root["id"] not in task_queue.ADMISSION_RESERVATIONS
+    assert root_conversation_key(root) == "" and presence_caller_binding(_worker_ctx(r, root)) is None
+    assert seen["quiet"] == ("silent", "", "") and _published(r, tid) == ("silent", "", "")
+
+
+@pytest.mark.parametrize("named", ["project", "local-folder"])
+def test_a_private_start_brings_its_source_to_the_project_it_names_or_attaches_a_local_folder(
+        contact_runtime, monkeypatch, tmp_path_factory, named):
+    """The clone fills the folder of a Project the owner named; a local folder is attached as it is, with no clone,
+    through the real attach and workspace checks (outside the data drive and the system repository)."""
+    from ouroboros.projects_registry import create_project, get_project
+
+    r, seen = contact_runtime, {}
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
+    chosen = create_project(r.root, "owner-research", name="Owner research")
+    local = tmp_path_factory.mktemp("north-bed")
+    (local / "notes.txt").write_text("north bed\n", encoding="utf-8")
+    args = {"project_id": chosen["id"], "source": SOURCE} if named == "project" else {"source": str(local)}
+
+    def during(ctx, _task, _agent):
+        handle = _answered(r, ctx)
+        host, _emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        out = ctx._consumer_tools.execute("start_task", _private(handle, **args))
+        assert out.startswith("OK: task") and "owner's private work" in out, out
+        assert len(host.PENDING) == 1 and not hasattr(ctx, "_swarm_handoff_attempt")
+        seen.update(root=host.PENDING[0])
+
+    assert _run(r, during).outcome == "silent"
+    root = seen["root"]
+    if named == "project":
+        project = get_project(r.root, chosen["id"])
+        assert clones == [(SOURCE, chosen["id"])] and (project["provenance"], project["clone_url"]) == ("cloned", SOURCE)
+        assert get_project(r.root, PROJECT) is None  # the named Project, not the one the URL would derive
+    else:
+        project = get_project(r.root, local.name)
+        assert clones == [] and project["working_dir"] == str(local.resolve()) and project["provenance"] == "attached"
+    folder = project["working_dir"]
+    assert (root["project_id"], root["chat_id"], root["workspace_root"]) == (project["id"], project["chat_id"], folder)
+    assert root["metadata"]["resource_intent"] == {"kind": "explicit_resource", "root": folder}
+    assert root["metadata"]["work_kind"] == "owner" and root["origin_message_text"] == WORDS
+
+
+@pytest.mark.parametrize("kind", ["clone-fails", "folder-in-the-data-drive"])
+def test_a_source_that_cannot_be_prepared_refuses_in_the_tools_own_answer_and_starts_nothing(
+        contact_runtime, monkeypatch, tmp_path_factory, kind):
+    """Preparation fails within the start's own wait: the ordinary tool answer names the refusal and its cause, the
+    durable record keeps it, and nothing starts, stays reserved, registers a Project or reaches the place."""
+    from ouroboros.projects_registry import list_projects
+    from ouroboros.task_results import load_task_result
+
+    r, seen = contact_runtime, {}
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"), failure=("clone_failed", "fatal: repository not found"))
+    inside = r.root / "owner-files"
+    inside.mkdir()
+    source, detail = {
+        "clone-fails": (SOURCE, "clone_failed: fatal: repository not found"),
+        "folder-in-the-data-drive": (str(inside), "attach: path must not overlap the Ouroboros data drive"),
+    }[kind]
+
+    def during(ctx, task, _agent):
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        projects = [project["id"] for project in list_projects(r.root)]
+        out = ctx._consumer_tools.execute("start_task", _private(handle, source=source))
+        [event] = emitted
+        tid = event["task_id"]
+        assert out == (f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled (project_source_error: {detail}): "
+                       "the project folder could not be attached. Do not report this task as created."), out
+        assert not host.PENDING and not ctx.unconfirmed_routing_acts and not hasattr(ctx, "_swarm_handoff_attempt")
+        assert tid not in task_queue.ADMISSION_RESERVATIONS
+        assert [project["id"] for project in list_projects(r.root)] == projects
+        assert clones == ([(SOURCE, PROJECT)] if kind == "clone-fails" else [])
+        admission = load_task_result(r.root, tid)["promotion_admission"]
+        assert (admission["status"], admission["reason"], admission["detail"]) == ("rejected", "project_source_error", detail)
+        assert admission["routing_token"] == event["routing_token"]
+        seen.update(tid=ctx.task_id, quiet=_quiet(task, ctx))
+
+    assert _run(r, during).outcome == "silent"
+    assert seen["quiet"] == ("silent", "", "") and _published(r, seen["tid"]) == ("silent", "", "")
+
+
+@pytest.mark.parametrize("late", ["clone-fails", "answer-unreadable"])
+def test_a_late_refusal_after_the_wait_reaches_the_turn_as_its_own_routing_receipt(
+        contact_runtime, monkeypatch, tmp_path_factory, late):
+    """The start's own wait runs out before its second pass (a long clone, a busy supervisor): the tool says Not
+    confirmed yet and the turn keeps the act. Then the clone proves to have failed, or that pass cannot read the
+    owner's answer (a busy store). The turn's next model boundary reads the refusal from the routing receipts; the
+    work never starts and nothing reaches the place. A Project the preparation registered stays, an existing residual
+    of any refused second pass."""
+    from ouroboros.projects_registry import get_project
+    from ouroboros.routing_wait import ROUTING_RECEIPTS_HEADER, append_routing_receipts
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools import control_events
+    from supervisor.events import _handle_promote_chat_to_task
+
+    r, seen, failed = contact_runtime, {}, late == "clone-fails"
+    reason = "project_source_error" if failed else "private_owner_source_unavailable"
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"),
+                      failure=("clone_failed", "fatal: repository not found") if failed else ())
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_POLL_SEC", 0.005)
+
+    def registered():
+        return bool((get_project(r.root, PROJECT) or {}).get("working_dir"))
+
+    def during(ctx, task, _agent):
+        from ouroboros import project_dialogue
+
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        prepared = _source_lane(r, monkeypatch, ctx, host, busy=True)
+        out = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        [event] = emitted
+        tid, token = event["task_id"], event["routing_token"]
+        assert out.startswith(f"Not confirmed yet: separate task {tid} is waiting to start.") and ROUTING_RECEIPTS_HEADER in out, out
+        assert ctx.unconfirmed_routing_acts == [{"action": "promote_chat_to_task", "client_message_id": event["client_message_id"],
+                                                 "routing_token": token, "target": tid}]
+        # Prepared and waiting: only a finished clone registers its Project, the start is still reserved, nothing started.
+        continuation = prepared(tid)
+        assert clones == [(SOURCE, PROJECT)]
+        assert registered() is not failed and tid in task_queue.ADMISSION_RESERVATIONS and not host.PENDING
+        boundary = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), messages=[], drive_root=r.root)
+        assert append_routing_receipts(boundary) is False and not boundary.messages  # no outcome recorded yet
+
+        resolve, busy = project_dialogue.resolve_owner_message_source, []
+
+        def busy_once(*args, **kwargs):
+            if not busy:
+                busy.append(args)
+                raise StoreBusy("record busy", reason="contention")
+            return resolve(*args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            if not failed:
+                scoped.setattr(project_dialogue, "resolve_owner_message_source", busy_once)
+            outcome = _handle_promote_chat_to_task(continuation, host)
+        assert (outcome["status"], outcome.get("reason")) == ("needs_manual_target", reason), outcome
+        assert len(busy) == (0 if failed else 1)
+        assert append_routing_receipts(boundary) is True
+        [shown] = boundary.messages
+        assert shown["role"] == "user" and shown["content"].startswith(ROUTING_RECEIPTS_HEADER)
+        [line] = [line for line in shown["content"].splitlines() if line.startswith("- promote_chat_to_task → ")]
+        assert f"{PRIVATE_START['title']} ({tid}): rejected ({reason}), recorded " in line, line
+        assert append_routing_receipts(boundary) is False  # shown once
+        assert not host.PENDING and tid not in task_queue.ADMISSION_RESERVATIONS
+        assert not hasattr(ctx, "_swarm_handoff_attempt")
+        admission = load_task_result(r.root, tid)["promotion_admission"]
+        assert (admission["status"], admission["reason"]) == ("rejected", reason)
+        assert registered() is not failed
+        seen.update(tid=ctx.task_id, quiet=_quiet(task, ctx))
+
+    assert _run(r, during).outcome == "silent"
+    assert seen["quiet"] == ("silent", "", "") and _published(r, seen["tid"]) == ("silent", "", "")
+
+
+def test_a_clone_that_outlasts_the_asking_turn_still_starts_the_owners_work(contact_runtime, monkeypatch, tmp_path_factory):
+    """A Presence turn is short, a clone may not be: the tool says Not confirmed yet, naming the Project its source
+    will be admitted to, and the turn ends before the second pass. An ended wait proves nothing; the one preparation's
+    one continuation does. That pass reads the answer from its Main row, not from the turn, and the same owner work
+    starts under the same task id; the place hears nothing of it."""
+    from ouroboros.projects_registry import get_project
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools import control_events
+    from supervisor import events_project_routing as routing
+    from supervisor.events import _handle_promote_chat_to_task
+
+    r, seen, started = contact_runtime, {}, []
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_POLL_SEC", 0.005)
+    prepare = routing._prepare_promote_source_off_loop
+    monkeypatch.setattr(routing, "_prepare_promote_source_off_loop",
+                        lambda evt, host: (started.append(evt["task_id"]), prepare(evt, host))[1])
+
+    def during(ctx, task, _agent):
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        prepared = _source_lane(r, monkeypatch, ctx, host, busy=True)
+        out = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        assert out.startswith(f"Not confirmed yet: separate task {emitted[0]['task_id']} is waiting") and not host.PENDING, out
+        assert f"admission to project '{PROJECT}' is pending" in out and "the main chat" not in out, out
+        seen.update(event=emitted[0], host=host, prepared=prepared, tid=ctx.task_id, quiet=_quiet(task, ctx))
+
+    assert _run(r, during).outcome == "silent" and not seen["host"].PENDING
+    event = seen["event"]
+    continuation = seen["prepared"](event["task_id"])
+    assert (continuation["task_id"], continuation["project_id"], started) == (event["task_id"], PROJECT, [event["task_id"]])
+    outcome = _handle_promote_chat_to_task(continuation, seen["host"])
+    assert (outcome["status"], outcome["task_id"]) == ("scheduled", event["task_id"]), outcome  # not prepared again
+    [root] = seen["host"].PENDING
+    assert root["id"] == event["task_id"] and clones == [(SOURCE, PROJECT)] and started == [event["task_id"]]
+    admission = load_task_result(r.root, event["task_id"])["promotion_admission"]
+    assert (admission["status"], admission["routing_token"]) == ("scheduled", event["routing_token"])
+    folder = get_project(r.root, PROJECT)["working_dir"]
+    assert (root["project_id"], root["workspace_root"]) == (PROJECT, folder)
+    assert root["metadata"]["resource_intent"] == {"kind": "explicit_resource", "root": folder}
+    assert root["metadata"]["work_kind"] == "owner" and root["id"] not in task_queue.ADMISSION_RESERVATIONS
+    assert (root["origin_message_ref"], root["origin_message_text"]) == (event["source_ref"], WORDS)
+    assert seen["quiet"] == ("silent", "", "") and _published(r, seen["tid"]) == ("silent", "", "")
+
+
+def test_a_project_with_its_folder_refuses_the_same_repository_and_takes_the_next_start_by_its_id(
+        contact_runtime, monkeypatch, tmp_path_factory):
+    """One answer, three starts. The first clones and starts; the same repository again names a Project that already
+    has its folder, an honest conflict with no second clone; a start by that Project's id without source starts in
+    the same folder. One queued root per started call, and two from one answer."""
+    from ouroboros.projects_registry import get_project
+
+    r, seen = contact_runtime, {}
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
+
+    def during(ctx, _task, _agent):
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        first = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        assert first.startswith("OK: task") and len(host.PENDING) == 1, first
+        folder = get_project(r.root, PROJECT)["working_dir"]
+        again = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        assert again == (f"⚠️ PROMOTE_REJECTED: task {emitted[1]['task_id']} was not scheduled (project_source_error: "
+                         f"conflict: project {PROJECT!r} already has folder {folder}; use another project id or omit "
+                         "source): the project folder could not be attached. Do not report this task as created."), again
+        assert clones == [(SOURCE, PROJECT)] and len(host.PENDING) == 1
+        assert emitted[1]["task_id"] not in task_queue.ADMISSION_RESERVATIONS
+        by_id = ctx._consumer_tools.execute("start_task", _private(handle, project_id=PROJECT))
+        assert by_id.startswith("OK: task") and len(host.PENDING) == 2, by_id
+        assert clones == [(SOURCE, PROJECT)] and not hasattr(ctx, "_swarm_handoff_attempt")
+        seen.update(roots=list(host.PENDING), folder=folder)
+
+    assert _run(r, during).outcome == "silent"
+    cloned, reused = seen["roots"]
+    assert cloned["project_id"] == reused["project_id"] == PROJECT
+    assert cloned["workspace_root"] == reused["workspace_root"] == seen["folder"]
+    assert cloned["metadata"]["resource_intent"] == {"kind": "explicit_resource", "root": seen["folder"]}
+    assert reused["metadata"]["resource_intent"] == {"kind": "room_default", "project_id": PROJECT}
+    assert cloned["origin_message_ref"] == reused["origin_message_ref"] and cloned["id"] != reused["id"]
+
+
+def test_a_model_named_with_a_source_meets_my_humans_choice_for_its_project_before_any_preparation(
+        contact_runtime, monkeypatch, tmp_path_factory):
+    """#4801 with #4780: a Cyber Pro turn names a model without cited words for a source whose Project exists. My
+    human's choice for that Project judges it, not the Main chat's: another model refuses in the tool's own answer
+    before any event, clone or change of the Project; the Project's own model then starts the owner's work there
+    through both of admission's reads of the answer, on that model, and not in the room the asking turn sits in."""
+    from ouroboros.composer_cognition import update_project_model_choice
+    from ouroboros.gateway.projects import _owner_task_origin
+    from ouroboros.presence_owner_contact import private_start_refusal
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.route_choice import BINDING_REFUSAL
+    from ouroboros.tools.control_models import cyber_pro
+    from ouroboros.tools.control_routing import _inherited_project_scope
+
+    r, seen, reads = contact_runtime, {}, []
+    chosen = {"kind": "model", "model": "vendor/ledger-room", "use_local": False}
+    for key, value in (("OUROBOROS_CONSCIOUSNESS_AUTONOMY", "full"), ("OUROBOROS_RUNTIME_MODE", "cyber_pro")):
+        monkeypatch.setenv(key, value)  # a Full turn is not capped to Light, and in Cyber Pro it may name a model
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"))
+    create_project(r.root, PROJECT)
+    update_project_model_choice(r.root, PROJECT, chosen)
+    placed, room = create_project(r.root, "place-room", name="Place room"), get_project(r.root, PROJECT)
+
+    def reading(root, evt):  # admission's own read of the answer, on each pass
+        reads.append((evt.get("task_id"), bool(evt.get("_source_prepared")), private_start_refusal(root, evt)))
+        return reads[-1][2]
+
+    monkeypatch.setattr("ouroboros.presence_owner_contact.private_start_refusal", reading)
+
+    def during(ctx, _task, _agent):
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        move_task_to_project(r.root, ctx.task_id, placed["id"], name=placed["id"], initiated_by="owner",
+                             origin=_owner_task_origin(r.root, ctx.task_id), running=workers.RUNNING,
+                             pending=workers.PENDING, basis=placement_basis(r.root, ctx.task_id, placed["id"]))
+        assert cyber_pro(ctx) and _inherited_project_scope(ctx) == placed["id"]
+        start = _private(handle, source=SOURCE, model_as_typed=True)
+        other = ctx._consumer_tools.execute("start_task", {**start, "model": "vendor/other"})
+        assert BINDING_REFUSAL.format(where="this room") in other and "Main chat" not in other, other
+        assert not (emitted or reads or clones or host.PENDING) and get_project(r.root, PROJECT) == room
+        out = ctx._consumer_tools.execute("start_task", {**start, "model": chosen["model"]})
+        assert out.startswith("OK: task") and "owner's private work" in out, out
+        seen.update(event=emitted[0], roots=list(host.PENDING))
+
+    assert _run(r, during).outcome == "silent"
+    [root], tid, project = seen["roots"], seen["event"]["task_id"], get_project(r.root, PROJECT)
+    assert reads == [(tid, False, ""), (tid, True, "")] and clones == [(SOURCE, PROJECT)]
+    assert (root["id"], root["project_id"], root["workspace_root"]) == (tid, PROJECT, project["working_dir"])
+    assert root["metadata"]["lead"] == {"source": "room", "model": chosen["model"], "use_local": False}
+    assert project["model_choice"] == chosen and "model_choice_copied" not in project
+    assert not get_project(r.root, placed["id"]).get("working_dir")
+
+
+def test_a_project_its_source_registers_starts_on_the_model_new_rooms_get_and_keeps_it_when_main_changes(
+        contact_runtime, monkeypatch, tmp_path_factory):
+    """#4801 with #4780: a start naming no model leaves the Project its source registers the model new rooms get,
+    from the settings read before the clone, so Main changed while the clone runs does not reach it. The owner's work
+    starts on it, a model the room began with and never my human's choice there; a later Main leaves it too."""
+    from ouroboros import config
+    from ouroboros.composer_cognition import new_room_choice
+    from ouroboros.projects_registry import get_project
+
+    r, seen = contact_runtime, {}
+    settings = r.root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+
+    def main(model):  # Main's model, as Settings saves it
+        settings.write_text(json.dumps({"OUROBOROS_MODEL": model}), encoding="utf-8")
+
+    main("vendor/main-before")
+    clones = _cloning(monkeypatch, tmp_path_factory.mktemp("clones"), meanwhile=lambda: main("vendor/main-during"))
+
+    def during(ctx, _task, _agent):
+        handle = _answered(r, ctx)
+        host, emitted = _admitting(r, monkeypatch, ctx)
+        _source_lane(r, monkeypatch, ctx, host)
+        out = ctx._consumer_tools.execute("start_task", _private(handle, source=SOURCE))
+        assert out.startswith("OK: task") and "owner's private work" in out, out
+        assert "room_choice" not in (emitted[0].get("metadata") or {})  # nothing named for the room
+        seen.update(event=emitted[0], roots=list(host.PENDING))
+
+    assert _run(r, during).outcome == "silent"
+    [root], first = seen["roots"], {"kind": "model", "model": "vendor/main-before", "use_local": False}
+    assert clones == [(SOURCE, PROJECT)] and (root["id"], root["project_id"]) == (seen["event"]["task_id"], PROJECT)
+    assert root["metadata"]["lead"] == {"source": "room", "model": first["model"], "use_local": False, "copied": True}
+    main("vendor/main-after")
+    assert new_room_choice()["model_choice"]["model"] == "vendor/main-after"  # a room made now starts there
+    project = get_project(r.root, PROJECT)
+    assert (project["model_choice"], project["model_choice_copied"]) == (first, True)

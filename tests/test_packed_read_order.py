@@ -10,6 +10,7 @@ import pytest
 from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros import headless, observability as obs
+from ouroboros.evidence_part_cache import PartCache
 from ouroboros import source_retention
 from ouroboros.task_results import write_task_result
 from tests._packed_read_probe import count_decoding, count_packed_reads, release_pack_readers
@@ -230,7 +231,7 @@ def test_members_sharing_an_offset_are_each_read_as_themselves(root, tmp_path):
 
 def test_a_part_offered_again_is_counted_once():
     """A part offered again replaces its copy: the bound counts its bytes once and evicts nothing that fits."""
-    cache = packs._PartCache(10)
+    cache = PartCache(10)
     cache.put(("root", "a"), b"12345")
     cache.put(("root", "b"), b"1234")
     cache.put(("root", "a"), b"12345")
@@ -253,14 +254,14 @@ def test_a_response_two_carriers_read_apart_is_counted_once_by_the_part_cache(ro
     for index, carried in enumerate((ref, at_child)):
         obs.persist_call(child, task_id=task, call_id=f"call_{index:02d}", call_type="tool_call",
                          payload={"response_ref": carried})
-    offers, put = [], packs._PartCache.put
+    offers, put = [], PartCache.put
 
     def accounted(cache, key, raw):
         offers.append(key in cache.parts)
         put(cache, key, raw)
         assert cache.size == sum(len(part) for part in cache.parts.values()), (cache.size, offers)
 
-    monkeypatch.setattr(packs._PartCache, "put", accounted)
+    monkeypatch.setattr(PartCache, "put", accounted)
     _proven(_walk(root, child, task))
     assert True in offers, offers  # the second carrier's read offered the cached response again
 
@@ -385,6 +386,7 @@ def test_a_root_that_cannot_answer_now_leaves_the_order_hint_to_the_next_root(ro
         holder.join(10)
     copy = obs.write_blob_bytes(root, packs.blob_bytes(child, {**ref, "encoding": "gzip"}, task_id=task))
     pack, copied = packs.write_pack(root, "parent-copy", 1, [{**ref, "source": pathlib.Path(copy["path"])}])
+    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(root, pack, copied)
     pathlib.Path(copy["path"]).unlink()
     assert walk._position(node) == (str(pack), int(copied["members"][0]["offset"]))

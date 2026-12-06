@@ -113,8 +113,15 @@ def _authoring(root, key, author="other-author"):
 def test_a_drafts_folder_note_reaches_the_check_and_its_pause_holds_the_save(tmp_path, monkeypatch):
     """ordinary_draft_folder_note: an Active folder's note is in the Supervisor's bundle before the draft is saved,
     a Paused folder refuses the save, and a draft takes no author lease where it is saved."""
+    from ouroboros import config
+
+    real_reader = config.load_settings
     prompts = supervisor(monkeypatch)
     loaded_now, registry, root, _payload = _mailer(tmp_path, monkeypatch)
+    from ouroboros.tools import control
+
+    assert config.load_settings is real_reader
+    assert control.load_settings is real_reader
     assert loaded_now == {"mailer": None}, loaded_now
     drafts = _place(root, "Drafts", "Mail · Drafts", note="Keep drafts short.")
     args = {"account_id": ACCOUNT, "to": [PEER], "body": "Ordinary draft", "folder": "Drafts"}

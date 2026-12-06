@@ -17,7 +17,6 @@ from ouroboros import extension_loader, loop, loop_model_call
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.extension_surface_names import extension_surface_name
 from ouroboros.provider_models import tool_schema_limit
-from ouroboros.tool_capabilities import ROUTE_TAIL_TOOL_NAMES
 from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._cases import case_folders
@@ -36,6 +35,8 @@ def extensions(monkeypatch):
     names = [extension_surface_name("synthetic", f"lookup_{index:03d}") for index in range(EXTRA)]
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_a, **_k: True)
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    # Pin the 100-tool synthetic skill so the child's standing set exceeds OpenAI's 128-schema cap.
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "synthetic")
     with extension_loader._lock:
         for name in names:
             extension_loader._tools[name] = {
@@ -87,17 +88,13 @@ def test_an_omitted_permitted_schema_loads_stays_through_the_next_fit_and_dispat
     first = _round(registry, resident)
     assert loop_model_call._fit_route_tool_ceiling(first)
     left_out = set(registry._ctx._route_left_out_tool_names)
-    # The one-off media helpers in a child's profile wait behind the extensions (ROUTE_TAIL_TOOL_NAMES): every one
-    # of them is left out, and the rest of the cut comes from the extensions only.
-    media = ROUTE_TAIL_TOOL_NAMES & set(_names(initial_tool_schemas(registry, context_mode=mode)))
-    assert media and media <= left_out
-    assert len(resident) == 128 and left_out - media and left_out - media <= set(extensions)
+    assert len(resident) == 128 and left_out and left_out <= set(extensions)
     notice = first.messages[-1]["content"]
-    assert "list_available_tools marks them not loaded, and enable_tools loads one" in notice
+    assert "list_available_tools marks them not loaded, and enable_tools shows a full schema for call_tool" in notice
     chosen = extensions[-1]  # the late-position tail: what a plain truncation would drop first
     assert chosen in left_out
     listing = registry.execute("list_available_tools", {"namespace": chosen.rsplit("_lookup", 1)[0]})
-    assert "enable_tools loads or shows a not-loaded one" in listing and chosen in listing
+    assert "enable_tools shows or loads a not-loaded one" in listing and chosen in listing
 
     loaded = registry.execute("enable_tools", {"tools": chosen})
     assert "Call schemas loaded" in loaded and chosen in loaded
@@ -195,7 +192,7 @@ def test_a_selector_the_actor_cannot_call_is_never_recommended(tmp_path, monkeyp
     assert notice.rstrip().endswith(".") and ("They stay callable" in notice) is not blind
     assert ("their schemas cannot be loaded here" in notice) is blind
     listing = tool_discovery.list_available_tools(registry, registry._ctx, resident)
-    assert ("enable_tools loads" in listing) is ("enable_tools" not in disabled)
+    assert ("enable_tools shows" in listing) is ("enable_tools" not in disabled)
     assert registry.execute_result("enable_tools", {"tools": "read_file"}).status == (
         "blocked" if "enable_tools" in disabled else "ok")
     miss = registry.execute("definitely_not_a_tool", {})
@@ -241,7 +238,7 @@ def test_a_cold_continuation_keeps_the_loaded_late_schema_and_a_callable_selecto
     assert extensions[0] not in _names(resident) and any("tool set changed" in str(row.get("content"))
                                                           for row in messages)
     notices = [row["content"] for row in messages if "tool schemas in one request" in str(row.get("content"))]
-    assert notices and "list_available_tools marks them not loaded, and enable_tools loads one" in notices[-1]
+    assert notices and "list_available_tools marks them not loaded, and enable_tools shows a full schema for call_tool" in notices[-1]
     another = sorted(set(extensions[1:]) - set(_names(resident)))[-1]
     receipt = cold.execute("enable_tools", {"tools": another})
     assert "Call schemas loaded" in receipt and another in receipt

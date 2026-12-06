@@ -180,7 +180,8 @@ def test_native_row_runs_the_inspection_episode_over_repo_and_memory(review_repo
     # «Выполняется как» for the deep-review row, and the progress names the delivery.
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
     assert last["surface"] == "deep_self_review" and last["status"] == "responded"
-    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == "openai/fake-deep"
+    # The scripted replies name no model: what answered stays unknown, never the row's own label.
+    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == ""
     assert any("native_tool_rounds" in line for line in progress)
 
 
@@ -346,7 +347,9 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
     assert before < executor._logical_deadline_monotonic < before + 600
     assert executor.assignment.custody_root == review_drive and executor.assignment.call_type == "deep_self_review"
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
-    assert last["effective"] == {"route": "agent_session:codex", "model": "gpt-5.6-sol", "verdict_method": "report"}
+    # The engine accepted run-1, so the send was witnessed; the model is the one the session resolved.
+    assert last["effective"] == {"route": "agent_session:codex", "physical_dispatch_observed": True,
+                                 "model": "gpt-5.6-sol", "verdict_method": "report"}
     assert last["requested"]["session_target"] == "codex=gpt-5.6-sol" and last["requested"]["profile_id"] == "lagoon"
     # Without an owner deadline the window is the task's finite lifetime; with none either,
     # there is no window (retired pin: the 6 h operation fallback), never a socket timeout.
@@ -499,9 +502,9 @@ def test_memory_fact_precedes_every_runs_as_record_and_rides_the_returned_usage(
     recorded = []
     real_record = deep_self_review._record_execution
 
-    def spy(slot, usage, *, status, error=""):
+    def spy(slot, usage, *, status, **rest):  # a pass-through: the real record gets every argument (keep_on included)
         recorded.append((status, dict(usage)))
-        real_record(slot, usage, status=status, error=error)
+        real_record(slot, usage, status=status, **rest)
 
     monkeypatch.setattr(deep_self_review, "_record_execution", spy)
     monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")

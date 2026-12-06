@@ -694,6 +694,44 @@ def test_a_digest_many_packs_hold_is_read_from_one_copy_and_a_bad_copy_yields_th
         packs.blob_bytes(roots[K_LARGE], refs[K_LARGE])
 
 
+def test_exhausting_an_incomplete_blob_index_does_not_lose_its_typed_gap(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ouroboros import evidence_packs as packs
+    from tests.test_evidence_packs import _blob
+
+    raw = b'{"result":"ordinary packed data"}'
+    ref = _blob(tmp_path, raw)
+    members = [{key: ref[key] for key in ("sha256", "kind", "size")}]
+    first, _ = packs.write_pack(tmp_path, "copy-a", 1, members)
+    second, _ = packs.write_pack(tmp_path, "copy-b", 1, members)
+    sidecar = second.with_name(packs.sidecar_name("copy-b", 1))
+    original = sidecar.read_bytes()
+    sidecar.write_text("{", encoding="utf-8")
+    packs.ensure_index(tmp_path)
+    Path(ref["path"]).unlink()
+    assert packs.blob_bytes(tmp_path, ref) == raw  # indexed success needs no complete catalog
+    real = packs.member_bytes
+    tried = []
+
+    def failed_first(path, *args, **kwargs):
+        tried.append(path)
+        if path == first:
+            raise OSError("fixture pack I/O failed")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(packs, "member_bytes", failed_first)
+    with pytest.raises(packs.EvidenceUnavailable) as pending:
+        packs.blob_bytes(tmp_path, ref)
+    assert pending.value.reason == "damaged" and tried == [first]
+
+    sidecar.write_bytes(original)
+    (packs.packs_dir(tmp_path) / packs.INDEX_NAME).unlink()
+    packs.ensure_index(tmp_path)
+    tried.clear()
+    assert packs.blob_bytes(tmp_path, ref) == raw and tried == [first, second]
+
+
 def test_a_verdict_on_the_blob_ends_its_copies_and_a_copy_s_wrong_record_yields_the_next(tmp_path, monkeypatch):
     """Verified bytes of a size the ref does not have are the blob's own verdict, alike in every copy: one question
     to the index however many packs hold it; a ref whose own size is over the caller's limit is refused before any

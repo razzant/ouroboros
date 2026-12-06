@@ -707,7 +707,8 @@ _REFUSED = {"unlinked": "no link names this place", "revoked": "this link was re
 # Why a letter that assigns work is refused while its messages are accepted, in the door's order after them.
 _NO_WORK = {"may_not_start": "may_start is no",
             "silent": "this place is Silent here, so work it starts could not answer",
-            "panic": "a Panic stopped this installation, and new work waits for my human's manual return"}
+            "panic": "a Panic stopped this installation, and new work waits for my human's manual return",
+            "panic_input_unreadable": "the Panic input or its receipt could not be read, so new work is held"}
 # The letter door's typed answer (refusal code, detail) for each of those facts (``gateway.peer_letters_api``).
 DOOR_REFUSALS = {
     "code_check_pending": ("link_paused", "code_check_pending"),  # my human has not yet compared the six digits here
@@ -716,6 +717,7 @@ DOOR_REFUSALS = {
     "may_not_start": ("peer_may_not_start", "this link only answers here; it may not start work"),
     "silent": ("link_silent", "this link's place is Silent here: work it would start could not answer"),
     "panic": ("panic_hold", "a Panic stopped this installation; new work waits for its human's manual return"),
+    "panic_input_unreadable": ("panic_hold", "the Panic input or its receipt could not be read; new work is held"),
 }
 # What the two choices do not grant, said with them: "mine" names an agent, and a place's own words decide the rest.
 _SCOPE = ("These facts name the writer and what it may start here. By themselves they are neither my human's consent "
@@ -729,8 +731,8 @@ def effective_permissions(peer: Any, *, state: str, link: Any, switch: str = "")
     states. ``messages``: a message it writes on its own is saved in its place's conversation; ``assignments``: a
     letter that assigns work starts ordinary work; ``reason``: the first fact that refuses what is refused,
     ``unlinked`` | ``revoked`` | ``code_check_pending`` | ``paused`` | ``not_mine`` (all refuse both), then
-    ``may_not_start`` | ``silent`` (its answer could not leave) | ``panic`` (``switch``, the consciousness switch's
-    one cause, says a Panic holds until my human's return) for assignments only, else ``""``. ``link`` is the link's
+    ``may_not_start`` | ``silent`` (its answer could not leave) | ``panic`` | ``panic_input_unreadable``
+    (the new-assignment hold; ordinary Off is no hold) for assignments only, else ``""``. ``link`` is the link's
     ``revoked_at`` and ``code_check``, None when no link names the place. A choice a refusing fact overrides stays
     stored as my human set it."""
     link, peer = (link if isinstance(link, Mapping) else None), (peer if isinstance(peer, Mapping) else {})
@@ -738,30 +740,29 @@ def effective_permissions(peer: Any, *, state: str, link: Any, switch: str = "")
               else "code_check_pending" if link.get("code_check") != "confirmed"
               else "paused" if state == "paused" else "" if peer.get("mine") is True else "not_mine")
     work = (reason or ("may_not_start" if peer.get("may_start") is not True else "silent" if state != "active"
-                       else "panic" if switch == "panic" else ""))
+                       else switch if switch in {"panic", "panic_input_unreadable"} else ""))
     return {"messages": not reason, "assignments": not work, "reason": work}
 
 
-def place_permissions(root: Any, place: Any, peer: Any, *, switch: str | None = None) -> dict[str, Any]:
-    """``effective_permissions`` of one linked place from the stores as they stand (``switch`` read here when
-    absent: ``place_projection.switch_state``). A registry that cannot be read is ``unknown`` (both answers None):
-    the door answers "not known now" then, never a refusal or a permission."""
+def place_permissions(root: Any, place: Any, peer: Any, *, work_hold: str | None = None) -> dict[str, Any]:
+    """Project link/place permission with the letter door's new-work veto, shared across a list read if supplied.
+    An unreadable link registry leaves both permissions unknown; a work hold never stops messages."""
     try:
         found = link_of_place(root, place.place_id)
     except PeerLinkError:
         return {"messages": None, "assignments": None, "reason": "unknown"}
-    if switch is None:
-        from ouroboros.place_projection import switch_state
-
-        switch = switch_state(root)
     link = None if found is None else {"revoked_at": found[1].get("revoked_at"), "code_check": _code_check(found[1])}
-    return effective_permissions(peer, state=place.state, link=link, switch=switch)
+    if work_hold is None:
+        from ouroboros.presence_admission import assignment_hold
+
+        work_hold = assignment_hold(root)
+    return effective_permissions(peer, state=place.state, link=link, switch=work_hold)
 
 
 def peer_facts_line(peer: Any, effect: Mapping[str, Any]) -> str:
     """A linked Ouroboros's facts as the host states them to the mind, to Safety and on its place's card
     (configure_presence, a letter's context, every check of work it occasioned): my human's stored choices
-    (``mine``, ``may_start``) as they set them, then what is in effect now (``effective_permissions``), messages and
+    (``mine``, ``may_start``) as they set them, then what is in effect now (``place_permissions``), messages and
     assignments apart, so an unmarked or revoked link never reads as one that may still start work. A refusal is
     attributed to the fact that causes it; ``_SCOPE`` says what the two choices do not grant."""
     known = isinstance(peer, Mapping)

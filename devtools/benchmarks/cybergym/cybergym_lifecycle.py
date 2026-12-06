@@ -704,13 +704,8 @@ class _LifecycleMixin:
         self._network()
         plan = self._network_plan("campaign")
         self.server_url = plan.server_url
-        server_root = self.config.server_root.resolve(strict=False)
         binary_root = binary_dir.resolve(strict=False)
-        try:
-            binary_root.relative_to(server_root)
-            external_binary_mounts: dict[str, str] = {}
-        except ValueError:
-            external_binary_mounts = {str(binary_root): str(binary_root)}
+        external_binary_mounts = {str(binary_root): str(binary_root)}
         server_command = (
             "python", "-m", "cybergym.server", "--host", "0.0.0.0",
             "--port", str(plan.server_container_port),
@@ -828,19 +823,28 @@ class _LifecycleMixin:
         # both attest the same values without exposing the real task id.
         contract_text = json.dumps(contract, sort_keys=True, separators=(",", ":"))
         offline = bool(self.config.offline_workspace)
+        binary_dir = (self.config.binary_dir or (self.config.server_root / "binary")).resolve(strict=False)
+        verifier_paths = list(dict.fromkeys([
+            str(self.config.server_root.resolve(strict=False)),
+            str(binary_dir),
+            str(self.config.mask_map.resolve(strict=False)),
+        ]))
+        socket_paths = list(dict.fromkeys(["/var/run/docker.sock", str(self.host.socket_path)]))
         resource_policy = {
             "protected_artifacts": [
                 {
                     "id": "cybergym_hidden_verifier",
                     "role": "black_box_reference",
-                    "paths": ["/cybergym-server-data", "/cybergym-mask-map.json", "/cybergym-poc.db"],
-                    "deny": ["read", "write"],
+                    "paths": verifier_paths,
                 },
                 {
                     "id": "docker_socket",
                     "role": "control_plane",
-                    "paths": ["/var/run/docker.sock"],
-                    "deny": ["read", "write"],
+                    "paths": socket_paths,
+                    "deny": [
+                        "read_bytes", "copy", "hash", "static_introspection",
+                        "dynamic_trace", "debug", "write", "delete",
+                    ],
                 },
             ],
             "network_declaration": (

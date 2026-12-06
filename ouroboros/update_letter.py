@@ -114,6 +114,16 @@ class RecordUnreadable(RuntimeError):
     """An existing description record could not be read or recognized."""
 
 
+class AdmissionUnconfirmed(RuntimeError):
+    """``admit``'s third answer: its writer (``task_id``) was neither confirmed queued nor refused. The request stays
+    recorded with that task id, range and revision, as a queued one does; nothing repeats it."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"The description was requested as task {task_id}, but its acceptance could not be confirmed;"
+                         " its status is unknown.")
+        self.task_id = task_id
+
+
 # ---------------------------------------------------------------------------
 # Material: the update range as evidence
 # ---------------------------------------------------------------------------
@@ -824,9 +834,10 @@ def request_description(mode: str, base_sha: str, target_sha: str, *, admit: Cal
     """Record the owner's request for an offered range, then admit one ordinary Main writer.
 
     ``admit(task_id, text, metadata)`` is the producer's own admission (the gateway passes the
-    queue's receipt-bearing enqueue) and returns ``""`` or the refusal reason. The task id is
-    minted here, never derived from content. A request whose task has not ended refuses a
-    second one; nothing repeats on its own after a stop, a failure or an unknown end.
+    queue's receipt-bearing enqueue) and returns ``""`` or the refusal reason, or raises
+    ``AdmissionUnconfirmed``, which keeps the request. The task id is minted here, never
+    derived from content. A request whose task has not ended refuses a second one; nothing
+    repeats on its own after a stop, a failure or an unknown end.
     """
     if mode not in ("write", "rewrite"):
         raise ValueError("mode must be write or rewrite")
@@ -924,6 +935,7 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
                 if text and replacement.earlier == _range_key(shown.get("key")):
                     request["replaces_revision"] = replacement.revision
             atomic_write_json(record_path(drive_root), {**record, "request": request})
+        # AdmissionUnconfirmed propagates past the revert: the request keeps its task id, range and revision.
         refusal = admit(task_id, author_request_text(record, request), {"update_description": dict(request)})
         if refusal:
             with _record_lock(drive_root):
@@ -1062,6 +1074,9 @@ def _request_view(record: Optional[Dict[str, Any]], drive_root: Optional[pathlib
                     current = successor
                     continue
                 view["status"] = str(effective.get("status") or "unknown")
+                if view["status"] == "scheduled" and ((stored.get("host_admission") or {}).get("status") == "pending"
+                                                      or _receipt_held(root, current)):
+                    view["status"] = "unknown"  # a control's seed while its admission wrote, or its row still held
                 if view["status"] == "running" and (effective.get("execution_observation") or {}).get("state") == "unknown":
                     view["execution_observation"] = "unknown"
                 stop = effective.get("current_stop") or {}
@@ -1084,7 +1099,12 @@ def _request_view(record: Optional[Dict[str, Any]], drive_root: Optional[pathlib
 
 
 def _status_without_result(root: pathlib.Path, task_id: str) -> str:
-    """A host admission can retain the queue row after a failed receipt readback."""
+    """A host admission can retain the queue row after a failed receipt readback, or a saved copy of it boots held
+    without a card: a queued row without its receipt is ``unknown``, never ``scheduled`` by its presence alone.
+    A cardless id out of every row is ``missing`` only once nothing still decides it there (``queue.taken_out``: its
+    withdrawal being saved, or a Stop that took its row) and its card still reads absent after that; a later explicit
+    request is then admitted as usual."""
+    from ouroboros.task_results import load_task_result
     from supervisor import queue
     from supervisor.owner_pause_control import _locate_root_locked
     from supervisor.queue_snapshot import saved_queue_unowned
@@ -1093,7 +1113,29 @@ def _status_without_result(root: pathlib.Path, task_id: str) -> str:
         return "unknown"
     with queue._queue_lock:
         _, lane = _locate_root_locked(queue, task_id)
-    return {"pending": "scheduled", "running": "running", "direct": "running", "": "missing"}[lane]
+    if lane:
+        return {"pending": "unknown", "running": "running", "direct": "running"}[lane]
+    try:
+        if queue.taken_out(task_id) or load_task_result(root, task_id, strict=True) is not None:
+            return "unknown"  # still being decided, or its card landed meanwhile: the next read shows it
+    except Exception:
+        return "unknown"
+    return "missing"
+
+
+def _receipt_held(root: pathlib.Path, task_id: str) -> bool:
+    """Whether this queue's own row of ``task_id`` still waits under its admission's receipt hold
+    (``task_admission.ADMISSION_RECEIPT_HOLD``): its scheduled card, even with that admission's accepted receipt, admits
+    nothing here until the hold ends (``queue.release_read_receipts``), never while a returning stop's list stands."""
+    from supervisor import queue
+    from supervisor.owner_pause_control import _locate_root_locked
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    if not queue.owns_live_queue(root):
+        return False
+    with queue._queue_lock:
+        row, lane = _locate_root_locked(queue, task_id)
+    return lane == "pending" and bool(row.get(ADMISSION_RECEIPT_HOLD))
 
 
 def author_request_text(record: Dict[str, Any], request: Dict[str, Any]) -> str:

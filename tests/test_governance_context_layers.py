@@ -243,6 +243,141 @@ def test_the_packets_own_room_settles_what_the_inline_share_selected(governance_
     assert settled_by_fit(core, 10, 5, size) is core
 
 
+PROTOCOL_CHAPTER, CORE_CHAPTER = "docs/development/05-review-and-commit-protocol.md", "docs/architecture/01-core.md"
+CORE_SECTION = f"{CORE_CHAPTER}#Core loop"
+
+
+def _grown_books(governance_root, tmp_path):
+    """The fixture books with units larger than a line naming them, and a candidate checkout holding the same text."""
+    import shutil
+
+    for path, words in ((PROTOCOL_CHAPTER, "A further step of the protocol. " * 60),
+                        (CORE_CHAPTER, "A further fact of the loop. " * 30)):
+        with (governance_root / path).open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write("\n" + words + "\n")
+    shutil.copytree(governance_root, tmp_path / "candidate")
+    return tmp_path / "candidate"
+
+
+def _packet_governance(governance_root, candidate, pack):
+    """The packet's selection as its builders ask for it: the pack's own word on what it carries, read from the
+    candidate's files with the pack's arguments (``review_admission.pack_carries``)."""
+    from ouroboros.tools.review_admission import pack_carries
+
+    def governed(window, touched=(*TOUCHED, PROTOCOL_CHAPTER)):
+        return governance_context(governance_root, surface="triad", touched_paths=list(touched),
+                                  usable_window_tokens=window, delivery="packet",
+                                  full_files=pack_carries(candidate, list(touched), pack))
+    return governed
+
+
+def _named(governance):
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+    told = [line for line in governance.navigation.splitlines() if line.startswith(PACKET_LEFT_OUT)]
+    return told[0].split(". Their text", 1)[0] if told else ""
+
+
+def _packet_size(governance):
+    from ouroboros.utils import estimate_tokens
+
+    return estimate_tokens("\n\n".join((governance.stable_inline, governance.selected_inline, governance.navigation)))
+
+
+def test_a_unit_rides_its_documents_file_only_while_the_packet_carries_the_installed_text(governance_root, tmp_path):
+    """A matched unit the share refuses rides in its document's full file only where the packet's own touched-file
+    pack carries that file whole with the installed text: the touched name is no such fact. A candidate that rewrote
+    the rule, a file the pack withholds or lacks, and a packet that dropped its files (``without_full_files``, the fit
+    ladder's fit note) leave the unit out like any other, returned where the packet holds it, the share's own first,
+    and named where it does not (#4922). A section rides with its chapter's file by the same fact."""
+    from ouroboros.tools.governance_context import settled_by_fit
+
+    candidate = _grown_books(governance_root, tmp_path)
+    pack = {"represent_binary": False, "m0_tree": "", "staged_tree": "", "exclude_paths": set()}
+    governed, size = _packet_governance(governance_root, candidate, pack), _packet_size
+    protocol, section = PROTOCOL_CHAPTER, CORE_SECTION
+
+    def out(governance):
+        return [path for path, _cost in governance.left_out]
+
+    bare, roomy = governed(0), governed(1_000_000)
+    assert out(bare) == [section] and f"`{protocol}`" not in _named(bare)  # its file holds the installed text
+    assert governed(0, TOUCHED).without_full_files is None  # no unit rides a file: nothing to drop
+    loose = bare.without_full_files()
+    assert loose.without_full_files is None and loose.selected_inline == bare.selected_inline == ""
+    assert out(loose) == [protocol, section] and _named(loose).endswith(f"`{protocol}`; `{section}`")
+    # The packet fits at once: without full files the protocol is carried where the packet holds it, the first unit
+    # considered; with them its file carries it, so the room goes to the section instead.
+    room = size(loose.resettle({protocol: True}))
+    carried, kept = settled_by_fit(loose, size(loose), room, size), settled_by_fit(bare, size(bare), room, size)
+    assert RELEASE_SYNC_TEXT in carried.selected_inline and _named(carried).endswith(f"`{section}`")
+    assert RELEASE_SYNC_TEXT not in kept.selected_inline and ARCH_TEXT in kept.selected_inline and not _named(kept)
+    # No rendering holds both units the share selected: the touched protocol, the share's first, returns first...
+    tight = roomy.without_full_files()
+    assert [path for path, _cost in tight.share_admitted] == [protocol, section]
+    one = size(tight.resettle({section: False}))
+    first = settled_by_fit(tight, size(tight), one, size)
+    assert RELEASE_SYNC_TEXT in first.selected_inline and ARCH_TEXT not in first.selected_inline
+    assert _named(first).endswith(f"`{section}`") and size(first) == one
+    # ...and where neither fits beside the packet, both are named, none silently gone.
+    neither = settled_by_fit(tight, size(tight), size(tight.resettle({protocol: False, section: False})), size)
+    assert not neither.selected_inline and _named(neither).endswith(f"`{protocol}`; `{section}`")
+    # The candidate's file is not the installed rule: a rewritten protocol, a file the pack withholds, a file the
+    # candidate lacks, a rewritten protocol whose installed entry another touched file quotes word for word (the pack
+    # holds that text, but not as the protocol's own entry). Each leaves the installed text out like any other unit,
+    # carried where the packet holds it. The files section is the builder's own pack, joined from the entries read.
+    from ouroboros.tools.review_admission import pack_carries
+    from ouroboros.tools.review_file_pack import build_touched_file_pack
+    from ouroboros.tools.review_prompt_text import format_prompt_code_block
+
+    installed, touched = (governance_root / protocol).read_text(encoding="utf-8"), [*TOUCHED, protocol]
+    quoted = f"### {protocol}\n{format_prompt_code_block(installed, 'md')}\n"
+    for state in ("rewritten", "withheld", "missing", "elsewhere"):
+        (candidate / protocol).write_text(installed + "A proposed step.\n" * (state in ("rewritten", "elsewhere")),
+                                          encoding="utf-8", newline="\n")
+        pack["exclude_paths"] = {protocol} if state == "withheld" else set()
+        if state == "missing":
+            (candidate / protocol).unlink()
+        if state == "elsewhere":
+            (candidate / "src").mkdir()
+            (candidate / TOUCHED[0]).write_text(f"QUOTED = {quoted!r}\n'''\n{quoted}'''\n", encoding="utf-8", newline="\n")
+        unlike = governed(0)
+        assert out(unlike) == [protocol, section] and unlike.without_full_files is None, state
+        assert _named(unlike).endswith(f"`{protocol}`; `{section}`"), state
+        assert RELEASE_SYNC_TEXT in settled_by_fit(unlike, size(unlike), room, size).selected_inline, state
+        sent = pack_carries(candidate, touched, pack).section()
+        assert sent == build_touched_file_pack(candidate, touched, **pack) and (quoted in sent[0]) == (state == "elsewhere")
+    (candidate / protocol).write_text(installed, encoding="utf-8", newline="\n")
+    (candidate / TOUCHED[0]).unlink()
+    pack["exclude_paths"] = set()
+    # A section of a touched chapter rides with that chapter's file while it holds the installed text, and only then.
+    chapter = (*TOUCHED, protocol, CORE_CHAPTER)
+    assert out(governed(0, chapter)) == [] and not _named(governed(0, chapter))
+    assert [path for path, _cost in governed(0, chapter).without_full_files().left_out] == [protocol, section]
+    (candidate / CORE_CHAPTER).write_text((governance_root / CORE_CHAPTER).read_text(encoding="utf-8") + "Proposed.\n",
+                                          encoding="utf-8", newline="\n")
+    assert out(governed(0, chapter)) == [section] and _named(governed(0, chapter)).endswith(f"`{section}`")
+
+
+def test_a_selection_without_the_files_is_handed_the_fallback_already_built(governance_root, tmp_path):
+    """The ladder re-enters its fallback with the full files, so the selection without them is handed the one the
+    packet's first selection already built (the same object, its books not read again), and that fallback keeps the
+    unit its file carries. A settled selection has none, as before."""
+    candidate = _grown_books(governance_root, tmp_path)
+    for root in (governance_root, candidate):  # a chapter opening the navigation already carries names a touched file
+        (root / CORE_CHAPTER).write_text(
+            f"# 01-core.md\n\nThe entry point is src/cli.py.\n\n## Core loop\n\n{ARCH_TEXT} Also src/cli.py.\n",
+            encoding="utf-8", newline="\n")
+    pack = {"represent_binary": False, "m0_tree": "", "staged_tree": "", "exclude_paths": set()}
+    first = _packet_governance(governance_root, candidate, pack)(0)
+    loose = first.without_full_files()
+    assert first.fallback is not None and loose.fallback is first.fallback and first.fallback.fallback is None
+    assert first.fallback.without_full_files is not None
+    assert PROTOCOL_CHAPTER not in [path for path, _cost in first.fallback.left_out]
+    assert PROTOCOL_CHAPTER in [path for path, _cost in loose.left_out]
+    assert first.resettle({PROTOCOL_CHAPTER: True}).fallback is None
+
+
 @pytest.mark.parametrize("layer", ["body", "core"])
 @pytest.mark.parametrize("delivery", sorted(DELIVERIES))
 def test_countercheck_reaches_each_layer_and_delivery_once(delivery, layer, governance_root, subject_root):

@@ -17,7 +17,7 @@ import logging
 import pathlib
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
-from ouroboros.tools.plan_review_runtime import slot_is_session, slot_retrieves
+from ouroboros.tools.plan_review_runtime import slot_retrieves
 from ouroboros.utils import utc_now_iso
 from ouroboros.reviewer_slot_config import review_cost_facts
 
@@ -27,6 +27,8 @@ if TYPE_CHECKING:  # the ask's own types; the adapter reads their fields and imp
 log = logging.getLogger(__name__)
 
 INTENTION_SURFACE = "intention"
+_LEDGER_STATUS = {"answered": "responded", "unparseable": "parse_failure", "failed": "error",
+                  "pending": "pending", "not_dispatched": "not_dispatched"}
 
 
 def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str, Any]:
@@ -38,8 +40,7 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
                  "session_target": str(getattr(slot, "session_target", "") or ""),
                  "processing_preference": str(getattr(slot, "processing_preference", "") or ""),
                  "subagent_id": str(getattr(slot, "subagent_id", "") or "")}
-    status = {"answered": "responded", "unparseable": "responded", "failed": "error", "pending": "pending",
-              "not_dispatched": "not_dispatched"}.get(str(facts.get("status") or "pending"), "pending")
+    status = _LEDGER_STATUS.get(facts.get("status"), "pending")
     effective = {**{k: requested[k] for k in ("route", "model", "effort", "profile", "delivery")}, "verdict_method": "", "source": "requested"}
     if facts.get("applied_profile"):
         effective["profile_id"] = str(facts["applied_profile"])
@@ -47,8 +48,8 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
         "seat_id": participant.seat_id, "subagent_id": requested["subagent_id"], "parts": [], "additional": not participant.owner_marked,
         "host_added": participant.host_added,
         "requested": requested, "effective": effective,
-        "observed_model": _observed_model(slot, facts, status),
-        "status": status, "operation_state": str(facts.get("operation_state") or ("settled" if status == "responded" else status)),
+        **_model_facts(requested["route"], facts, status),
+        "status": status, "operation_state": str(facts.get("operation_state") or ("settled" if status in {"responded", "parse_failure"} else status)),
         "answers": {}, "parts_answered": [], "coverage": "not_asked", "capability_delta": list(facts.get("capability_delta") or []),
         "receipts": _seat_receipts(facts), "usd": facts.get("cost"),
         **review_cost_facts(facts.get("cost"), route=requested["route"], model=requested["model"]),
@@ -59,17 +60,12 @@ def _ledger_seat(participant: Participant, facts: Mapping[str, Any]) -> Dict[str
     }
 
 
-def _observed_model(slot: Any, facts: Mapping[str, Any], status: str) -> str:
-    """What the seat ran as, from the substrate's own telemetry: an api row's sent model IS its
-    applied one; a session discloses only the model its engine resolved — never the requested
-    one dressed up as observed (``UNKNOWN`` until the receipt names it)."""
+def _model_facts(route: str, facts: Mapping[str, Any], status: str) -> dict:
+    from ouroboros.review_execution_projection import plan_reply_model
     from ouroboros.review_ledger import UNKNOWN
 
-    if status not in ("responded", "error"):
-        return UNKNOWN
-    if slot_is_session(slot):
-        return str(facts.get("resolved_model") or "") or UNKNOWN
-    return str(facts.get("model") or "") or UNKNOWN
+    named = plan_reply_model(route, facts) if status in ("responded", "parse_failure", "error") else ""
+    return {"observed_model": named or UNKNOWN, **({"reported_model": named} if named and route != "agent_session" else {})}
 
 
 def _seat_receipts(facts: Mapping[str, Any]) -> Dict[str, Any]:
@@ -79,11 +75,11 @@ def _seat_receipts(facts: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _intention_verdict(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """No verdict question is asked of an intention: never PASS, never FAIL."""
+    from ouroboros.review_execution_projection import plan_ledger_quorum
     from ouroboros.review_ledger import VERDICT_NOT_PERFORMED
 
-    answered = sum(1 for r in rows if r.get("status") == "responded")
     return {"aggregate": VERDICT_NOT_PERFORMED, "reason": "intention_no_verdict_question",
-            "quorum": {"required": 0, "responded": answered, "assigned": sum(1 for r in rows if not r.get("additional"))},
+            "quorum": plan_ledger_quorum(rows),
             "per_row": {str(r.get("seat_id")): VERDICT_NOT_PERFORMED for r in rows}, "per_question": {}}
 
 
@@ -154,8 +150,9 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
                 continue
             if seat.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != seat.get("operation_id"):
                 raise ledger.RecordUnchanged()  # a seat an explicit continuation reopened takes only its successor's facts
-            status = {"answered": "responded", "unparseable": "responded", "failed": "error", "pending": "pending",
-                      "not_dispatched": "not_dispatched"}.get(str(facts.get("status") or "pending"), "pending")
+            status = _LEDGER_STATUS.get(facts.get("status"), "pending")
+            if (status == "pending" or facts.get("continuation_return_lost")) and seat.get("status") != "pending":
+                raise ledger.RecordUnchanged()  # a same-operation terminal can win while the caller loses its return
             seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""),
                         usd=facts.get("cost", seat.get("usd")))
             # The operation, its typed stop facts and its run: what an explicit continuation is offered from.
@@ -164,10 +161,8 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
             if facts.get("delegated_run_id"):
                 seat["usage_ref"] = {"delegated_run_id": str(facts["delegated_run_id"])}
             seat.update(review_cost_facts(seat.get("usd"), route=seat["requested"]["route"], model=seat["requested"]["model"]))
-            session = str(seat.get("requested", {}).get("route") or "") == "agent_session"
-            observed = (str(facts.get("resolved_model") or "") if session else str(facts.get("model") or "")) if status in ("responded", "error") else ""
-            if observed:
-                seat["observed_model"] = observed
+            seat.pop("reported_model", None)
+            seat.update(_model_facts(seat["requested"]["route"], facts, status))
             if facts.get("capability_delta"):
                 seat["capability_delta"] = list(facts["capability_delta"])
             receipts = _seat_receipts(facts)
@@ -197,3 +192,65 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
     except Exception:
         log.warning("intention ledger record %s could not be revised for %s", record_id, seat_id, exc_info=True)
     return reply_ref
+
+
+def plan_roster_rows(ask):
+    """The ask's durable roster for both checking an offer and deciding it."""
+    return {p["seat_id"]: ("plan_review", {**p, "slot_id": p["seat_id"]})
+            for p in ask.get("participants") or [] if p.get("seat_id")}
+
+
+def lost_continuation_facts(custody, request, seat, operation, invocation_id):
+    """No transport call: the exact START receipt can still prove acceptance or refusal."""
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.review_dispatch import invocation_mismatch
+
+    identity = {"task_id": request.task_id, "surface": "plan_review", "slot_id": seat, "operation_id": operation,
+                "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}
+    try:
+        start = invocation_record(custody, invocation_id) or {}
+    except (OSError, RuntimeError, ValueError):
+        start = {}
+    facts = {"operation_id": operation, "status": "pending", "continuation_return_lost": True}
+    # The addressed read above selects the exact invocation; its body does not repeat the lookup key.
+    if start and not invocation_mismatch(start, identity, set()):
+        if start.get("state") == "started" and start.get("run_id"):
+            return {**facts, "operation_state": "in_flight", "unresolved": False, "delegated_run_id": start["run_id"]}
+        if start.get("state") == "failed_definite" and not start.get("run_id"):
+            return {**facts, "status": "not_dispatched", "operation_state": "not_dispatched", "unresolved": False,
+                    "dispatched": False, "not_dispatched_reason": "the recorded start was definitively refused"}
+    return {**facts, "operation_state": "custody_lost", "unresolved": True,
+            "error": "the continued participant's dispatch outcome is unknown"}
+
+
+def continuation_offers(ctx, state_root, task_id, record):
+    """Read checked offers and per-seat gaps, each carrying its original ask's identity."""
+    from types import SimpleNamespace
+
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.review_continuation import START_UNSENT, checked_offers
+    from ouroboros.review_ledger import load_record
+
+    result = {"continuable_seats": [], "continuation_unavailable": []}
+    for ask in record.get("asks") or []:
+        stopped = [p for p in ask.get("participants") or [] if p.get("route") == "agent_session"
+                   and p.get("operation_id") and p.get("status") in {"failed", "not_dispatched"}]
+        if not stopped:
+            continue
+        ask_id = ask["ask_id"]
+        try:
+            held = load_record(state_root, str(ask["record_id"])) if ask.get("record_id") else None
+        except (OSError, RuntimeError, ValueError):
+            log.warning("plan ask %s: its ledger record is unreadable", ask_id, exc_info=True)
+            held = None
+        if held is None:
+            result["continuation_unavailable"].extend(
+                {"ask_id": ask_id, "seat_id": p["seat_id"], "operation_id": p["operation_id"],
+                 "run_id": p.get("delegated_run_id", ""), "reason": "ledger_unavailable",
+                 "message": "ledger_unavailable: this ask's original review record cannot be read"}
+                for p in stopped if (p.get("failure_details") or {}).get("resumable") or p.get("failure_code") == START_UNSENT)
+            continue
+        roster = SimpleNamespace(task_id=task_id, root_task_id="", rows=plan_roster_rows(ask))
+        for key, rows in checked_offers(ctx, custody_root(ctx), held, roster).items():
+            result[key].extend({**row, "ask_id": ask_id} for row in rows)
+    return result

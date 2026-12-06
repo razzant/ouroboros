@@ -221,7 +221,9 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
     from ouroboros import provider_models
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fb-direct,fb/two")
-    monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", 100)
+    # A ceiling under the acting list: since #4818 Low/Max start with the 46-tool standing seed, below the old 100.
+    ceiling_limit = 30
+    monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", ceiling_limit)
     llm = _RouteLLM(data_root, **{primary: [_death], "openai::fb-direct": [] if ceiling_route_answers else [_death]})
     llm.default_model = lambda: primary
     original, sent = llm.chat, []
@@ -233,10 +235,10 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
     llm.chat = chat
     text, _usage, _trace, registry = _run(tmp_path, llm, direct=True)
     (_primary, whole, _), (ceiling, fitted, told), *rest = sent
-    assert ceiling == "openai::fb-direct" and whole > 100 and fitted == 100 and told
+    assert ceiling == "openai::fb-direct" and whole > ceiling_limit and fitted == ceiling_limit and told
     left_out = getattr(registry._ctx, "_route_left_out_tool_names", None) or set()
     if ceiling_route_answers:
-        assert text == "answer from openai::fb-direct" and not rest and len(left_out) == whole - 100
+        assert text == "answer from openai::fb-direct" and not rest and len(left_out) == whole - ceiling_limit
     else:  # cross-family or same-family: no route inherits a failed trial's narrowing
         assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
 

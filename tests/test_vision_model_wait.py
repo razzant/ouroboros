@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import ValidationError
 from tests._store_shared import read_result
 
 
@@ -412,6 +413,36 @@ def test_strict_child_schema_rejects_false_capture_and_wrong_receipt(reserve, bo
     capture["state"] = "free"
     with pytest.raises(Exception):
         vision_process._read_receipt(receipt, "ours")
+
+
+@pytest.mark.parametrize("terminal", [False, True], ids=["progress", "terminal"])
+def test_strict_child_receipt_preserves_the_optional_api_surface(terminal):
+    capture = asdict(ua.PhysicalAttemptCapture(
+        "a", MODEL, "claudexor", "settled" if terminal else "dispatched", "opaque", api_surface="responses"))
+    receipt = {"receipt_id": "ours", "custody": None, "capture": capture}
+    if terminal:
+        receipt.update(kind="success", text="pixels", usage={}, ledger_attempt_ids=["a"], error="", problem={},
+                       operation_id="", model_role="vision", route={}, unknown=False, control_reason="", model_result=None)
+
+    def restore():
+        value = vision_process._read_receipt(receipt, "ours", terminal=terminal)
+        return vision_process._restore_capture(value["capture"])
+
+    assert restore().api_surface == "responses"
+    capture["api_surface"] = ""
+    assert restore().api_surface == ""
+    del capture["api_surface"]
+    assert restore().api_surface == ""
+    capture["api_surface"] = None
+    with pytest.raises(ValidationError):
+        restore()
+    capture["api_surface"] = "responses"
+    capture["other_field"] = "unrecognized"
+    with pytest.raises(ValidationError):
+        restore()
+    del capture["other_field"]
+    with pytest.raises(ValueError, match="another invocation"):
+        vision_process._read_receipt(receipt, "theirs", terminal=terminal)
 
 
 def test_only_unsettled_image_call_retries_under_parent_wait(child_fixture, monkeypatch):

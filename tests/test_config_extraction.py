@@ -38,6 +38,7 @@ _ADDED_OWNERS = {
     "_resolved_safety_configuration": safety_config,
     "_proposal_input": safety_config,
     "safety_configuration_requires_owner": safety_config,
+    "SupervisorOwnerRefusal": safety_config,
     "normalize_consciousness_safety": safety_config,
     "OWNER_RULES_KEY": safety_config,
     "_RULES_ADDRESS": safety_config,
@@ -48,6 +49,8 @@ _ADDED_OWNERS = {
     # own life's (safety.py, peer_replies.py, peer_letters.py), everything else follows work_kind.
     "coverage_kind": safety_config,
     "_owner_rules": safety_config,
+    # The Supervisor's model with its lane, one reader for a document and a live send.
+    "safety_route": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -65,6 +68,8 @@ _ADDED_OWNERS = {
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,
     # The kill-and-reap bound of one captured local Git read (vcs_read history and identity).
     "GIT_READ_CAPTURE_TIMEOUT_SEC": runtime_limits,
+    # The answer bound of one first clone in a capture's helper process (``artifact_storage._FirstClones``).
+    "ARTIFACT_CLONE_REPLY_SEC": runtime_limits,
     "IMMEDIATE_SETTINGS": settings_scales,
     "RESTART_REQUIRED_SETTINGS": settings_scales,
     # When a saved choice is consumed (the Settings row's timing): one label over the sets above, the route
@@ -97,6 +102,8 @@ _ADDED_OWNERS = {
     "LOCAL_GPU_LEGACY": settings_scales,
     "LOCAL_GPU_FORMAT_KEY": settings_scales,
     "_UNCHOSEN_LAUNCH": settings_scales,
+    # The local runtime chosen alone as the fallback, kept beside a saved blank chain.
+    "LOCAL_FALLBACK_ONLY_KEY": settings_scales,
     "saved_number": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
@@ -123,7 +130,12 @@ _ADDED_OWNERS = {
     # stays the environment's, and a merged write does not author it (config read and persist seams).
     "SAVED_CHOICE_SETTINGS": settings_defaults,
     "unauthored_saved_choices": settings_defaults,
+    # The explicitly chosen GitHub code copy: the marker of a saved choice and the older whole-form blank it tells
+    # apart (config read and persist seams, the GitHub origin endpoint).
+    "GITHUB_LOCAL_REVISION": settings_defaults,
+    "legacy_github_blank": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
+    "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
     "get_promote_confirm_wait_sec": runtime_limits,
     "ROUTING_MANIFEST_RESULT_ROWS": runtime_limits,
@@ -142,6 +154,9 @@ _ADDED_OWNERS = {
     "send_processing_options": model_slots,
     "processing_on_target": model_slots,
     "moved_send_processing_options": model_slots,
+    # The role whose work one send serves: a fallback row's is the work's own binding, so the built-in lane's
+    # template switch and a fresh start's count follow the work, not the fallback slot (context_fit, llm_local).
+    "served_work_role": model_slots,
     "normalize_processing_preference": model_slots,
     "resolve_processing_preference": model_slots,
     # Main and call tiers, including Ultrafast, and their /api/state projection.
@@ -163,10 +178,9 @@ _ADDED_OWNERS = {
     "apply_model_role_override": model_slots,
     "_persisted_role": model_slots,
     "model_role_setting_keys": model_slots,
-    # A slot's model as it routes (its USE_LOCAL_* flag), for image candidate choice.
-    "_SLOT_LOCAL_FLAGS": model_slots,
+    # A model as shown, and as a place without a local box saves it.
     "local_lane_label": model_slots,
-    "slot_lane_label": model_slots,
+    "own_lane_text": model_slots,
     "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC": runtime_limits,
     "CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC": runtime_limits,
     "CLAUDEXOR_STOP_EXIT_WAIT_SEC": runtime_limits,

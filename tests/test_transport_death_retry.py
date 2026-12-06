@@ -651,7 +651,10 @@ def test_rejected_stream_settles_and_walks_the_fallback_chain_without_a_wait_epi
     assert "transport_recovery" not in usage and "_pending_transport_outcome" not in usage
     assert RESTORED_UNKNOWN_ROUND_KEY not in usage and usage.get("reason_code") is None
     for transcript in (messages, kwargs["tools"]._ctx.messages):
-        assert not any("[SYSTEM NOTICE]" in str(m.get("content") or "") for m in transcript)
+        # No wait-episode notice: the one host notice is the fallback's own dated selection row (#3169, #4786).
+        [notice] = [text for m in transcript if "[SYSTEM NOTICE]" in (text := str(m.get("content") or ""))]
+        assert notice.startswith("[SYSTEM NOTICE]\n[Fallback route] At ")
+        assert "the host selected other/model as the fallback (role fallback:0)" in notice
     # The host's own verdict on the stream is no provider sentence: the class alone is named.
     assert "⚡ Fallback: trying other/model after a provider error on test-model." in notes
     assert "⚡ Fallback: other/model is now the active route; it answered." in notes

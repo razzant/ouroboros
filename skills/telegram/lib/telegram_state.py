@@ -433,8 +433,8 @@ def _jsonl_tail(
     return rows, omitted_prefix
 
 
-async def _load_runtime_state(api) -> dict[str, Any]:
-    """Read the ledger-backed runtime projection from the local gateway."""
+async def _load_runtime_state(api, path: str = "/api/state", *, params=None) -> dict[str, Any]:
+    """Read a runtime projection from the local gateway, never through a proxy."""
     try:
         info = api.get_runtime_info()
         port = int(info.get("server_port") or 0) if isinstance(info, dict) else 0
@@ -445,7 +445,7 @@ async def _load_runtime_state(api) -> dict[str, Any]:
             follow_redirects=False,
             trust_env=False,
         ) as client:
-            response = await client.get(f"http://127.0.0.1:{port}/api/state")
+            response = await client.get(f"http://127.0.0.1:{port}{path}", **({"params": params} if params else {}))
         if response.status_code != 200:
             return {}
         payload = response.json()

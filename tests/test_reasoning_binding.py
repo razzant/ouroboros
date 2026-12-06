@@ -234,6 +234,26 @@ def test_tools_are_a_name_ordered_set_and_only_outer_cache_marker_is_ignored():
     assert tools_digest(schemas) != tools_digest(schemas[:1])
 
 
+@pytest.mark.parametrize("change,same", [
+    (lambda rows: rows[::-1], True),
+    (lambda rows: [{**rows[0], "function": dict(reversed(rows[0]["function"].items()))}, *rows[1:]], False),
+    (lambda rows: [{**rows[0], "function": {**rows[0]["function"], "description": "Read one file."}}, *rows[1:]], False),
+], ids=["the tools in another order", "the members of one in another order", "another contract"])
+def test_two_tool_lists_are_one_where_every_sender_puts_them_out_alike(change, same):
+    from ouroboros.llm_claudexor import _wire_ordered_tools
+    from ouroboros.openai_chat_dispatch import sanitize_function_tools
+    from ouroboros.transcript_prefix import sent_tools
+
+    schemas = [copy.deepcopy(TOOLS[0]), {"type": "function", "function": {
+        "name": "other", "description": "", "parameters": {"type": "object", "properties": {}}}}]
+    changed, own = change(copy.deepcopy(schemas)), {"type": "openrouter:web_search"}  # a provider's own tool goes last
+    for build in (_wire_ordered_tools, lambda rows: sanitize_function_tools(rows, description_normalizer=str)):
+        sent = [[*build(rows), own] for rows in (schemas, changed)]
+        assert (json.dumps(sent[0]) == json.dumps(sent[1])) is same
+        assert [sent_tools(rows).decode() for rows in sent] == [json.dumps(rows) for rows in sent]  # as it went out
+    assert (tools_digest(schemas) == tools_digest(changed)) is same
+
+
 @pytest.mark.parametrize("content", [
     " \nread this\t ",
     ["read this"],

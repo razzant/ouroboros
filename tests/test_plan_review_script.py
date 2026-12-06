@@ -79,7 +79,9 @@ def test_run_plan_review_script_writes_a_revision_and_asks_the_council(monkeypat
 
     assert "RESOLVED PLAN CONFIG" in output and "PLAN RECORD" in output and "PLAN TASK OUTPUT" in output
     assert captured["task_id"] == "plan-review-cli" and captured["slots"] == ["slot_1"]
-    assert captured["retry_key"] == "plan_ask:plan-review-cli:a1"  # an ask is a send: the runtime has no $0 collection
+    record_id = captured["reconciliation_identity"]["plan_record_id"]  # the ask's ledger record, minted before the send
+    assert record_id.startswith("rl-")
+    assert captured["retry_key"] == f"plan_ask:plan-review-cli:a1:{record_id}"  # an ask is a send: the runtime has no $0 collection
     assert captured["release_at_dispatch"] is True
     assert captured["reconciliation_identity"]["plan_ask_id"] == "a1"
     assert "Implement the accepted phase." in captured["user_content"] and "tests green" in captured["user_content"]

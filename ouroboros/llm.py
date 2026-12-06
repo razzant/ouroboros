@@ -222,18 +222,40 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) ->
         if not isinstance(obj, dict):
             raise ValueError("tool_call payload must be an object")
         return str(obj.get("name", "")).strip(), obj.get("arguments", {})
-    function = re.fullmatch(r"<function=([^>\s]+)>(.*?)</function>", body, re.DOTALL)
-    if not function:
+    if not body.startswith("<function=") or not body.endswith("</function>"):
         raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
-    parameter = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
-    if parameter.sub("", function.group(2)).strip():
-        raise ValueError("text outside <parameter> blocks")
-    name = function.group(1).strip()
+    gt = body.find(">", len("<function="))
+    if gt < 0 or gt >= len(body) - len("</function>"):
+        raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
+    name = body[len("<function="):gt]
+    if not name or any(ch.isspace() for ch in name):
+        raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
+    inner = body[gt + 1:-len("</function>")]
+    param_open = re.compile(r"<parameter=([^>\s]+)>")
+    params: List[Tuple[str, str]] = []
+    pos, n = 0, len(inner)
+    while pos < n:
+        while pos < n and inner[pos].isspace():
+            pos += 1
+        if pos == n:
+            break
+        om = param_open.match(inner, pos)
+        if om is None:
+            raise ValueError("text outside <parameter> blocks")
+        close_pos = inner.find("</parameter>", om.end())
+        if close_pos < 0:
+            raise ValueError("text outside <parameter> blocks")
+        val = inner[om.end():close_pos]
+        if val.startswith("\n"):
+            val = val[1:]
+        if val.endswith("\n"):
+            val = val[:-1]
+        params.append((om.group(1), val))
+        pos = close_pos + len("</parameter>")
     schema = (tool_schemas or {}).get(name) if isinstance(tool_schemas, dict) else None
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
-    return name, {key: _xml_tool_argument(value, properties.get(key))
-                  for key, value in parameter.findall(function.group(2))}
+    return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
 
 
 def _one_shot_result(result: Tuple[Dict[str, Any], Dict[str, Any]],
@@ -307,6 +329,9 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         schema_reader: Optional[SchemaReader] = None,
+        work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -332,7 +357,12 @@ class LLMClient(
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
         no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
-        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``)."""
+        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
+        whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
+        switch reads it in place of ``model_role``. ``tools_optional`` (keyword only: no positional caller sets it): the
+        caller takes an answer without its tools on this call (off by default); native Ollama then withholds a
+        catalogue its own ``/api/show`` says the model takes no tools for (``llm_ollama_wire.payload_for``), a request
+        Ollama itself refuses with the catalogue."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
@@ -343,7 +373,8 @@ class LLMClient(
         with request_wire_call_scope(schema_reader), capture_attempt_ids() as attempt_ids:
             if use_local:
                 turn_state_for_route(model_turn_state, "local")
-                local_kwargs = {"timeout": timeout}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -373,6 +404,7 @@ class LLMClient(
                     model_account_override=model_account_override,
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
                     **({"stream": True} if stream else {}),
+                    **({"tools_optional": tools_optional} if tools_optional else {}),  # a reader stays one
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
@@ -409,6 +441,9 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         response_format: Optional[Dict[str, Any]] = None,
+        work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
@@ -428,7 +463,8 @@ class LLMClient(
 
             def local_call():
                 adopt_physical_attempt_capture(None)
-                local_kwargs = {"timeout": timeout}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -497,7 +533,8 @@ class LLMClient(
                     result = await chat_ollama_async(
                         target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
-                        window=configured_window(target), response_format=response_format)
+                        window=configured_window(target), response_format=response_format,
+                        **({"tools_optional": True} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
             except OllamaProgramChanged:  # retired: this call continues on /v1 below
@@ -527,7 +564,7 @@ class LLMClient(
                     prompt_cache_ttl=prompt_cache_ttl,
                     wire_completion=resp,
                 )
-                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
                 return _one_shot_result(result, tools)
             finally:
                 try:
@@ -560,7 +597,7 @@ class LLMClient(
             prompt_cache_ttl=prompt_cache_ttl,
             wire_completion=resp,
         )
-        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
         return _one_shot_result(result, tools)
 
     @staticmethod
@@ -582,13 +619,25 @@ class LLMClient(
             suffix = ""
 
         def _extract(tag: str, s: str) -> str:
-            pattern = re.compile(
-                r"<" + re.escape(tag) + r">(.*?)</" + re.escape(tag) + r">",
-                re.DOTALL | re.IGNORECASE,
-            )
-            inner_texts = pattern.findall(s)
-            reasoning_parts.extend(p.strip() for p in inner_texts if p.strip())
-            return pattern.sub("", s)
+            open_re = re.compile(r"<" + re.escape(tag) + r">", re.IGNORECASE)
+            close_re = re.compile(r"</" + re.escape(tag) + r">", re.IGNORECASE)
+            om = open_re.search(s)
+            if om is None:
+                return s
+            out: list[str] = []
+            pos = 0
+            while om is not None:
+                cm = close_re.search(s, om.end())
+                if cm is None:
+                    return s if pos == 0 else "".join(out) + s[pos:]
+                out.append(s[pos : om.start()])
+                inner = s[om.end() : cm.start()].strip()
+                if inner:
+                    reasoning_parts.append(inner)
+                pos = cm.end()
+                om = open_re.search(s, pos)
+            out.append(s[pos:])
+            return "".join(out)
 
         cleaned_prefix = _extract("think", prefix)
         cleaned_prefix = _extract("reasoning", cleaned_prefix)

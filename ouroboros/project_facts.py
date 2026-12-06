@@ -202,7 +202,8 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
     """Resolve a task's project id (S7): the DURABLE binding wins (owner decision
     B4=A - a "turn into project" conversion never reaches a running worker, so the
     task dict can still say nothing while the task belongs to a project); else an
-    explicit ``project_id``; else, for a workspace task, a REGISTERED project bound
+    explicit ``project_id``; else none where host admission attested none
+    (``host_unscoped``); else, for a workspace task, a REGISTERED project bound
     to that folder (v6.58.0 registry-first) or a stable hash of the workspace path;
     else ``""`` (not project-scoped — canonical memory, unchanged behavior)."""
     if not isinstance(task, dict):
@@ -213,6 +214,10 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
     pid = sanitize_project_id(task.get("project_id"))
     if pid:
         return pid
+    from ouroboros.project_admission import host_unscoped
+
+    if host_unscoped(task):  # the host's admission attested no Project: its folder never implies one
+        return ""
     # Subagents inherit the parent's scope EXPLICITLY (carried on the child task);
     # never re-derive from the child's (possibly acting) workspace, which would
     # mismatch the forked seed prepared at schedule time for an unscoped parent.

@@ -46,9 +46,14 @@ def make_tool_result_record(
     The caller supplies typed facts, not parsed stdout. Invocation identity is
     copied from execution, never manufactured here. Missing identity is retained
     as a gap; the reader will not promote it to an occurrence-bound outcome.
+    A batch member the host never reached has a separate, invocation-free record.
     """
-    from ouroboros.tool_call_log import invocation_fields
+    from ouroboros.tool_call_log import batch_member_not_started, invocation_fields
 
+    if batch_member_not_started(exec_result):
+        return make_not_started_tool_result_record(exec_result["tool_call_id"], delivered_text,
+                                                   facts=facts, source_ref=source_ref)
+    executed_tool = str(exec_result.get("fn_name") or "").strip()
     return {
         "version": 1,
         "content_sha256": hashlib.sha256(delivered_text.encode("utf-8")).hexdigest(),
@@ -56,6 +61,7 @@ def make_tool_result_record(
         "facts": _facts(facts),
         "trace_ref": copy.deepcopy(exec_result.get("trace_ref") or {}),
         "source_ref": copy.deepcopy(dict(source_ref or {})),
+        **({"tool": executed_tool} if executed_tool else {}),
     }
 
 

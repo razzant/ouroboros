@@ -150,6 +150,26 @@ def resolve_task_lineage(
     }
 
 
+_INITIAL_CARD_FIELDS = (
+    "type", "chat_id", "metadata", "task_contract", "parent_task_id", "delegation_role", "project_id", "workspace_root",
+    "workspace_mode", "memory_mode", "drive_root", "child_drive_root", "budget_drive_root", "queued_at",
+    "origin_message_text", "origin_message_ref", "admission_author", "objective", "title", "suggested_name",
+    "original_task_id", "timeout_retry_from", "deadline_at", "execution_timeout_sec", "root_cost_ceiling_usd",
+    "billing_group", "task_constraint", "objective_author", "owner_corpus", "task_group_id", "task_group",
+    "reasoning_effort")
+
+
+def initial_card(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The first card of a queued task, shared by host receipts and control seeds. Carry the input and its lineage;
+    dispatch and attempt evidence comes only from their producers (``prestart_returned_unsent`` relies on this)."""
+    fields = {key: row[key] for key in _INITIAL_CARD_FIELDS if key in row}
+    lineage = {key: row.get(key) for key in (
+        "metadata", "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")}
+    fields["root_task_id"] = resolve_task_lineage(row.get("id"), **lineage)["root_task_id"]
+    fields["description"] = row.get("description") or row.get("text") or ""
+    return fields
+
+
 def resolve_ctx_lineage(ctx: Any, task_id: str = "") -> Dict[str, Any]:
     """``resolve_task_lineage`` over a live tool context's own lineage facts."""
     meta = getattr(ctx, "task_metadata", {})

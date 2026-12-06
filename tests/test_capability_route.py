@@ -400,9 +400,8 @@ def test_transport_scopes_and_client_caches_ignore_metadata_changes(monkeypatch,
     monkeypatch.setattr(config, 'runtime_settings', lambda: settings)
     target = llm_routing.resolve_target('openai::fixture', settings)
     client = LLMClient()
-    monkeypatch.setattr(client, '_new_remote_client', lambda target: object())
     monkeypatch.setattr(llm_routing, '_remote_http_client', lambda *a, **kw: (None, {}))
-    monkeypatch.setattr(net_transport, 'openai_client_class', lambda *a, **kw: lambda **kwargs: object())
+    monkeypatch.setattr(net_transport, 'new_openai_client', lambda *a, **kw: object())
     monkeypatch.setattr(net_transport, 'extra_ca_bundle', lambda: '')
 
     def identities(target):

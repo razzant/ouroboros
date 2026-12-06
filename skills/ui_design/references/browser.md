@@ -14,7 +14,7 @@ Look before you measure. A screenshot is a picture you must actually open; a mea
 ## A script, for Ouroboros or a delegated session
 
 - Open the delivered file the way the owner will: copy the lone file into an empty folder and open it from there, so anything it still fetches shows up as a failed request.
-- Viewport and engine come from the brief (the viewer's window, device scale factor 2, their engine). `PLAYWRIGHT_BROWSERS_PATH` or the host facts in your instructions name an existing browser cache; make one bounded check for a Python or Node that imports Playwright, and stop there. No disk hunting.
+- Viewport and engine come from the brief (the viewer's window, device scale factor 2, their engine). Use the existing browser cache named by `PLAYWRIGHT_BROWSERS_PATH` or the host facts. For the Python example, if WebKit is bundled beside the Linux app’s Playwright SDK, set `PLAYWRIGHT_BROWSERS_PATH=0` for that command. Leave an explicit operator path alone. Make one bounded check for a Python or Node that imports Playwright; no disk hunting.
 - Screenshot, then read the PNG yourself with your native image tool. Then evaluate the measurement snippet. Then crops of the compared element.
 - A readonly session that cannot run a browser says so and returns the file for the parent to look at. Never write "I looked" about a picture you did not see.
 

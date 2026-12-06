@@ -12,14 +12,13 @@ from typing import Any, Dict
 from ouroboros.work_stop_view import refusal_view, stop_view
 
 # Megabyte evidence/custody fields omitted from GET /api/tasks list rows (kept on GET /api/tasks/{id}).
-# ``result`` stays on list rows (pinned by test_headless_cli).
+# ``result``, ``artifacts`` metadata, and ``swarm_receipt`` summary stay on list rows (pinned by headless/swarm API tests).
 LIST_ROW_DROPPED_FIELDS = frozenset({
     "loop_outcome",
     "trace_refs",
     "verification_ledger",
     "review_evidence",
     "subagent_envelope",
-    "swarm_receipt",
     "promotion_intent",
     "mutation_evidence",
     "plan_record",
@@ -42,7 +41,6 @@ LIST_ROW_DROPPED_FIELDS = frozenset({
     "delegated_result_taken",
     "payload_release",
     "trace_summary",
-    "artifacts",
     "task_contract",
     "image_base64",
 })

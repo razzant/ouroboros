@@ -8,7 +8,8 @@ import { bindScrollFade, replaceScrollFade, restoreFocusWithoutReveal } from './
 import { reconcileReviewMarkup } from './review_dom_patch.js';
 import { noticeLine } from './host_notice_text.js';
 import {
-    actorAnswered, actorAwaiting, actorUnresolved, authorDoctrineLines, formatReviewProjection, seatAdviser, seatOwed,
+    actorAnswered, actorAwaiting, actorUnresolved, authorDoctrineLines, formatReviewProjection, heldProgress,
+    inheritReviewRecordPhase, mergeReviewRecordAttempt, mergeReviewTaskPhase, reviewRecordActivity, seatAdviser, seatOwed,
 } from './review_record_card.js';
 import { planRecordEngaged, planRecordGroup } from './plan_record_presentation.js';
 import { renderOpinionReviews, reviewViews } from './review_opinions.js';
@@ -52,13 +53,6 @@ const finiteCount = (value) => {
     const number = Number(value);
     return Number.isFinite(number) && number >= 0 ? Math.trunc(number) : null;
 };
-// A roster with an unanswered slot reports how far it got, never a bare verdict;
-// a slot that is neither answered nor awaited keeps the warning tone.
-const heldProgress = (lead, roster, answered, awaited = actorAwaiting) => {
-    const unavailable = roster.filter((actor) => !awaited(actor) && !answered(actor)).length;
-    return [`${lead} · ${roster.filter(answered).length} of ${roster.length} answered${unavailable ? ` · ${unavailable} unavailable` : ''}`, unavailable ? 'warn' : ''];
-};
-
 export function setReviewAnchor(record, enabled, writePhase) {
     if (!record || (record.historicalUnavailable || record.historicalUnconfirmed) || Boolean(record.reviewAnchor) === enabled) return false;
     record.reviewAnchor = enabled;
@@ -859,20 +853,13 @@ export function reviewRecordGroupFromTaskDetail(detail, ownerTaskId = '') {
     // Only a record or a gap makes a group: a count of older records alone (`review_records_omitted`,
     // unknown once the index rotated) is no review of this task.
     if (!owner || (!panels.length && !gaps.length)) return null;
-    const live = text(detail?.status).toLowerCase() === 'running';
+    const taskStatus = text(detail?.status).toLowerCase();
+    const taskPhase = LIFECYCLE_TERMINAL_STATES.has(taskStatus) ? 'terminal' : taskStatus === 'unknown' ? '' : taskStatus;
     const attempts = panels.map((panel, index) => {
         const verdict = text(panel.aggregate_signal) || 'UNKNOWN';
-        // A pending record whose counted seats are still owed reports how far it got, like a stored panel:
-        // in progress while its task runs, no verdict once it ended; NOT_PERFORMED stays in Record facts.
-        const counted = (Array.isArray(panel.actors) ? panel.actors : []).filter((actor) => actor && typeof actor === 'object' && !seatAdviser(actor));
-        const owed = text(panel.record_state) === 'pending' && counted.some((actor) => seatOwed(actor, panel));
-        const [progress, heldTone] = owed
-            ? heldProgress(live ? 'in progress' : 'no verdict', counted, actorAnswered, (actor) => seatOwed(actor, panel)) : ['', ''];
         return {
-            id: `record:${text(panel.record_id)}`, panel, surface: 'review_record', state: owed && live ? 'running' : 'terminal', progress,
-            // NOT_PERFORMED, QUORUM_FAILED and NOT_DISPATCHED reached no verdict: a warning, never a quiet neutral.
-            tone: owed ? (heldTone || (live ? 'working' : 'neutral')) : ({ PASS: 'done', FAIL: 'error' }[verdict] || 'warn'),
-            verdict, timestamp: text(panel.ts), ordinal: index, live,
+            id: `record:${text(panel.record_id)}`, panel, surface: 'review_record', ...reviewRecordActivity(panel, verdict, taskPhase),
+            verdict, timestamp: text(panel.ts), ordinal: index,
             label: `${text(panel.surface) || 'review'} record ${text(panel.record_id)}`, summary: text(panel.reason),
             superseded: false, replayed: false, revised: false, initiatorTaskId: owner,
             executions: executionsFromReviewRecord(panel), execution: null, detailRef: null,
@@ -895,6 +882,8 @@ export function reviewRecordGroupFromTaskDetail(detail, ownerTaskId = '') {
         warning: '', authorDecisionText: '', activeCount: 0, attemptCount: attempts.length,
         // Older records stay in the ledger: the count is exact only when the projection says none exist.
         countIsAuthoritative: projection.review_records_omitted === 0, attempts,
+        // The task's phase as this read's own status gave it ('' when it gave none); the group keeps it beside its records.
+        taskPhase,
         // The task's own settled adoptions, joined with each record's landed commit; a source without the
         // field leaves what an earlier read said (absent is unknown, never "none adopted").
         ...(Array.isArray(detail?.body_adoptions) ? { adoptions: detail.body_adoptions } : {}),
@@ -934,8 +923,15 @@ export function mergeReviewGroup(store, incoming) {
     const mergedById = new Map(priorById);
     let hasStaleActiveAttempt = false;
     let introducedActiveAttempt = false;
+    const records = incoming.surface === 'review_record';
+    const taskPhase = records ? mergeReviewTaskPhase(prior.taskPhase, incoming, priorById) : '';
     for (const attempt of incoming.attempts) {
         const previous = priorById.get(attempt.id);
+        if (records && attempt.panel) {
+            const chosen = previous?.panel ? mergeReviewRecordAttempt(previous, attempt) : attempt;
+            mergedById.set(attempt.id, inheritReviewRecordPhase(chosen, taskPhase, attempt.taskPhase ?? ''));
+            continue;
+        }
         const previousTerminal = previous?.state === 'terminal' || previous?.state === 'superseded';
         const incomingActive = attempt.state === 'queued' || attempt.state === 'running';
         const replacesCompactedPlan = (
@@ -1034,6 +1030,11 @@ export function mergeReviewGroup(store, incoming) {
         attempts: order.map((id) => mergedById.get(id)).filter(Boolean),
         attemptCount: Math.max(prior.attemptCount || 0, incoming.attemptCount || 0, mergedById.size),
     };
+    if (records) {
+        const latest = merged.attempts.at(-1);
+        merged.taskPhase = taskPhase;
+        if (latest) Object.assign(merged, { tone: latest.tone, verdict: latest.verdict, summary: latest.summary });
+    }
     if (Array.isArray(prior.adoptions) && Array.isArray(incoming.adoptions)) merged.adoptions = mergeAdoptions(prior.adoptions, incoming.adoptions);
     if (staleActiveRegression) {
         merged.state = prior.state;

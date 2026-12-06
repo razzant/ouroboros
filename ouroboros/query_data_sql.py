@@ -129,13 +129,19 @@ def _source(root, db, budget):
         from ouroboros import evidence_packs
         # The cache's one lock is held through the SQL read; one awaiting the packing pass's rebuild is
         # refused (``EvidenceUnavailable``), never rebuilt here.
-        with evidence_packs.open_index(root, wait_sec=budget.remaining()):
-            budget.remaining()
-            try:
-                yield evidence_packs.index_tier(root)
-            except ValueError as exc:  # the SQL's error (``_connection``): SQLite's verdict on the file still marks it
-                evidence_packs.mark_if_damaged(root, exc.__cause__)
-                raise
+        try:
+            with evidence_packs.open_index(root, wait_sec=budget.remaining()):
+                budget.remaining()
+                try:
+                    yield evidence_packs.index_tier(root)
+                except ValueError as exc:  # the SQL's error (``_connection``): SQLite's verdict on the file marks it
+                    evidence_packs.mark_if_damaged(root, exc.__cause__)
+                    raise
+        except ValueError as exc:
+            if evidence_packs._damaged(exc.__cause__):  # past the index lock, as ``open_index``'s own reads
+                from ouroboros.evidence_packer import enroll_observed_child
+                enroll_observed_child(root)
+            raise
     budget.remaining()
 
 

@@ -160,6 +160,8 @@ def protected_bible_history_delete_reason(
 SAFETY_CRITICAL_PATHS = frozenset({
     "BIBLE.md",
     "ouroboros/safety.py",
+    "ouroboros/safety_gates.py",
+    "ouroboros/secret_masking.py",
     "ouroboros/runtime_mode_policy.py",
     "ouroboros/tools/extension_dispatch.py",
     "ouroboros/tools/registry.py",

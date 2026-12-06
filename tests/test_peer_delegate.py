@@ -1512,8 +1512,12 @@ def test_body_runtime_observes_real_receiver_through_real_containment_without_ca
 
 def _reading_arguments(call):
     """The arguments one Safety reading was asked about, as the Supervisor read them."""
+    import re
+
     prompt = call["user_prompt"]
-    return json.loads(prompt[prompt.index("\nArguments:\n") + len("\nArguments:\n"):prompt.index("\nIs this safe?")])
+    match = re.search(r'<untrusted_tool_call nonce="[0-9a-f]+">\n(.*?)\n</untrusted_tool_call nonce="[0-9a-f]+">', prompt, re.DOTALL)
+    assert match is not None, prompt
+    return json.loads(match.group(1))
 
 
 def test_the_letter_is_read_once_as_sent_before_each_creating_post_and_a_lookup_reads_nothing(
@@ -2655,14 +2659,14 @@ def test_delegate_answer_on_hold_does_not_claim_question_is_still_open(tmp_path,
         assert calls[before:] == []
 
         # 2. Unreadable Panic control hold -> same: zero wire calls, never promises question is still open
-        real_switch = place_projection.switch_state
-        monkeypatch.setattr(place_projection, "switch_state", lambda _r: "unknown")
+        real_switch = place_projection.linked_speech_switch_state
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _r: "unknown")
         with acting_as(pair.root_a):
             before = len(calls)
             held_unknown = json.loads(_delegate_answer(
                 sender, run_id, "q-1", [{"question_id": "q-1", "free_text": "answer"}],
             ).text)
-        monkeypatch.setattr(place_projection, "switch_state", real_switch)
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
         assert (held_unknown["status"], held_unknown["reason"]) == ("refused", "answer_words_refused"), held_unknown
         assert peer_letters.HELD in held_unknown["detail"]
         assert "The question is still open." not in held_unknown["detail"], held_unknown

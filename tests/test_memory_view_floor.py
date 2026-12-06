@@ -114,6 +114,62 @@ def test_a_project_roots_sealed_owner_rows_fold_only_under_physical_pressure_old
     assert dict(noted.addressed)["F7"] == (sealed[0]["address"],)
 
 
+def test_my_range_remembers_open_owner_words_but_not_unrelated_sealed_cuts():
+    from types import SimpleNamespace
+
+    from ouroboros import context_fit as cf
+    from ouroboros.capability_evidence import CapabilityEvidence
+    from ouroboros.primary_route_observation import FormReplay, hold_selection, restored_selection
+
+    # The full rows must be longer than their address forms to be offered by the floor.
+    sealed = [syn.said(i, "human", f"Sealed direction {i}. " * 20) for i in range(2)]
+    for row in sealed:
+        row["short"] = f"{row['head']} (read by address {row['address']})"
+    prior, new = [syn.said(i, "human", (text + " ") * 16, owner_side=True) for i, text in (
+        (2, "An open instruction my fold covers."), (3, "A fresh instruction my fold never covered."))]
+
+    def capture(*open_rows):
+        snap = syn.snapshot(room_facts={**syn.room("1", lane1=list(open_rows)), "project_words": sealed})
+        core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
+                              memory_view_json=mv.snapshot_json(snap))
+        evidence = CapabilityEvidence(1_000_000, "confirmed", "metadata", "range-test")
+        plan = cf.build_context_fit_plan(None, core, {"id": "range-cut"}, preferred_mode="max",
+            route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "fixture"}, evidence))
+        return snap, plan
+
+    _, acting = capture(prior)
+    by_address = [f"F7:{row['address']}" for row in [*sealed, prior]]
+    short = mf.select_view(acting, "max", by_address, owner_note=True)  # model the prior window's F7 cuts
+    authored = [by_address[1], "F7a:1"]  # name only one sealed row; the range groups the open one
+    assert mf.capsule_rows(short, authored) == {row["address"]: row["line"] for row in (sealed[1], prior)}
+
+    snap, fresh = capture(prior, new)
+    owner = SimpleNamespace(context_fit_plan=short, active_context_mode="max", _primary_view=(("primary", False), fresh))
+    hold_selection(owner, authored, owner_note=True)
+    assert owner._view_forms == [by_address[2], *authored]
+
+    def check(level, *, waited=False):
+        text = mv.render_room(snap, level)
+        assert sealed[0]["line"] in text and sealed[1]["short"] in text
+        assert prior["line"] not in text
+        assert (new["line"] in text) is not waited
+        assert ("F7a" in dict(level.addressed)) is not waited
+
+    check(mf.kept_level(snap, owner._primary_view[1].projection("max").memory_facts))
+    replay = FormReplay(owner._view_forms)
+    check(replay(snap, mv.FULL_VIEW))  # fresh Max can recover an incidental sealed cut
+    narrowed = mf.select_view(fresh, "max", [f"F7:{new['address']}"], owner_note=True)
+    cut = mf.kept_level(snap, narrowed.projection("max").memory_facts)
+    check(replay(snap, cut), waited=True)  # don't group a newer row the window shortened elsewhere
+
+    messages = []
+    cold = restored_selection(owner, narrowed, messages)
+    check(mf.kept_level(snap, cold.projection("max").memory_facts), waited=True)
+    assert replay.waiting(cold.projection("max").memory_facts) == ["F7a:1"]
+    assert "F7a:1 (it waits:" in messages[-1]["content"]
+    assert owner._view_forms == [by_address[2], *authored]
+
+
 @pytest.mark.parametrize("lane1, owners", [
     ([{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(3)], True),
     ([syn.spoken(i, "ouroboros", 1_000) for i in range(400)], False),
@@ -561,13 +617,79 @@ def test_lows_target_never_counts_the_windows_cut_of_my_humans_words():
     floor = fit.facts["floor"]
     assert floor["steps"]["F7"] == 1 and floor["target_missed"]  # 24,464 left beside the rest: the window's cut
     assert floor["by_budget"] == 0
-    # At the boundary the range the window adds is priced as the window's too: four rows and the range fit the
-    # physical room exactly, so a fifth row keeps its words (Astra's case).
+    # Price the room with its real receipt at two edges. At the wider one four separate addresses also fit,
+    # but the window has already chosen the range. In either case the fifth row keeps its words; one token less
+    # room than the tight edge addresses the fifth too (the measured edge: Astra's case).
     rows = [{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(8)]
     snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
-    edge = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_983).facts["floor"]
-    assert (edge["steps"]["F7"], edge["steps"]["F7a"], edge["by_budget"]) == (4, 1, 0)
+    ids = tuple(row["address"] for row in rows[:4])
+    span = ("F7a", ("1",))
+    grouped = mv.FloorLevel((("F7", ids), span))
+    separate = mv.FloorLevel((("F7", ids),))
+    three = mv.FloorLevel((("F7", ids[:-1]), span))
+    low = dict(mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
+               output_reserve=65_536, ratio=1)
+
+    def price(level, fixed=225_000):
+        drawn = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed, level=level)
+        return mf.view_tokens(drawn.story) + mf.view_tokens(drawn.room)
+
+    tight, wider = price(grouped), price(separate)
+    assert tight < wider < price(three)
+    for shape, bound in ((grouped, tight), (separate, wider)):
+        fixed = low["window_tokens"] - low["output_reserve"] - bound
+        assert price(shape, fixed) == bound < price(three, fixed)
+        edge = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed)
+        floor = edge.facts["floor"]
+        assert (floor["steps"]["F7"], floor["steps"]["F7a"], floor["by_budget"]) == (4, 1, 0)
+        assert rows[4]["line"] in edge.room
+    over = mf.render_view_for_mode(snap, **low,  # one token less room than the tight edge: the fifth row's address
+                                   non_memory_tokens=low["window_tokens"] - low["output_reserve"] - tight + 1)
+    floor = over.facts["floor"]
+    assert (floor["steps"]["F7"], floor["steps"]["F7a"], floor["by_budget"]) == (5, 1, 0)
+
+
+def test_a_range_i_keep_takes_in_no_words_the_window_cuts_now():
+    """A range of my human's rows I keep (``F7a``, my note written for the rows it then held) meets the window's own
+    physical stage, which cuts a newer row of theirs to its address. The range never takes that row in: the words stand
+    at their own address beside my rows. Only where even that leaves no room does the window range them as its own cut.
+    Neither cut is the target's (``by_budget``)."""
+    rows = [{**syn.spoken(i, "human", 20_000), "owner_side": True} for i in range(6)]
+    snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
+    mine, newer = [f"F7:{row['address']}" for row in rows[:5]], rows[5]["address"]
+    kept = mf.level_with(snap, mv.FULL_VIEW, [*mine, "F7a:1"], owner_note=True)
+    assert dict(kept.addressed)["F7a"] == ("1",) and newer not in dict(kept.addressed)["F7"]
+
+    def measure(level):
+        return tokens(snap, level)
+
+    alone = measure(mf.level_with(snap, mv.FULL_VIEW, [*mine, f"F7:{newer}"], owner_note=True))
+    ranged = measure(mf.level_with(snap, mv.FULL_VIEW, [*mine, f"F7:{newer}", "F7a:1"], owner_note=True))
+    assert ranged < alone < measure(kept)
+    cut = mf.fit_memory_view(snap, frame(None, alone), kept=kept, measure=measure)
+    assert newer in dict(cut.addressed)["F7"] and "F7a" not in dict(cut.addressed) and cut.by_budget == 0
+    window = mf.fit_memory_view(snap, frame(None, ranged), kept=kept, measure=measure)
+    assert newer in dict(window.addressed)["F7"] and dict(window.addressed)["F7a"] == ("1",) and window.by_budget == 0
+
+
+def test_shortening_sealed_project_words_leaves_my_open_range_in_place():
+    """The window shortens an older, separately rendered owner row. Both separate open addresses and
+    the already selected range fit after that cut; dropping the selected range is therefore observable."""
+    sealed = syn.spoken(0, "human", 20_000)
+    sealed["short"] = f"{sealed['head']} (read by address {sealed['address']})"
+    opened = [{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(1, 6)]
+    snap = syn.snapshot(room_facts={**syn.room("1", lane1=opened), "project_words": [sealed]})
+    mine = [f"F7:{row['address']}" for row in opened[:4]]
+    kept = mf.level_with(snap, mv.FULL_VIEW, [*mine, "F7a:1"], owner_note=True)
+    wanted = [f"F7:{sealed['address']}", *mine]
+    separate = mf.level_with(snap, mv.FULL_VIEW, wanted, owner_note=True)
+    grouped = mf.level_with(snap, separate, ["F7a:1"], owner_note=True)
+    bound = tokens(snap, separate)
+    assert tokens(snap, grouped) < bound < tokens(snap, kept)
+    level = mf.fit_memory_view(snap, frame(None, bound), kept=kept)
+    assert level.addressed == grouped.addressed and level.by_budget == 0
+    text = mv.render_room(snap, level)
+    assert sealed["short"] in text and sealed["line"] not in text and opened[-1]["line"] in text
 
 
 def test_a_max_start_keeps_my_humans_words_while_its_books_are_whole():

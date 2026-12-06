@@ -38,6 +38,7 @@ mid-production makes the next probe differ: one more production, never a stale b
              and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
              is its work's ``stop_requested``, which no queue or store revision announces.
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census.
+``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. A store that
@@ -304,6 +305,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` is a
     refresh's observation (``checkout_identities``), read here when absent."""
     from ouroboros.cancel_intents import _intents_path_read
+    from supervisor.consciousness_carriers import observed_stop_here
     from supervisor.state import TOTAL_BUDGET_LIMIT
 
     every = sorted({str(drive_root), *map(str, roots)})
@@ -315,6 +317,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("consciousness_stop_here", observed_stop_here(drive_root)),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
@@ -356,7 +359,7 @@ class Publisher:
             self._settings_revision += 1
 
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
-                builtin_dir: Any = None) -> Publication:
+                supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
         """Probe, then reuse the held publication or produce a new one (the executor job). The checkouts are observed
         once: the key and the production (``produce(direct, checkout)``) carry the same observation."""
         with self._lock:
@@ -365,7 +368,7 @@ class Publisher:
         direct = _direct_turns_source()
         checkout = checkout_identities(builtin_dir)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout),
-               ("panic_recovery_ready", panic_ready))
+               ("panic_recovery_ready", panic_ready), ("supervisor_start", tasks_ready, supervisor_failed))
         if (held is not None and held.key == key and held.settings_revision == settings_revision
                 and held.covers_clock(time.time())):
             if not held.member_run_activity:
@@ -392,8 +395,10 @@ class Publisher:
         return publication
 
     async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
-                      builtin_dir: Any = None) -> Publication:
-        """Share a flight at least as new as this request's acknowledged settings; cancellation leaves it alive."""
+                      supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
+        """Share a flight with this request's startup state, current local Stop and acknowledged settings."""
+        from supervisor.consciousness_carriers import observed_stop_here
+
         loop = asyncio.get_running_loop()
         with self._lock:
             minimum = self._settings_revision
@@ -401,13 +406,17 @@ class Publisher:
             flight = self._flight
             if flight is None or flight[0] is not loop or flight[1].done():
                 future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready,
-                                                                 builtin_dir=builtin_dir))
+                                                                 supervisor_failed=supervisor_failed, builtin_dir=builtin_dir))
                 self._flight = (loop, future)
                 future.add_done_callback(_retrieve)
             else:
                 future = flight[1]
             value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
-            if value.settings_revision >= minimum:
+            stop = observed_stop_here(self.drive_root)
+            same_stop = all(part[1:] == (stop,) for part in value.key
+                            if isinstance(part, tuple) and part[:1] == ("consciousness_stop_here",))
+            if (value.settings_revision >= minimum and same_stop
+                    and ("supervisor_start", tasks_ready, supervisor_failed) in value.key):
                 return value
 
 
@@ -531,7 +540,12 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
     # A read that is not current never renders its controls as known (#1307).
     state_read = st.get(STATE_READ_KEY) if isinstance(st.get(STATE_READ_KEY), dict) else {}
     evolution_known, evolution_enabled = control_value(st, "evolution_mode_enabled")
-    bg_known, bg_requested = control_value(st, "bg_consciousness_enabled")
+    bg = snap.get("bg_state")
+    if not bg:
+        from ouroboros.consciousness_view import describe_consciousness_state
+
+        bg_known, bg_requested = control_value(st, "bg_consciousness_enabled")
+        bg = describe_consciousness_state({}, bg_requested if bg_known and type(bg_requested) is bool else None)
     return {
         "pending_count": snap["pending_count"],
         "running_count": snap["running_count"],
@@ -543,13 +557,14 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "branch": runtime_branch,
         "sha": (runtime_sha or "")[:8],
         "evolution_enabled": bool(evolution_enabled) if evolution_known else None,
-        "bg_consciousness_enabled": bool(bg_requested) if bg_known else None,
+        # Older clients read only the effective position; a saved On is not an effective On.
+        "bg_consciousness_enabled": bg.get("enabled"),
         "state_quality": {"quality": str(state_read.get("quality") or "current"),
                           "source": str(state_read.get("source") or "primary"),
                           "unconfirmed": list(state_read.get("unconfirmed") or [])},
         "evolution_cycle": int(st.get("evolution_cycle") or 0),
         "evolution_state": snap["evolution_state"],
-        "bg_consciousness_state": snap.get("bg_state") or {},
+        "bg_consciousness_state": bg,
         "spent_calls": int(snap["breakdown"].get("physical_calls") or 0) if available else None,
         "subagents_mode": snap["subagents_mode"],
         "subagents_availability": snap["subagents_availability"],

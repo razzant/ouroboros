@@ -85,7 +85,7 @@ def test_root_receipt_records_the_effective_admitted_room(host, monkeypatch, ava
     from tests.test_subagents_mode_messages import mode_settings
 
     values = mode_settings("off" if project_room else "swarm", availability)
-    monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+    monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))  # a new room reads it with strict=True
     room = registry.create_project(host.root, "target") if project_room else {"id": "", "chat_id": 1}
     if project_room:
         update_project_cognition(host.root, room["id"], subagents_mode="swarm")

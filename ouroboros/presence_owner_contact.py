@@ -192,16 +192,17 @@ def private_start_fields(ctx, handle) -> dict:
 
 
 def private_start_refusal(root, evt: dict) -> str:
-    """Admission's own read of a private start, before any project, source or workspace effect: its refusal
-    code, else ``""``. Read the same source projection the worker will consume, not just its reference.
-    This is an internal producer/consumer consistency check, not an untrusted event ingress."""
+    """Admission's own read of a private start: its refusal code, else ``""``. Read the same source projection
+    the worker will consume, not just its reference. This is an internal producer/consumer consistency check,
+    not an untrusted event ingress. The first read precedes any project, source or workspace effect. A start
+    naming a repository or folder (``source``, the new work's resource; the owner's answer is ``source_ref``
+    and ``source_text``) is read again once that is prepared: a refusal then starts nothing, but the Project
+    and folder already prepared stay."""
     from ouroboros.dialogue_provenance import presence_root_carrier
     from ouroboros.store import StoreError
 
     if evt.get("destination") != DESTINATION_OWNER:
         return "private_owner_source_invalid" if evt.get("owner_quote") not in (None, "") else ""
-    if str(evt.get("source") or "").strip():
-        return "private_owner_source_invalid"
     ref = evt.get("source_ref")
     try:
         row = private_answer_row(root, ref)
@@ -220,9 +221,42 @@ def private_start_refusal(root, evt: dict) -> str:
     return "" if matching and not carried and "task_contract" not in evt else "private_owner_source_invalid"
 
 
+def _main_contact_recorded(root, event: dict) -> bool:
+    """Find the frozen private speech in the Main writer's rows after its outbox receipt expires."""
+    from ouroboros import dialogue_store
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.project_dialogue import MAIN_NOTICE_TYPE
+
+    tid, did = event.get("task_id"), event.get("delivery_id")
+    origin = (event.get("progress_meta") or {}).get("presence_contact")
+    if not tid or not did or event.get("chat_id") != WEB_UI_CHAT_ID or not private_main_contact(
+            event.get("progress_meta") or {}, tid):
+        return False
+
+    def matches(entry):
+        row = entry.row
+        return (row.get("delivery_id") == did and row.get("type") == MAIN_NOTICE_TYPE
+                and row.get("direction") == "out" and row.get("task_id") == tid and private_main_row(row)
+                and row.get("presence_contact") == origin and row.get("text") == event["text"])
+
+    try:
+        if any(matches(entry) for entry in dialogue_store.rows_by_identity(root, WEB_UI_CHAT_ID, event["ts"])):
+            return True
+    except Exception:
+        log.debug("Could not read the frozen Main address for %s", did, exc_info=True)
+    # A writer can assign the stored row its own time. Probe just this task's rows.
+    try:
+        return any(matches(entry) for entry in dialogue_store.iter_probes(root, "chat", [("task_id", tid)],
+                                                                          newest_first=True))
+    except Exception:
+        log.debug("Could not read the Main row for %s", did, exc_info=True)
+        return False
+
+
 def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str:
     """Freeze one request on the task, then owe it to the existing message outbox."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.loop_messages import owner_reply_scope
     from ouroboros.project_dialogue import MAIN_NOTICE_TYPE
     from ouroboros.task_store import patch_document
     from ouroboros.tool_access import canonical_data_root
@@ -231,7 +265,8 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
     from supervisor.terminal_delivery import register_pending_delivery
 
     root = canonical_data_root(ctx)
-    rejoined = False
+    rejoined = retrying_refusal = False
+    reply_scope = owner_reply_scope(ctx)
     key, fingerprint = contact_identity(ctx.task_id, "message", {"text": text}, request_id)
     event = {"type": "send_message", "chat_id": WEB_UI_CHAT_ID, "task_id": ctx.task_id,
              "text": text, "format": "markdown", "is_progress": False,
@@ -243,7 +278,7 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
     stamp_lineage(ctx, event)
 
     def freeze(row):
-        nonlocal event, rejoined
+        nonlocal event, rejoined, reply_scope, retrying_refusal
         if not row:
             raise ValueError("the source task is unavailable")
         contacts = dict(row.get("owner_contacts") or {})
@@ -254,14 +289,35 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
             event = copy.deepcopy(prior["event"])
             stamp_lineage(ctx, event)
             rejoined = True
-            return None
-        contacts[key] = {"fingerprint": fingerprint, "event": event}
+            reply_scope = prior.get("reply_scope")
+            retrying_refusal = prior.get("registration_refused") is True
+            if not retrying_refusal:
+                return None
+        contacts[key] = {"fingerprint": fingerprint, "event": event, "reply_scope": reply_scope}
         return {**row, "owner_contacts": contacts}
 
     patch_document(root, ctx.task_id, freeze)
-    if not register_pending_delivery(root, event):
+    # Only the caller which froze this key or claimed a refused registration may newly owe it.
+    # A freeze alone (including one written by an older version) leaves its outcome unknown.
+    first_admission = not rejoined or retrying_refusal
+    standing = {} if first_admission else {"recorded": None}
+    if not register_pending_delivery(root, event, standing=standing):
+        if first_admission:
+            def refused(row):
+                contacts = dict(row["owner_contacts"])
+                contacts[key] = {**contacts[key], "registration_refused": True}
+                return {**row, "owner_contacts": contacts}
+            patch_document(root, ctx.task_id, refused)
         raise ValueError("private message retained, but delivery registration is unavailable; retry the same request")
-    mode = deliver_owner_event(ctx, event)
+    if state := standing.get("state"):
+        if state == "unknown":
+            if not _main_contact_recorded(root, event):
+                raise ValueError("earlier private Main contact could not be verified; this retry sent nothing")
+            state = "recorded in Main; transport acknowledgment no longer kept"
+        return f"OK: rejoined existing Main delivery {key} ({state}); source work {ctx.task_id}."
+    size = reply_scope.get("size") if isinstance(reply_scope, dict) else None
+    revision = size if size is not None and owner_reply_scope(ctx, prefix_size=size) == reply_scope else None
+    mode = deliver_owner_event(ctx, event, retain_dialogue=isinstance(reply_scope, dict), reply_revision=revision)
     if rejoined:
         return f"OK: rejoined existing Main delivery {key}; source work {ctx.task_id}."
     return f"OK: Main message {key} {'accepted' if mode == 'live' else 'queued'} for delivery; source work {ctx.task_id}."

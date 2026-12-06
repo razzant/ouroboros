@@ -109,7 +109,7 @@ def test_a_late_critic_reads_moved_out_prose_from_its_retained_source_or_is_told
     harness.monkeypatch.setattr("ouroboros.tools.plan_evidence.EVIDENCE_PER_ITEM_BYTES", 1_000)
     _call(ctx, ask=["s4"], message="another late critic")
     content = _content(sub, 3, "s4")
-    assert said[0] not in content and "s1 (m/a) answered:\n  (prose not delivered:" in content
+    assert said[0] not in content and "s1 (model not reported; requested m/a) answered:\n  (prose not delivered:" in content
     assert "larger than one attachment" in content and f"retained at {first['reply_ref']['ref']['path']}" in content
     assert "answered:\n-" not in content and "answered:\n\n" not in content and not content.rstrip().endswith("answered:"), \
         "never silent emptiness"

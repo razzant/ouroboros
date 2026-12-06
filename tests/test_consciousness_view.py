@@ -100,8 +100,14 @@ def test_off_says_its_position_and_how_many_places_are_heard_not_answered(brief,
     assert (described["status"], described["detail"], described["position"], described["position_short"]) == (
         "disabled", detail, position, position)
     on = view.describe_consciousness_state(snapshot, True)
-    assert "heard" not in on["detail"] and on["position"] == (
-        "Also on its own" if brief == [] else "Also on its own and in places")
+    assert "heard" not in on["detail"]
+    if brief == "missing":
+        assert on["enabled"] is None and on["saved_enabled"] is True
+        assert on["status"] == "starting"
+        assert on["position"] == on["position_short"] == "Saved switch: On"
+    else:
+        assert on["enabled"] is True
+        assert on["position"] == ("Also on its own" if brief == [] else "Also on its own and in places")
 
 
 def test_my_map_names_each_circle_once_with_its_whole_words_and_my_placements(monkeypatch, tmp_path):

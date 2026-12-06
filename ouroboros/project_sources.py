@@ -14,9 +14,10 @@ confirmation gate. `init_git` is OPT-IN ONLY: an attach NEVER auto-runs `git ini
 on the owner's folder without the flag (the folder belongs to the owner; mutating
 it is a decision, not a default).
 
-Clone doctrine: server-side, atomic (clone into a ``.tmp.<pid>`` sibling, rename
-into place on success), never interactive (``GIT_TERMINAL_PROMPT=0`` + null
-askpass), with a TYPED ``auth_required`` classification so the UI can say
+Clone doctrine: server-side, atomic and exclusive (each call clones into a hidden staging
+folder of its own in the projects root and publishes it under a name nobody holds, never
+replacing an entry), never interactive (``GIT_TERMINAL_PROMPT=0``
++ null askpass), with a TYPED ``auth_required`` classification so the UI can say
 "this repo needs credentials" instead of dumping a git stderr blob.
 
 Durable-folder doctrine: a Project's ``working_dir`` outlives every task of its room,
@@ -36,8 +37,8 @@ import logging
 import os
 import pathlib
 import re
-import shutil
 import subprocess
+import uuid
 from typing import Any, Optional
 
 from ouroboros.platform_layer import bootstrap_process_path
@@ -293,28 +294,50 @@ def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str
     ``invalid_url`` / ``exists`` / ``auth_required`` / ``clone_failed`` /
     ``work_root_unavailable`` otherwise.
 
-    Atomicity: clones into ``<dest>.tmp.<pid>`` then renames into place, so an
-    interrupted clone never leaves a half-usable project folder. Non-interactive:
+    Ownership: each call creates its own hidden staging folder, an ordinary direct child of the
+    projects root (same volume and inherited permissions as any folder made there, skipped by
+    readers of dot names), clones into it and publishes that folder itself. It removes or
+    publishes no other preparation's tree, so concurrent calls for one destination cannot corrupt
+    each other; on return it tries to remove its own unpublished staging (read-only Git objects
+    included) and logs a leftover. A hard stop can still leave one hidden ``.clone-*`` folder.
+    Publication never replaces an existing name, so an occupied destination (an earlier entry, a
+    sibling clone that won, an empty folder claimed meanwhile) stays untouched and this call
+    returns ``exists``; see ``_publish``. Non-interactive:
     ``GIT_TERMINAL_PROMPT=0`` + null askpass — a private repo fails FAST with the
     typed ``auth_required`` instead of hanging on a hidden prompt."""
     url = str(git_url or "").strip()
     if not valid_git_url(url):
         return "", "invalid_url", "git_url must be an https://, ssh:// or user@host:path git URL"
     from ouroboros.config import get_subagent_projects_root
+    from ouroboros.force_remove import force_rmtree
     from ouroboros.launch_roots import WorkRootUnavailable
 
     try:
         projects_root = pathlib.Path(get_subagent_projects_root()).expanduser()
     except WorkRootUnavailable as exc:
         return "", "work_root_unavailable", str(exc)
-    projects_root.mkdir(parents=True, exist_ok=True)
     name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(dest_name or "").strip()).strip("-.") or derive_repo_dir_name(url)
     dest = projects_root / name
-    if dest.exists():
+    if os.path.lexists(dest):  # a dangling link is an entry too
         return "", "exists", f"destination already exists: {dest}"
-    tmp = projects_root / f"{name}.tmp.{os.getpid()}"
-    if tmp.exists():
-        shutil.rmtree(tmp, ignore_errors=True)
+    staging = projects_root / f".clone-{uuid.uuid4().hex}"
+    try:
+        projects_root.mkdir(parents=True, exist_ok=True)
+        os.mkdir(staging)  # exclusive and ordinary: never an existing folder, never mkdtemp's private mode
+    except OSError as exc:
+        return "", "clone_failed", f"could not prepare a staging folder in {projects_root}: {exc}"
+    try:
+        return _clone_and_publish(url, staging, dest)
+    finally:
+        if os.path.lexists(staging):  # not published
+            force_rmtree(staging)
+            if os.path.lexists(staging):
+                log.warning("Could not remove the clone staging folder %s; it holds no Project and can be deleted",
+                            staging)
+
+
+def _clone_and_publish(url: str, staging: pathlib.Path, dest: pathlib.Path) -> tuple[str, str, str]:
+    """``clone_project_repo``'s clone into its own empty staging and the publication of that folder."""
     bootstrap_process_path()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -322,25 +345,72 @@ def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str
     env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
     try:
         proc = subprocess.run(
-            ["git", "clone", "--", url, str(tmp)],
+            ["git", "clone", "--", url, str(staging)],
             capture_output=True, text=True, timeout=CLONE_TIMEOUT_SEC, env=env,
         )
     except subprocess.TimeoutExpired:
-        shutil.rmtree(tmp, ignore_errors=True)
         return "", "clone_failed", f"clone timed out after {CLONE_TIMEOUT_SEC}s"
     except Exception as exc:  # noqa: BLE001
-        shutil.rmtree(tmp, ignore_errors=True)
         return "", "clone_failed", f"{type(exc).__name__}: {exc}"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
-        shutil.rmtree(tmp, ignore_errors=True)
         lowered = detail.lower()
         if any(marker in lowered for marker in _AUTH_MARKERS):
             return "", "auth_required", detail[:600]
         return "", "clone_failed", detail[:600] or "git clone failed"
     try:
-        tmp.rename(dest)
+        published = _publish(staging, dest)
     except OSError as exc:
-        shutil.rmtree(tmp, ignore_errors=True)
-        return "", "clone_failed", f"rename into place failed: {exc}"
+        return "", "clone_failed", f"could not move the clone into place: {exc}"
+    if not published:
+        return "", "exists", f"destination already exists: {dest}"
     return str(dest), "", ""
+
+
+def _publish(staging: pathlib.Path, dest: pathlib.Path) -> bool:
+    """Move the finished checkout to ``dest`` without replacing an entry; False when ``dest`` is taken.
+
+    Normally one native no-replace rename. On Windows that is its own rename, so any error there but an
+    occupied name is the failure, EINVAL (CPython's reading of unlisted codes) included. Where a POSIX
+    volume lacks it (``UNAVAILABLE_ERRNOS``: exFAT, NFS, some FUSE mounts), the name is claimed by an
+    exclusive ``mkdir``, as Genesis claims its folders, and the checkout renamed over this call's own
+    empty claim: a claim that gained
+    content refuses that rename and stays. On failure only the still-empty claim is removed; if even
+    that fails, the failure stands and the leftover claim is logged. A hard stop between the two
+    steps can leave that empty folder, which later preparations read as taken."""
+    from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, rename_exclusive
+
+    try:
+        rename_exclusive(staging, dest)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        if os.name == "nt" or exc.errno not in UNAVAILABLE_ERRNOS:
+            raise
+    try:
+        os.mkdir(dest)
+    except FileExistsError:
+        return False
+    try:
+        os.rename(staging, dest)
+    except OSError:
+        try:
+            os.rmdir(dest)  # refuses a claim that gained content: someone else's now
+        except OSError:
+            if _holds_foreign_entry(dest):
+                return False
+            if os.path.lexists(dest):
+                log.warning("Could not remove the folder %s this clone claimed before its publication failed; "
+                            "it holds no Project and can be deleted while empty", dest)
+        raise
+    return True
+
+
+def _holds_foreign_entry(dest: pathlib.Path) -> bool:
+    """After a failed publication: whether ``dest`` now holds what this call did not make (content in its
+    claim, or another entry in its place) rather than its own still-empty claim."""
+    try:
+        return os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)) or bool(os.listdir(dest))
+    except OSError:
+        return False

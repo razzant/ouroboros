@@ -821,6 +821,7 @@ COMPANION_COUNTERS = {
     "cold-custody": ("writes",),
     "schedule-admission": ("writes",),
     "held_continuation_recheck": ("writes",),
+    "archive_recovery": ("replace",),  # the expanded shared checkpoint's whole state, frozen once (store_actor_source_bytes)
     "pause_notice_replay": ("writes",),
     "post_task_synthesis_recovery": ("writes",),
     "subscription-census": ("open",),  # the engine's descriptor, read once a census file exists

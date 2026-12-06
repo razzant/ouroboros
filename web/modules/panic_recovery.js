@@ -412,7 +412,10 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             // force, a state that cannot be read, an independent pause...) is said in the host's words.
             if (status === 409 && errorCode(error) === 'panic_selection_changed') return { kind: 'changed' };
             if (status === 404) return { kind: 'gone' };
-            if (status >= 400 && status < 500) return { kind: 'refused', words: resumeRefusalWords(error) };
+            // A marked 503 is the supervisor's refusal of this attempt (#3891), said in its words as a 409;
+            // an unmarked 503 below stays no answer. The row's own Stop/choice availability is unchanged.
+            if ((status >= 400 && status < 500) || (status === 503 && error?.body?.resume_refused === true))
+                return { kind: 'refused', words: resumeRefusalWords(error) };
             // A server failure, a lost answer or the lifetime proves nothing: no answer, which is no refusal.
             return { kind: 'unknown' };
         }

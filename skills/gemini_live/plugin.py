@@ -316,7 +316,10 @@ class GeminiSession(JsonSession):
     async def open(self):
         await self.connect_wire()
         self._claim_resumption()
-        await self.write(self.events[0])
+        # The largest message of the opening is the first thing this socket shows about its line: the setup with
+        # the whole fitted context, or the pictures a fresh fit carries after it.
+        largest = max(self.events, key=lambda event: len(canonical_json(event).encode()))  # bytes: the wire's unit
+        await (self.write_opening if self.events[0] is largest else self.write)(self.events[0])
         handshake = []
         while True:
             event = await self.read()
@@ -324,7 +327,7 @@ class GeminiSession(JsonSession):
             if 'setupComplete' in event:
                 break
         for event in self.events[1:]:
-            await self.write(event)
+            await (self.write_opening if event is largest else self.write)(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -650,9 +653,10 @@ class GeminiSession(JsonSession):
             self.input_modalities.add('audio')
             await self.write({'realtimeInput': {'audio': {'mimeType': 'audio/pcm;rate=16000',
                 'data': base64.b64encode(command.pcm).decode()}}})
+            self.heard(len(command.pcm) / 32000)
         elif isinstance(command, Video):
             self.input_modalities.update(('image', 'video'))
-            await self.write({'realtimeInput': {'video': {'mimeType': command.mime,
+            await self.write_picture({'realtimeInput': {'video': {'mimeType': command.mime,
                 'data': base64.b64encode(command.data).decode()}}})
         elif isinstance(command, Interrupt):
             pass  # Gemini's VAD owns interruption.
@@ -676,7 +680,7 @@ class GeminiSession(JsonSession):
                         if part.get('type') == 'image_url':
                             inline = image_part(part)['inlineData']
                             self.input_modalities.update(('image', 'video'))
-                            await self.write({'realtimeInput': {'video': inline}})
+                            await self.write_picture({'realtimeInput': {'video': inline}})
                 elif not message.get('tool_calls'):
                     other.append(message)
             if responses:
@@ -704,7 +708,7 @@ class GeminiSession(JsonSession):
             else:
                 respond = not isinstance(command, ContextUpdate) or command.respond
                 self.turn_busy = respond
-                images, turns, records = [], [], []
+                images, turns, records, shown = [], [], [], 0
 
                 def user_turn():  # the rows since the last model turn, in today's labelled user-role text
                     if records:
@@ -716,7 +720,6 @@ class GeminiSession(JsonSession):
                 else:
                     # An image in a live update (a screenshot's result, a picture typed into the room) goes as an
                     # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
-                    shown = 0
                     for message in command.messages:
                         from ouroboros.live_conversation import GENERATED_SPEECH
                         from ouroboros.llm_messages import project_wire_messages
@@ -741,8 +744,9 @@ class GeminiSession(JsonSession):
                             record['content'] = shaped
                         records.append(record)
                     user_turn()
-                try:
-                    await self.write({'clientContent': {'turns': turns, 'turnComplete': respond}})
+                try:  # a message that carries a picture holds the line like any other picture: measured and repaid
+                    await (self.write_picture if shown else self.write)(
+                        {'clientContent': {'turns': turns, 'turnComplete': respond}})
                 except BaseException:
                     self.turn_busy = False  # no turn was asked for: a resumed session must not wait for one to end
                     raise

@@ -146,6 +146,16 @@ test('Safety inherits account, processing and a user-set window only as far as i
         /Account: checker · Processing: Fast/, 'a Safety pin wins without changing the inherited tier');
 });
 
+test('a named subscription shows its computer, model and account before Start', () => {
+    const main = 'claudexor@studio-server::codex=gpt-remote';
+    const html = summaryOf({ mainModel: main, lightModel: '', modelAccounts: { main: 'work' } }).step.html();
+    const assignments = Object.fromEntries(rows(html, 'assignments'));
+    assert.equal(Object.fromEntries(rows(html, 'choices'))['Main model'], 'studio-server · Codex · gpt-remote · Account: work');
+    assert.match(assignments.Light, /^Uses Main · studio-server · Codex · gpt-remote · Auto rotation/);
+    assert.match(assignments['Safety Supervisor'], /^Uses Light · studio-server · Codex · gpt-remote · Account: work/);
+    assert.deepEqual(rows(html, 'limits'), [['When quota runs out', 'Waits for the reset, then continues']]);
+});
+
 test('each reviewer names the computer its seat runs on and its account or Auto, as the Agents editor reads the row', () => {
     const entry = (id, route, extra = {}) => ({ subagent_id: id, review_eligible: true, route, ...extra });
     const worker = (id, pin) => entry(id, { kind: 'agent_session', target_id: 'codex=gpt-test', ...(pin ? { credential_profile_id: pin } : {}) });

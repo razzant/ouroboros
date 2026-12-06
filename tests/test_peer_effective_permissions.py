@@ -223,7 +223,6 @@ def test_the_door_refuses_new_work_where_it_could_not_answer_or_a_panic_holds_an
     """The letter door enforces the same reading the card states: a Silent place hears a message but refuses a work
     letter (``link_silent``: its answer could not leave); a Panic awaiting my human's return refuses new work
     (``panic_hold``, a mock of the switch's one reading) while a message is still only captured. Neither starts work."""
-    from ouroboros import place_projection
     from ouroboros.install_identity import acting_as
     from ouroboros.places import AUTHOR_OWNER, edit_place
 
@@ -239,7 +238,7 @@ def test_the_door_refuses_new_work_where_it_could_not_answer_or_a_panic_holds_an
     assert view["peer_effective"] == {"messages": True, "assignments": False, "reason": "silent"}
     with acting_as(pair.root_b):
         edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state="active")
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "panic")
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: True)
     with receiver_client(pair, monkeypatch) as client:
         held = client.post("/api/letters", json=letter(), headers=pair.headers())
         assert held.status_code == 403 and held.json()["refusal_code"] == "panic_hold", held.text

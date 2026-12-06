@@ -37,6 +37,7 @@ import pathlib
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ouroboros.tool_capabilities import PAGEABLE_TOOL_RESULTS, requested_call_view
+from ouroboros.tool_call_log import batch_member_not_started
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +97,8 @@ def typed_result_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
     meta = row.get("result_meta") if isinstance(row.get("result_meta"), Mapping) else {}
     typed = row.get("tool_result")
     facts: Dict[str, Any] = {"is_error": row.get("is_error") if isinstance(row.get("is_error"), bool) else None}
+    if batch_member_not_started(row):
+        facts["is_error"] = False
     status = getattr(typed, "status", None) or meta.get("tool_result_status") or meta.get("status")
     code = getattr(typed, "code", None) or meta.get("tool_result_code")
     if status:
@@ -128,9 +131,12 @@ def delivery_notes(ctx: Any, results: Sequence[Mapping[str, Any]]) -> list:
     from ouroboros.mark_anchors import anchored_note
 
     if ctx is not None:  # the closed roads count as said once only when a returned result carries them
-        settle_entry(ctx, (str(row.get("result") or "") for row in results))
+        settle_entry(ctx, (str(row.get("result") or "") for row in results if not batch_member_not_started(row)))
     notes = []
     for row in results:
+        if batch_member_not_started(row):
+            notes.append(DeliveryNote())
+            continue  # a placeholder must not consume a one-time mark on the action
         view = (getattr(row.get("tool_result"), "meta", None) or {}).get("read_view") or {}
         notes.append(DeliveryNote(anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}), read_contact(
             ctx, view["target"]) if ctx is not None and row["fn_name"] == "read_file" and view.get("target") else ""))

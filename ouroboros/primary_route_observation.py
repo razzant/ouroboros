@@ -10,8 +10,13 @@ records a route transition.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
+
+from ouroboros.model_slots import local_lane_label
+
+log = logging.getLogger(__name__)
 
 OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
@@ -40,7 +45,7 @@ def _payment_basis(name: str, local: bool) -> str:
 
     if local:
         return "the built-in local route has no provider charge"
-    provider = provider_for_model(name)
+    provider = provider_for_model(name, use_local=False)
     if provider == "claudexor":
         return "a Claudexor model route; its account selection does not establish billing"
     if provider == "openai-compatible":
@@ -50,7 +55,7 @@ def _payment_basis(name: str, local: bool) -> str:
         from ouroboros.credential_refusal import CredentialMissing
 
         try:
-            plan = description.get(capability_base_url(name))
+            plan = description.get(capability_base_url(name, use_local=False))
         except CredentialMissing:  # the notice must not preempt the named connection's own admission verdict
             plan = None
         if plan:
@@ -153,7 +158,7 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
 
     overrides = waiter.overrides if waiter else None
     name, local, account = route_binding(model, use_local, role, overrides=overrides)
-    if not local and provider_for_model(name) == "claudexor":
+    if provider_for_model(name, use_local=local) == "claudexor":
         _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
                                      overrides=overrides)
         if bound is not None:
@@ -166,9 +171,9 @@ def _route_words(binding, *, pin_note: bool = False) -> str:
 
     name, local, account = binding
     note = ""
-    if not local and provider_for_model(name) == "claudexor" and account is not None:
+    if provider_for_model(name, use_local=local) == "claudexor" and account is not None:
         note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
-    return f"{name}{' (local)' if local else ''}{note}"
+    return f"{local_lane_label(name, local)}{note}"
 
 
 def fallback_route_words(tool_ctx, model: str, use_local: bool, role: str, waiter, *, pin_note: bool = False,
@@ -235,8 +240,8 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     def label(binding, route_role: str) -> str:
         name, local, account = binding
         if local:
-            return f"{name} (local) (role {route_role})"
-        provider = provider_for_model(name)  # the configured transport, never a payment basis
+            return f"{local_lane_label(name, local)} (role {route_role})"
+        provider = provider_for_model(name, use_local=False)  # the configured transport, never a payment basis
         account_text = f"; account {account or 'Auto'}" if provider == "claudexor" and account is not None else ""
         return f"{name} (role {route_role}{account_text}) via {provider}"
 
@@ -245,7 +250,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     reported = event_token_counts(call) if isinstance(call.get(REPORTED_TOKENS_KEY), dict) else {}
 
     def tariff(name: str, local: bool, provider: str = "") -> str:
-        provider = provider or ("local" if local else provider_for_model(name))
+        provider = provider or provider_for_model(name, use_local=local)
         return "" if provider == "local" else "; " + cached_tariff_text(name, provider, reported.get("prompt_tokens"))
 
     if not answered:
@@ -349,7 +354,7 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
         did = f"The host read it as a size refusal by {basis}; that route gave no answer."
     else:
         did = f"The host filed it as {_failure_words(kind)}, established no size cause and changed nothing in the request for it."
-    return (f"[ATTEMPT FACTS] The attempt before this request, on {model}{' (local)' if use_local else ''}, ended without "
+    return (f"[ATTEMPT FACTS] The attempt before this request, on {local_lane_label(model, use_local)}, ended without "
             f"a usable answer at {failure.get('ts') or 'an unrecorded time'}{' with HTTP ' + str(failure['status_code']) if failure.get('status_code') else ''}"
             f"{': ' + '; '.join(said) if said else '; it carried no sentence the host can quote'}.{size} {did}"
             + (f" {_DIAGNOSTIC_POINTER}" if "[cut here]" in "".join(said) else ""))
@@ -688,7 +693,7 @@ def observe_primary_route(ctx) -> str:
         observed = {"kind": "local_serving_metadata", "source": local.get("source")} if local.get("confirmed") else {}
     else:
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
-        if provider_for_model(target[0]) == "claudexor":
+        if provider_for_model(target[0], use_local=False) == "claudexor":
             from ouroboros.claudexor_observations import quota_observation
             # Quota first: a read inside the engine, so the catalog's upstream discovery
             # cannot starve it; both share this one budget, and either may fail alone.
@@ -751,7 +756,7 @@ def _request_binding(receipt: dict) -> list | None:
     name, local = receipt.get("model"), receipt.get("use_local")
     if not isinstance(name, str) or not name or not isinstance(local, bool):
         return None
-    account = call_account(receipt) if not local and provider_for_model(name) == "claudexor" else ""
+    account = call_account(receipt) if provider_for_model(name, use_local=local) == "claudexor" else ""
     return [name, local, account] if account is not None else None
 
 
@@ -838,17 +843,148 @@ def held_primary_view(owner, plan, start_mode, *, model: str, use_local: bool, r
 
 
 def hold_selection(owner, addresses, *, owner_note: bool) -> None:
-    """Forms I select while another route acts stay mine on the held primary view too; a form the held view
-    cannot take releases the hold, so a return keeps the acting view with my choice instead of losing it."""
-    held = getattr(owner, "_primary_view", None)
-    if held is None or not addresses:
+    """Forms I select stay mine (``_view_forms``): each applied selection's addresses in the order I gave and applied
+    them, an address chosen again moving to its latest place, so the list never outgrows the forms there are; the rows
+    of my human my note took in with them (``memory_floor.capsule_rows``: beside a range, the open rows it groups)
+    stand before them as rows I named. Replayed in that order on another level or capture
+    (``memory_floor.level_with``: a Max I ask back, ``loop_routes._max_frame``; a cold restore, ``restored_selection``)
+    it does what my choices did, a later one still undoing or unfolding an earlier one (a page's link, its lead, its
+    link again; a list, then a note's label or ``:whole``); the window's other cuts never enter it. While another route
+    acts they stand on the held primary view too; a form the held view cannot take without folding other owner words
+    releases the hold, so a return keeps the acting view with my choice instead of losing it."""
+    if not addresses:
         return
-    from ouroboros.memory_floor import select_view
+    from ouroboros.memory_floor import capsule_rows, kept_level, select_view
+    from ouroboros.section_floor import own_view
 
+    taken_in = capsule_rows(getattr(owner, "context_fit_plan", None), addresses,
+                            getattr(owner, "active_context_mode", "") or "max") if owner_note else {}
+    selected = [*(f"F7:{ident}" for ident in taken_in), *addresses]
+    history = [*(getattr(owner, "_view_forms", None) or ()), *selected]
+    owner._view_forms = list(reversed(dict.fromkeys(reversed(history))))
+    held = getattr(owner, "_primary_view", None)
+    if held is None:
+        return
+    plan, mode = own_view(held[1]), held[1].initial_mode  # the capture select_view draws from, a kept start aside
     try:
-        owner._primary_view = (held[0], select_view(held[1], held[1].initial_mode, addresses, owner_note=owner_note))
+        if any(form.startswith("F7a:") for form in addresses):
+            from ouroboros.memory_view import snapshot_from_json
+
+            snapshot = snapshot_from_json(plan.core.memory_view_json)
+            if waiting_ranges(snapshot, kept_level(snapshot, plan.projection(mode).memory_facts), owner._view_forms):
+                owner._primary_view = None
+                return
+        owner._primary_view = (held[0], select_view(plan, mode, selected, owner_note=owner_note))
     except ValueError:
         owner._primary_view = None
+
+
+WAITS = " (it waits: my human's newer words there keep their own addresses)"  # a range a replay holds back
+
+
+def _unnamed_words(snapshot, shown, forms) -> bool:
+    """``shown`` (a level's addressed ids by step) keeps uncovered words of my human at their own addresses that no row
+    I chose names: the window shortened them, and no note of mine covers them."""
+    named = {form[3:] for form in forms if form.startswith("F7:")}
+    unnamed = set(shown.get("F7", ())) - named
+    return bool(unnamed) and any(row["address"] in unnamed and not (row.get("carried") or row.get("immune"))
+                                 for row in (snapshot.room or {}).get("lane1") or ())
+
+
+def waiting_ranges(snapshot, level, forms) -> list:
+    """My ranges of rows (``F7a``) that wait on ``level`` (``replay_forms``): it holds none, beside such words."""
+    shown = dict(level.addressed)
+    return [] if shown.get("F7a") or not _unnamed_words(snapshot, shown, forms) else [
+        form for form in forms if form.startswith("F7a:")]
+
+
+def replay_forms(snapshot, level, forms, absent: list):
+    """``(level, waiting)``: the forms I chose replayed in my order on ``level`` of a capture (``memory_floor.level_with``
+    with my note's authority; ``absent`` collects what this capture lacks) and the ranges that wait. A range of rows
+    (``F7a``) never takes in uncovered words of my human that no row I chose names (``_unnamed_words``): they keep
+    their own addresses and the range stays in my list. Where ``level`` already held the range (it stood there with
+    them, or it is the window's own cut), nothing waits; a walk never adds such words to a range (``fit_memory_view``)."""
+    from ouroboros.memory_floor import level_with
+
+    chosen = level_with(snapshot, level, forms, owner_note=True, refused=absent)
+    shown = dict(chosen.addressed)
+    if not shown.get("F7a") or dict(level.addressed).get("F7a") or not _unnamed_words(snapshot, shown, forms):
+        return chosen, []
+    ranges = [form for form in forms if form.startswith("F7a:")]
+    return level_with(snapshot, level, [form for form in forms if form not in ranges], owner_note=True, refused=[]), ranges
+
+
+class FormReplay:
+    """``choose_level`` of a fit (``context_fit._view_projections``): the forms I chose replayed on each level it prices,
+    reusing only the last result; numeric prices already have their own memo. ``absent`` names what this capture lacks. A capture that
+    cannot read my memory now (``journal_unreadable``, an import still filling it) takes none and proves none gone."""
+
+    def __init__(self, forms) -> None:
+        self.forms, self.absent, self.last, self.snapshot = tuple(forms), [], None, None
+
+    def __call__(self, snapshot, level):
+        if snapshot is not self.snapshot:
+            self.snapshot, self.last = snapshot, None
+            self.absent.clear()
+        if not snapshot.active:
+            return level
+        if self.last is None or level != self.last[0]:
+            absent: list = []
+            self.last = level, replay_forms(snapshot, level, self.forms, absent)[0]
+            self.absent[:] = list(dict.fromkeys(absent))
+        return self.last[1]
+
+    def waiting(self, facts) -> list:
+        """The ranges that wait on the level a projection's ``facts`` name (``memory_floor.kept_level``)."""
+        from ouroboros.memory_floor import kept_level
+
+        snapshot = self.snapshot
+        return [] if snapshot is None or not snapshot.active else waiting_ranges(snapshot, kept_level(snapshot, facts), self.forms)
+
+
+def form_replay(owner, plan=None):
+    """A ``FormReplay`` of the forms I chose (``_view_forms``) for work my human runs in Max (``plan``'s, else the work's
+    own plan): there a Max I ask back and a restore keep them. None where I chose none, or my human chose Low or Nano:
+    their view is theirs, my earlier choices replayed nowhere."""
+    forms = tuple(getattr(owner, "_view_forms", None) or ())
+    plan = getattr(owner, "context_fit_plan", None) if plan is None else plan
+    return FormReplay(forms) if forms and getattr(plan, "preferred_mode", "") == "max" else None
+
+
+def restored_selection(owner, plan, messages: list):
+    """``plan``, a cold restore's new capture before its route fits it (``owner_wait.rebind_restored_route``), with the
+    forms I chose replayed in my order on each of its views (``replay_forms``): that fit then counts and keeps them,
+    and its view shows them, as the work I left did, whether or not a Max I asked back still waits; its walk prices
+    every cut with them again (``FormReplay``, ``loop_model_call._rebind_context_fit_plan``). An address this capture
+    lacks leaves my list; it and a range that waits are named once in a host row of ``messages``. Unchanged where
+    there is no such replay (``form_replay``: none chosen, or my human's own Low or Nano), the capture holds no memory,
+    cannot read it now (``journal_unreadable``, an import still filling it: that proves no form gone, so my list stays
+    whole) or a replay fails (logged)."""
+    from ouroboros.memory_floor import MODES, kept_level, select_view
+    from ouroboros.memory_view import snapshot_from_json
+
+    forms, memory = list(getattr(owner, "_view_forms", None) or ()), getattr(getattr(plan, "core", None), "memory_view_json", "")
+    absent, waiting, chosen = [], [], plan
+    try:
+        snapshot = snapshot_from_json(memory) if form_replay(owner, plan) is not None and memory else None
+        for mode in MODES if snapshot is not None and snapshot.active else ():
+            if getattr(plan, f"{mode}_projection", None) is not None:
+                waits = replay_forms(snapshot, kept_level(snapshot, chosen.projection(mode).memory_facts), forms, absent)[1]
+                waiting += waits
+                chosen = select_view(chosen, mode, [form for form in forms if form not in waits], owner_note=True, refused=[])
+    except Exception:  # an optional replay never costs the restore its work: the capture stays as it was
+        log.warning("The forms I chose could not be replayed on this capture", exc_info=True)
+        return plan
+    absent, waiting = list(dict.fromkeys(absent)), list(dict.fromkeys(waiting))
+    if absent:
+        owner._view_forms = [form for form in forms if form not in absent]
+    if absent or waiting:
+        from ouroboros.loop_messages import _append_or_merge_user_message
+
+        _append_or_merge_user_message(messages, "[Context view] The memory forms I chose stand on this capture of my "
+                                      "memory too, except these, which this capture does not take: "
+                                      f"{', '.join([*absent, *(form + WAITS for form in waiting)])}.")
+    return chosen
 
 
 def _record_authoring_handover(

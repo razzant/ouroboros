@@ -109,12 +109,7 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
         raise unavailable(route, "kind_mismatch" if named_elsewhere else "missing")
     if not _enabled(row):
         raise unavailable(route, "disabled")
-    if not _ready(route.kind, row.get):
-        if _keyed(route.kind):
-            from ouroboros.credential_refusal import CredentialMissing
-
-            raise CredentialMissing(route.kind, route.connection, route.model)
-        raise unavailable(route, "missing")
+    require_connection_credential(route, read, rows)
     return lambda field, default="": row.get(field, default)
 
 
@@ -127,6 +122,17 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
     return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+
+
+def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
+    """Raise the connection's typed refusal for an absent credential or endpoint."""
+    if _has_credential(route, read, rows):
+        return
+    if _keyed(route.kind):
+        from ouroboros.credential_refusal import CredentialMissing
+
+        raise CredentialMissing(route.kind, route.connection, route.model)
+    raise unavailable(route, "missing")
 
 
 def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
@@ -529,9 +535,8 @@ def connection_dispatch_account(route: RouteParts, snapshot: tuple) -> str:
 
 def api_connection_for_model(model: str, use_local: bool) -> str:
     """The model's API connection picker id, or empty for a local or subscription model."""
-    route = parse_model_route(model)
-    return connection_id(route.kind, route.connection) if (
-        not use_local and route.valid and not route.local and route.kind in PROVIDER_KINDS) else ""
+    route = parse_model_route(model, use_local=use_local)
+    return connection_id(route.kind, route.connection) if route.valid and route.kind in PROVIDER_KINDS else ""
 
 
 def live_connection_account(model: str) -> str:
@@ -539,7 +544,7 @@ def live_connection_account(model: str) -> str:
     snapshot = settings_snapshot()
     if snapshot is None:
         return ""
-    account = connection_dispatch_account(parse_model_route(model), snapshot)
+    account = connection_dispatch_account(parse_model_route(model, use_local=False), snapshot)
     return account if settings_snapshot() == snapshot else ""
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -590,20 +591,29 @@ console.log(JSON.stringify(JSON.parse(text).map(([row, late]) => [taskOutcomeSev
     return json.loads(checked.stdout)
 
 
-def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser():
+def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser(tmp_path):
     """The late projection keeps every fact a finished card's status and cause readers take (``current_outcome``):
     each record of the browser/host parity fixture reads alike whole and projected, through ``outcome_phase`` and
     ``_completion_verdict`` and through their twins ``taskOutcomeSeverity``, ``taskReasonDetail`` and the terminal
-    summary; an exhausted delivery keeps its saved-answer pointer."""
+    summary; a reread keeps the delivery reason and any saved-answer pointer."""
     import pathlib
+    from unittest.mock import patch
 
-    from ouroboros.late_review_marks import current_outcome
+    from ouroboros.late_review_marks import current_card_outcome, current_outcome
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_dialogue import _completion_verdict, outcome_phase
+    from ouroboros.terminal_projection import completion_notice
 
     fixture = pathlib.Path(__file__).resolve().parents[1] / "web" / "tests" / "fixtures" / "outcome_phase_parity.json"
     records = [case["record"] for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]]
     pairs = [(record, current_outcome(record, record.get("terminal_delivery"))) for record in records]
+    quota = {"status": "failed", "reason_code": "final_message", "outcome_axes": {
+        "execution": {"status": "infra_failed", "reason_code": "resource_refusal_no_resend"}},
+        "model_execution": {"used_model": "prior-model", "source": "usable_solve_response", "resource_refusal": {
+            "transport_reason": "quota", "reason": "private diagnostic", "unstarted_request": {"attempt": 1, "round": 2}}}}
+    card = current_outcome(quota)
+    assert card["card_quota_refusal"] is True and "model_execution" not in card and card["reason_code"] == "final_message"
+    pairs.append((quota, card))
     for whole, projected in pairs:
         assert (outcome_phase(projected, {}), _completion_verdict(projected, {})) == (
             outcome_phase(whole, {}), _completion_verdict(whole, {}))
@@ -615,7 +625,24 @@ def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_bro
               "terminal_delivery": {"state": "exhausted", "preserved_path": "/saved/answer.md"}}
     pairs.append((ending, current_outcome(stored, {"state": "exhausted", "delivery_id": "d1",
                                                    "preserved_path": "/saved/answer.md"})))
-    views = _js_views([[row, None] for pair in pairs for row in pair])
+    sample = {**stored, "task_id": "delivery-parity", "chat_id": 1}
+    with patch("supervisor.terminal_delivery.lineage_chat_id", side_effect=ValueError("room unavailable")) as lookup:
+        unknown = current_card_outcome(tmp_path, sample, {"state": "unknown"})
+    lookup.assert_called_once()
+    registry = tmp_path / "state" / "terminal_deliveries.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text('{"pending": []}', encoding="utf-8")  # invalid registry shape
+    cases = [
+        (unknown, "Delivery of this final answer is unconfirmed. The result is in task details."),
+        (current_card_outcome(tmp_path, sample),
+         "Delivery of the final answer could not be confirmed because the delivery registry could not be read. "
+         "The result is in task details."),
+    ]
+    views = _js_views([[row, None] for row, _ in cases] + [[row, None] for pair in pairs for row in pair])
+    probe_views, views = views[:len(cases)], views[len(cases):]
+    for (card, expected), (phase, detail, _) in zip(cases, probe_views, strict=True):
+        notice = completion_notice(card)
+        assert (notice["phase"], notice["detail"]) == (phase, detail) == ("warn", expected)
     assert views[0::2] == views[1::2] and len(views) == 2 * len(pairs) > 300
     assert views[-1][:2] == ["warn", views[-1][1]] and "/saved/answer.md" in views[-1][1]
 
@@ -815,8 +842,6 @@ PLAN_TASK = "task-1"
 
 
 def _until(predicate, timeout=20.0):
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -832,6 +857,7 @@ class _Council:
 
     def __init__(self, replies):
         self.replies, self.calls = dict(replies), []
+        self.workers = []
         self.gates = {model: threading.Event() for model in replies}
 
     def __call__(self):  # LLMClient()
@@ -840,6 +866,7 @@ class _Council:
     def chat(self, **kwargs):
         model = kwargs["model"]
         self.calls.append(model)
+        self.workers.append(threading.current_thread())
         assert self.gates[model].wait(30), f"{model} was never released"
         return {"content": self.replies[model]}, {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01,
                                                   "resolved_model": model}
@@ -852,19 +879,53 @@ class _Council:
 @pytest.fixture
 def council(harness, monkeypatch):  # noqa: F811
     """An ask to the whole council (s1/m-a, s2/m-b, s3/m-c) still pending at the dispatch barrier."""
+    from ouroboros import review_substrate, review_wave
+
     rooms = shared.projects(harness.drive)  # Main and two Projects: the room a mark lands in is a proven one
     replies = {"m/a": _reply("The rollback path is missing.", objections=[("o1", "Add the rollback step.")]),
                "m/b": _reply("Looks sound to me."), "m/c": CLEAN}
     transport = _Council(replies)
     monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
     ctx = harness.make_ctx()
+    workers = []
+    run_request = review_substrate.run_review_request
+
+    def capture_dispatch(request, **kwargs):
+        if kwargs.get("llm") is not transport or kwargs.get("usage_ctx") is not ctx:
+            return run_request(request, **kwargs)
+        launcher = threading.current_thread()
+        thread_api = review_wave.threading
+
+        def owned_worker(*args, **thread_kwargs):
+            worker = thread_api.Thread(*args, **thread_kwargs)
+            if threading.current_thread() is launcher:
+                workers.append(worker)
+            return worker
+
+        # Observe the real launcher in the executor, before any producer can write its prompt.
+        with monkeypatch.context() as launch:
+            launch.setattr(review_wave, "threading", SimpleNamespace(**{**vars(thread_api), "Thread": owned_worker}))
+            return run_request(request, **kwargs)
+
     try:
-        _write(ctx, ask="council")
+        with monkeypatch.context() as dispatch:
+            dispatch.setattr(review_substrate, "run_review_request", capture_dispatch)
+            _write(ctx, ask="council")
+        # A pending row alone does not prove that its producer reached the transport.
+        _until(lambda: len(transport.workers) >= len(replies))
         record = plan_record_now(harness)
         assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending"] * 3, record["asks"][0]
+        assert sorted(transport.calls) == sorted(replies) and len(set(transport.workers)) == len(replies)
+        assert len(workers) == len(replies) and set(workers) == set(transport.workers)
         yield SimpleNamespace(h=harness, ctx=ctx, transport=transport, rooms=rooms)
     finally:
+        # A reply in the plan record can precede the worker's final publication and bookkeeping.
         transport.release()
+        deadline = time.monotonic() + 20.0
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(max(0.0, deadline - time.monotonic()))
+        assert not (live := [worker.name for worker in workers if worker.is_alive()]), live
 
 
 def plan_record_now(h):
@@ -902,14 +963,15 @@ def test_an_ended_authors_late_plan_replies_become_one_mark_each_on_their_own_le
     raw = json.loads(read_actor_source_bytes(h.drive, s1["reply_ref"]["task_id"], s1["reply_ref"]["ref"]))
     assert raw["objections"] == [{"id": "o1", "text": "Add the rollback step."}], "the ledger's exact reply"
     text = first["text"]
-    assert "Plan council reply from m/a (seat s1) to ask a1 on plan revision 1" in text
+    assert "Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1" in text
     assert "advice for whoever continues this work, not a verdict; it holds nothing." in text
     assert "Prose: The rollback path is missing." in text and "- objection o1: Add the rollback step." in text
     assert "PASS" not in text and "FAIL" not in text
     transport.release("m/b")
     _until(lambda: len(_plan_marks(h.drive)) == 2)
     second = next(mark for mark in _plan_marks(h.drive) if mark["id"] != first["id"])
-    assert "(seat s2)" in second["text"] and "objection" not in second["text"]
+    assert "Plan council reply from s2 (model not reported; requested m/b) to ask a1 on plan revision 1" in second["text"]
+    assert "objection" not in second["text"]
     before = plan_record_now(h)
     record = plan_ask.collect_pending(None, before, state_root=h.drive, task_id=PLAN_TASK)  # a repeat
     assert len(_plan_marks(h.drive)) == 2 and [m["id"] for m in _plan_marks(h.drive)].count(first["id"]) == 1
@@ -947,8 +1009,8 @@ def test_a_late_reply_reaches_its_rooms_next_view_and_consciousness_and_no_other
     transport.release("m/a")
     [mark] = _until(lambda: _plan_marks(h.drive))
     room = room_text(h.drive)
-    assert SECTION in room and "Plan council reply from m/a (seat s1)" in room and f"release_ids=['{mark['id']}']" in room
-    assert "Plan council reply from m/a" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
+    assert SECTION in room and "Plan council reply from s1 (model not reported; requested m/a)" in room and f"release_ids=['{mark['id']}']" in room
+    assert "Plan council reply from s1 (model not reported; requested m/a)" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
     other = room_text(h.drive, {"id": "alpha-turn", "chat_id": council.rooms["alpha"]})
     assert "Plan council reply" not in other
 
@@ -1079,7 +1141,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     store_head, reviewed, head, *rest = mark["text"].splitlines()
     assert store_head.startswith(f"Late plan review of task {PLAN_TASK}") and reviewed.startswith("Reviewed: ask_id=a1;")
     assert reviewed.endswith("seat_id=s1") and "plan_revision=1" in reviewed
-    assert head.startswith("Plan council reply from m/a (seat s1) to ask a1 on plan revision 1, recorded after its task ended")
+    assert head.startswith("Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1, recorded after its task ended")
     assert "not a verdict; it holds nothing." in head and rest == lines
     assert all(word not in mark["text"] for word in ("PASS", "FAIL", "approved", "rejected"))
     # The list and the waiting count tell it in the same terms: advice, never an unperformed review with no findings.
@@ -1088,7 +1150,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     listed = _memory_read(_ctx(harness.drive, "reader"), room_id="late_reviews")
     assert listed.startswith("late reviews: 1 in 1 room; 0 PASS with no findings")
     assert f"plan review of task {PLAN_TASK}; advice, not a verdict; memory_read(node_id='{mark['id']}')" in listed
-    counted = memory_waiting.measure([mark], {}, [])["late_reviews"]
+    counted = memory_waiting.measure([mark], {})["late_reviews"]
     assert (counted["count"], counted["clean_pass"], counted["unrecorded"]) == (1, 0, 0)
 
 

@@ -225,8 +225,8 @@ def test_known_spend_at_the_fence_declines_the_wave_at_zero_dollars(gate, tmp_pa
     assert "raise this work's cap conversationally (set_task_cost_cap)" in said
     assert "the per-task setting does not amend a started work's cap" in said
     # Every seat is named with its own bound, in wave order.
-    assert said.index("multi_model_review:slot_native coupling/model $3.000000") < said.index(
-        "multi_model_review:slot_1 triad/a $1.000000")
+    assert said.index("commit_review:slot_native coupling/model $3.000000") < said.index(
+        "commit_review:slot_1 triad/a $1.000000")
     assert block_reason == "review_wave_budget_insufficient"
     assert [r["status"] for r in ctx._last_triad_raw_results] == ["not_dispatched"] * 3
     assert [r["slot_id"] for r in ctx._last_triad_raw_results] == ["slot_native", "slot_1", "slot_2"]
@@ -234,8 +234,8 @@ def test_known_spend_at_the_fence_declines_the_wave_at_zero_dollars(gate, tmp_pa
     assert any("review_not_dispatched_budget_admission" in r for r in ctx._review_degraded_reasons)
     events = [e for e in ctx.pending_events if e.get("type") == "review_wave_budget_insufficient"]
     assert len(events) == 1 and events[0]["surface"] == "commit_gate"
-    assert events[0]["seats"] == ["multi_model_review:slot_native", "multi_model_review:slot_1",
-                                  "multi_model_review:slot_2"]
+    assert events[0]["seats"] == ["commit_review:slot_native", "commit_review:slot_1",
+                                  "commit_review:slot_2"]
     assert events[0]["slot_bounds"] == [3.0, 1.0, 1.0]
     assert events[0]["binding_axis"] == "group" and events[0]["remaining_usd"] == 0.0
     assert events[0]["billing_group_id"] == ROOT and events[0]["binding_can_use_work_cap"] is True
@@ -468,7 +468,7 @@ def test_paid_seats_are_priced_seat_by_seat_before_the_first_paid_call(gate, tmp
     assert seen["max_completion_tokens"] == [_review_output_budget()] * 3
     # Every seat names the usage scope its substrate sends under (category + slot),
     # so its bound is read under the seat's own cache split, never the caller's.
-    assert seen["categories"] == ["multi_model_review_review"] * 3
+    assert seen["categories"] == ["commit_review_review"] * 3
     assert seen["slot_ids"] == ["slot_native", "slot_1", "slot_2"]
     # Unbound rows: each send resolves its role's tier (none set) on the remote route its model names.
     assert seen["processing_preferences"] == ["", "", ""] and seen["use_local"] == [False, False, False]
@@ -621,9 +621,9 @@ def test_native_episode_seats_are_paid_and_priced_by_their_first_send(gate, tmp_
     seats = commit_gate_paid_seats(prepared, False)
 
     assert [(s["surface"], s["slot_id"], s["model"]) for s in seats] == [
-        ("multi_model_review", "slot_1", "triad/a"),
-        ("multi_model_review", "slot_2", "triad/native"),
-        ("multi_model_review", "slot_4", COUPLING_MODEL),
+        ("commit_review", "slot_1", "triad/a"),
+        ("commit_review", "slot_2", "triad/native"),
+        ("commit_review", "slot_4", COUPLING_MODEL),
     ]
     assert seats[1]["prompt_chars"] == _native_first_send_size(
         repo, surface="multi_model_review", session_task="BRIEF TWO", role_hint=TRIAD_ROLE_HINT,
@@ -697,7 +697,9 @@ def test_each_seat_is_priced_under_its_own_cache_split_not_the_callers(tmp_path,
                 max_completion_tokens=1000, task_id=ROOT, estimate_ordinary_pool=True))
             ua.stash_task_cache_split(ROOT, model, 90_000, provider=provider, ttl_seconds=300.0)
         warm_seat = ua.review_wave_admission(
-            tmp_path, categories="multi_model_review_review", slot_ids="slot_native", **kwargs)["slot_bounds"][0]
+            tmp_path, categories="commit_review_review", slot_ids="slot_native", **kwargs)["slot_bounds"][0]
+        assert ua.review_wave_admission(
+            tmp_path, categories="result_review_review", slot_ids="slot_native", **kwargs)["slot_bounds"][0] == warm_seat
     assert cold_seat == pytest.approx(expected_cold)
     assert cold_seat > callers_own  # the caller's warm split never priced the seat
     assert warm_seat == pytest.approx(callers_own)  # the seat's OWN observed split does

@@ -24,6 +24,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/settings",
     "POST /api/settings",
     "POST /api/settings/secret",
+    "GET /api/settings/github-origin",
+    "POST /api/settings/github-origin",
     "GET /api/ui/preferences",
     "POST /api/ui/preferences",
     "POST /api/ui/holds",
@@ -112,6 +114,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/update/description",
     "POST /api/update/apply",
     "GET /api/cost-breakdown",
+    "GET /api/route-observation",
+    "DELETE /api/route-preferences",
     "GET /api/storage",
     "POST /api/storage/measure",
     "POST /api/storage/measure/cancel",
@@ -290,7 +294,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/health": Shape("200:HealthResponse"),
     "GET /api/contract": Shape("200:GatewayContractResponse"),
     "GET /api/state": Shape("200:StateResponse 500:ErrorResponse", query="bindings_since"),
-    "GET /api/consciousness": Shape("200:json 503:json", query="switch", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
+    "GET /api/consciousness": Shape("200:json 503:json", query="switch localized", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; localized=1 translates ordinary preview lines; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
     "GET /onboarding": Shape("200:html 303:empty", query="builtin",
                              note="selected setup or builtin wizard; builtin=1 forces builtin; interrupted Reset redirects to the selected main interface"),
     "GET /api/onboarding": Shape("200:html 204:empty 409:ErrorResponse",
@@ -316,10 +320,15 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:SettingsReadResponse", query="websearch_preview response_limit_preview model account local backend",
         note="masked secrets read back as placeholders; sending a placeholder keeps the stored value"),
     "POST /api/settings": Shape(
-        f"200:SettingsSaveResponse {_SETTINGS_REFUSAL} 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
+        "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
         note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first"),
     "POST /api/settings/secret": Shape("200:SettingsSecretResponse 400,404,409:ErrorResponse", "SettingsSecretRequest",
                                        note="reveals one stored secret, no-store; writes nothing"),
+    "GET /api/settings/github-origin": Shape("200:GitHubOriginStatus 409,503:SettingsWriteRefusal",
+                                             note="local Git and settings only; HEAD has the same status without a body; no provider request"),
+    "POST /api/settings/github-origin": Shape(
+        "200:GitHubOriginPreview|GitHubOriginSaved|GitHubOriginLocalOnly 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "GitHubOriginRequest",
+        note="POST alone interprets actions; omitting confirmation on a recognized connect/create previews; confirmation binds account, repository, visibility, current origin and local-only state; local_only stops further automatic pushes; does not push"),
     "GET /api/ui/preferences": Shape("200:UiPreferencesResponse"),
     "GET /api/ui/contributions": Shape("200:UiContributionsResponse", note="live contributions, offers and owner preferences; no-store"),
     "POST /api/ui/preferences": Shape("200:UiPreferencesResponse 400,503:ErrorResponse", "json"),
@@ -480,6 +489,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/tasks/{task_id}/resume": Shape("200:TaskResumeResponse 400,404,409,503:ErrorResponse", "TaskResumeRequest",
                                               note="a budget-paused task; not idempotent: a repeat is refused; "
                                                    "a 409 may list acceptable_unknown ids to name in the body; "
+                                                   "a malformed body answers 400 naming the field; supervisor "
+                                                   "store/authority refusals, including root_accounting_unavailable, "
+                                                   "answer 503 with resume_refused:true and their own message (a record may "
+                                                   "already be written); proven exhaustion is 409; an unmarked 503 is unknown; "
                                                    "an owner Resume at an own wake's allowance may include consciousness_resume"),
     "POST /api/decisions": Shape(
         "200,202:DecisionResponse 400,404:ErrorResponse 409:DecisionResponse|ErrorResponse 501,503:ErrorResponse",
@@ -568,8 +581,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/skills/daemons": Shape("200:SkillDaemonsResponse 500:ErrorResponse"),
     "GET /api/skills/lifecycle-queue": Shape("200:SkillLifecycleQueueResponse"),
     "POST /api/skills/{skill}/review": Shape(
-        "200:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
-        note=f"the review runs inside the request (minutes); a duplicate is status pending; {_IN_LANE}"),
+        "200,409:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
+        note=f"a duplicate joins the running review; another revision returns 409; {_IN_LANE}"),
     "GET /api/skills/{skill}/review-history/{job_id}": Shape("200:SkillReviewHistoryDetailResponse 400,404,503:ErrorResponse"),
     "POST /api/skills/{skill}/grants": Shape(f"200:SkillGrantResponse {_SKILL_REFUSAL}", "SkillGrantRequest", note=_IN_LANE),
     "GET /api/skills/{skill}/mcp-connect": Shape("200,400,403,404,409:SkillMcpConnectPreviewResponse",
@@ -660,7 +673,17 @@ HTTP_SHAPES: dict[str, Shape] = {
                                      note="503: the ledger is unavailable (accounting.available false); spend is unknown, not zero; "
                                           "?period=24h|7d|30d adds a rolling view; project_days=main|unassigned|project:<id> "
                                           "adds a calendar view (days=7|30, default 7), or a selector-bound refusal even on 503; "
-                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too"),
+                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too; "
+                                          "route_preferences lists Ouroboros's saved per-route provider preferences even when spend is zero"),
+    "GET /api/route-observation": Shape("200:RouteObservationResponse 400,500:ErrorResponse",
+                                        query="route subagent_id role period refresh_catalog",
+                                        note="bounded read-only observation of active serving controls, OpenRouter endpoint claims, "
+                                             "usage ledger facts and conditional cold/warm arithmetic; refresh_catalog=true refreshes "
+                                             "OpenRouter endpoints only on OpenRouter routes"),
+    "DELETE /api/route-preferences": Shape("200:RoutePreferencesClearResponse 400,409,500:ErrorResponse",
+                                           query="route",
+                                           note="clears Ouroboros's saved standing provider preference for one route (?route=) or all routes "
+                                                "without changing owner Settings; 409 when OUROBOROS_SETTINGS_SHA256 pins the run"),
     "GET /api/storage": Shape("200:StorageResponse", query="count",
                               note="passive; ?count=<finished_at> omits a count the client already holds"),
     "POST /api/storage/measure": Shape("202:StorageResponse", note="starts one count in a child, or joins the running one"),

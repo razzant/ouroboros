@@ -442,9 +442,9 @@ def test_presence_main_contact_stamps_before_snapshot_and_outbox_registration(tm
 
     monkeypatch.setattr("ouroboros.task_store.patch_document", fake_patch)
     monkeypatch.setattr("supervisor.terminal_delivery.register_pending_delivery",
-                        lambda _root, event: captured.setdefault("registered", copy.deepcopy(event)) or True)
+                        lambda _root, event, **_kw: captured.setdefault("registered", copy.deepcopy(event)) or True)
     monkeypatch.setattr("ouroboros.tools.owner_delivery.deliver_owner_event",
-                        lambda _ctx, event: captured.setdefault("delivered", copy.deepcopy(event)) or "deferred")
+                        lambda _ctx, event, **_kw: captured.setdefault("delivered", copy.deepcopy(event)) or "deferred")
 
     result = presence_owner_contact.send_main_message(ctx, "wake contact", {"task_id": "source"}, "req-1")
     assert "Main message" in result
@@ -452,6 +452,40 @@ def test_presence_main_contact_stamps_before_snapshot_and_outbox_registration(tm
     assert stored["progress_meta"]["initiator"] == "consciousness"
     assert captured["registered"]["progress_meta"]["initiator"] == "consciousness"
     assert captured["delivered"]["progress_meta"]["initiator"] == "consciousness"
+
+
+def test_rejoined_private_main_contact_keeps_the_revision_it_answered(tmp_path, monkeypatch):
+    """#4270 item 9: retrying an already frozen private Main contact after the owner wrote again must not credit the
+    later words as answered. A new request_id still answers the current revision."""
+    import queue
+    import types
+    from ouroboros import presence_owner_contact
+    from ouroboros.loop_messages import owner_reply_owed
+    from ouroboros.tools import owner_delivery
+
+    store = {}
+
+    def fake_patch(_root, _task_id, updater):
+        new = updater(store.setdefault("row", {"owner_contacts": {}}))
+        if new is not None:
+            store["row"] = new
+
+    monkeypatch.setattr("ouroboros.task_store.patch_document", fake_patch)
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: tmp_path)
+    monkeypatch.setattr(owner_delivery, "stamp_lineage", lambda *_a: None)
+    monkeypatch.setattr(owner_delivery, "lands_with_my_human", lambda *_a: True)
+    ctx = types.SimpleNamespace(task_id="t", messages=[], pending_events=[], event_queue=queue.Queue(),
+                                drive_root=tmp_path, task_metadata={},
+                                _owner_directives=[{"source": "owner_mailbox", "msg_id": "m1"}])
+    presence_owner_contact.send_main_message(ctx, "hello", {"task_id": "src"}, "req")
+    assert ctx._owner_reply_revision == 1
+    ctx._owner_directives.append({"source": "owner_mailbox", "msg_id": "m2"})
+    presence_owner_contact.send_main_message(ctx, "hello", {"task_id": "src"}, "req")
+    assert ctx._owner_reply_revision == 1
+    assert owner_reply_owed(ctx) is True
+    presence_owner_contact.send_main_message(ctx, "new words", {"task_id": "src"}, "req2")
+    assert ctx._owner_reply_revision == 2
+    assert owner_reply_owed(ctx) is False
 
 
 # --- the pooled frame: declared, content free ---------------------------------------------------------------------

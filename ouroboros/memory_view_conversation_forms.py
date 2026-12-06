@@ -24,10 +24,6 @@ def owner_pointer(word: Mapping[str, Any]) -> str:
 
 # --- the floor's elements and the rendering --------------------------------------------------------
 
-def _unread(word):
-    return word.get("rank") == 2 and word.get("kind") == "human" and not word.get("again") and not _whole_owner(word)
-
-
 def _gist_records(group):
     found = {}
     folded = {fold.get("task") for room in group["rooms"] for fold in folds(room)}
@@ -67,7 +63,12 @@ def _latest_unread(words, *, first_line=True):
     latest = max(words, key=lambda word: word["pos"])
     text = str(latest.get("text") or "").strip()
     opening = (' '.join(text.splitlines()[:1]) if first_line else text)[:160]
-    author = latest.get("author") or latest["head"].split(";", 2)[1].strip()
+    # A view captured before words kept their author (11 Nov): its recorded speaker, else the label its head prints
+    # after the time it then led with (``memory_view._row_head``), a ";" inside the label included, never nobody.
+    author = latest.get("author") or (latest.get("speaker") or [""])[-1]
+    if not author:
+        author = latest["head"].removeprefix("[").removesuffix(f"; {latest.get('address')}]").removeprefix(
+            f"{latest.get('ts') or 'time not recorded'}; ")
     return latest, author, f"«{opening}»" if opening else "no text of their own"
 
 
@@ -376,7 +377,8 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
             else:  # a saved view from before event facts were captured
                 lines += emit([f"- {room['label']}; {room['silent']}"], "conversation_room", [{"room_id": room["room_id"]}], "facts")
         else:
-            lines += emit([f"{'#### ' + room['label'] + ' — ' if len(group['rooms']) > 1 else ''}{_facts_text(room['facts'], 'that room')}; "
+            via = f"; rows via [{room['via']}] unless a row names its own" if room.get("via") else ""
+            lines += emit([f"{'#### ' + room['label'] + ' — ' if len(group['rooms']) > 1 else ''}{_facts_text(room['facts'], 'that room')}{via}; "
                          f"memory_read(room_id='{room['room_id']}', rows=true)"], "conversation_room", [room["facts"]], "facts", room["room_id"])
         for note in room["notes"]:
             lines += emit(_note_lines([note]), "conversation_note", [note], "whole", room["room_id"])
@@ -390,14 +392,13 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
                 lines += emit([owner_pointer(word)], "conversation_row", [word], "address", room["room_id"])
             elif word.get("again"):
                 lines += emit([word["line"]], "conversation_row", [word], "delivered_again", room["room_id"])
-            elif word["id"] not in gone:
-                lines += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
+            elif word["id"] not in gone or word["kind"] in ("place_fact", "host"):
+                form = "reaction_excerpt_omitted" if word.get("reaction_excerpt_omitted") else "whole"
+                lines += emit([word["line"]], "conversation_row", [word], form, room["room_id"])
             elif data["kinds"][word["id"]] == "untold":
                 render = _row_pointer if word["id"] in bare else _row_opening
                 lines += emit([render(word, "my reply" if word["kind"] == "ouroboros" else "words")],
                               "conversation_row", [word], "address" if word["id"] in bare else "opening", room["room_id"])
-            elif word["kind"] in ("place_fact", "host"):
-                lines += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
         for item in tasks[room["room_id"]]:
             lines += emit([item[0]], "conversation_task", [item[1]], item[2], room["room_id"]) if part else [item]
     lines += _gist_lines(group, gists=_visible_gists(group, data, gone), part=part)

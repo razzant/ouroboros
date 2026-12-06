@@ -10,6 +10,7 @@ must fit the result whole.
 from __future__ import annotations
 
 import json
+import pathlib
 
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     _owned_gateway_uses_each_test_transport,
@@ -39,6 +40,106 @@ def test_a_verbose_timeline_tail_fits_a_wakes_payload_whole():
     assert json.loads(raw) == payload, "the model received unparseable JSON"
     assert len(payload["timeline_tail"]) == 12, "the tail keeps its full bounded self; the questions yield room"
     assert len(payload.get("pending_interactions") or []) + payload["interactions_omitted"] == 8
+
+
+def _activity_rows():
+    """Typed tool rows and two completed compactions, as an engine serves them; their text is never copied."""
+    def row(kind, tool=None, status=None, context=None):
+        return {"type": "harness.event", "harnessId": "codex", "attemptId": "a01", "title": f"{tool} secret-text",
+                "severity": "info", "toolName": tool, "harnessEventType": kind, "toolStatus": status,
+                "contextKind": context}
+    return [row("tool_call", "shell"), row("tool_result", "shell", "ok"), row("tool_call", "read_file"),
+            row("tool_result", "read_file", "error"), row("status", context="compaction_completed"),
+            row("tool_call", "shell"), row("tool_result", "shell"), row("context", context="compaction_completed")]
+
+
+def _present(tmp_path, chars, count=1, store=None):
+    """A wake's present state of a running read beside ``count`` already-shown questions of ``chars`` each."""
+    from types import SimpleNamespace
+
+    from ouroboros.delegate_progress import activity_source, present_payload
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="nanny")
+    rows = [{"interaction_id": f"int-{i}", "questions": [{"id": "q1", "question": "x" * chars}]} for i in range(count)]
+    detail = {"summary": {"state": "running"}, "timeline": _activity_rows()}
+    payload = present_payload(
+        run_id="run-1", state="running", last_seq=6, moved=False, elapsed_seconds=None, max_seconds=None,
+        waiting_on_user=True, detail=detail, budget=tool_result_limit("delegate_wait"), pending_interactions=rows,
+        async_questions_only=True, facts="requested", stage=store or activity_source(ctx, "run-1"),
+        source=store or activity_source(ctx, "run-1", view=True))
+    return ctx, rows, detail, payload
+
+
+def test_shown_questions_keep_the_whole_result_and_the_activity_always_says_where_it_is(tmp_path):
+    """Before: shown questions were fitted to the whole 15 000 result and the activity to 13 000 after them; when the
+    questions filled that, the key vanished and a timer inspection called the answered snapshot missing. The
+    questions still take the whole result; the activity takes only the spare room under its headroom, else names
+    where this read keeps it whole (or why it could not), however little room is left."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.delegate_output import _PAYLOAD_ENVELOPE_HEADROOM
+    from ouroboros.delegate_progress import activity_source, observed_activity
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    budget = tool_result_limit("delegate_wait")
+    room = budget - _PAYLOAD_ENVELOPE_HEADROOM
+
+    def size(payload):
+        return len(json.dumps({k: v for k, v in payload.items() if k != "observed_activity"}, indent=2))
+
+    for left, count in ((150, 1), (0, 1), (-1_000, 1), (-1_990, 1), (-3_000, 1), (0, 8)):
+        ctx, rows, detail, probe = _present(tmp_path, 1000, count)
+        assert probe["observed_activity"]["tool_result_rows"] == 3 and probe["pending_interactions"] == rows
+        ctx, rows, detail, payload = _present(tmp_path, 1000 + (room - left - size(probe)) // count, count)
+        shown = payload.get("pending_interactions") or []
+        assert shown == rows[:len(shown)] and len(shown) + payload.get("interactions_omitted", 0) == count
+        assert size(payload) <= budget, "the shown questions are fitted to the whole result, as before"
+        assert (shown == rows) is (left > -_PAYLOAD_ENVELOPE_HEADROOM), "every question that fits the result shows"
+        kept = payload["observed_activity"]
+        if not shown:  # no row fits even alone: the counted marker leaves the activity its spare room
+            assert payload["interactions_omitted"] == count and kept["tool_result_rows"] == 3
+            continue
+        assert kept["state"] == "withheld_for_room" and kept["source"]["kind"] == "task_source", (left, count)
+        held = json.loads(read_actor_source_bytes(pathlib.Path(ctx.drive_root), "nanny", kept["source"]))
+        assert held["observed_activity"] == observed_activity(detail, facts="requested",
+                                                              stage=activity_source(ctx, "run-1"))
+        assert held["observed_activity"]["compaction_completed_rows"] == 2 and "secret-text" not in json.dumps(held)
+
+
+def test_a_store_that_refuses_the_activity_says_so_instead_of_a_receipt(tmp_path):
+    def refuse(_body):
+        raise OSError("invented: the store refused")
+
+    from ouroboros.delegate_output import _PAYLOAD_ENVELOPE_HEADROOM
+    from ouroboros.tool_capabilities import tool_result_limit
+
+    _ctx, rows, _detail, probe = _present(tmp_path, 1000)
+    chars = 1000 + tool_result_limit("delegate_wait") - _PAYLOAD_ENVELOPE_HEADROOM - len(
+        json.dumps({k: v for k, v in probe.items() if k != "observed_activity"}, indent=2))
+    _ctx, rows, _detail, payload = _present(tmp_path, chars, store=refuse)
+    assert payload["pending_interactions"] == rows
+    assert payload["observed_activity"] == {"state": "withheld_for_room",
+                                            "source": {"state": "unavailable", "reason": "OSError"}}
+
+
+def test_a_compact_activity_reuses_its_one_staged_set(tmp_path):
+    """Before: the compact view re-read the snapshot and staged the same rows a second time."""
+    from ouroboros.delegate_progress import compact_activity, observed_activity
+
+    staged = []
+
+    def stage(rows):
+        staged.append(json.dumps(rows))
+        return {"kind": "task_source", "sha256": f"{len(staged)}"}
+
+    long = _activity_rows() * 3
+    for rows, expected in ((long, 1), (_activity_rows(), 1)):
+        staged.clear()
+        whole = observed_activity({"timeline": rows}, stage=stage)
+        compact = compact_activity(whole, stage)
+        assert len(staged) == expected and len(set(staged)) == 1, "one set, staged once"
+        assert {k: v for k, v in compact.items() if k != "tool_rows_source"} == {
+            k: v for k, v in observed_activity({"timeline": rows}, shown=0).items() if k != "tool_rows_source"}
 
 
 def test_a_batch_bigger_than_the_display_tail_says_how_much_it_is_not_showing(tmp_path):

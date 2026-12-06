@@ -113,8 +113,9 @@ errors change and otherwise once a minute (the dated sample `engine_facts` reads
 
 ## Exact configured actor
 
-`inspect_subagent(subagent_id, request_kind='text'|'image')` resolves the CURRENT
-TASK settings snapshot, not today's edited Settings. It returns configured
+`inspect_route(route, subagent_id, role, period='24h', refresh_catalog=False)` (with
+passive hidden alias `inspect_subagent(subagent_id, request_kind='text'|'image')`) resolves
+the CURRENT TASK settings snapshot, not today's edited Settings. It returns configured
 route/model/account/access/enablement, what an ordinary start gets (`start`,
 `remote_placement.row_runs_on`) and independently dated cached observations
 apart. Disabled configuration is not unknown live health; positive quota

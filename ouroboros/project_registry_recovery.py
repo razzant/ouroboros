@@ -34,7 +34,7 @@ from typing import Any
 from ouroboros import platform_layer as platform, utils
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.install_identity import recorded_id
-from ouroboros.platform_file_rename import rename_exclusive
+from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, rename_exclusive
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.project_facts import can_be_workspace_shelf, sanitize_project_id
 from ouroboros.temp_sweep import atomic_temp_path
@@ -716,7 +716,7 @@ def _publish_initial_file(temporary, path, *, context_still_valid):
     except FileExistsError:
         return False
     except OSError as error:
-        if error.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL}:
+        if error.errno not in UNAVAILABLE_ERRNOS:
             raise
 
         def still_owns_name():

@@ -174,7 +174,7 @@ def presence_seed_task(*, admission: PresenceAdmission, event: PresenceTurnEvent
 
 def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path, skill_name: str,
                            admission: PresenceAdmission, event: PresenceTurnEvent, event_payload: Mapping[str, Any],
-                           staged_files: Sequence[Any], gate_wait: bool) -> None:
+                           staged_files: Sequence[Any], gate_wait: bool, managed_queue: bool = False) -> None:
     """Admit a Host turn's body to the conversation lane (under Q); the carrier runs it.
 
     The Host keeps authentication, capture, dedup and its in-flight reservation; the gate
@@ -185,13 +185,12 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
     (#1952); a Host without a queue of its own keeps the disclosed degraded executor (2A).
     """
     from supervisor import queue, workers
-    from supervisor.conversation_lane import LANE_CONVERSATION, admit_turn, armed, dispatch_admitted_turn
+    from supervisor.conversation_lane import (
+        LANE_CONVERSATION, ConversationAdmissionUnconfirmed, admit_turn, armed, dispatch_admitted_turn,
+    )
     from supervisor.conversation_lane import replenish_after_claim, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
 
-    # A server whose carrier spawn failed keeps the disclosed degraded executor (the observed physical fact).
-    if not armed() and queue.owns_live_queue(drive_root) and not spawn_refusal():
-        raise PresenceTurnNotStarted("the worker pool of this server has not started yet; retry the event")
     if not gate_wait:
         # Version 2 never waits in the gate, and a busy gate costs no lane admission (no row, no barrier, no
         # spare claimed, no carrier spawned): one non-blocking pass of the carrier's own acquisition, released.
@@ -206,6 +205,11 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
     # the Host's root, never the pool's global DRIVE_ROOT (unset, or another root, in a standalone Host).
     task["drive_root"] = str(drive_root)
     with queue._queue_lock, workers._repo_writer_gate_lock:
+        standalone = not (managed_queue or queue.INITIALIZED or armed())
+        if not standalone and (not queue.owns_live_queue(drive_root) or (not armed() and not spawn_refusal())):
+            # A managed Host may receive input before queue.init(); a spawn failure only
+            # allows degradation once that server's snapshot has landed.
+            raise PresenceTurnNotStarted("the worker pool of this server has not started yet; retry the event")
         held = workers.RUNNING.get(str(task["id"]))
         if any(str(row.get("id") or "") == str(task["id"]) for row in queue.PENDING) or (
                 isinstance(held, dict) and held.get("lane") != LANE_CONVERSATION):
@@ -216,9 +220,11 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
             refusal.custody = "queued"
             raise refusal
         meta = admit_turn(task, chat_id=int(task["chat_id"]), client_message_id=event.source_event_id,
-                          quiet=True, reply_expected=False)
+                          quiet=True, reply_expected=False, standalone_host=standalone)
     try:
         dispatch_admitted_turn(meta)  # the barrier outside Q, then the carrier (or the degraded executor)
+    except ConversationAdmissionUnconfirmed as exc:
+        raise PresenceTurnNotStarted(str(exc)) from exc  # the lane retired this unstarted row
     except InlineExecutorUnavailable as exc:
         # Nothing ran and no carrier will come to this process: the row leaves now and the Host answers
         # a typed retry; its reservation returns with the settlement, the gate was never taken.
@@ -466,16 +472,26 @@ def moved_text_turn(drive_root: Any, task_id: str, metadata: Any = None, *, unre
     its saved work takes that work's lifecycle. An unmoved turn and a live call (its ``execution_transport``) keep
     their own interruption contract; an unreadable binding is not a move, unless the caller says what it should read
     as (``unreadable``: custody asks whether it may be one). Never raises."""
-    metadata = metadata if isinstance(metadata, Mapping) else {}
-    if metadata.get("execution_transport") is not None or not isinstance(metadata.get("presence"), Mapping):
-        return False
     try:
-        from ouroboros.projects_registry import project_binding_for_task
-
-        binding = project_binding_for_task(Path(drive_root), str(task_id or ""), strict=True) or {}
+        return bool(moved_text_turn_binding(drive_root, task_id, metadata))
     except Exception:
         return unreadable
-    return bool(binding.get("project_id")) and not binding.get("origin_bound")
+
+
+def moved_text_turn_binding(drive_root: Any, task_id: str, metadata: Any = None) -> dict[str, Any]:
+    """The exact move, or {} when inapplicable, absent or bound at origin. Unreadable raises."""
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    if metadata.get("execution_transport") is not None or not isinstance(metadata.get("presence"), Mapping):
+        return {}
+    from ouroboros.projects_registry import project_binding_for_task
+
+    binding = project_binding_for_task(Path(drive_root), str(task_id or ""), strict=True)
+    if binding is None:
+        return {}
+    chat, origin = binding.get("project_chat_id"), binding.get("origin_bound", False)
+    if type(chat) is not int or chat <= 0 or type(origin) is not bool:
+        raise ValueError("Presence move binding is unavailable")
+    return {} if origin else binding
 
 
 def saves_exact_pause(ctx: Any, rail: str) -> bool:

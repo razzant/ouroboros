@@ -21,6 +21,7 @@ from ouroboros.outcomes import (
 )
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.host_notice import phrase
+from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
 from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
@@ -403,12 +404,10 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
 
 
 def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import live_terminal_event
 
     try:
-        for key, value in provider_completion_fields(result or {}).items():
-            event.setdefault(key, value)
-        ctx.bridge.push_log(event)
+        ctx.bridge.push_log(live_terminal_event(ctx.DRIVE_ROOT, event, result or {}))
     except Exception:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
 
@@ -852,8 +851,9 @@ def _resolve_lifecycle_fault(
         ),
         "status": status,
         "wake_silent": stored.get("wake_silent") is True, **report, **work_label(stored, task_row),
-        **{key: stored[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
+        **{key: stored[key] for key in ("suggested_name", "title", "wake_summary", "fold_read", "read_spans", "schedule_name")
            if stored.get(key) and not (report and key == "wake_summary")},
+        **({} if report else summary_name_word(stored)),
         "quiet_effective": quiet_finish(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
@@ -1125,8 +1125,9 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         ),
         "status": str(final_task_result.get("status") or evt.get("status") or ""),
         "wake_silent": known_result.get("wake_silent") is True, **report, **work_label(known_result, task),
-        **{key: known_result[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
+        **{key: known_result[key] for key in ("suggested_name", "title", "wake_summary", "fold_read", "read_spans", "schedule_name")
            if known_result.get(key) and not (report and key == "wake_summary")},
+        **({} if report else summary_name_word(known_result)),
         "quiet_effective": quiet_finish(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable

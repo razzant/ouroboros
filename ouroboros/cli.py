@@ -570,6 +570,22 @@ def _settings_set_command(args: argparse.Namespace) -> int:
         value = json.loads(args.value)
     except Exception:
         pass
+    if args.confirm and args.key != "GITHUB_REPO":
+        raise CLIError("--confirm belongs to settings set GITHUB_REPO")
+    if args.key == "GITHUB_REPO":
+        if value is None or isinstance(value, str) and not value.strip():
+            _print_json(_client(args).request("POST", "/api/settings/github-origin", {"action": "local_only"}))
+            return 0
+        if not isinstance(value, str):
+            raise CLIError("GITHUB_REPO must be a repository name or empty.")
+        body = {"action": "connect", "target": value.strip(), "confirmation": args.confirm}
+        answer = _client(args).request("POST", "/api/settings/github-origin", body)
+        _print_json(answer)
+        if answer.get("status") != "preview":
+            return 0
+        print("Not connected yet. Check the account, repository and visibility above, then repeat this command with "
+              f"--confirm {answer.get('confirmation')}", file=sys.stderr)
+        return 1
     _print_json(_client(args).request("POST", "/api/settings", {args.key: value}))
     return 0
 
@@ -828,6 +844,7 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
     setp = sub.add_parser("set")
     setp.add_argument("key")
     setp.add_argument("value")
+    setp.add_argument("--confirm", default="", help="GITHUB_REPO only: the confirmation its preview returned")
     setp.set_defaults(func=_settings_set_command)
     mode = sub.add_parser("runtime-mode")
     mode.add_argument("mode", choices=["light", "advanced", "pro", "cyber_pro"])

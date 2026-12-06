@@ -135,6 +135,44 @@ def test_continue_is_refused_after_a_stop_a_panic_or_an_unrecorded_cause(tmp_pat
     assert "continued_by" not in load_task_result(tmp_path, "pred-1") and workers.PENDING == []
 
 
+@pytest.mark.parametrize("case", [
+    "confirmed", "received", "caller-classified", "inline", "unrelated", "old-attempt", "ready", "unknown", "hard-stop",
+    "spent-group", "late", "unknown-route", "old-round", "string-round", "string-attempt", "accepted", "accepted-not-started",
+    "generic-429", "candidate", "retained-candidate", "selected-answer", "commentary", "tool-prose", "stored-commentary",
+    "progress", "merged", "queued", "interrupted-tool", "timeout-tool", "unknown-image",
+    "finish-tool", "malformed-finish", "browser-unknown", "browser-legacy-error", "pending-tool", "live-delegate",
+    "recovered-final", "other-request"])
+def test_promoted_project_quota_requires_a_proven_no_send_before_manual_continue(tmp_path, monkeypatch, case):
+    from tests.test_quota_fallback import check_promoted_project_quota_continue
+
+    check_promoted_project_quota_continue(tmp_path, monkeypatch, case)
+
+
+@pytest.mark.parametrize("answer,bound,origin,attempt", [("delivered", True, "model_final", 2),
+    ("owed", True, "model_final", 2),  # answer is the snapshot at adoption, unchanged by the own late receipt
+    ("delivered", True, "model_final", 1), ("owed", False, "model_final", 2),
+    ("exhausted", False, "model_final", 2), ("delivered", False, "model_final", 2),
+    ("delivered", True, "host_salvage", 2)])
+def test_an_adopted_final_does_not_admit_another_answer(tmp_path, monkeypatch, answer, bound, origin, attempt):
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _interrupted(tmp_path, reason_code="finalization_incomplete", terminal_origin=origin, task_attempt=2,
+                 finalization_recovery={"answer": answer, "delivery_bound": bound, "attempt": attempt,
+                                        "delivery_id": "final:pred-1:0000000000000000"})
+    row = load_task_result(tmp_path, "pred-1")
+    expected = ("finalization_incomplete_delivered", "final_answer_delivered") if bound and attempt == 2 and origin == "model_final" else (
+        "finalization_incomplete", "finalization_delivery_unconfirmed")
+    assert (row["status"], row["reason_code"]) == ("failed", "finalization_incomplete")
+    offer = continuation_offer(row, "pred-1")
+    assert (offer["eligible"], offer["cause"], offer["refusal"]) == (False, *expected)
+    assert admit_continuation("pred-1", action_nonce=NONCE) == {
+        "ok": False, "cause": expected[0], "error": expected[1]}
+    assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, "pred-1")
+
+
 @pytest.mark.parametrize("terminal,refusal", [
     ({"cancel_origin": {"source": "http_single", "reason": "Stop now"}}, "stopped_by_owner"),
     ({"deadline_at": "2000-01-01T00:00:00+00:00"}, "hard_limit_reached"),
@@ -1217,6 +1255,33 @@ def test_equal_unidentified_owner_and_peer_words_keep_both_sources(tmp_path, mon
     assert continuation["owner_sources"]["later"] == [
         {"source": "owner_mailbox", "content": "same words", "msg_id": ""}]
     assert continuation["peer_context"][0]["text"] == "same words"
+
+
+def test_a_row_an_older_continue_listed_keeps_its_place_and_takes_the_event_its_mail_proves(tmp_path, monkeypatch):
+    """An earlier Continue listed my human's mail in ``owner_sources.later`` before copies named their event. The
+    predecessor's mailbox still holds that entry, whose words its source's hash proves: the listed row keeps its place
+    and its words, and the next Continue carries the proven event beside them (``COPY_EVENT``), never dropping it."""
+    from ouroboros import dialogue_store
+    from ouroboros.delegated_owner_projection import COPY_EVENT
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    said = {"chat_id": 7, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Also add the charts",
+            "client_message_id": "owner-2"}
+    dialogue_store.append(tmp_path, "chat", said)
+    ref = owner_row_source(said)[0]
+    listed = [{"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2:pred-1"},
+              {"source": "owner_mailbox", "content": "And the summary", "msg_id": "owner-3"}]
+    _interrupted(tmp_path, metadata={"continuation": {"owner_sources": {
+        "original": {"source": "origin_message", "content": "Original words"}, "later": listed}}})
+    assert write_owner_message(tmp_path, "Also add the charts", "pred-1", msg_id="owner-2:pred-1",
+                               client_message_id="owner-2", origin_message_ref=ref)
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    later = workers.PENDING[0]["metadata"]["continuation"]["owner_sources"]["later"]
+    assert [row["content"] for row in later] == ["Also add the charts", "And the summary"]
+    assert later[0][COPY_EVENT] == ref["row_sha256"] and COPY_EVENT not in later[1]
 
 
 @pytest.mark.parametrize("sent_at", [None, "2025-12-01T08:30:00+00:00"], ids=["source_time_absent", "source_time_present"])

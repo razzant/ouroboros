@@ -362,8 +362,15 @@ def _direct_named_evidence(root: Path, task: dict, retain_dir: Path, previous: d
     supplied ``file_baseline`` one, the folder's own product, and one that last changed before the task started
     (an earlier task's on the same folder, retained by that task). It stays in place (nothing is held out of a
     patch); None when nothing new is there."""
+    from ouroboros.delegate_named_evidence import _linked_stat
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
     from ouroboros.workspace_patch_capture import _held_named_evidence
+
+    def link(path: Path) -> bool:  # its own lstat, so a junction too; a vanished entry is none, as is_symlink said
+        try:
+            return _linked_stat(path.lstat())
+        except (FileNotFoundError, NotADirectoryError):
+            return False
 
     declared, changed = root / EVIDENCE_DIRNAME, set()
     if work_domain.is_work(declared):  # a work folder's evidence, listed from held descriptors (links named)
@@ -374,12 +381,13 @@ def _direct_named_evidence(root: Path, task: dict, retain_dir: Path, previous: d
             for current, listed in work_domain.walk_entries(declared, onerror=lambda _e: changed.add(EVIDENCE_DIRNAME)):
                 changed.update((Path(current) / name).relative_to(root).as_posix()
                                for name, kind in listed if kind in ("file", "link"))
-    elif declared.is_symlink() or (declared.exists() and not declared.is_dir()):
+    elif link(declared) or (declared.exists() and not declared.is_dir()):
         changed.add(EVIDENCE_DIRNAME)  # retained as a named gap, never followed
     elif declared.is_dir():  # a subtree that cannot be listed still asks retention, which then records why
         for current, dirs, files in os.walk(declared, followlinks=False, onerror=lambda _e: changed.add(EVIDENCE_DIRNAME)):
-            changed.update((Path(current) / name).relative_to(root).as_posix()
-                           for name in [*files, *(d for d in dirs if (Path(current) / d).is_symlink())])
+            links = [name for name in dirs if link(Path(current) / name)]
+            dirs[:] = [name for name in dirs if name not in links]  # os.walk would enter a junction
+            changed.update((Path(current) / name).relative_to(root).as_posix() for name in [*files, *links])
     meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     copy = meta.get("workspace_copy") or task.get("workspace_copy") or {}
     baseline = set(meta.get("file_baseline") or copy.get("file_baseline") or {})

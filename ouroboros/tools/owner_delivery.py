@@ -63,7 +63,7 @@ UNSUPPORTED_PEER = "unsupported_peer"  # non-text frame for a known unbound peer
 _LOCAL_ROW_FRAMES = frozenset({"send_photo", "send_video", "send_document", "send_links", "send_card"})
 
 
-def _retain_dialogue(ctx: Any, evt: dict, mode: str) -> None:
+def _retain_dialogue(ctx: Any, evt: dict, mode: str, *, reply_revision: int | None = None) -> None:
     """Stage explicit outward words, independently of their tool-call batch.
 
     This producer knows which fields it addresses to the human. Progress can
@@ -105,7 +105,10 @@ def _retain_dialogue(ctx: Any, evt: dict, mode: str) -> None:
 
         # The owner rows admitted so far now have a live reply (loop_messages.owner_reply_owed): only a text that
         # lands where my human reads it (a reply stored in the hidden task record answers no one there).
-        ctx._owner_reply_revision = owner_input_revision(ctx)
+        if not private_contact:
+            ctx._owner_reply_revision = owner_input_revision(ctx)
+        elif reply_revision is not None:
+            ctx._owner_reply_revision = max(reply_revision, getattr(ctx, "_owner_reply_revision", None) or 0)
     # Card labels, details and declared assumptions remain exact too. Binary
     # attachments and host-composed card facts are not addressed model prose.
     text = str(next(iter(words.values()))) if len(fields) == 1 else json.dumps(words, ensure_ascii=False, indent=2)
@@ -219,7 +222,8 @@ def _delivery_chat(root: Any, evt: Dict[str, Any]) -> Any:
                                            evt.get("root_task_id")) or evt.get("chat_id")
 
 
-def deliver_owner_event(ctx: Any, evt: Dict[str, Any]) -> str:
+def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool = True,
+                        reply_revision: int | None = None) -> str:
     """Deliver an owner-directed chat event live, or buffer it. Returns ``"live"``,
     ``"deferred"``, ``UNDELIVERED`` or ``UNSUPPORTED_PEER``; receipts keep the distinction.
 
@@ -232,7 +236,8 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any]) -> str:
     def _accepted(mode: str) -> str:
         if not is_a2a_chat_id(evt.get("chat_id")):
             ctx._owner_message_sent = True
-        _retain_dialogue(ctx, evt, mode)
+        if retain_dialogue:
+            _retain_dialogue(ctx, evt, mode, reply_revision=reply_revision)
         return mode
 
     def _deferred() -> str:

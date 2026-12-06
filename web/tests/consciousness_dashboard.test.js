@@ -133,20 +133,28 @@ test('the headline card says the money of the last 24 hours alone; where it went
 });
 
 test('a state that cannot wake wears its failure mark and offers Restart; starting is said without alarm', () => {
-    const stopped = normalizeConsciousness({ enabled: true, status: 'stopped',
-        detail: 'Cannot wake: Ouroboros did not finish starting. Restart Ouroboros.' });
+    const stopped = normalizeConsciousness({ enabled: null, saved_enabled: true, status: 'stopped',
+        position: 'Saved switch: On', detail: 'Cannot wake: Ouroboros did not finish starting. Restart Ouroboros.' });
     const html = summaryHtml(stopped);
+    assert.match(html, /Saved switch: On/);
+    assert.match(html, /Cannot wake: Ouroboros did not finish starting/);
     assert.match(html, /data-shape="dot" data-hue="failed"/);
     assert.match(html, /data-cx-act="restart">Restart</);
-    assert.ok(html.indexOf('data-cx-act="restart"') < html.indexOf('data-cx-act="toggle"'), 'the next step leads the actions');
-    const starting = summaryHtml(normalizeConsciousness({ enabled: true, status: 'starting',
-        detail: 'Waits for Ouroboros to finish starting.' }));
-    assert.doesNotMatch(starting, /data-hue="failed"|data-cx-act="restart"/);
+    assert.doesNotMatch(html, /data-cx-act="toggle"/);
+    const legacy = summaryHtml(normalizeConsciousness({ enabled: true, status: 'stopped',
+        position: 'Also on its own', detail: stopped.detail }));
+    assert.match(legacy, /Saved switch: On/);
+    assert.match(legacy, /data-cx-act="restart">Restart</);
+    assert.doesNotMatch(legacy, /Also on its own|data-cx-act="toggle"/);
+    const starting = summaryHtml(normalizeConsciousness({ enabled: null, saved_enabled: true, status: 'starting',
+        position: 'Saved switch: On', detail: 'Waits for Ouroboros to finish starting.' }));
+    assert.match(starting, /Waits for Ouroboros to finish starting/);
+    assert.doesNotMatch(starting, /data-hue="failed"|data-cx-act="restart"|data-cx-act="toggle"/);
     assert.doesNotMatch(summaryHtml(normalizeConsciousness({ enabled: false, status: 'stopped', detail: 'Off.' })), /data-cx-act="restart"/);
     // One mark per state for the bar's chip and this headline (consciousness_words.consciousnessMark).
     assert.deepEqual(consciousnessMark(stopped), { shape: 'dot', hue: 'failed' });
-    assert.deepEqual(consciousnessMark({ ...stopped, status: 'allowance_exhausted' }), { shape: 'dot', hue: 'owner' });
-    assert.deepEqual(consciousnessMark({ ...stopped, status: 'thinking' }), { shape: 'moving', hue: 'ink' });
+    assert.deepEqual(consciousnessMark(normalizeConsciousness({ enabled: true, status: 'allowance_exhausted' })), { shape: 'dot', hue: 'owner' });
+    assert.deepEqual(consciousnessMark(normalizeConsciousness({ enabled: true, status: 'thinking' })), { shape: 'moving', hue: 'ink' });
     assert.deepEqual(consciousnessMark({ ...stopped, enabled: false }), { shape: 'none', hue: 'ink' });
     // A held wake keeps the word `wake_paused`; its mark follows the cause its records prove: every spending limit is
     // the owner's move (amber), an explicit Pause two bars, a sleep or a wake only queued the still mark, and an

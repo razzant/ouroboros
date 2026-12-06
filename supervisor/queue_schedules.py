@@ -32,7 +32,7 @@ from supervisor.schedule_time import (
     schedule_next_run as _schedule_next_run,  # noqa: F401 -- lifecycle writer seam
     timezone_for_schedule as _timezone_for_schedule,
 )
-from supervisor.schedule_view import _is_consumed_once, decorate, schedule_lifecycle_status  # noqa: F401 -- shared lifecycle words
+from supervisor.schedule_view import _is_consumed_once, decorate, schedule_display_definition, schedule_lifecycle_status
 
 log = logging.getLogger(__name__)
 
@@ -50,9 +50,8 @@ def _queue():
     return queue
 
 
-# Per-thread depth of the held transactions, keyed by the TABLE's resolved lock
-# path. Thread-local, so it needs no mutex of its own; the cross-thread ordering
-# is the queue lock the transaction takes first.
+# Per-thread holds keyed by the table's resolved lock path. Both transaction
+# forms share the same sidecar; only the mixed form needs Q, taken first.
 _SCHEDULE_TX_STATE = threading.local()
 _AUTOMATIC = contextvars.ContextVar("schedule_automatic_acquisitions", default=False)
 _SCHEDULE_LOCK_SUFFIX = ".lock"
@@ -69,8 +68,7 @@ _RUNTIME_OWNED_FIELDS: tuple[str, ...] = (
     # The occurrence protocol's host facts (supervisor/schedule_occurrence.py).
     "occurrence", "hold", "continuation_of", "delete_requested_at", "delete_requested_by", "delete_reason",
 )
-# What an audit event may say about a row: lifecycle facts only. The task template
-# is a private objective, never audit material, and would also be unbounded.
+# Audit only lifecycle and assignment facts, never the private task template.
 _AUDIT_ROW_KEYS: tuple[str, ...] = (
     "id", "name", "enabled", "source", "skill", "trigger", "timezone",
     "created_at", "updated_at", "last_run_at", "last_task_id", "completed_at",
@@ -148,56 +146,57 @@ def automatic() -> bool:
 
 
 @contextlib.contextmanager
-def schedule_transaction(drive_root: pathlib.Path | None = None):
-    """Serialize a whole schedule read/modify/write across threads and processes.
+def _schedule_phase(phase: str, **outcome):
+    measure = getattr(_queue()._queue_lock, "measure_schedule_phase", None)
+    with measure(phase, **outcome) if measure is not None else contextlib.nullcontext():
+        yield
 
-    The transaction takes BOTH locks ITSELF — the queue lock first, the table's
-    sidecar file lock second — so no caller can compose the pair in the other
-    order. Asking callers to order them was the bug: ``schedule_followup`` wraps
-    its pending read and its write in one transaction, then ``upsert_scheduled_task``
-    reached for the queue lock INSIDE that hold, against the scheduler tick's
-    queue-then-table order. Owning the order here is what makes every caller
-    provably consistent instead of individually audited.
 
-    Reentrancy is keyed by the TABLE, not by a bare depth counter: a nested
-    transaction on the same file rides the held file lock, while one addressing a
-    different drive root still takes its own — a depth-only guard would let the
-    second root's write run unserialized behind the first root's lock.
+@contextlib.contextmanager
+def schedule_table_transaction(drive_root: pathlib.Path | None = None, *, timeout_sec: float | None = None):
+    """Serialize the durable table without acquiring the live queue lock.
+
+    A nested edit of the same table rides the existing sidecar hold (including
+    under a mixed transaction); a different root still acquires its own lock.
     """
     from ouroboros.store import acquisition_budget
 
-    root = pathlib.Path(drive_root or _queue().DRIVE_ROOT)
-    lock_path = _scheduled_tasks_path(root).with_name(
-        _scheduled_tasks_path(root).name + _SCHEDULE_LOCK_SUFFIX)
+    table = _scheduled_tasks_path(drive_root)
+    lock_path = table.with_name(table.name + _SCHEDULE_LOCK_SUFFIX)
     key = _schedule_lock_key(lock_path)
     held = getattr(_SCHEDULE_TX_STATE, "held", None)
     if held is None:
-        held = {}
-        _SCHEDULE_TX_STATE.held = held
-    if held.get(key):
-        held[key] += 1
-        try:
-            yield
-        finally:
-            held[key] -= 1
+        _SCHEDULE_TX_STATE.held = held = set()
+    if key in held:
+        yield
         return
-    with _queue()._queue_lock:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        outcome: Dict[str, Any] = {}
-        timeout = 0.0 if automatic() else _SCHEDULE_LOCK_TIMEOUT_SEC
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    outcome: Dict[str, Any] = {}
+    timeout = (0.0 if automatic() else _SCHEDULE_LOCK_TIMEOUT_SEC) if timeout_sec is None else timeout_sec
+    with _schedule_phase("sidecar_acquire"):
         fd = acquire_exclusive_file_lock(
             lock_path, timeout_sec=timeout, stale_sec=_SCHEDULE_LOCK_STALE_SEC,
             owner_aware_stale=True, outcome=outcome)
         if fd is None:
             raise ScheduleLockTimeout(f"Could not acquire schedule lock {lock_path} within {timeout:g}s",
                                       reason=outcome.get("reason", "unknown"))
-        held[key] = 1
-        try:
-            with acquisition_budget(0) if automatic() else contextlib.nullcontext():
-                yield
-        finally:
-            held.pop(key, None)
-            release_exclusive_file_lock(lock_path, fd)
+    held.add(key)
+    try:
+        with acquisition_budget(0) if automatic() else contextlib.nullcontext():
+            yield
+    finally:
+        held.remove(key)
+        release_exclusive_file_lock(lock_path, fd)
+
+
+@contextlib.contextmanager
+def schedule_transaction(drive_root: pathlib.Path | None = None, *, timeout_sec: float | None = None):
+    """Keep queue admission/dispatch decisions under Q then the table, never the reverse."""
+    lock = _queue()._queue_lock
+    if getattr(_SCHEDULE_TX_STATE, "held", None) and not lock._is_owned():
+        raise RuntimeError("A schedule table transaction cannot acquire the queue lock")
+    with lock, schedule_table_transaction(drive_root, timeout_sec=timeout_sec):
+        yield
 
 
 def list_scheduled_tasks(drive_root: pathlib.Path | None = None) -> Dict[str, Any]:
@@ -212,6 +211,7 @@ def list_scheduled_tasks(drive_root: pathlib.Path | None = None) -> Dict[str, An
     return data
 
 
+@_schedule_phase("table_read")
 def load_schedule_store(drive_root: pathlib.Path | None = None) -> Dict[str, Any]:
     """The same table, read under the rule a WRITER and an OWNER SURFACE need.
 
@@ -361,9 +361,12 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
     if occurrence:
         row["occurrence"] = {key: str(occurrence.get(key) or "") for key in ("phase", "task_id", "due_at")}
     facts = decorate(raw, datetime.datetime.now(datetime.timezone.utc))
-    for key in ("display_name", "kind", "timezone", "destination", "outcome", "previous_run_open", "waiting_detail", "withdrawal"):
+    for key in ("display_name", "kind", "timezone", "destination", "outcome", "previous_run_open", "waiting_detail",
+                "withdrawal", "author", "requires_consciousness"):
         if key in facts:
             row[key] = facts[key]
+    row.update({key: _bounded_projection_text(raw[key], 16) for key in ("own_time_wait", "own_time_observation")
+                if raw.get(key)})
     row["display_name"] = _bounded_projection_text(row["display_name"])
     return row
 
@@ -445,32 +448,34 @@ def schedule_tool_projection(
             "next_offset": page_offset if page_offset < total else None}
 
 
-def schedule_activity_projection(data: Dict[str, Any]) -> Dict[str, Any]:
+def schedule_activity_projection(data: Dict[str, Any], *, agent_audience=None) -> Dict[str, Any]:
     """Return the full owner/UI schedule view with truthful lifecycle labels.
 
     The HTTP Activity surface needs its existing rows and does not share the
     model tool's result cap.  ``schedule_tool_projection`` is the bounded page
     used by ``manage_schedules``.
     """
+    from supervisor.schedule_lifecycle import assignment_revision
+
     out = dict(data or {})
     tasks = []
     for raw in out.get("tasks") or []:
         if not isinstance(raw, dict):
             continue
         row = decorate(raw, datetime.datetime.now(datetime.timezone.utc))
-        status = schedule_lifecycle_status(row)
-        row["status"] = status
-        row["active"] = status == "active"
-        row["consumed"] = status == "consumed"
+        row = schedule_display_definition(row, agent_audience=agent_audience)
+        if revision := assignment_revision(raw):
+            row["assignment_revision"] = revision
         projected = _schedule_projection_row(row)
-        for key in ("retained", "restorable", "relation", "followup_origin", "followup_hold",
-                    "followup_wait", "hold_persisted", "billing_group", "deadline_at", "delete_pending"):
+        for key in ("status", "active", "consumed", "retained", "restorable", "relation", "followup_origin",
+                    "followup_hold", "followup_wait", "hold_persisted", "billing_group", "deadline_at", "delete_pending"):
             row[key] = projected[key]
         tasks.append(row)
     out["tasks"] = tasks
     return out
 
 
+@_schedule_phase("table_write")
 def _write_scheduled_tasks(data: Dict[str, Any], drive_root: pathlib.Path | None = None) -> None:
     # Author the stamp at the write seam (CPL4-C7): reads default it, but a
     # document that only ever gains its version in memory leaves the durable
@@ -483,9 +488,10 @@ def _write_scheduled_tasks(data: Dict[str, Any], drive_root: pathlib.Path | None
 
 
 def _audit_row(record: Dict[str, Any] | None) -> Dict[str, Any]:
-    if not isinstance(record, dict):
-        return {}
-    return {key: record[key] for key in _AUDIT_ROW_KEYS if key in record}
+    from ouroboros.consciousness_authority import schedule_author
+
+    return {**{key: record[key] for key in _AUDIT_ROW_KEYS if key in record},
+            "author": schedule_author(record)} if isinstance(record, dict) and record else {}
 
 
 def _audit_schedule_mutation(*, drive_root: pathlib.Path, operation_id: str, phase: str,
@@ -656,10 +662,10 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
             workspace_root=workspace["root"], workspace_mode=workspace["mode"],
             memory_mode="shared",
         )
-    task["metadata"]["schedule_id"] = str(record.get("id") or "")
-    task["metadata"]["schedule_name"] = str(record.get("name") or "")
-    task["metadata"]["schedule_trigger"] = dict(record.get("trigger") or {})
-    task["metadata"]["task_contract"] = task["task_contract"]
+    from supervisor.schedule_lifecycle import materialize_assignment_history
+    task["metadata"].update(schedule_id=str(record.get("id") or ""), schedule_name=str(record.get("name") or ""),
+                            schedule_trigger=dict(record.get("trigger") or {}), task_contract=task["task_contract"])
+    materialize_assignment_history(record, task, drive_root=_queue().DRIVE_ROOT)
     if allowed_resources:
         task["metadata"]["allowed_resources"] = allowed_resources
     if task.get("deadline_at"):
@@ -755,21 +761,21 @@ def _remove_withdrawn(data, root, cutoff_epoch, *, reads=None):
     return removals
 
 
-def own_time_waits(record: Dict[str, Any], root, reading: Optional[Dict[str, bool]] = None) -> bool:
-    """A due row declared the mind's own (``writer_origin``) waits, unconsumed, while Off or Panic holds own time.
+def own_time_waits(record: Dict[str, Any], root, reading: Optional[Dict[str, bool]] = None, *,
+                   accepted_own: Optional[bool] = None) -> bool:
+    """Keep a fresh firing due if its work is gated by own time. Republication uses its frozen receipt.
 
-    ``reading``: one switch reading shared by a pass's first look; the decisions that consume (a note's commit,
-    an occurrence's admission) pass none and read the switch fresh."""
-    from ouroboros.consciousness_authority import is_declared_own
-    from supervisor.consciousness_carriers import autonomous_work_enabled
+    First looks share one switch read; the note/admission boundary rechecks it.
+    """
+    from ouroboros.consciousness_authority import schedule_requires_own_time
+    from supervisor.consciousness_carriers import own_time_enabled
 
-    origin = record.get("writer_origin")
-    if not is_declared_own(origin):
+    if not (schedule_requires_own_time(record) if accepted_own is None else accepted_own):
         return False
     if reading is None:
-        return not autonomous_work_enabled({"metadata": origin}, root)
+        return not own_time_enabled(root)
     if "on" not in reading:
-        reading["on"] = autonomous_work_enabled({"metadata": origin}, root)
+        reading["on"] = own_time_enabled(root)
     return not reading["on"]
 
 
@@ -880,7 +886,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                         continue
                     raise
                 if verdict == "prepare" and own_time_waits(record, root, own_reading):
-                    continue  # an unadmitted declared claim is neither prepared nor rewritten while own time is off
+                    continue  # an unadmitted own claim is neither prepared nor rewritten while own time is off
                 changed = changed or verdict not in {"live", "retry"}
                 if verdict == "reconsider":
                     # Unstarted work follows the current authored timing/control.
@@ -975,12 +981,13 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
             for before, audit in removals:
                 if not _audit_schedule_mutation(phase="outcome", result="removed", before=before, **audit):
                     log.error("schedule %s removed but its audit outcome is incomplete", before.get("id"))
-            _queue().persist_queue_snapshot(reason="scheduled_tasks")
         # Still under the table lock: no other writer can land between this pass's decision
         # (and its own write) and the identity it records, so any later write wakes a pass.
         from supervisor.schedule_time import note_pass, table_identity
 
         note_pass(root, data, table_identity(_scheduled_tasks_path(root)), cutoff, now_utc)
+    if changed:
+        _queue().persist_queue_snapshot(reason="scheduled_tasks")  # a refresh, not the admission barrier below
     notes.deliver(due_notes, root)
     occurrences.retain_deferred(data.get("tasks") or [])
     prepared = []

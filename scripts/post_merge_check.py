@@ -515,8 +515,8 @@ def command_base(args, environ=os.environ) -> int:
         print("::error::An initial base must be a full first-parent ancestor of the official branch dispatch.")
         return 1
     github = GitHub(environ.get("GITHUB_REPOSITORY", ""), environ.get("GH_TOKEN", ""))
-    # Unfiltered workflow history includes dispatches and avoids GitHub's 1,000 filtered-run limit.
-    runs = listed_runs(actions_pages(github.get, POST_MERGE_RUNS, "workflow_runs"))
+    # Unfiltered history keeps dispatches, avoids GitHub's 1,000 filtered-run limit; passes over runs pushed meanwhile.
+    runs = listed_runs(actions_pages(github.get, POST_MERGE_RUNS, "workflow_runs", newer_runs_at_head=True))
     replay, own = {}, int(environ.get("GITHUB_RUN_ID") or 0)  # this check's own run is no history to it
     base, why, continuous = choose_base(runs, before, head, get=github.get, initial=initial, replay=replay, own=own,
                                        handoff=lambda *args: github.handoff_json(*args))
@@ -858,6 +858,8 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
              read_source=working_source, checkpoint=lambda record: None) -> dict:
     """FAILED and FLAKY of the selected run after exactly one more execution of each red.
 
+    A worker crash of the parallel pass keeps its test FAILED though the retry passes. The serial pass has no workers:
+    a test it left running (a Windows timeout ends that session) is `unfinished`, and FLAKY when its retry passes.
     `lint()` and `size()` are the deterministic gates of this leg (None: not on this leg), whose
     findings are FAILED without a retry; `size()` answers one size session (`size_session`).
     `checkpoint(record)` receives the reds before their retry starts, every one still FAILED with
@@ -880,9 +882,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     calls = record["selection"]["calls"] = {}  # a zero here is a confirmed empty pass
     for label in ("parallel", "serial"):
         outcome = outcomes_by_lane.get(label)
-        inventory = inventories.get(label)
-        if not isinstance(inventory, dict):
-            inventory = {}
+        inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
         red = _failure_phases(session)
         shared |= _shared(session)
@@ -985,10 +985,10 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
             record["complete"] = False
             record["problems"].append(f"the Node retry did not run to completion (runner exit {code})")
     status.update({nodeid: "failed" for nodeid in found if nodeid.startswith((LINT_PREFIX, SIZE_PREFIX))})  # deterministic
-    for nodeid in sorted(found):
-        label, why = found[nodeid]
+    for nodeid, (label, why) in sorted(found.items()):
         row = {"id": nodeid, "pass": label, "why": why, "retry": status.get(nodeid, "unknown")}
-        record["flaky" if row["retry"] == "passed" else "failed"].append(row)  # only a pass is a pass
+        flaky = row["retry"] == "passed" and "crash" not in original_phases.get(nodeid, ())  # no retry excuses a crash
+        record["flaky" if flaky else "failed"].append(row)  # only a pass is a pass
     return record
 
 
@@ -1573,7 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
     step.add_argument("--size", action="store_true", help="run the size check on this leg, against --base")
     step.add_argument("--selected-outcome", help="the selected workflow step's outcome before continue-on-error")
     step.add_argument("--base", help="the check's base, which the size check measures against")
-    step = commands.add_parser("attribute", help="bisect each FAILED test to its first bad merge")
+    step = commands.add_parser("attribute", help="bisect each repeated failure (retry: failed) to its first bad merge")
     step.add_argument("--evidence-dir", type=Path, required=True)
     step.add_argument("--base", required=True)
     step.add_argument("--head", required=True)

@@ -718,11 +718,14 @@ def _resolve_target_in_selected_base(
     if root == "active_workspace" and is_absolute_path_text(path_text):
         # An admitted Docker workspace has a second, explicit address space.
         # Map it through the executor owner, then apply the same confinement.
-        from ouroboros.workspace_executor import executor_ref_from_ctx, map_backend_path
+        from ouroboros.workspace_executor import BackendPathNoMatch, executor_ref_from_ctx, map_backend_path
 
         executor = executor_ref_from_ctx(ctx)
         if executor is not None and executor.kind == "docker_exec":
-            path_text = str(map_backend_path(executor, path_text))
+            try:
+                path_text = str(map_backend_path(executor, path_text))
+            except BackendPathNoMatch:
+                pass
     if is_absolute_path_text(path_text):
         candidate = pathlib.Path(path_text).expanduser()
         # A foreign Windows absolute spelling has no native anchor on POSIX;
@@ -792,6 +795,7 @@ def build_resolved_resource_binding(
     skill_name: str = "",
     process_cwd: str | None = None,
     literal: bool = False,
+    review_reference_only: bool = False,
     defer_reads=None,
 ) -> ResolvedResourceBinding:
     """Resolve policy, base and target. ``literal`` names a host-bound Git operand. ``defer_reads`` collects
@@ -912,6 +916,7 @@ def build_resolved_resource_binding(
             profile=profile,
             operation=operation,
             location=selected_bucket,
+            review_reference_only=review_reference_only and path == ".",
             skill_name=selected_skill,
             allow_missing=(
                 operation == "write"

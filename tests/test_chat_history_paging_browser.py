@@ -325,6 +325,641 @@ def test_delivered_attempt_survives_older_pages_and_reload(direct_server_with_da
             browser.close()
 
 
+_LATE_ANSWER, _OWED_ANSWER = "trail-map-sent", "trail-map-owed"
+_QUOTA_TASK = "trail-map-quota"
+_LATE_TEXT = "The east trail marker is blue."
+_OWED_TEXT = "The west trail marker is green."
+
+
+_TERMINAL_CASES = (
+    (_LATE_ANSWER, "Done", "The answer was delivered. The task stopped before its review evidence, "
+     "artifacts and cost accounting were stored.", "final_answer_delivered"),
+    (_OWED_ANSWER, "Failed", "The answer was authored, but the task's finalization did not complete, "
+     "so its review evidence, artifacts and cost accounting are incomplete.", "finalization_delivery_unconfirmed"),
+    (_QUOTA_TASK, "Failed", "Model subscription quota ran out before the task could finish.", ""),
+)
+
+
+def _store_promoted_quota_refusal(root, task):
+    """Run the real refusal recorder and result writer, with no model or worker invocation."""
+    from types import SimpleNamespace
+
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, record_quota_refusal
+    from ouroboros.loop_llm_call import _LlmErrorContext, _record_llm_call_error
+    from ouroboros.model_wait import ResourceDeferral, RoundQuotaAttempt
+    from ouroboros.task_results import load_task_result
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    error = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted", "message": "Synthetic quota refusal"})
+    error.physical_attempt_capture = PhysicalAttemptCapture(
+        attempt_id="quota-refused", model="mock-model", provider="claudexor", state="released",
+        candidate_measurement_kind="canonical_json_v1")
+    error.presence_all_operations_not_started = True
+    usage = {}
+    record_quota_refusal((), error)
+    RoundQuotaAttempt(usage, task["_attempt"], 1).refused(error, None)
+    _record_llm_call_error(error, _LlmErrorContext(
+        task_id=task["id"], task_type="task", execution_id="fixture-execution", round_id="round-1",
+        llm_call_id="first-call", round_idx=1, attempt=0, model="mock-model", request_ref=None,
+        drive_logs=root / "logs", event_queue=None, accumulated_usage=usage))
+    deferred = ResourceDeferral("main")
+    deferred.retain(None, error, {"model": "mock-model"})
+    usage.update(reason_code="resource_refusal_no_resend", execution_status="infra_failed", terminal_origin="host_notice",
+                 resource_refusal=deferred.terminal(fallbacks_tried=[], owner_wait="not_allowed"))
+    usage["resource_refusal"]["round"] = 1
+    # This history fixture starts after the quota ending, not during post-task synthesis.
+    _store_task_result(SimpleNamespace(drive_root=root, repo_dir=root), {**task, "_skip_post_task_synthesis": True},
+                       "Quota unavailable.", usage, {"tool_calls": []})
+    stored = load_task_result(root, task["id"], strict=True)
+    assert stored["model_execution"]["resource_refusal"]["unstarted_request"] == {"attempt": task["_attempt"], "round": 1}
+    return stored
+
+
+def _seed_project_terminal_history(root, *, late_answer_receipt=True):
+    """Seed isolated durable rows before server boot; only the sender's transient transport stays local."""
+    from collections import deque
+    from types import SimpleNamespace
+
+    from ouroboros import config, terminal_outbox
+    from ouroboros.project_dialogue import announce_project_started, project_completion_delivery_outcome
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.terminal_projection import _project_row, append_terminal_projection, settle_terminal_projection
+    from ouroboros.utils import append_jsonl
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import events_chat_delivery as sender, message_bus as bus, terminal_delivery as td
+    from tests._cancel_intents_shared import DeliveryBus
+
+    tasks = {}
+    attempt = 2
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "DATA_DIR", root)
+        patch.setattr(config, "SETTINGS_PATH", root / "settings.json")
+        queue, bridge = DeliveryBus(), bus.LocalChatBridge({})
+        patch.setattr("supervisor.workers.get_event_q", lambda *, create=True: queue)
+        patch.setattr(bus, "DATA_DIR", root)
+        patch.setattr(bus, "get_bridge", lambda: bridge)
+        patch.setattr(bus, "load_state", lambda: {"session_id": "trail-map-fixture", "owner_id": 1})
+        patch.setattr(bus, "publish_event", lambda *_a, **_kw: None)
+        patch.setattr(sender, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+        answer_sends = []
+        send = bus.send_with_budget
+
+        def record_send(chat_id, text, *args, **kwargs):
+            if kwargs.get("role") != "system" and text in (_LATE_TEXT, _OWED_TEXT):
+                answer_sends.append((str(chat_id), text))
+            return send(chat_id, text, *args, **kwargs)
+
+        patch.setattr(bus, "send_with_budget", record_send)
+        host = SimpleNamespace(DRIVE_ROOT=root, RUNNING={}, EVENT_Q=queue, append_jsonl=append_jsonl,
+                               send_with_budget=record_send)
+        for tid, title, answer in [(_OWED_ANSWER, "West trail marker", _OWED_TEXT),
+                                   (_QUOTA_TASK, "North trail marker", None),
+                                   (_LATE_ANSWER, "East trail marker", _LATE_TEXT)]:
+            # The start receipt is per project; each quiet room has exactly one latest work.
+            project = create_project(root, tid, name=title + " project")
+            chat = project["chat_id"]
+            bind_task_to_project(root, tid, project["id"], chat, origin={"absent": "system"})
+            lineage = {"chat_id": chat, "project_id": project["id"], "root_task_id": tid, "delegation_role": "root"}
+            task = {**lineage, "id": tid, "type": "task", "_attempt": attempt, "title": title,
+                    "source": "promote_chat_to_task", "text": f"Describe the {title.lower()}."}
+            write_task_result(root, tid, "running", **lineage, title=title, source=task["source"],
+                              task_attempt=attempt, execution_owner=execution_owner_record(root, task, "pooled"))
+            tasks[tid] = task
+            assert announce_project_started(root, project, tid, task=task)
+            start = queue.get_nowait()
+            assert start["delivery_id"] == f"project-start:{project['id']}"
+            assert sender._handle_send_message(start, host)
+            bus.send_with_budget(chat, "Checking the trail map.", is_progress=True, narration=True,
+                                 task_id=tid, progress_meta={"task_attempt": attempt})
+            if answer is None:
+                stored = _store_promoted_quota_refusal(root, task)
+            else:
+                event = {"type": "send_message", "task_id": tid, "chat_id": chat, "text": answer,
+                         "delivery_id": td.delivery_id_for(tid, answer), "terminal_origin": "model_final",
+                         "task_attempt": attempt}
+                # Keep the owed control inside replay backoff, even on a slow boot. Only the
+                # registration clock is frozen; no delivery receipt or result phase is fabricated.
+                with patch.context() as clock:
+                    clock.setattr(terminal_outbox, "utc_now_iso", lambda: "2099-01-01T00:00:00Z")
+                    assert td.register_pending_delivery(root, event)
+                if tid == _LATE_ANSWER:
+                    (pending,) = [p for p in td.pending_deliveries(root, strict=True)
+                                  if p["delivery_id"] == event["delivery_id"]]
+                    td._retire_exhausted(root, [pending])
+                stored = adopt_registered_answer(root, task, tid, attempt=attempt, cause="app_stop")
+                assert stored["finalization_recovery"]["answer"] == ("exhausted" if tid == _LATE_ANSWER else "owed")
+                assert stored["finalization_recovery"]["delivery_bound"] is False
+            if tid == _LATE_ANSWER:
+                assert append_terminal_projection(root, tid, task, {}, result=stored)
+                (published,) = [row for row in dialogue_test.chat_rows(root) if row.get("summary_id") == f"task-terminal:{tid}"]
+                assert published["terminal_delivery"]["delivery_id"] == event["delivery_id"]
+                assert published["terminal_delivery"]["state"] == "exhausted"
+                assert "after the delivery attempts ran out" in published["text"]
+                if late_answer_receipt:
+                    # The ordinary send registers its receipt and settles the separate Main publication.
+                    assert sender._handle_send_message(event, host)
+                else:
+                    # The answer reaches the room exactly once, but its receipt has not been registered yet:
+                    # the open card must keep its exhausted Failed state until that late receipt arrives.
+                    def hold_receipt(_ctx, did, *, emitted):
+                        assert did == event["delivery_id"]
+                        (root.parent / "held-receipt.json").write_text(json.dumps(emitted), encoding="utf-8")
+                        return True
+
+                    with patch.context() as late:
+                        # Hold both routes by which the sender registers this same acknowledgement.
+                        late.setattr(sender, "_defer_delivery", lambda *_: None)
+                        late.setattr(sender, "_register_delivered", hold_receipt)
+                        assert sender._handle_send_message(event, host)
+                recovered = load_task_result(root, tid, strict=True)["finalization_recovery"]
+                assert recovered["answer"] == "exhausted"
+                assert recovered["delivery_bound"] is late_answer_receipt
+                if not late_answer_receipt:
+                    # The original Failed ending reached Main. The late answer receipt will revise its
+                    # portal, not pay a second Main publication or create a new completion notice.
+                    failed = load_task_result(root, tid, strict=True)
+                    _, queued = project_completion_delivery_outcome(root, {}, tid, task, failed, {}, event_queue=queue)
+                    assert queued
+            elif tid == _QUOTA_TASK:
+                # Use the same publication token for the Project row and its Main receipt.
+                settle_terminal_projection(root, tid, task=task, event_queue=queue)
+            else:
+                # Replay the retained Project row of an answer that is still owed.
+                _append(root, "chat", [_project_row(tid, stored, {}, {})])
+                waits = {}
+                settle_terminal_projection(root, tid, task=task, event_queue=queue, waits=waits)
+                assert waits.get("on") == "terminal_delivery"
+                continue
+            notice = queue.get_nowait()
+            assert (notice["delivery_id"], notice["role"]) == (f"project-completion:{tid}", "system")
+            expected_phase = "done" if tid == _LATE_ANSWER and late_answer_receipt else "error"
+            assert notice["progress_meta"]["completion_notice"]["phase"] == expected_phase
+            if tid == _LATE_ANSWER:
+                # Main mirrors the saved model answer even while its Project delivery reads Failed.
+                assert notice["progress_meta"]["completion_answer"] == _LATE_TEXT
+            else:
+                assert not notice["progress_meta"].get("completion_answer")
+            assert sender._handle_send_message(notice, host)
+        expected_send = [(str(tasks[_LATE_ANSWER]["chat_id"]), _LATE_TEXT)]
+        assert answer_sends == expected_send
+        outgoing = [(str(r["chat_id"]), r["text"]) for r in dialogue_test.chat_rows(root)
+                    if r.get("direction") == "out" and r.get("role") != "system"
+                    and r.get("text") in (_LATE_TEXT, _OWED_TEXT)]
+        assert outgoing == expected_send
+    return tasks
+
+
+def _seed_late_delivery_pending(root):
+    """The answer exists in the room, but its late receipt is registered only after the page opens."""
+    _seed_project_terminal_history(root, late_answer_receipt=False)
+
+
+@pytest.mark.parametrize("direct_server_with_data", [_seed_project_terminal_history], indirect=True, ids=["1050x679"])
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_project_history_distinguishes_late_delivery_from_quota(direct_server_with_data, tmp_path, engine):
+    """Open the real room from history; read the three actions without pressing any of them."""
+    from playwright.sync_api import expect, sync_playwright
+    from ouroboros.projects_registry import get_project
+    from tests.test_chat_history_recovery_browser import _click_project
+    from tests.ui_console_errors import PageErrors
+
+    root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    evidence = _evidence_dir(tmp_path)
+    projects = {tid: get_project(root, tid, strict=True) for tid, *_ in _TERMINAL_CASES}
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1050, "height": 679}, reduced_motion="reduce")
+            errors = PageErrors(page, engine)
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+
+            def check_card(scope, tid, phase, reason, stage):
+                card = page.locator(f'{scope} .chat-live-card[data-task-id="{tid}"]')
+                if scope == MAIN:
+                    expect(card).to_have_attribute("data-portal", "1")
+                head = card.locator(':scope > [data-live-summary-button]')
+                badge, cause = head.locator('[data-live-phase]'), head.locator('[data-live-activity]')
+                expect(badge).to_be_visible()
+                expect(badge).to_have_text(phase)
+                expect(cause).to_be_visible()
+                expect(cause).to_contain_text(reason)
+                if tid == _LATE_ANSWER:
+                    expect(cause).not_to_contain_text("after the delivery attempts ran out")
+                button = card.locator('[data-continue-task]')
+                if tid == _QUOTA_TASK:
+                    expect(button).to_be_visible()
+                    expect(button).to_be_enabled()
+                    expect(button).to_have_text("Continue")
+                    expect(button).to_have_attribute("title", "Continue this work when model quota is available")
+                else:
+                    expect(button).to_have_count(0)
+                if stage:
+                    card.screenshot(path=evidence / f"{tid}-{stage}-{engine}.png", animations="disabled")
+                else:
+                    card.scroll_into_view_if_needed()
+                    _screenshot(page, tmp_path, f"{tid}-{engine}-1050x679")
+
+            def answers(scope, tid=None):
+                messages = page.locator(f"{scope} .chat-bubble.assistant .message")
+                late = messages.filter(has_text=_LATE_TEXT)
+                if tid == _LATE_ANSWER:
+                    expect(late).to_have_text([_LATE_TEXT])
+                else:
+                    expect(late).to_have_count(0)
+                expect(messages.filter(has_text=_OWED_TEXT)).to_have_count(0)
+                return late
+
+            for tid, phase, reason, refusal in _TERMINAL_CASES:
+                project = projects[tid]
+                chat_id = str(project["chat_id"])
+                with page.expect_response(lambda r: r.ok and urlsplit(r.url).path == HISTORY_URL
+                                          and parse_qs(urlsplit(r.url).query).get("chat_id") == [chat_id]) as history:
+                    feed = _click_project(page, project)
+                rows = history.value.json()["messages"]
+                # A missing button alone could mean its authoritative offer has not arrived yet.
+                [ending] = [r for r in rows if r.get("task_id") == tid and r.get("system_type") == "task_summary"]
+                assert ending["continuation_offer"] == {
+                    "eligible": tid == _QUOTA_TASK, "refusal": refusal,
+                    "cause": {_LATE_ANSWER: "finalization_incomplete_delivered", _OWED_ANSWER: "finalization_incomplete",
+                              _QUOTA_TASK: "subscription_window_exhausted"}[tid],
+                }
+                if tid == _LATE_ANSWER:
+                    current = ending["current_outcome"]
+                    assert current["outcome_phase"] == "done"
+                    assert (current.get("terminal_delivery") or {}).get("state") not in {"exhausted", "unknown"}
+                check_card(feed, tid, phase, reason, "")
+                late = answers(feed, tid)
+                if tid == _LATE_ANSWER:
+                    late.screenshot(path=evidence / f"project-answer-{engine}.png", animations="disabled")
+                page.locator("#project-panel-close").click()
+
+            for stage in ("main-portal", "main-reload"):
+                if stage == "main-reload":
+                    page.reload(wait_until="domcontentloaded")
+                for tid, phase, reason, _ in _TERMINAL_CASES:
+                    check_card(MAIN, tid, phase, reason, stage)
+                answers(MAIN, _LATE_ANSWER)
+                expect(page.locator(MAIN)).not_to_contain_text(_OWED_TEXT, use_inner_text=True)
+                mirror = page.locator(f"{MAIN} .chat-bubble.assistant.project-answer")
+                expect(mirror).to_have_count(1)
+                expect(mirror.locator(".message")).to_have_text(_LATE_TEXT)
+                project_name = projects[_LATE_ANSWER]["name"]
+                reference = mirror.locator('button.chat-live-project-card-btn[data-intent="open-project"]')
+                expect(reference).to_be_visible()
+                expect(reference).to_have_attribute("aria-label", f"Open project {project_name}")
+                expect(reference.locator(".chat-live-project-name")).to_have_text(project_name)
+                endings = page.locator(f"{MAIN} .chat-bubble.system .project-ending")
+                for tid, phase, reason, _ in _TERMINAL_CASES:
+                    title = projects[tid]["name"].removesuffix(" project")
+                    entry = endings.filter(has=page.locator(".project-ending-title", has_text=title))
+                    if tid == _QUOTA_TASK:
+                        expect(entry.locator(".project-ending-head .ui-status")).to_have_text(phase)
+                        cause = entry.locator(".project-ending-cause")
+                    else:
+                        expect(entry).to_have_count(0)
+                        if tid == _OWED_ANSWER:
+                            continue
+                        entry = mirror
+                        cause = mirror.locator(".project-answer-limitation")
+                        expect(entry).not_to_contain_text("after the delivery attempts ran out")
+                    expect(cause).to_be_visible()
+                    expect(cause).to_have_text(reason)
+                    entry.screenshot(path=evidence / f"history-{tid}-{stage}-{engine}.png", animations="disabled")
+
+            for tid, phase, reason, _ in _TERMINAL_CASES:
+                if tid == _LATE_ANSWER:
+                    reference.click()
+                    feed = f'#pchat-{projects[tid]["id"]}-messages'
+                    expect(page.locator(feed)).to_be_visible()
+                else:
+                    feed = _click_project(page, projects[tid])
+                check_card(feed, tid, phase, reason, "project-reopen")
+                answers(feed, tid)
+                trigger = page.locator("#project-panel .project-panel-bar .rw-trigger:visible")
+                trigger.click()
+                row = page.locator(f'#project-panel .rw-row[data-id="{tid}"]')
+                expect(row.locator("..").locator(":scope > .rw-group")).to_have_text("Latest task")
+                expect(row.locator(".rw-word")).to_have_text(phase)
+                expect(row.locator(".rw-focus")).to_be_visible()
+                expect(row.locator(".rw-focus")).to_contain_text(reason)
+                if tid == _LATE_ANSWER:
+                    expect(row).not_to_contain_text("after the delivery attempts ran out")
+                row.locator("..").screenshot(path=evidence / f"project-latest-{tid}-{engine}.png",
+                                             animations="disabled")
+                page.keyboard.press("Escape")
+                page.locator("#project-panel-close").click()
+            assert not errors.unexpected(), errors
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("direct_server_with_data", [_seed_late_delivery_pending], indirect=True,
+                         ids=["late-delivery"])
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_open_failed_card_turns_done_when_the_late_receipt_arrives(direct_server_with_data, tmp_path, engine):
+    """The open Project card and Main portal repaint on the same late receipt.
+
+    The answer is already in the room exactly once and the terminal row stays the recorded
+    failure. The canonical Main completion is already published too. Only the server's
+    reconciliation binds the receipt; neither window gets an extra answer, terminal row,
+    or notification. The older terminal frame must be harmless after the repaint.
+    A third window sees the same receipt before its first terminal publication.
+    """
+    import re
+
+    from playwright.sync_api import expect, sync_playwright
+    from ouroboros.projects_registry import get_project
+    from ouroboros.task_results import load_task_result
+    from ouroboros.terminal_projection import live_terminal_event
+    from supervisor import terminal_delivery as td
+    from tests import _dialogue as dialogue_test
+    from tests.test_chat_history_recovery_browser import _click_project
+    from tests.ui_console_errors import PageErrors
+
+    root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    tid = _LATE_ANSWER
+    project = get_project(root, tid, strict=True)
+    chat = project["chat_id"]
+    evidence = _evidence_dir(tmp_path)
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(headless=True)
+        try:
+            context = browser.new_context(viewport={"width": 1050, "height": 679}, reduced_motion="reduce")
+            context.add_init_script("""
+                window.__lateNotifications = [];
+                window.__lateFrames = [];
+                window.Notification = class {
+                    static permission = 'granted';
+                    static requestPermission() { return Promise.resolve('granted'); }
+                    constructor(...args) { window.__lateNotifications.push(args); }
+                    close() {}
+                };
+                const NativeWebSocket = window.WebSocket;
+                window.WebSocket = class extends NativeWebSocket {
+                    constructor(...args) {
+                        super(...args);
+                        this.addEventListener('open', () => {
+                            window.__lateConnected = true;
+                            window.__lateSocket = this;
+                        });
+                        this.addEventListener('message', event => {
+                            try {
+                                const data = JSON.parse(event.data);
+                                const payload = data?.data && typeof data.data === 'object' ? data.data : data;
+                                if (payload?.task_id === 'trail-map-sent') {
+                                    window.__lateFrames.push({topic: data?.type, event: payload});
+                                }
+                            } catch (_) {}
+                        });
+                    }
+                };
+                try {
+                    localStorage.setItem('ouroboros.notifications', JSON.stringify({
+                        enabled: true, needs_answer: true, task_done: true, important: true,
+                        main_reply: false, sound: false, show_text: false, tone_volume: 0,
+                    }));
+                } catch (_) {}
+            """)
+            page, main = context.new_page(), context.new_page()
+            errors, main_errors = PageErrors(page, engine), PageErrors(main, engine)
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            page.wait_for_function("() => window.__lateConnected === true")
+            feed = _click_project(page, project)
+            card = page.locator(f'{feed} .chat-live-card[data-task-id="{tid}"]')
+            badge = card.locator(':scope > [data-live-summary-button] [data-live-phase]')
+            activity = card.locator(':scope > [data-live-summary-button] [data-live-activity]')
+            expect(card).to_have_count(1)
+            expect(badge).to_have_text("Failed")
+            expect(activity).to_contain_text("finalization did not complete")
+            expect(page.locator(f"{feed} .chat-bubble.assistant .message").filter(
+                has_text=_LATE_TEXT)).to_have_text([_LATE_TEXT])
+            card.scroll_into_view_if_needed()
+            card.evaluate("""node => {
+                window.__lateCard = node;
+            }""")
+
+            main.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            main.wait_for_function("() => window.__lateConnected === true")
+            portal = main.locator(f'{MAIN} .chat-live-card[data-task-id="{tid}"]')
+            main_badge = portal.locator(':scope > [data-live-summary-button] [data-live-phase]')
+            main_activity = portal.locator(':scope > [data-live-summary-button] [data-live-activity]')
+            reference = portal.locator('button.chat-live-project-card-btn[data-intent="open-project"]')
+            expect(portal).to_have_count(1)
+            expect(portal).to_have_attribute("data-portal", "1")
+            expect(main_badge).to_be_visible()
+            expect(main_badge).to_have_text("Failed")
+            expect(reference).to_have_attribute("aria-label", f"Open project {project['name']}")
+            mirror = main.locator(f"{MAIN} .chat-bubble.assistant .message").filter(has_text=_LATE_TEXT)
+            expect(mirror).to_have_text([_LATE_TEXT])
+            expect(portal).not_to_contain_text(_LATE_TEXT, use_inner_text=True)
+            portal.scroll_into_view_if_needed()
+            portal.evaluate("node => { window.__lateCard = node; }")
+            reference.focus()
+
+            def terminal_rows():
+                return [row for row in dialogue_test.chat_rows(root)
+                        if row.get("summary_id") == f"task-terminal:{tid}"]
+
+            def answer_rows():
+                return [row for row in dialogue_test.chat_rows(root)
+                        if row.get("task_id") == tid and row.get("text") == _LATE_TEXT]
+
+            def main_completion_rows():
+                return [row for row in dialogue_test.chat_rows(root) if row.get("task_id") == tid
+                        and row.get("chat_id") == 1 and row.get("type") == "project_completion_summary"]
+
+            before_terminal = terminal_rows()
+            assert len(before_terminal) == 1
+            assert before_terminal[0]["status"] == "failed"
+            assert before_terminal[0]["outcome_phase"] == "error"
+            assert before_terminal[0]["terminal_delivery"]["state"] == "exhausted"
+            assert len(answer_rows()) == 1
+            before_main = main_completion_rows()
+            assert len(before_main) == 1 and before_main[0]["completion_answer"] == _LATE_TEXT
+            failed = load_task_result(root, tid, strict=True)
+            assert failed["canonical_terminal_projection"]["main_disposition"] == "delivered"
+            delayed_terminal = live_terminal_event(root, {
+                "type": "task_done", "task_id": tid, "chat_id": chat, "status": "failed", "outcome_final": True,
+                "outcome_axes": failed["outcome_axes"], "reason_code": failed["reason_code"],
+                "terminal_delivery": before_terminal[0]["terminal_delivery"],
+                "ts": before_terminal[0]["ts"],
+            }, failed)
+
+            def deliver_frame(window, frame):
+                window.evaluate("""frame => window.__lateSocket.dispatchEvent(
+                    new MessageEvent('message', { data: JSON.stringify(frame) }))""", frame)
+
+            def deliver_delayed_terminal(window):
+                deliver_frame(window, {
+                        "type": "log", "chat_id": chat, "project_thread": True, "data": delayed_terminal,
+                    })
+
+            deliver_delayed_terminal(page)  # record any notification from the original terminal frame
+            deliver_delayed_terminal(main)
+            before_notifications = page.evaluate("() => window.__lateNotifications.length")
+            before_main_notifications = main.evaluate("() => window.__lateNotifications.length")
+            other_endings = {}
+            for other in (_OWED_ANSWER, _QUOTA_TASK):
+                row = load_task_result(root, other, strict=True)
+                other_endings[other] = (row["status"], row.get("reason_code"),
+                                        dict(row.get("finalization_recovery") or {}))
+            card.screenshot(path=evidence / f"late-delivery-before-{engine}.png", animations="disabled")
+            portal.screenshot(path=evidence / f"late-delivery-main-portal-before-{engine}.png", animations="disabled")
+
+            # Reorder delivery to this Main window only. Keep the real early history, withholding
+            # this task's ending; do not let detail polling stand in for the on-socket outcome.
+            early = context.new_page()
+            early_errors = PageErrors(early, engine)
+            old_main = []
+
+            def withhold_main_ending(route):
+                response = route.fetch()
+                assert response.ok
+                body = response.json()
+                held, visible = [], []
+                for row in body["messages"]:
+                    (held if row.get("task_id") == tid and row.get("system_type") != "project_started"
+                     else visible).append(row)
+                if not old_main:
+                    old_main.extend(row for row in held if row.get("system_type") == "project_completion_summary")
+                route.fulfill(response=response, json={**body, "messages": visible})
+
+            early.route(re.compile(r"/api/chat/history(?:\?|$)"), withhold_main_ending)
+            early.route(re.compile(rf"/api/tasks/{re.escape(tid)}(?:\?|$)"), lambda _route: None)
+            early.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            early.wait_for_function("() => window.__lateConnected === true")
+            early_portal = early.locator(f'{MAIN} .chat-live-card[data-task-id="{tid}"]')
+            early_badge = early_portal.locator(':scope > [data-live-summary-button] [data-live-phase]')
+            early_activity = early_portal.locator(':scope > [data-live-summary-button] [data-live-activity]')
+            early_mirror = early.locator(f"{MAIN} .chat-bubble.assistant .message").filter(has_text=_LATE_TEXT)
+            expect(early_portal).to_have_attribute("data-portal", "1")
+            [old_completion] = old_main
+            assert old_completion["outcome_axes"]["lifecycle"]["status"] == "failed"
+            # The numbered start is prior evidence of the same physical attempt (as on a Main
+            # turn before promotion); a bare project_started history row supplies only the room.
+            deliver_frame(early, {"type": "log", "chat_id": 1, "data": {
+                "type": "task_started", "task_id": tid, "chat_id": 1, "task_attempt": failed["task_attempt"],
+                "ts": old_completion["ts"],
+            }})
+            expect(early_badge).to_be_visible()
+            assert early_portal.get_attribute("data-finished") != "1"
+            expect(early_mirror).to_have_count(0)
+            early_portal.evaluate("node => { window.__lateCard = node; }")
+            before_early_notifications = early.evaluate("() => window.__lateNotifications.length")
+
+            # Record targeted Main reads after the old portal is visible. Its repaint must use the
+            # arrival itself, not be accidentally rescued by a poll or a reload of task detail/history.
+            main_reads = []
+            def record_main_reads(request):
+                if urlsplit(request.url).path in {HISTORY_URL, f"/api/tasks/{tid}"}:
+                    main_reads.append(request.url)
+            main.on("request", record_main_reads)
+
+            delivery_id = td.delivery_id_for(tid, _LATE_TEXT)
+            emitted = json.loads((root.parent / "held-receipt.json").read_text(encoding="utf-8"))
+            assert (emitted["task_id"], emitted["task_attempt"], emitted["text"]) == (tid, 2, _LATE_TEXT)
+            assert emitted["chat_id"] == emitted["resolved_chat_id"] == chat
+            page.evaluate("() => { window.__lateFrames = []; }")
+            main.evaluate("() => { window.__lateFrames = []; }")
+            assert td.register_delivery(root, delivery_id, emitted=emitted, strict=True)
+            assert td.terminal_answer_receipts(root, tid)["state"] == "delivered"
+
+            # The server's ordinary delivery duty binds the receipt and repaints this same node.
+            was_open_and_done = """() => {
+                const card = window.__lateCard;
+                if (!card?.isConnected) return false;
+                const phase = card.querySelector(':scope > [data-live-summary-button] [data-live-phase]');
+                return phase?.textContent.trim() === 'Done';
+            }"""
+            page.wait_for_function(was_open_and_done, timeout=60_000)
+            main.wait_for_function(was_open_and_done, timeout=60_000)
+            early.wait_for_function(was_open_and_done, timeout=60_000)
+            assert not main_reads, main_reads
+            main.remove_listener("request", record_main_reads)
+            expect(badge).to_have_text("Done")
+            expect(activity).to_contain_text("The answer was delivered")
+            expect(activity).not_to_contain_text(re.compile("delivery attempts ran out", re.I))
+            expect(main_badge).to_have_text("Done")
+            expect(main_badge).to_have_attribute("aria-label", "Task status: Done")
+            expect(main_activity).to_contain_text("The answer was delivered")
+            expect(main_activity).not_to_contain_text(re.compile("delivery attempts ran out", re.I))
+            expect(reference).to_be_focused()
+
+            frames = page.evaluate("() => window.__lateFrames")
+            updated = [frame["event"] for frame in frames
+                       if frame["event"].get("type") == "task_outcome_updated"]
+            assert len(updated) == 1, frames
+            assert updated[0].get("task_attempt") == 2
+            assert str(updated[0].get("chat_id")) == str(chat)
+            assert updated[0]["current_outcome"]["outcome_phase"] == "done"
+            assert updated[0]["current_outcome"]["task_attempt"] == 2
+            assert updated[0]["current_outcome"]["revision"]
+            assert updated[0]["current_outcome"]["finalization_recovery"]["delivery_bound"] is True
+            assert updated[0]["current_outcome"]["finalization_recovery"]["chat_id"] == chat
+            assert all(frame["topic"] == "log" for frame in frames
+                       if frame["event"].get("type") == "task_outcome_updated")
+            assert "text" not in updated[0] and "content" not in updated[0]
+            assert not [frame for frame in frames if frame["event"].get("type") == "task_done"]
+            main_frames = main.evaluate("() => window.__lateFrames")
+            assert main_frames == [{"topic": "log", "event": updated[0]}], main_frames
+            early_frames = early.evaluate("() => window.__lateFrames")
+            assert [f for f in early_frames if f["event"].get("type") != "task_started"] == main_frames
+            expect(early_activity).to_contain_text("The answer was delivered")
+            expect(early_mirror).to_have_count(0)  # the outcome-only frame neither sends nor mirrors the answer
+            assert early.evaluate("() => window.__lateNotifications.length") == before_early_notifications
+            early_portal.screenshot(path=evidence / f"late-delivery-main-portal-early-done-{engine}.png",
+                                    animations="disabled")
+            deliver_frame(early, {**old_completion, "type": "chat", "content": old_completion["text"]})
+            # This time the stale terminal carrier actually addresses Main. Its one old mirror
+            # is the witness that the consumer took it; the portal must not take its old phase.
+            expect(early_mirror).to_have_text([_LATE_TEXT])
+            assert early_badge.inner_text() == "Done"
+            assert early_portal.evaluate("node => node === window.__lateCard")
+            expect(early_activity).to_contain_text("The answer was delivered")
+            early_portal.screenshot(path=evidence / f"late-delivery-main-portal-after-delayed-failed-{engine}.png",
+                                    animations="disabled")
+
+            assert delayed_terminal["revision"] < updated[0]["current_outcome"]["revision"]
+            deliver_delayed_terminal(page)
+            deliver_delayed_terminal(main)
+            page.wait_for_function("""() => window.__lateFrames.some(frame => frame.event.type === 'task_done')""")
+            main.wait_for_function("""() => window.__lateFrames.some(frame => frame.event.type === 'task_done')""")
+            expect(badge).to_have_text("Done")
+            expect(main_badge).to_have_text("Done")
+            expect(portal).to_have_count(1)
+            expect(mirror).to_have_text([_LATE_TEXT])  # outcome-only repaint, no second answer
+            expect(portal).not_to_contain_text(_LATE_TEXT, use_inner_text=True)
+
+            stored = load_task_result(root, tid, strict=True)
+            assert stored["status"] == "failed"
+            assert stored["reason_code"] == "finalization_incomplete"
+            assert stored["outcome_axes"]["execution"]["status"] == "infra_failed"
+            recovery = stored["finalization_recovery"]
+            assert recovery["answer"] == "exhausted"
+            assert recovery["delivery_bound"] is True and recovery["chat_id"] == chat
+            assert recovery["attempt"] == 2
+
+            assert terminal_rows() == before_terminal, "the recorded terminal row must not be rewritten"
+            assert main_completion_rows() == before_main, "the Main completion is not rewritten or repeated"
+            assert len(answer_rows()) == 1, "the late receipt must not send the answer a second time"
+            for other, before in other_endings.items():
+                row = load_task_result(root, other, strict=True)
+                assert (row["status"], row.get("reason_code"),
+                        dict(row.get("finalization_recovery") or {})) == before
+            assert page.evaluate("() => window.__lateNotifications.length") == before_notifications
+            assert main.evaluate("() => window.__lateNotifications.length") == before_main_notifications
+            card.screenshot(path=evidence / f"late-delivery-after-{engine}.png", animations="disabled")
+            portal.screenshot(path=evidence / f"late-delivery-main-portal-after-{engine}.png", animations="disabled")
+            assert not errors.unexpected(), errors
+            assert not main_errors.unexpected(), main_errors
+            assert not early_errors.unexpected(), early_errors
+        finally:
+            browser.close()
+
+
 # A room shows its newest message (DESIGN "History edges"): the feed rests at its
 # end and its last row is on screen, clear of the composer drawn over the feed.
 _AT_NEWEST = """feed => {

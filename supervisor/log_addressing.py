@@ -26,8 +26,8 @@ def resolve_project_chat(
     ``address_task_event`` and every per-handler ``_bound_project_chat_id``
     caller."""
     tid = str(task_id or "").strip()
-    if not tid:
-        return 0
+    if not tid or drive_root is None:
+        return 0  # no drive, no binding to read (a memory-only addressing under Q)
     try:
         from ouroboros.projects_registry import project_chat_for_task_tree
 

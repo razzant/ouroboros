@@ -66,7 +66,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # The lane's doors admit only (owner decision 1A): the actor and the event bus are the
     # carrier's (``inline_carrier`` reads them for the two inline executors), not this leaf's.
     "supervisor/worker_chat_lane.py": ("supervisor/workers.py", "_pool", frozenset({
-        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_gate_lock",
+        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_gate_lock", "_repo_writer_gate_reason",
         "_origin_from_mapping", "_repo_writer_turn_allowed",
         "_report_binding_failure", "load_state",
         "repo_writer_admission_closed", "send_with_budget",
@@ -107,8 +107,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
-        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION",
-        "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
+        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
+        "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text",
+        "persist_queue_snapshot",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "FINALIZATION_GRACE_SEC", "HEARTBEAT_STALE_SEC", "PENDING",
@@ -223,8 +224,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
-        "_git_network_bounded", "_has_remote", "configure_remote",
-        "ensure_official_update_remote", "git_capture",
+        "_git_network_bounded", "_has_remote", "_managed_remote_name", "configure_remote",
+        "ensure_official_update_remote", "git_capture", "managed_update_remote_url",
     })),
     "supervisor/git_ops_rescue.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "DRIVE_ROOT", "REPO_DIR", "_atomic_write_bytes",
@@ -378,7 +379,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
         '_server_web_allowed_by_task',
-        'call_llm_with_retry',
+        'call_llm_with_retry', 'final_request',
         '_rebind_context_fit_plan',  # fit the forced candidate's acting route before pricing or sending
         'last_physical_attempt_capture',  # a usable wrap-up answers its own send's start hint (#3896)
     })),
@@ -390,6 +391,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_measure_round_main_fit",
         # #1748/#1129: the round's one tree observation and its round limit.
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_loop_tree_accounting", "_resolve_loop_max_rounds",
+        # A size-refused round's retry is marked once its rows are final, beside the facts row it must stand before.
+        "seal_task_transcript",
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",
@@ -403,6 +406,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/loop_routes.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_apply_runtime_overrides", "_rebind_context_fit_plan",
         "_measure_round_main_fit",  # a start hint's rebound resend (#3896)
+        "_append_or_merge_user_message",  # the host line on a Max I asked back (#3343)
     })),
     "ouroboros/loop_nudges.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_append_or_merge_user_message",

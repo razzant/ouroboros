@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -33,6 +34,7 @@ harness, fake_route = _harness, _fake_route
 RESUMABLE = {"cause": "vendor_limit", "carriers": ["native"], "resetsAt": None, "session": None,
              "workspace": {"kind": "none", "root": None}}
 OFFER = "Continuable stopped participants (plan_task(continue_seats=[{seat_id, operation_id}])): "
+UNAVAILABLE = "Reviewer continuation unavailable: "
 
 
 @pytest.fixture
@@ -45,7 +47,7 @@ def plan_session(harness, fake_route, monkeypatch):
         slot_id="s2", model="fake-review=fake-small", effort="high", role_hint="plan reviewer", subagent_id="s2",
         route=ReviewRouteKind.AGENT_SESSION, session_target="fake-review=fake-small",
         max_tokens=PLAN_REVIEW_MAX_TOKENS, default_temperature=0.2)]
-    engine = SimpleNamespace(threads=[], turns=[], keys={}, fates={"run-1": "stop"}, runs=[])
+    engine = SimpleNamespace(threads=[], turns=[], keys={}, fates={"run-1": "stop"}, runs=[], observed_models={})
 
     def create_thread(self, request, *, idempotency_key):
         engine.threads.append(dict(request))
@@ -62,8 +64,16 @@ def plan_session(harness, fake_route, monkeypatch):
             detail = _terminal_detail("PARTIAL PLAN NOTES", state="failed")
             detail["summary"].update(failure={"code": "vendor_limit", "safeMessage": "Vendor window reached"},
                                      resumable=dict(RESUMABLE))
-            return detail
-        return _terminal_detail(CLEAN)
+        else:
+            detail = _terminal_detail(CLEAN)
+        if run_id in engine.observed_models:  # the same final-attempt file used in an actual session
+            final = self.run_dir / "final"
+            final.mkdir(parents=True, exist_ok=True)
+            (final / "telemetry.yaml").write_text(json.dumps({"run_id": run_id, "final_attempt_id": "a01", "attempts": [{
+                "attempt_id": "a01", "harness_id": "fake-review", "observed_model": engine.observed_models[run_id],
+            }]}), encoding="utf-8")
+            detail["summary"]["runDir"] = str(self.run_dir)
+        return detail
 
     monkeypatch.setattr(FakeGateway, "create_thread", create_thread, raising=False)
     monkeypatch.setattr(FakeGateway, "start_thread_turn", start_thread_turn, raising=False)
@@ -99,7 +109,7 @@ def _offered(h, ctx):
     """The reply hook writes the participant first, its ledger seat next: only then does the read offer it."""
     stopped = _settled(h, "failed")
     text = _eventually(lambda: _call(ctx)[0], lambda read: OFFER in read, "the read offering the stopped participant")
-    return stopped, json.loads(text.split(OFFER)[1])
+    return stopped, json.loads(text.split(OFFER)[1].splitlines()[0])
 
 
 def _hold_the_stopped_worker(monkeypatch):
@@ -127,14 +137,322 @@ def _live_operations():
         return {entry.operation_id for entry in _ACTIVE.values()}
 
 
+def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_session, monkeypatch):
+    from ouroboros import delegate_invocation, review_custody, review_execution, store, task_store
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+    from tests.test_plan_organ_03_port import _persist_prompt
+    from tests.test_review_operation_collection import _observe
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx)  # the real plan_task record, without a paid ask yet
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+
+    class WorkerLost(BaseException):
+        pass
+
+    observed = {}
+    start = FakeGateway.start_thread_turn
+
+    def observe_send(self, *args, idempotency_key, **kwargs):
+        ask, seat = _participant(h)
+        assert not ask["participants"][1].get("pending_invocation_id")
+        assert seat.get("pending_invocation_id") == idempotency_key
+        observed.update(seat)
+        return start(self, *args, idempotency_key=idempotency_key, **kwargs)
+
+    def lose_reader(*_):
+        raise WorkerLost
+
+    def lose_before_barrier(*, request, slots, run_slot, **kwargs):
+        # Inline the physical worker; the real executor writes START_REQUESTED and binds the run.
+        # Death before the barrier or outcome retention leaves neither an actor row nor an in-process join.
+        _persist_prompt(h.drive, replace(request), slots[1], "unbound-old-operation")
+        run_slot(slots[0], "first-plan-operation", {}, None, None)
+        pytest.fail("the worker did not stop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeGateway, "start_thread_turn", observe_send)
+        patch.setattr(review_custody, "run_custodied_review_slots", lose_before_barrier)
+        patch.setattr(review_execution, "_poll_session_terminal", lose_reader)
+        with pytest.raises(WorkerLost):
+            _call(ctx, ask=["s2", "s3"])
+
+    ask, seat = _participant(h)
+    token = observed["pending_invocation_id"]
+    assert seat["checkpoint_required"] is True
+    assert seat["status"] == "pending" and seat["operation_id"] == observed["operation_id"] == "first-plan-operation"
+    assert delegate_invocation.invocation_record(h.drive, token)["run_id"] == "run-1"
+    with store.open_store(h.drive, write=True) as txn:
+        txn.set_meta(delegate_invocation.COMPLETE, False)
+    assert delegate_invocation.operation_record(h.drive, seat["operation_id"], "s2")["state"] == "legacy_gap"
+    with pytest.raises(plan_record.PlanRecordInvalid, match="invocation conflicts"):
+        checkpoint_participant(h.drive, "task-1", ask["ask_id"], "s2", "different-operation", "not-this-token")
+    plan_record.update_participant(h.drive, "task-1", ask_id=ask["ask_id"], seat_id="s2",
+                                   facts={"status": "pending", "operation_id": "", "pending_invocation_id": ""})
+    assert (_participant(h)[1]["operation_id"], _participant(h)[1]["pending_invocation_id"]) == (seat["operation_id"], token)
+
+    # Seed the pre-checkpoint shape only for s3: a retained prompt/operation is not an invocation address.
+    def legacy_neighbor(row):
+        record = json.loads(json.dumps(row["plan_record"]))
+        saved_ask = next(a for a in record["asks"] if a["ask_id"] == ask["ask_id"])
+        legacy = next(p for p in saved_ask["participants"] if p["seat_id"] == "s3")
+        legacy.pop("checkpoint_required")
+        legacy["operation_id"] = "unbound-old-operation"
+        return {**row, "plan_record": record}
+
+    task_store.patch_document(h.drive, "task-1", legacy_neighbor)
+    reads = _observe(monkeypatch, _terminal_detail(CLEAN))
+    text, result = _call(h.make_ctx())
+    assert result.status == "ok", text
+    final, answered = _participant(h)
+    assert final["ask_id"] == ask["ask_id"] and final["record_id"] == ask["record_id"]
+    assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+    assert answered["status"] == "answered", (answered.get("failure_code"), answered.get("error"), reads)
+    assert answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    legacy = final["participants"][1]
+    assert legacy["status"] == "pending" and legacy["failure_code"] == "review_custody_legacy_gap"
+    assert legacy["operation_id"] == "unbound-old-operation" and legacy["unresolved"] is True
+    assert not legacy.get("pending_invocation_id")
+    assert reads == [("handshake",), ("get_run", "run-1"), ("close",)]
+    assert len(h.engine.turns) == 1
+
+
+@pytest.mark.parametrize(("path", "case"), [
+    ("read", "dead"), ("maintenance", "dead"), ("read", "alive"), ("read", "unknown"),
+    ("read", "legacy"), ("read", "checkpoint_during_probe"),
+    ("read", "reserved_dead"), ("maintenance", "reserved_dead"), ("read", "reserved_alive"),
+    ("read", "reserved_unknown"), ("read", "reserved_legacy"), ("read", "reserved_checkpoint_during_probe"),
+])
+def test_collect_plan_session_seat_after_dispatcher_loss(plan_session, monkeypatch, path, case):
+    from ouroboros import late_review_marks, review_operation, task_store
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+
+    class DispatcherLost(BaseException):
+        pass
+
+    h, task_id = plan_session, "task-1"
+    ctx = h.make_ctx()
+    _write(ctx)
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+    controller = {"pid": 123, "kernel_birth": "fixture", "birth": "fixture", "session": "test-dispatch"}
+    dispatches, collected, probed, barrier_rows = [], [], [], []
+    reserved = "reserved-operation" if case.startswith("reserved_") else ""
+    case = case.removeprefix("reserved_")
+    requested = h.state["slots"][0].model
+
+    async def dispatch(_ctx, slots, *, bind_pending_invocation, **_kw):
+        from dataclasses import asdict
+
+        from ouroboros.review_records import ReviewRequest
+        from ouroboros.review_substrate import ReviewCoordinator
+
+        dispatches.append([slot.slot_id for slot in slots])
+        bind_pending_invocation("s2", "bound-operation", "invocation-token")
+        if reserved:
+            # The released-barrier row as the producer writes it: a synthetic error
+            # response_ref and recovery_binding exist before any invocation checkpoint.
+            barrier_request = ReviewRequest(surface="plan_review", task_id=task_id, call_type="plan_review",
+                                            goal="Weigh the plan.")
+            barrier_slot = next(slot for slot in slots if slot.slot_id == "s3")
+            actor = ReviewCoordinator(llm=object(), drive_root=h.drive)._error_actor(
+                barrier_request, barrier_slot, "Pending dispatch; the physical review operation is in flight",
+                operation_id=reserved, operation_state="pending_dispatch")
+            actor.late_result_pending = True
+            barrier_rows.append(asdict(actor))
+            return barrier_rows
+        raise DispatcherLost  # process stopped before the second seat's checkpoint or the barrier
+
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: dict(controller))
+    monkeypatch.setattr(plan_ask, "run_plan_review_slots", dispatch)
+    if reserved:
+        text, result = _call(ctx, ask=["s2", "s3"])
+        assert result.status == "ok", text
+    else:
+        with pytest.raises(DispatcherLost):
+            _call(ctx, ask=["s2", "s3"])
+    ask, first = _participant(h)
+    assert ask["dispatch_controller"] == controller
+    assert first["operation_id"] == "bound-operation"
+    [second] = [p for p in ask["participants"] if p["seat_id"] == "s3"]
+    assert second["checkpoint_required"] is True and str(second.get("operation_id") or "") == reserved
+    assert not second.get("pending_invocation_id")
+    if reserved:
+        # This is the barrier's real shape, not a simplified row: the synthetic error
+        # receipt and operation binding exist without an invocation token.
+        assert second["response_ref"] and second["recovery_binding"]
+        assert not second["recovery_binding"].get("pending_invocation_id")
+
+    if case == "legacy":
+        def without_dispatch_facts(row):
+            prior = json.loads(json.dumps(row["plan_record"]))
+            prior["asks"][-1].pop("dispatch_controller")
+            for seat in prior["asks"][-1]["participants"]:
+                seat.pop("checkpoint_required")
+            return {**row, "plan_record": prior}
+
+        task_store.patch_document(h.drive, task_id, without_dispatch_facts)
+
+    def observe_controller(identity):
+        assert identity == controller
+        probed.append(identity)
+        if case == "checkpoint_during_probe":
+            checkpoint_participant(h.drive, task_id, ask["ask_id"], "s3", reserved or "last-operation", "last-token")
+        return case if case in {"alive", "unknown"} else "dead"
+
+    def collect(_root, *, row, **_kw):
+        collected.append(row["operation_id"])
+        if row["operation_id"] == reserved and case == "legacy":
+            return {"slot_id": row["slot_id"], "operation_id": reserved, "operation_state": "custody_lost",
+                    "failure_code": "review_custody_legacy_gap", "error": "no invocation evidence"}
+        return {"slot_id": row["slot_id"], "operation_id": row["operation_id"],
+                "status": "ok", "operation_state": "settled", "raw_text": CLEAN}
+
+    monkeypatch.setattr(review_operation, "controller_state", observe_controller)
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", collect)
+    if path == "maintenance":
+        write_task_result(h.drive, task_id, "completed", chat_id=1, result="Author ended.")
+        assert late_review_marks._collect_ended_plan_asks(h.drive, None, candidates=[task_id]) == 2
+        assert late_review_marks._collect_ended_plan_asks(h.drive, None, candidates=[task_id]) == 0
+    else:
+        text, result = _call(h.make_ctx())
+        assert result.status == "ok", text
+
+    final, first = _participant(h)
+    assert first["status"] == "answered" and first["operation_id"] == "bound-operation"
+    [second] = [p for p in final["participants"] if p["seat_id"] == "s3"]
+    expected = "not_dispatched" if case == "dead" else "answered" if case == "checkpoint_during_probe" else "pending"
+    ledger_seats = {p["seat_id"]: p for p in load_record(h.drive, ask["record_id"])["rows"]}
+    assert second["status"] == expected
+    assert ledger_seats["s3"]["status"] == ("responded" if expected == "answered" else expected)
+    assert len(probed) == (0 if case == "legacy" else 1)
+    if case == "dead":
+        assert second["operation_state"] == "not_dispatched" and second["dispatched"] is False
+        assert second["cost"] == ledger_seats["s3"]["usd"] == 0.0
+        assert str(second.get("operation_id") or "") == reserved
+        assert second["model"] == requested and not second.get("resolved_model")
+        assert second["failure_code"] == "plan_dispatch_controller_lost_before_checkpoint"
+        if reserved:
+            # Barrier receipts stay evidence, but they must not be mistaken for a start.
+            assert second["response_ref"] == barrier_rows[0]["response_ref"]
+            assert second["recovery_binding"] == barrier_rows[0]["recovery_binding"]
+    expected_ops = ["bound-operation"]
+    if case == "checkpoint_during_probe" or (case == "legacy" and reserved):
+        expected_ops.append(reserved or "last-operation")
+    assert collected == expected_ops
+    assert dispatches == [["s2", "s3"]] and not h.engine.turns
+
+
+def test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_billing(tmp_path, monkeypatch):
+    from ouroboros import review_operation
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    participant = {"seat_id": "s2", "route": "api_chat", "status": "pending", "operation_id": "op-1",
+                   "request_model": "requested-opus", "model": "old-label", "slot": {"model": "slot-model"}}
+    actor = {"slot_id": "s2", "operation_id": "op-1", "status": "ok", "operation_state": "settled", "raw_text": CLEAN,
+             "usage": {"resolved_model": "billing-target", "reported_model": "reply-opus"}}
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda *_a, **_kw: dict(actor))
+    row = collect_plan_participant(tmp_path, "task-1", {"ask_id": "a1"}, participant, usage_ctx=None)
+    assert row["request_model"] == "requested-opus"
+    assert (row["resolved_model"], row["reported_model"]) == ("billing-target", "reply-opus")
+    assert "old-label" not in {row["request_model"], row["model"], row["resolved_model"], row["reported_model"]}
+
+
+@pytest.mark.parametrize("state", ["dead", "alive", "unknown"])
+def test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one(tmp_path, monkeypatch, state):
+    from ouroboros import review_operation
+    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    # A real legacy row's no-start facts: a reserved operation, its recovery binding, a synthetic
+    # error receipt and a controller stamp, but neither invocation nor run nor checkpoint_required.
+    controller = {"pid": 7, "kernel_birth": "fixture", "birth": "fixture", "session": "old-dispatch"}
+    no_start = {"seat_id": "s3", "route": "agent_session", "status": "pending", "operation_id": "op-reserved",
+                "request_model": "requested-opus", "model": "old-label",
+                "recovery_binding": {"operation_id": "op-reserved", "slot_id": "s3"},
+                "response_ref": {"kind": "review_dispatch_error", "sha256": "0" * 64},
+                "review_controller": dict(controller)}
+    legacy_ask = {"ask_id": "a1", "participants": [no_start]}
+    new_seat = {**no_start, "checkpoint_required": True}
+    new_ask = {"ask_id": "a2", "dispatch_controller": dict(controller), "participants": [new_seat]}
+    probes, reloads, collected = [], [], []
+
+    def collect(_root, *, row, **_kw):
+        collected.append(row["operation_id"])
+        return {"slot_id": row["slot_id"], "operation_id": row["operation_id"], "operation_state": "custody_lost",
+                "failure_code": "review_custody_legacy_gap", "error": "no invocation evidence"}
+
+    monkeypatch.setattr(review_operation, "controller_state", lambda identity: probes.append(identity) or state)
+    monkeypatch.setattr(plan_record, "load_plan_record",
+                        lambda *_a, **_kw: reloads.append(1) or {"asks": [legacy_ask, new_ask]})
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", collect)
+
+    legacy = reply_facts_from_row(collect_plan_participant(tmp_path, "task-1", legacy_ask, no_start, usage_ctx=None))
+    assert (probes, reloads, collected) == ([], [], ["op-reserved"])  # never probed, never settled as unsent
+    assert legacy["status"] == "pending" and legacy["unresolved"] is True and legacy.get("dispatched") is not False
+
+    row = collect_plan_participant(tmp_path, "task-1", new_ask, new_seat, usage_ctx=None)
+    assert probes == [controller] and collected == ["op-reserved"]
+    if state != "dead":
+        assert row is None and reloads == []  # an alive or unknown dispatcher may still bind and send
+        return
+    assert reloads == [1]  # positive death is read again before the free settlement
+    facts = reply_facts_from_row(row)
+    assert facts["status"] == "not_dispatched" and facts["dispatched"] is False and facts["cost"] == 0.0
+    assert facts["model"] == "requested-opus" and facts["failure_code"] == "plan_dispatch_controller_lost_before_checkpoint"
+    assert facts["response_ref"] == no_start["response_ref"] and facts["recovery_binding"] == no_start["recovery_binding"]
+
+
+@pytest.mark.parametrize("open_error", [8, 87], ids=["unreadable", "absent"])
+def test_collect_plan_seat_requires_positive_windows_process_absence(tmp_path, monkeypatch, open_error):
+    from ouroboros import platform_layer
+    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    controller = {"pid": 2_000_000_001, "birth": "win-filetime:134058912345678901", "session": "test-dispatch"}
+    seat = {"seat_id": "s3", "route": "agent_session", "status": "pending", "checkpoint_required": True,
+            "operation_state": "pending_dispatch", "late_result_pending": True, "request_model": "requested-opus"}
+    ask = {"ask_id": "a1", "dispatch_controller": controller, "participants": [seat]}
+    reloads = []
+
+    def load(root, task_id):
+        reloads.append((root, task_id))
+        return {"asks": [{**ask, "participants": [dict(seat)]}]}
+
+    def query(pid, _read):
+        assert pid == controller["pid"]
+        return open_error, None
+
+    # Exercise the real Win32 classifiers without changing the OS used for test store I/O.
+    monkeypatch.setattr(plan_record, "load_plan_record", load)
+    with monkeypatch.context() as win:
+        win.setattr(platform_layer, "IS_WINDOWS", True)
+        win.setattr(platform_layer, "_windows_query", query)
+        row = collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None)
+
+    if open_error == 8:
+        assert row is None and reloads == []  # no settlement (including no cost) while the controller may exist
+    else:
+        assert reloads == [(tmp_path, "task-1")]
+        facts = reply_facts_from_row(row)
+        assert (facts["status"], facts["dispatched"], facts["cost"]) == ("not_dispatched", False, 0.0)
+
+
 def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_the_same_ask(plan_session):
     h = plan_session
     ctx = h.make_ctx()
+    h.engine.observed_models = {"run-1": "old-physical-model", "run-2": ""}
     _write(ctx, ask=["s2"])
     stopped, offers = _offered(h, ctx)
     ask, _ = _participant(h)
     assert len(h.engine.turns) == 1 and h.engine.turns[0][0] == "thread-1"
     assert stopped["failure_details"]["resumable"]["cause"] == "vendor_limit"
+    assert stopped["resolved_model"] == "old-physical-model"
+    assert stopped["executions"] == [
+        {"kind": "harness", "harness_id": "fake-review", "model": "old-physical-model"},
+    ]
     assert not stopped.get("review_thread_id")  # a first ask that stopped records no answered thread
     assert [(o["seat_id"], o["operation_id"], o["ask_id"]) for o in offers] == [("s2", stopped["operation_id"], ask["ask_id"])]
 
@@ -149,21 +467,353 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     record = plan_record.load_plan_record(h.drive, "task-1")
     assert len(record["asks"]) == 1 and record["asks"][0]["ask_id"] == ask["ask_id"]  # no new ask
     assert answered["operation_id"] != stopped["operation_id"] and answered["superseded_operation_ids"] == [stopped["operation_id"]]
-    assert answered["prior_operations"][0]["failure_code"] == "vendor_limit"
+    prior = answered["prior_operations"][0]
+    assert prior["failure_code"] == "vendor_limit" and prior["resolved_model"] == "old-physical-model"
+    assert prior["cost"] == stopped["cost"] and prior.get("response_ref") == stopped.get("response_ref")
+    assert prior["executions"] == stopped["executions"]
+    if reply_ref := prior.get("reply_ref"):
+        assert plan_record.read_reply_source(h.drive, "task-1", ask["ask_id"], "s2", role="response", part="",
+                                             sha256=reply_ref["ref"]["sha256"])
+    assert not answered.get("resolved_model") and answered["request_model"] == "fake-review=fake-small"
+    shown, _ = _call(ctx)
+    assert "s2 (model not reported; requested fake-review=fake-small): answered" in shown
+    assert "old-physical-model" not in shown
     seat = _eventually(lambda: load_record(h.drive, ask["record_id"])["rows"][0],
                        lambda row: row["status"] == "responded", "the ledger seat settling")
-    assert seat["continuations"][0]["invocation_id"] == key1
+    assert seat["observed_model"] == "unknown" and seat["continuations"][0]["invocation_id"] == key1
     assert seat["continuations"][0]["thread_id"] == "thread-1" and seat["continuations"][0]["continues_run"] == "run-1"
     from ouroboros.owner_mailbox import drain_owner_entries
 
-    own = f"plan-complete:task-1:{ask['ask_id']}:{answered['operation_id']}"  # its own frame, never the first
+    first = f"plan-complete:task-1:{ask['ask_id']}:{ask['record_id']}"  # the ask's dispatch, captured at its send
+    own = f"{first}:{answered['operation_id']}"  # its own frame, never the first
     frames = _eventually(lambda: [str(entry.get("msg_id") or "") for entry in drain_owner_entries(
         h.drive, "task-1", set(), 1, include_acknowledged=True) if str(entry.get("msg_id") or "").startswith("plan-complete:")],
         lambda found: own in found, "the continued completion frame")
-    assert frames == [f"plan-complete:task-1:{ask['ask_id']}", own]
+    assert frames == [first, own]
 
     _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])  # rejoin: nothing sent
     assert len(h.engine.turns) == 2
+
+
+@pytest.mark.parametrize("missing", ["expired", "unreadable"])
+def test_a_refused_plan_choice_keeps_the_unselected_participants_offer(plan_session, monkeypatch, missing):
+    from dataclasses import replace
+
+    from ouroboros import delegate_custody_current, delegate_invocation, review_continuation, store
+    from ouroboros.tools.plan_ask import continue_participants
+
+    h = plan_session
+    ctx = h.make_ctx()
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+    h.engine.fates["run-2"] = "stop"
+    _write(ctx, ask=["s2", "s3"])
+
+    def read():
+        return plan_record.load_plan_record(h.drive, "task-1")
+
+    def offered():
+        text, _ = _call(ctx)
+        return json.loads(text.split(OFFER)[1].splitlines()[0]) if OFFER in text else []
+
+    offers = _eventually(offered, lambda rows: len(rows) == 2, "both stopped plan seats offered")
+    selected = next(row for row in offers if row["seat_id"] == "s2")
+    unselected = next(row for row in offers if row["seat_id"] == "s3")
+    before, posts = read(), list(h.engine.turns)
+    if missing == "expired":
+        window = review_continuation._window_end
+        monkeypatch.setattr(review_continuation, "_window_end", lambda custody, invocation: (
+            "2000-01-01T00:00:00+00:00" if invocation.get("run_id") == selected["run_id"] else window(custody, invocation)))
+    else:
+        token = delegate_custody_current.run(h.drive, selected["run_id"]).invocation_id
+        lookup = delegate_invocation.invocation_record
+
+        def read_start(root, invocation, **kw):
+            if invocation == token:
+                raise store.StoreBusy("/private/start-fixture")
+            return lookup(root, invocation, **kw)
+
+        monkeypatch.setattr(delegate_invocation, "invocation_record", read_start)
+
+    text, result = _call(ctx)
+    assert result.status == "ok" and "operation_outcome" not in result.meta
+    assert json.loads(text.split(OFFER)[1].splitlines()[0]) == [unselected]
+    [gap] = json.loads(text.split(UNAVAILABLE)[1])
+    reason = "window_spent" if missing == "expired" else "start_unreadable"
+    assert (gap["ask_id"], gap["seat_id"], gap["operation_id"], gap["reason"]) == (
+        selected["ask_id"], "s2", selected["operation_id"], reason)
+    assert "/private/start-fixture" not in text
+    with pytest.raises(review_continuation.ContinuationRefused) as raised:
+        continue_participants(ctx, before, [{k: selected[k] for k in ("seat_id", "operation_id")}],
+                              state_root=h.drive, task_id="task-1")
+    assert raised.value.reason == reason
+    assert raised.value.offers == [{k: v for k, v in unselected.items() if k != "ask_id"}]
+    assert read() == before and h.engine.turns == posts
+
+
+@pytest.mark.parametrize("fate", ["unknown", "terminal_wins", "definitely_refused", "start_confirmed",
+                                   "queued_without_run_id", "typed_definite_refusal", "control_interrupt"])
+def test_a_lost_plan_continuation_return_names_its_operation_without_a_second_send(plan_session, monkeypatch, fate):
+    from ouroboros import delegate_custody, review_substrate
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+    from ouroboros.tools import plan_ask
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    ask, _ = _participant(h)
+    chosen = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+
+    def lost_after_send(request, *, slots, **_kw):
+        # The exact recorded turn reaches the fake engine, without its acknowledgement reaching the host.
+        [slot] = slots
+        assert request.reconciliation_identity["plan_ask_id"] == ask["ask_id"]
+        pending = _participant(h)[1]
+        [decision] = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"]
+        assert pending["operation_id"] == decision["operation_id"] and slot.slot_id == "s2"
+        start = delegate_custody.invocation_record(h.drive, decision["invocation_id"])
+        assert start["state"] == "pending"
+        if fate == "control_interrupt":
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+            raise PhysicalDispatchInterrupted("owner control")
+        if fate in {"definitely_refused", "typed_definite_refusal"}:
+            assert delegate_custody.emit(h.drive, delegate_custody.START_FAILED, {
+                "run_id": "", "invocation_id": decision["invocation_id"], "task_id": "task-1", "reason": "fixture_refused",
+                "definite": True, "surface": "plan_review", "slot_id": "s2"})
+        else:
+            response = FakeGateway.start_thread_turn(None, decision["thread_id"], start["request"], idempotency_key=decision["invocation_id"])
+            if fate == "start_confirmed":
+                assert delegate_custody.emit(h.drive, delegate_custody.STARTED, {
+                    "run_id": response["runId"], "invocation_id": decision["invocation_id"], "task_id": "task-1",
+                    "root_task_id": "task-1", "surface": "plan_review", "slot_id": "s2", "operation_id": decision["operation_id"]})
+        if fate in {"queued_without_run_id", "typed_definite_refusal"}:
+            from ouroboros.review_execution import ReviewRouteUnavailable
+
+            raise ReviewRouteUnavailable("lost return /private/review-fixture", code=fate)
+        raise OSError("lost return /private/review-fixture")
+
+    run_review_request = review_substrate.run_review_request
+    monkeypatch.setattr(review_substrate, "run_review_request", lost_after_send)
+    if fate == "control_interrupt":
+        from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+        with pytest.raises(PhysicalDispatchInterrupted):
+            _call(ctx, continue_seats=chosen)
+        participant = _participant(h)[1]
+        assert participant["status"] == "pending" and not participant.get("continuation_return_lost")
+        assert len(h.engine.turns) == 1
+        return
+    if fate == "terminal_wins":
+        settle = plan_ask.settle_ledger_seat
+
+        def reply_first(root, task_id, record_id, seat_id, facts, **kw):
+            if facts.get("continuation_return_lost"):
+                # Same operation finishes after the unknown plan row, before the ledger's pending echo takes its lock.
+                plan_ask.record_reply(ctx, state_root=root, task_id=task_id, ask_id=ask["ask_id"], seat_id=seat_id, row={
+                    "slot_id": seat_id, "operation_id": facts["operation_id"], "operation_state": "settled",
+                    "model": "fake-review=fake-small", "text": CLEAN, "delegated_run_id": "run-2"})
+            return settle(root, task_id, record_id, seat_id, facts, **kw)
+
+        monkeypatch.setattr(plan_ask, "settle_ledger_seat", reply_first)
+
+    unknown = fate in {"unknown", "queued_without_run_id"}
+    refused = fate in {"definitely_refused", "typed_definite_refusal"}
+    posts = 1 if refused else 2
+    for _ in range(2):  # exact repeated choice; never another POST even if its caller lost the response
+        text, result = _call(ctx, continue_seats=chosen)
+        assert result.status == "ok" and result.meta["plan_ask_id"] == ask["ask_id"], text
+        outcome = "unknown" if unknown else "completed"
+        assert result.meta["operation_outcome"] == outcome
+        trace = _typed_result_metadata("plan_task", text, False, result)
+        assert _prior_tool_allows_quota_continue({"tool": "plan_task", **trace}) is not unknown
+        assert "/private/review-fixture" not in text and len(h.engine.turns) == posts
+        assert (("Continuation outcome unknown in ask " + ask["ask_id"]) in text) is unknown
+        assert ("Continued in ask" in text) is (fate in {"terminal_wins", "start_confirmed"})
+        assert ("No reviewer started in ask" in text) is refused
+        if unknown:
+            assert OFFER not in _call(ctx)[0]
+            assert len(h.engine.turns) == posts
+        assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+
+    participant, seat = _participant(h)[1], load_record(h.drive, ask["record_id"])["rows"][0]
+    (decision,) = seat["continuations"]
+    assert participant["operation_id"] == seat["operation_id"] == decision["operation_id"] != stopped["operation_id"]
+    if posts == 2:
+        assert h.engine.turns[1][2] == decision["invocation_id"]
+    assert (participant["status"], seat["status"], seat["operation_state"]) == {
+        "unknown": ("pending", "pending", "custody_lost"), "terminal_wins": ("answered", "responded", "settled"),
+        "definitely_refused": ("not_dispatched", "not_dispatched", "not_dispatched"),
+        "start_confirmed": ("pending", "pending", "in_flight"),
+        "queued_without_run_id": ("pending", "pending", "custody_lost"),
+        "typed_definite_refusal": ("not_dispatched", "not_dispatched", "not_dispatched"),
+    }[fate]
+
+    if refused:
+        # A definite refusal made no run, so a new choice (not the old replay) can continue the original stop.
+        read, _ = _call(ctx)
+        [offered] = json.loads(read.split(OFFER)[1].splitlines()[0])
+        assert (offered["seat_id"], offered["operation_id"], offered["ask_id"]) == ("s2", decision["operation_id"], ask["ask_id"])
+        assert (offered["run_id"], offered["continues_run"], offered["engine_stop"]["cause"]) == ("", "run-1", "vendor_limit")
+        assert len(h.engine.turns) == 1  # the passive offer did not send the refused turn
+
+        monkeypatch.setattr(review_substrate, "run_review_request", run_review_request)
+        new_choice = [{k: offered[k] for k in ("seat_id", "operation_id")}]
+        text, result = _call(ctx, continue_seats=new_choice)
+        assert result.status == "ok" and result.meta["plan_ask_id"] == ask["ask_id"], text
+        answered = _settled(h, "answered")
+        current = _eventually(lambda: load_record(h.drive, ask["record_id"])["rows"][0],
+                              lambda row: row["status"] == "responded", "the new choice's ledger reply")
+        refused_decision, new_decision = current["continuations"]
+        assert refused_decision == decision and new_decision["supersedes"] == decision["operation_id"]
+        assert new_decision["operation_id"] == answered["operation_id"] != decision["operation_id"]
+        assert new_decision["continues_run"] == "run-1" and new_decision["origin_invocation_id"] == decision["origin_invocation_id"]
+        (first_thread, _first, first_key), (thread, body, key) = h.engine.turns
+        assert thread == first_thread == "thread-1" and "continueFrom" not in body
+        assert key == new_decision["invocation_id"] and key not in {decision["invocation_id"], first_key}
+        assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+        _call(ctx, continue_seats=new_choice)
+        assert len(h.engine.turns) == 2  # even the new choice is exact-replay only once recorded
+
+
+def _trace_row(text, result):
+    """The saved trace row of a plan_task call, as the loop types it."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+
+    return {"tool": "plan_task", "result": text,
+            **_typed_result_metadata("plan_task", text, result.status == "error", result)}
+
+
+def _quota_continues(rows, at=None):
+    """Manual Continue over this saved trace when the last request was provably unstarted for quota."""
+    from ouroboros.task_finalization import _terminal_resource_observation
+
+    usage = {"terminal_origin": "host_notice", "_quota_round": {"attempt": 1, "round": 4, "attempt_ids": ["send-4"]},
+             "resource_refusal": {"reason": "subscription_window_exhausted", "transport_reason": "quota",
+                                  "temporary": True, "physical_attempt_id": "send-4", "round": 4}}
+    return "unstarted_request" in _terminal_resource_observation(
+        usage, "resource_refusal_no_resend", {"tool_calls": rows}, 1, at)
+
+
+def test_released_plan_continuation_does_not_claim_a_start_until_receipted(plan_session, monkeypatch):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+    h = plan_session
+    ctx = h.make_ctx()
+    rows = [_trace_row(*_write(ctx, ask=["s2"]))]
+    stopped, _ = _offered(h, ctx)
+    choice = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    record = (h.drive, "task-1")
+    entered, release = threading.Event(), threading.Event()
+    start = FakeGateway.start_thread_turn
+
+    def wait_for_reply(self, thread, request, *, idempotency_key):
+        entered.set()
+        assert release.wait(30)
+        return start(self, thread, request, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", wait_for_reply)
+    try:
+        for _ in range(2):  # the second call joins the first physical dispatch
+            text, result = _call(ctx, continue_seats=choice)
+            assert entered.wait(30)
+            assert result.meta["operation_outcome"] == "unknown", text
+            assert "Awaiting dispatch confirmation" in text and "Continued in ask" not in text, text
+            trace = _typed_result_metadata("plan_task", text, False, result)
+            assert not _prior_tool_allows_quota_continue({"tool": "plan_task", **trace})
+            rows.append(_trace_row(text, result))
+            read, read_result = _call(ctx)
+            assert "dispatch not confirmed" in read and OFFER not in read and len(h.engine.turns) == 1, read
+            rows.append(_trace_row(read, read_result))
+        # the stopped operation settled; its successor awaits receipt
+        assert _quota_continues([]) and not _quota_continues(rows, record)
+    finally:
+        release.set()
+    _settled(h, "answered")
+    # The reply arrived on its own: no repeated continue_seats, nothing posted again, and that ask's record proves it.
+    assert len(h.engine.turns) == 2 and _quota_continues(rows, record) and not _quota_continues(rows)
+    ask = plan_record.load_plan_record(h.drive, "task-1")["asks"][0]
+    assert {(r["tool_result_meta"]["plan_ask_id"], r["tool_result_meta"]["plan_ask_record"]) for r in [rows[0], *rows[1::2]]} == {
+        (ask["ask_id"], ask["record_id"])}  # the ask and each continuation name that ask; a read names none
+    assert all("plan_ask_id" not in r["tool_result_meta"] for r in rows[2::2])
+    reused = [{**r, "tool_result_meta": {**r["tool_result_meta"], "plan_ask_record": "rl-other"}}
+              if "plan_ask_record" in r["tool_result_meta"] else r for r in rows]
+    assert not _quota_continues(reused, record)  # the same ask number under another record id proves nothing
+    text, result = _call(ctx, continue_seats=choice)
+    assert result.meta["operation_outcome"] == "completed" and "Continued in ask" in text, text
+    assert len(h.engine.turns) == 2
+
+
+def test_a_continuations_receipt_names_its_own_ask_when_a_later_ask_holds_its_number(plan_session, monkeypatch):
+    """#4928 at an explicit continuation's receipt: once the chosen turn is posted the plan record is lost and a later
+    council recorded as ``a1`` runs under its own receipt, before the call composes its receipt from the record it read
+    last. The receipt keeps the continued ask's number AND ledger record id with its outcome unknown, its notes name
+    none of the later council's seats, and the finish's plan-record proof gives that council no quota Continue (the
+    same-origin receipt: the test above)."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+    from ouroboros.tools import plan_ask
+    from tests.test_reviewer_panel_r3 import _replace_lost_a1
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    own, start, posted = _participant(h)[0]["record_id"], FakeGateway.start_thread_turn, threading.Event()
+    continue_participants = plan_ask.continue_participants
+
+    def post(self, thread, request, *, idempotency_key):  # the custody worker posts the chosen turn
+        started = start(self, thread, request, idempotency_key=idempotency_key)
+        posted.set()
+        return started
+
+    def replaced_after_the_post(*args, **kwargs):
+        outcome = continue_participants(*args, **kwargs)
+        assert posted.wait(30)
+        _replace_lost_a1(h.drive)
+        return {**outcome, "record": plan_record.load_plan_record(h.drive, "task-1")}
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", post)
+    monkeypatch.setattr(plan_ask, "continue_participants", replaced_after_the_post)
+    text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
+    _eventually(lambda: not _live_operations(), bool, "the continued seat's custody draining")
+    notes = text.split("\n\n", 1)[0]
+    assert len(h.engine.turns) == 2 and [a["record_id"] for a in plan_record.load_plan_record(h.drive, "task-1")["asks"]] == [
+        "rl-replacement"]
+    assert (result.meta["plan_ask_id"], result.meta["plan_ask_record"], result.meta["operation_outcome"]) == ("a1", own, "unknown"), text
+    assert "s9" not in notes and "m/replacement" not in notes, notes
+    row = {"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)}
+    assert not _prior_tools_allow_quota_continue([row], (h.drive, "task-1"))
+
+
+def test_queued_plan_continuation_without_a_run_id_is_lookup_only(plan_session, monkeypatch):
+    from ouroboros import delegate_custody
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    choice = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+
+    def queued(self, thread, request, *, idempotency_key):
+        h.engine.turns.append((thread, dict(request), idempotency_key))
+        return {"state": "queued"}  # provider did not return a run ID or an accepted-invocation lookup
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", queued)
+    text, result = _call(ctx, continue_seats=choice)
+    assert result.meta["operation_outcome"] == "unknown", text
+    lost = _eventually(lambda: _participant(h)[1], lambda p: p.get("unresolved"), "loss of the queued turn receipt")
+    assert lost["operation_id"] != stopped["operation_id"]
+    assert len(h.engine.turns) == 2
+    token = h.engine.turns[-1][2]
+    assert delegate_custody.invocation_record(h.drive, token)["handoff"] == HANDOFF_ENTERED
+    for _ in range(2):
+        assert OFFER not in _call(ctx)[0]  # passive collection never makes a new offer or POST
+        text, result = _call(ctx, continue_seats=choice)
+        assert result.meta["operation_outcome"] == "unknown" and len(h.engine.turns) == 2, text
 
 
 def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_a_choice_decides_nothing(plan_session, monkeypatch):
@@ -272,7 +922,8 @@ def test_the_owners_pause_ends_a_choice_waiting_on_a_publishing_worker_at_zero_a
 
 def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_after_its_window(plan_session, monkeypatch):
     """START recorded, participant never reopened, so nothing went out. Past the original window the repeat sends no
-    turn, settles the seat unsent and says so; the reply it would promise can never arrive."""
+    turn, settles the seat unsent and says so; the reply it would promise can never arrive. The unsent refusal names
+    its ask, so a quota Continue reads that ask's record at the finish: neither the refusal nor its repeat holds it."""
     from ouroboros import deadline_utils, delegate_custody
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.review_continuation import WINDOW_SPENT
@@ -287,16 +938,22 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     monkeypatch.setattr(plan_record, "reopen_participant", lambda *_a, **_k: (_ for _ in ()).throw(
         OSError("process ended before the reopen")))
     text, result = _call(ctx, continue_seats=chosen)
+    rows, record = [_trace_row(text, result)], (h.drive, "task-1")
     monkeypatch.setattr(plan_record, "reopen_participant", reopen)
     ask, participant = _participant(h)
     decision = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"][0]
     assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text, text
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"]) and len(h.engine.turns) == 1
     assert participant["operation_id"] == stopped["operation_id"] and decision["window_end"]
+    assert {key: result.meta.get(key) for key in ("plan_ask_id", "plan_ask_record", "operation_outcome")} == {
+        "plan_ask_id": ask["ask_id"], "plan_ask_record": ask["record_id"], "operation_outcome": "unknown"}
+    assert _quota_continues(rows, record) and not _quota_continues(rows)  # only that ask's record proves it
 
     later = parse_deadline_ts(decision["window_end"]) + timedelta(seconds=5)
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: later)
     text, result = _call(ctx, continue_seats=chosen)
+    rows.append(_trace_row(text, result))
+    assert _quota_continues(rows[1:], record) and _quota_continues(rows, record), rows
     seat = load_record(h.drive, ask["record_id"])["rows"][0]
     assert len(h.engine.turns) == 1, h.engine.turns[1:]
     assert (seat["status"], seat["failure_code"]) == ("not_dispatched", WINDOW_SPENT), seat
@@ -305,6 +962,30 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     assert (now["operation_id"], now["status"], now["failure_code"]) == (decision["operation_id"], "not_dispatched", WINDOW_SPENT)
     assert now["prior_operations"][-1]["operation_id"] == stopped["operation_id"] and not now.get("pending_invocation_id")
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"])["state"] == "failed_definite"
+
+
+def test_a_plan_choice_whose_reopen_landed_before_the_call_failed_keeps_quota_continue_closed(plan_session, monkeypatch):
+    """The reopen lands, then the call fails: the refusal is the same unsent one, but its participant now carries the
+    successor toward a send. That ask's record shows it awaiting dispatch, so the refusal opens no quota Continue (a
+    choice of several seats can fail after carrying any of them)."""
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _offers = _offered(h, ctx)
+    reopen = plan_record.reopen_participant
+
+    def landed_then_failed(*args, **kwargs):
+        reopen(*args, **kwargs)
+        raise OSError("process ended after the reopen")
+
+    monkeypatch.setattr(plan_record, "reopen_participant", landed_then_failed)
+    text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
+    monkeypatch.setattr(plan_record, "reopen_participant", reopen)
+    carried = _participant(h)[1]
+    assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text and len(h.engine.turns) == 1, text
+    assert carried["operation_id"] != stopped["operation_id"] and plan_record.awaits_dispatch(carried), carried
+    assert result.meta["operation_outcome"] == "unknown"
+    assert not _quota_continues([_trace_row(text, result)], (h.drive, "task-1"))
 
 
 def test_a_plan_choice_at_a_reached_budget_fence_sends_no_turn_and_with_room_it_continues(plan_session, monkeypatch):

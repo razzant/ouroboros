@@ -252,7 +252,7 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     monkeypatch.setattr("ouroboros.project_dialogue.project_origin_rows", _raising(KeyError("binding")))
     rows, _absent, gaps = ow.work_words(ctx)
     assert [row["carrier"] for row in rows] == ["ctx", "went to other01", "marked"] and gaps == [
-        f"[Host fact: my human's rows of room {room} read here may lack some (Rows this Project shows but that were "
+        f"[Host fact: my human's rows of room {room} read here may lack some (Rows this room shows but that were "
         "written elsewhere are still being indexed); chat_history reads that room.]",
         f"[Host fact: the origin rows the Project retained for room {room} could not be read here (KeyError); "
         "chat_history reads that room.]"]

@@ -75,6 +75,14 @@ def _offer_fixture_update(page):
     page.route("**/api/extensions", listing)
 
 
+def _close(page):
+    """Stop routing, then close. The page reads ``/api/extensions`` on its own too, so a read can be in flight at the
+    close: its fetched response is disposed with the page, ``listing`` fails on it, and Playwright raises that at the
+    next call of the test (#4657)."""
+    page.unroute_all(behavior="ignoreErrors")
+    page.close()
+
+
 @pytest.mark.ui_browser
 @posix_host  # its second half runs a policy naming `execution`, which a Windows service host refuses
 def test_delivered_and_untrusted_extensions_in_skills(direct_server_with_data, tmp_path):  # noqa: F811
@@ -106,7 +114,7 @@ def test_delivered_and_untrusted_extensions_in_skills(direct_server_with_data, t
                 assert "Doesn’t run here" not in card.inner_text()
             _shot(page, evidence, "unmanaged-skills-light-1400")
             assert all("trust" not in row for row in _listing(url).values())
-            page.close()
+            _close(page)
 
             # --- an execution domain trusting org_notes only ---
             fixture["stop_server"]()
@@ -140,7 +148,7 @@ def test_delivered_and_untrusted_extensions_in_skills(direct_server_with_data, t
                 _shot(page, evidence, f"protected-skills-{theme}-{width}")
                 _shot(page, evidence, f"protected-delivered-{theme}-{width}", delivered)
                 _shot(page, evidence, f"protected-untrusted-{theme}-{width}", other)
-                page.close()
+                _close(page)
 
             # --- the doors: the other is refused before any write; the delivered one turns on and runs ---
             enabled_other = data_dir / "state" / "skills" / OTHER / "enabled.json"

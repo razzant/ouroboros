@@ -178,28 +178,18 @@ def _handle_multi_model_review(ctx: ToolContext, content: str = "",
     if models is None:
         models = []
     try:
-        try:
-            asyncio.get_running_loop()
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                # copy_context (the plan_review precedent): the caller's usage
-                # scope — the fence the wave was admitted with — rides into
-                # the loop thread instead of a bare pool thread's empty context.
-                result = pool.submit(
-                    contextvars.copy_context().run,
-                    asyncio.run,
-                    _multi_model_review_async(content, prompt, models, ctx, stable_prefix_len,
-                                              routes, session_task, session_root, row_plan,
-                                              surface, session_policy, usage_attribution,
-                                              retry_key, task_evidence, layer=layer, checking_source=checking_source,
-                                              preflight_execution=preflight_execution),
-                ).result()
-        except RuntimeError:
-            result = asyncio.run(_multi_model_review_async(content, prompt, models, ctx, stable_prefix_len,
-                                                           routes, session_task, session_root, row_plan,
-                                                           surface, session_policy, usage_attribution,
-                                                           retry_key, task_evidence, layer=layer, checking_source=checking_source,
-                                                           preflight_execution=preflight_execution))
+        from ouroboros.review_wave import ReviewCallView, detach_review_call, run_review_coroutine
+
+        # The loop runs in its own thread under a copy of the caller's context (its usage scope:
+        # the fence the wave was admitted with); an interrupted caller never joins the wave and
+        # leaves the started run its own call, apart from the next call on this ctx.
+        call = ReviewCallView(ctx) if ctx is not None else None
+        result = run_review_coroutine(_multi_model_review_async(
+            content, prompt, models, call, stable_prefix_len, routes, session_task, session_root, row_plan,
+            surface, session_policy, usage_attribution, retry_key, task_evidence, layer=layer,
+            checking_source=checking_source, preflight_execution=preflight_execution),
+            leave=None if call is None else (
+                lambda run: detach_review_call(call, review_request_task_id(ctx), str(session_root or ""), run)))
         text = json.dumps(result, ensure_ascii=False)
         if "error" in result:
             from ouroboros.tools.tool_result import ToolResult, _publish_tool_result

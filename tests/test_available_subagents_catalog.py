@@ -378,7 +378,7 @@ def test_dynamic_session_supervision_fact_line_and_switch_model_cache_invariance
 
     system_text = (Path(__file__).resolve().parent.parent / "prompts" / "SYSTEM.md").read_text(encoding="utf-8")
     assert "Agent-session rows\nrun their leaf on my human's subscriptions (shared quota); scheduling one also\ncreates a supervising child on my own current route — or on the row I name as\nits supervisor — billed as that route bills; API rows on a provider key bill per\ntoken; weighing that is mine." in system_text
-    assert "A configured nanny keeps\nits inherited authority; its cognitive route is my parent's unless the parent\nnamed another row, and I may change it with `switch_model`. Children inside a\nvendor session stay opaque to me." in system_text
+    assert "A configured nanny gets its own dispatch note." in system_text
     assert "shared quota, no API dollars" not in system_text
     assert "keeps\nits inherited authority and cognitive route" not in system_text
 

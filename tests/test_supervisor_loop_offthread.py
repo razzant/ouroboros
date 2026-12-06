@@ -658,8 +658,8 @@ def test_startup_sweeps_only_the_script_fallback_and_the_temp_walk_is_the_childs
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     aged = time.time() - 7200
     script = tmp_path / "tmp_scripts" / "script_dead.py"
-    orphan = tmp_path / "state" / "deep" / ".state.json.tmp.1.2.abc"
-    evidence = tmp_path / "observability" / "blobs" / ".blob.json.gz.tmp.abc"  # never walked
+    orphan = tmp_path / "state" / "deep" / ".state.json.tmp.1.2.abcdef12"
+    evidence = tmp_path / "observability" / "blobs" / ".blob.json.gz.tmp.1.abcdef12"  # never walked
     for path in (script, orphan, evidence):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x", encoding="utf-8")

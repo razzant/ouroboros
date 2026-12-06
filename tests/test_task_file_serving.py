@@ -319,6 +319,34 @@ def test_an_svg_task_file_keeps_bytes_and_view_but_gets_no_script_or_origin(tmp_
     assert "content-security-policy" not in raster.headers and "x-content-type-options" not in raster.headers
 
 
+@confined
+@pytest.mark.parametrize("name,kind", [("report.html", "text/html"), ("page.xhtml", "application/xhtml+xml"),
+                                        ("feed.xml", "application/xml")])
+def test_a_page_among_task_files_is_a_download_with_no_script_or_origin(tmp_path, name, kind):
+    """A file a browser would run as a page (send_file's link and its card's Open reach it on this origin) keeps its
+    exact bytes, type, HEAD and Range reads and is a download: opened any way it gets no script, no application
+    origin and no sniffing. A text file beside it keeps its headers."""
+    data = tmp_path / "data"
+    page = b"<!doctype html><title>report</title><p>inert</p>"
+    stored = artifacts.store_task_artifact_bytes(data, TASK, name, page, kind="user_file")
+    note = artifacts.store_task_artifact_bytes(data, TASK, "note.txt", b"plain", kind="user_file")
+    client = _client(data)
+    url = f"/api/tasks/{TASK}/artifacts/{stored['path']}"
+    policy = {"content-security-policy": "sandbox", "x-content-type-options": "nosniff",
+              "content-disposition": "attachment"}
+    opened = client.get(url)
+    assert opened.content == page and opened.headers["content-type"].startswith(kind)
+    assert {header: opened.headers.get(header) for header in policy} == policy
+    head = client.head(url)
+    assert (head.status_code, head.content, head.headers["content-length"]) == (200, b"", str(len(page)))
+    assert {header: head.headers.get(header) for header in policy} == policy
+    part = client.get(url, headers={"range": "bytes=2-8"})
+    assert (part.status_code, part.content, part.headers["content-range"]) == (206, page[2:9], f"bytes 2-8/{len(page)}")
+    assert {header: part.headers.get(header) for header in policy} == policy
+    plain = client.get(f"/api/tasks/{TASK}/artifacts/{note['path']}")
+    assert plain.content == b"plain" and not set(policy) & set(plain.headers)
+
+
 def test_without_confined_opens_files_and_archives_fail_closed(tmp_path, monkeypatch):
     data, child, _store = _split_child(tmp_path)
     client = _client(data)

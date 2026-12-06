@@ -92,6 +92,8 @@ FIDELITY = "\n\n".join([
     "![unsafe](javascript:alert(1))",
     "![](https://images.example/empty.png)",
     "![see [the source](https://example.com/src)](https://images.example/c.png)",
+    "Refused: a [relative note](notes/next.md), a [script](javascript:alert(2)) and a "
+    "[row near miss](<row:1@2026-01-01T00:00:00+00:00#0123456789ab>) read as *their* words.",
     "- [ ] Compute \\(x_1 + 1\\)\n- [x] Checked $$y_1 *c*$$",
 ])
 # Compact Markdown (a Skill Review report, a task timeline) keeps its density,
@@ -487,6 +489,11 @@ def test_code_images_and_raw_html_keep_the_author_text(reading_ui):
     assert unsafe.count() == 1 and unsafe.evaluate("""el => [el.tagName, el.closest('a') === null,
         getComputedStyle(el).color === getComputedStyle(el.parentElement).color,
         getComputedStyle(el).textDecorationLine]""") == ["SPAN", True, True, "none"]
+    # So is a link whose address a message may not follow: its words stand in its place, with no anchor left to
+    # look like an action (a path of its own, a script, a row address in a form no room follows).
+    refused = bubble.locator("p", has_text="Refused:")
+    assert refused.inner_text() == "Refused: a relative note, a script and a row near miss read as their words."
+    assert [refused.locator("a, [role=link]").count(), refused.locator("em").inner_text()] == [0, "their"]
     assert bubble.locator("a.md-image-ref[href='https://images.example/empty.png']").inner_text() == "Image"
     # Words that already carry a link keep that link; anchors never nest.
     worded = bubble.locator(".md-image-ref", has_text="Image: see the source")

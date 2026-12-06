@@ -30,6 +30,9 @@ CLAUDEXOR_STOP_EXIT_WAIT_SEC = 5.0
 EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC = 3600.0
 # Transport bound for one optional ditto process; expiry leaves the original patch intact.
 ARTIFACT_COMPRESSION_TIMEOUT_SEC = 120.0
+# Answer bound for one first clone in a capture's helper process (Linux FICLONE, its start and its request's write
+# included); expiry kills the helper, and the rest of the capture streams from the engine.
+ARTIFACT_CLONE_REPLY_SEC = 10.0
 # Kill-and-reap bound for one captured local Git read (vcs_read history/identity); it sits
 # inside the default ToolEntry envelope so the reader reports and reaps before the loop abandons.
 GIT_READ_CAPTURE_TIMEOUT_SEC = 300.0
@@ -59,6 +62,8 @@ SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
 # A process-ending stop waits at most this long for launches and Resumes already writing their marks to hand
 # over to the still-running pool before it names returns and retires the pool (``pause_admission``). On Quit
 # it follows the supervisor join and precedes the custody write: at most this much more of the launcher wait above.
+# A returning stop then waits at most this long again, within a grace it began, for the durable host admissions
+# already writing before it takes its list (``queue.settle_durable_admissions``; its later list, the remainder).
 STOP_ADMISSION_DRAIN_SEC = 2.0
 # A direct Restart's spawned successor (Windows, POSIX exec fallback) starts while its parent still
 # holds the data root: admission waits the same handoff the old port gets (find_free_port), no longer.
@@ -319,6 +324,10 @@ ACCEPTANCE_FENCE_ACK_WAIT_SEC = 10.0
 
 def get_acceptance_fence_ack_wait_sec() -> float:
     return ACCEPTANCE_FENCE_ACK_WAIT_SEC
+
+
+# Bound the one choice-receipt wait at a voluntary cold sleep, never a retry window.
+CHILD_RESUME_CONFIRM_WAIT_SEC = 10.0
 
 
 # How long a routing verb waits for the supervisor's DURABLE admission receipt before it

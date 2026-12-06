@@ -193,6 +193,15 @@ def recorded_binding_conflicts(binding: Any, expected: dict) -> bool:
         {key: value for key, value in binding.items() if key != "pending_invocation_id"} != expected)
 
 
+def invocation_mismatch(record: dict, expected: dict, tokens: set) -> bool:
+    """Does a durable start record belong to another operation than ``expected`` (task, surface, seat, operation,
+    root) or to another token than its seat row recorded? The attach-only reading of a reviewer
+    (``review_operation._observe_delegated_review``) and an explicit continuation's reading of its stopped start
+    (``review_operation.stopped_review_start``) ask it alike (#4281)."""
+    return (any(str(record.get(key) or "") != str(value or "") for key, value in expected.items())
+            or bool(tokens) and tokens != {str(record.get("invocation_id") or "")})
+
+
 def recorded_review_slot(request: Any, slot: Any, operation_id: str, binding: Any) -> Any:
     """Interpret a historical blank only when its full saved binding proves it.
 

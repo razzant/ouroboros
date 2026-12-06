@@ -22,7 +22,8 @@ test('rich Markdown mounts use the seam or the existing message template contrac
     // direct-child layout. Its explicit host is the one string-rendering seam.
     const bubble = readFileSync(new URL('chat_text_bubble.js', modules), 'utf8');
     assert.ok(bubble.includes("message${richMarkdown ? ' ui-rich-content' : ''}"));
-    assert.match(bubble, /: renderChatMarkdown\(painted, \{ onPlain: \(\) => \{ unparsed = true; \} \}\);/);
+    // A room's own message: its links to saved rows are the room's jump controls (chat_markdown.js `rowLinks`).
+    assert.match(bubble, /: renderChatMarkdown\(painted, \{ rowLinks: true, onPlain: \(\) => \{ unparsed = true; \} \}\);/);
     assert.equal([...bubble.matchAll(/\brenderChatMarkdown\s*\(/g)].length, 1,
         'a second raw render must not bypass the mounting seam inside chat_text_bubble.js');
     for (const file of readdirSync(modules).filter((name) => name.endsWith('.js') && !['chat_markdown.js', 'chat_text_bubble.js'].includes(name))) {
