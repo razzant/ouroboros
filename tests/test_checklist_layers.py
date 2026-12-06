@@ -114,3 +114,29 @@ def test_fingerprint_changes_when_the_rules_change(tmp_path: pathlib.Path):
     assert after["checklist_hash"] != before["checklist_hash"]
     assert after["rules_source"]["sha"] != before["rules_source"]["sha"]
     assert after["rules_source"]["path"] == "docs/CHECKLISTS.md"
+
+
+# The owner's approved paragraph of item 26 (07.12.2026: the reviewer inspects the frames or equivalent visual
+# evidence first and answers "not seen" for what it could not see), byte for byte.
+ITEM26_FRAMES_PARAGRAPH = (
+    "when the subject carries frames or equivalent visual evidence under item 11(i), inspect that evidence first at the viewer's size. "
+    'In light of `docs/DESIGN.md` "How to build a screen", say what the person sees, understands and can do, and whether the screen does its job. '
+    'Name the evidence behind that judgment. '
+    'For anything material to that judgment that you could not see (a step in that section, a state, a size, a theme, a surface or an engine affected by the change), say "not seen" and why. '
+    'If you could see no rendered evidence of a visible change, give that answer for every visual question. '
+    'If you could not open the images, say so. '
+    'Never pass an unseen visual check or answer it from code. '
+    'Item 11(i) determines what evidence the risk calls for and whether it is sufficient. '
+    'Geometry and code come after.'
+)
+
+
+def test_item_26_reads_the_frames_first_and_names_what_it_did_not_see():
+    row = next(line for line in CHECKLIST.read_text(encoding="utf-8").splitlines() if line.startswith("| 26 |"))
+    lead = ("| 26 | web_design_system | If the diff touches `web/` (modules, stylesheets, `index.html`, onboarding "
+            "assets) or backend producers/delivery of owner-facing UI messages: ")
+    assert row.startswith(lead + ITEM26_FRAMES_PARAGRAPH + " ")
+    assert row.endswith(" | advisory |")  # "not seen" changes the reviewer's account, never the item's severity
+    # The sentence it replaced is gone, not kept beside the paragraph.
+    assert "look at them at the viewer's size and first say" not in row
+    assert "does its job; geometry and code come after." not in row
