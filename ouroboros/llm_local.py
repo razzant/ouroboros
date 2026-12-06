@@ -15,7 +15,7 @@ import re
 from collections import OrderedDict, deque
 from contextlib import nullcontext
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
@@ -247,6 +247,77 @@ def split_message_reasoning(message: Dict[str, Any]) -> None:
         message["content"] = answer
         if reasoning:
             message["reasoning"] = reasoning
+
+
+_FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")  # a fence line, as ``_code_spans`` reads one
+_THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
+
+
+def code_ranges(text: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of the Markdown code a call's reader steps over, in order and in linear time: the closed fences
+    and inline code of ``_code_spans``, and also a fence still open at the end of ``text`` (to its end) and every line
+    indented as code, four spaces or a tab before its first character (``local_reply_grammar._code_line``)."""
+    ranges: List[Tuple[int, int]] = []
+    fence, fence_start, offset = "", 0, 0
+    for line in text.splitlines(keepends=True):
+        opener = _FENCE.match(line)
+        if fence:
+            if opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence) \
+                    and not line[opener.end():].strip():
+                ranges.append((fence_start, offset + len(line)))
+                fence = ""
+        elif opener:
+            fence, fence_start = opener.group(1), offset
+        else:
+            lead = line[:len(line) - len(line.lstrip(" \t"))]
+            if "\t" in lead or lead.count(" ") >= 4:
+                ranges.append((offset, offset + len(line)))
+            elif "`" in line:
+                ranges.extend((offset + start, offset + end) for start, end in _code_spans(line))
+        offset += len(line)
+    if fence:
+        ranges.append((fence_start, len(text)))
+    return ranges
+
+
+def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator["re.Match[str]"]:
+    """The matches of ``pattern`` in ``text`` that start outside its Markdown code (``code_ranges``), in order."""
+    ranges: Optional[List[Tuple[int, int]]] = None
+    at = 0
+    for match in pattern.finditer(text):
+        if ranges is None:
+            ranges = code_ranges(text)
+        while at < len(ranges) and ranges[at][1] <= match.start():
+            at += 1
+        if not (at < len(ranges) and ranges[at][0] <= match.start()):
+            yield match
+
+
+def leading_thought(text: str) -> Optional[Tuple[str, int]]:
+    """``(reasoning, start)`` of a reply whose thought comes first and is closed, the visible reply being
+    ``text[start:]`` as written, or None where no thought closes; for the reader of a reply's calls.
+
+    The two shapes of ``_split_leading_reasoning``, found on the raw text with every tag in Markdown code stepped over
+    (``code_ranges``: a fence open to the end of the reply and a code-indented line too). After the reply's own opening
+    ``<think>`` the first ``</think>`` closes it; a thought the template opened is closed by a ``</think>`` alone on
+    its line, and only if no opening tag comes first. So a closing tag inside a fence the thought never closed, or
+    indented as code, closes nothing, and a thought may start with any words, ``<tool_call>`` among them."""
+    lead = len(text) - len(text.lstrip())
+    opened = text[lead:lead + 7].lower() == "<think>"
+    if "</think>" not in text.lower():
+        return None
+    for tag in outside_code(text, _THINK_TAG):
+        if opened:
+            if tag.group(1):
+                return text[lead + 7:tag.start()].strip(), tag.end()
+            continue  # the reply's own opening tag, or another inside its thought
+        if not tag.group(1):
+            return None
+        first = text.rfind("\n", 0, tag.start()) + 1
+        last = text.find("\n", tag.end())
+        if not text[first:tag.start()].strip() and not text[tag.end():len(text) if last < 0 else last].strip():
+            return text[:first].strip(), tag.end()
+    return None
 
 
 def _code_spans(text: str) -> List[Tuple[int, int]]:

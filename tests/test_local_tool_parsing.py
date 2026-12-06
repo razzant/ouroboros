@@ -1599,9 +1599,9 @@ QWEN_CORPUS = [
     ("Gemma 4 ends a thought with `<channel|>`; that is all.",
      ("Gemma 4 ends a thought with `<channel|>`; that is all.", None, None, [])),
     ("Read it.\n</think>\n" + _READ_FILE_XML, (None, "Read it.", None, [("read_file", {"path": "/x"})])),
-    # A reply that never closes the thought its template opened (reasoning on: medium) is all thought (review nv-r15).
-    (_READ_FILE_JSON, {"none": (None, None, None, [("read_file", {"path": "/x", "limit": 3})]),
-                       "medium": (_READ_FILE_JSON, None, None, [])}),
+    # Only a whole call, from its first character to its end: a call even where the template opened a thought the
+    # reply never closes (reasoning on: medium), as on the target (review nv-r16, Neon). Words before one keep it text.
+    (_READ_FILE_JSON, (None, None, None, [("read_file", {"path": "/x", "limit": 3})])),
     ("Both.\n</think>\n\n" + _READ_FILE_XML + "\n" + _READ_FILE_JSON,
      (None, "Both.", None, [("read_file", {"path": "/x"}), ("read_file", {"path": "/x", "limit": 3})])),
     ("Let me check.\n" + _READ_FILE_XML, {"none": ("Let me check.", None, None, [("read_file", {"path": "/x"})]),
@@ -2037,12 +2037,15 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     ("<|channel>thought is a literal Gemma marker.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
      "</tool_call>", True),
     ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
-], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened"])
+    (QCALL, True),
+], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
+        "only-a-call-where-the-template-opened-the-thought"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
     the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
-    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; and a call written
-    inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15)."""
+    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a call written
+    after words inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15),
+    and a reply that is only the call is one in both, though that thought never closes (review nv-r16)."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2085,6 +2088,7 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     result = run_tool_calling_test(8766)
     assert result["tool_call_ok"] is called
     assert [(payload, port) for payload, port in counted] == [(sent[-1], 8766)]  # the very request it sent, counted
+    assert measure(sent[-1])["think_opened"] is True  # Main's mode on this template: the prompt ends inside a thought
 
 
 @pytest.mark.parametrize("reply,shown", [
@@ -2522,6 +2526,81 @@ def test_a_call_runs_only_where_the_raw_reply_opens_a_line_with_it_outside_code(
         assert parsed is msg
     else:
         assert (parsed["content"], _calls(parsed)) == read
+
+
+_Q = ("get_time", {})
+_THOUGHT_SHUT = "A call looks like this:\n" + QCALL
+_XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
+                  "</function>\n</tool_call>")
+# reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
+# (None where they are the same); _AS_TEXT: the reply stays its text.
+THOUGHT_AND_CODE = {
+    # Review nv-r16, Neon: only whole calls, first character to last, are calls though the thought never closes.
+    "only-a-call": (QCALL, (None, "", [_Q]), None),
+    "only-two-calls": ("\n" + QCALL + "\n" + QCALL + "\n", (None, "", [_Q, _Q]), None),
+    "only-a-call-holding-a-closing-line": (
+        _XML_THINK_ARG, (None, "", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
+    "words-then-a-call": ("Let me check.\n" + QCALL, _AS_TEXT, ("Let me check.", "", [_Q])),
+    "a-call-then-words": (QCALL + "\nDone.", _AS_TEXT, _AS_TEXT),
+    "only-a-call-indented-as-code": ("    " + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r16, Astra 1: the closing line is found on the raw reply, Markdown code stepped over to its end.
+    "closing-line-in-an-open-tilde-fence": ("Example:\n~~~xml\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
+    "closing-line-in-an-open-backtick-fence": ("Example:\n```\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
+    "closing-line-in-a-closed-fence-then-a-real-one": (
+        "Plan.\n~~~xml\n</think>\n~~~\n</think>\nI will check.\n" + QCALL,
+        ("I will check.", "Plan.\n~~~xml\n</think>\n~~~", [_Q]), None),
+    "closing-line-indented-four-spaces": (
+        "Example:\n\n    </think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n    </think>\nA call looks like this:", "", [_Q])),
+    "closing-line-indented-by-a-tab": (
+        "Example:\n\n\t</think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n\t</think>\nA call looks like this:", "", [_Q])),
+    "closing-line-indented-three-spaces": ("Plan.\n   </think>\n" + QCALL, (None, "Plan.", [_Q]), None),
+    "thought-that-starts-with-the-marker": (
+        "<tool_call> is an XML tag.\n</think>\n" + QCALL, (None, "<tool_call> is an XML tag.", [_Q]), None),
+    "thought-that-is-a-whole-call": (QCALL + "\n</think>\n\n" + QCALL, (None, QCALL, [_Q]), None),
+    "own-thought-quoting-its-closing-tag": (
+        "<think>The tag `</think>` ends a thought.</think>\n" + QCALL,
+        (None, "The tag `</think>` ends a thought.", [_Q]), None),
+    # Review nv-r16, Astra 4: a tag in Markdown code after the thought is the reply's own text.
+    "an-opener-in-inline-code": ("Plan.\n</think>\nThe tag `<think>` opens a thought.\n" + QCALL,
+                                 ("The tag `<think>` opens a thought.", "Plan.", [_Q]), None),
+    "a-pair-in-inline-code": ("Plan.\n</think>\nLiteral `<think>x</think>`.\n" + QCALL,
+                              ("Literal `<think>x</think>`.", "Plan.", [_Q]), None),
+    "a-pair-in-a-fence": ("Plan.\n</think>\n```\n<reasoning>x</reasoning>\n```\n" + QCALL,
+                          ("```\n<reasoning>x</reasoning>\n```", "Plan.", [_Q]), None),
+    "an-opener-on-a-code-line": ("Plan.\n</think>\nAs code:\n\n    <think>\n\n" + QCALL,
+                                 ("As code:\n\n    <think>", "Plan.", [_Q]), None),
+    "an-opener-in-the-words": ("Plan.\n</think>\nThe tag <think> opens a thought.\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-pair-in-the-words": ("Plan.\n</think>\nSo <think>x</think> it is.\n" + QCALL,
+                            ("So  it is.", "Plan.\n\nx", [_Q]), None),
+}
+
+
+@pytest.mark.parametrize("opened", [True, None], ids=["thought-opened", "no-count"])
+@pytest.mark.parametrize("case", sorted(THOUGHT_AND_CODE))
+def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(case, opened):
+    """Review nv-r16. The call reader on the raw reply: where its thought ends (``llm_local.leading_thought``), which
+    think/reasoning tags are the model's and which are the reply's own text in Markdown code, and the one reply read as
+    calls though the template's thought never closed: nothing but whole calls."""
+    from ouroboros.llm import LLMClient
+
+    reply, behind_a_thought, uncounted = THOUGHT_AND_CODE[case]
+    read = behind_a_thought if opened or uncounted is None else uncounted
+    msg = {"role": "assistant", "content": reply, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {"get_time", "write_file"}, think_opened=opened)
+    if read is _AS_TEXT:
+        assert parsed is msg
+    else:
+        assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
+
+
+def test_an_example_call_in_a_fence_the_thought_never_closed_reaches_no_registry(tmp_path, monkeypatch):
+    """Review nv-r16, Astra 1, through the lane behind the stand's template at medium: the thought holds an unclosed
+    ``~~~xml`` block whose example has a ``</think>`` line and a call. It is no call (it ran one round; on the target
+    it was text): the reply's text, read as an answer is read."""
+    reply = "Example:\n~~~xml\n</think>\nA call looks like this:\n" + _READ_FILE_XML
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
+    message, _payload = ask([{"role": "user", "content": "Show a call."}], [_tool("read_file", {"path": {"type": "string"}})])
+    assert ask.counted and _shown(message) == ("A call looks like this:\n" + _READ_FILE_XML, "Example:\n~~~xml", [])
 
 
 def test_the_count_says_whether_the_template_opened_the_replys_thought(monkeypatch):
