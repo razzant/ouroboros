@@ -718,13 +718,19 @@ class LLMClient(
                 # the last one before the tag does, so two readings at most, whatever the reply holds. A block that
                 # holds, after the tag and before its own end, a ``<tool_call>`` opening a line is one the thought left
                 # unfinished: it swallowed the thought's end and the reply's real call, so there the tag does close.
-                # That stretch is read as the visible text after the tag will be: its reasoning wrappers taken away.
+                # That stretch is read as the visible text after the tag will be: its reasoning wrappers taken away;
+                # a marker that removal assembled from pieces around a wrapper is no opening. And the tag closes only
+                # where the reply after it then reads as calls: else the lines after it are the argument's own text.
                 last, block_end = at, content.find("</tool_call>", thought[1])
                 for call, first, _last in outside_code(content[:thought[1]], _CALL_MARKER):
                     last = call.start() if first == call.start() else last
-                after = LLMClient._strip_reasoning_wrappers(content[thought[1]:max(block_end, thought[1])], None)[0]
-                if (_first_call_line(after) < 0
-                        and (ending is not None or (last != at and package(content, last) is not None))):
+                stretch = content[thought[1]:max(block_end, thought[1])]
+                after = LLMClient._strip_reasoning_wrappers(stretch, None)[0]
+                closes = _first_call_line(after) >= 0 and after.count("<tool_call>") <= stretch.count("<tool_call>")
+                if closes:
+                    rest = LLMClient._strip_reasoning_wrappers(content, thought)[0]
+                    closes = _first_call_line(rest) >= 0 and package(rest, _first_call_line(rest)) is not None
+                if not closes and (ending is not None or (last != at and package(content, last) is not None)):
                     thought = None
             if thought is None and (whole or think_opened is True):
                 return msg

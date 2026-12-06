@@ -2778,6 +2778,38 @@ def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(cas
         assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
 
 
+def _xml_call(name, args):
+    params = "\n".join(f"<parameter={key}>\n{value}\n</parameter>" for key, value in args.items())
+    return f"<tool_call>\n<function={name}>\n{params}\n</function>\n</tool_call>"
+
+
+@pytest.mark.parametrize("opened", [True, False, None], ids=["thought-opened", "no-thought", "no-count"])
+@pytest.mark.parametrize("batch", ["", "\n" + QCALL], ids=["alone", "then-a-call"])
+@pytest.mark.parametrize("case", ["a-write-holding-a-closing-line-and-a-wrapped-marker-line",
+                                  "a-call-holding-a-marker-spelled-around-a-wrapper"])
+def test_an_argument_after_words_keeps_its_closing_line_and_no_marker_is_assembled(case, batch, opened):
+    """Review nv-r20, Astra. After words, a call whose argument holds a closing line is that call: the tag closes no
+    thought where the reply after it would read as no calls, and a marker spelled in pieces around a reasoning
+    wrapper is no call opening, so no call is assembled from it. Behind a thought the template opened and that never
+    closes, all of it stays thought."""
+    from ouroboros.llm import LLMClient
+
+    words, name, args = {
+        "a-write-holding-a-closing-line-and-a-wrapped-marker-line": (
+            "Writing it.\n", "write_file", {"path": "notes.md", "content": "</think>\n<think></think><tool_call>"}),
+        "a-call-holding-a-marker-spelled-around-a-wrapper": (
+            "Here is the sample.\n", "format_text",
+            {"text": "</think>\nThis is the spelling.\n<tool_<reasoning>aside</reasoning>call>\n"
+                     "<function=format_text>\n<parameter=text>\nsample"}),
+    }[case]
+    msg = {"role": "assistant", "content": words + _xml_call(name, args) + batch, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {name, "get_time"}, think_opened=opened)
+    if opened:
+        assert parsed is msg
+    else:
+        assert (parsed["content"], _calls(parsed)) == (words.strip(), [(name, args)] + ([_Q] if batch else []))
+
+
 class _CountedLineEnds:
     """The readers' line model (``local_reply_grammar.LINE_END``), counting the characters its searches cover."""
 
