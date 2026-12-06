@@ -96,6 +96,83 @@ def test_inbound_client_attribution() -> None:
     assert check([])[0] is False
 
 
+def _broken(*_a, **_k):
+    """What an undeclared 64-bit pointer argument raises: ``ctypes.ArgumentError``, which is not an ``OSError``."""
+    import ctypes
+
+    raise ctypes.ArgumentError("argument 2: OverflowError: int too long to convert")
+
+
+def test_any_table_reader_failure_is_a_refusal() -> None:
+    assert tcp.verify_windows_loopback_tcp_peer(local_port=60001, remote_port=50001, expected_pid=SSH,
+                                                expected_birth=BIRTH, deadline_sec=0.0, read_rows=_broken,
+                                                birth_of=lambda pid: BIRTH) == (False, "the TCP table could not be "
+                                                                                "read: argument 2: OverflowError: "
+                                                                                "int too long to convert")
+    ok, why = tcp.verify_windows_inbound_tcp_client(client_port=61000, door_port=50500, deadline_sec=0.0,
+                                                    allowed_owners=lambda: [(SSH, BIRTH)], read_rows=_broken,
+                                                    birth_of=lambda pid: BIRTH)
+    assert not ok and "TCP table" in why
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="off Windows the table has no native reader")
+def test_table_reader_without_its_native_abi_raises_oserror() -> None:
+    with pytest.raises(OSError, match="TCP table"):
+        tcp.loopback_listener_owners(50001)
+
+
+def test_owner_check_failure_of_any_kind_is_a_refusal(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ouroboros import platform_layer
+
+    applied: list[str] = []
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: applied.append(path), raising=False)
+    with pytest.raises(OSError, match="owner"):
+        tcp.verify_windows_owner_only_path(tmp_path, owner_check=_broken)
+    if sys.platform != "win32":  # the default owner check has no native ABI here: refused, never passed
+        with pytest.raises(OSError, match="owner"):
+            tcp.verify_windows_owner_only_path(tmp_path)
+    assert applied == []
+
+
+def test_new_windows_modules_call_only_declared_win32_signatures() -> None:
+    """Class guard: every Win32 call goes through ``platform_win32_abi``'s declared argtypes/restype."""
+    import re
+
+    root = pathlib.Path(tcp.__file__).parent
+    declared = set(re.findall(r'"([A-Z][A-Za-z0-9]+)", ctypes\.', (root / "platform_win32_abi.py").read_text("utf-8")))
+    assert {"GetNamedSecurityInfoW", "OpenProcessToken", "GetTokenInformation", "EqualSid",
+            "GetExtendedTcpTable", "GetCurrentProcess", "CloseHandle", "LocalFree"} <= declared
+    new_modules = ("platform_tcp_owner.py", "peer_win_ssh.py", "peer_win_endpoint.py", "peer_door.py")
+    for name in (*new_modules, "platform_layer.py", "platform_process_target.py"):
+        source = (root / name).read_text("utf-8")
+        if name in new_modules:
+            assert not re.search(r"\b(WinDLL|windll|CDLL|oledll|LoadLibrary)\b", source), name
+        calls = set(re.findall(r"\b_(?:kernel32|advapi32|iphlpapi|ntdll)\.([A-Za-z0-9_]+)\(", source))
+        assert calls <= declared, (name, sorted(calls - declared))
+
+
+def test_shared_state_parent_is_verified_but_its_dacl_is_left_alone(tmp_path: pathlib.Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from ouroboros import platform_layer
+
+    applied: list[str] = []
+    checked: list[pathlib.Path] = []
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: applied.append(path), raising=False)
+    target = tmp_path / "data" / "state" / "peer"
+    (tmp_path / "data").mkdir()
+
+    def owned(path: pathlib.Path) -> bool:
+        checked.append(path)
+        return True
+
+    assert tcp.ensure_windows_owner_only_dir(target, owner_check=owned) == target
+    assert checked == [target.parent, target] and applied == [str(target)]  # data/state is shared: verify only
+    applied.clear()
+    with pytest.raises(OSError, match="not owned"):
+        tcp.ensure_windows_owner_only_dir(target, owner_check=lambda path: path != target.parent)
+    assert applied == []
+
+
 def test_owner_only_directory_refuses_links_and_foreign_owners(tmp_path: pathlib.Path,
                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     from ouroboros import platform_layer
@@ -104,9 +181,8 @@ def test_owner_only_directory_refuses_links_and_foreign_owners(tmp_path: pathlib
     monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: applied.append(path), raising=False)
     target = tmp_path / "data" / "state" / "peer"
     (tmp_path / "data").mkdir()
-    made = tcp.ensure_windows_owner_only_dir(
-        target, verify=lambda p: tcp.verify_windows_owner_only_path(p, owner_check=lambda _p: True))
-    assert made == target and target.is_dir() and applied == [str(target.parent), str(target)]
+    made = tcp.ensure_windows_owner_only_dir(target, owner_check=lambda _p: True)
+    assert made == target and target.is_dir() and applied == [str(target)]
     with pytest.raises(OSError, match="not owned"):
         tcp.verify_windows_owner_only_path(target, owner_check=lambda _p: False)
     if hasattr(os, "symlink"):
@@ -152,6 +228,43 @@ def test_exclusive_bind_blocks_a_second_binder() -> None:
         listener.close()
 
 
+def _steal(port: int) -> socket.socket:
+    second = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    second.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        second.bind(("127.0.0.1", port))
+    except OSError:
+        second.close()
+        raise
+    return second
+
+
+@_WINDOWS
+def test_a_closed_duplicate_leaves_the_exclusive_bind_in_place() -> None:
+    """C2: uvicorn closes the duplicate it served on; the door's original handle keeps the port exclusive."""
+    listener = tcp.bind_windows_exclusive_loopback(0)
+    port = listener.getsockname()[1]
+    served = listener.dup()
+    served.close()
+    try:
+        with pytest.raises(OSError):
+            _steal(port).close()
+    finally:
+        listener.close()
+    _steal(port).close()  # free only once the last handle is gone
+
+
 @_WINDOWS
 def test_owner_sid_of_a_fresh_directory_is_this_account(tmp_path: pathlib.Path) -> None:
-    assert tcp._owner_is_current_account(tmp_path)
+    assert tcp._owner_is_current_account(tmp_path)  # x64: both SIDs travel as full-width pointers
+    target = tmp_path / "state" / "peer"
+    assert tcp.ensure_windows_owner_only_dir(target) == target  # the real owner check, DACL on state/peer only
+
+
+@_WINDOWS
+def test_live_table_reader_returns_rows_through_the_declared_signature() -> None:
+    listener = tcp.bind_windows_exclusive_loopback(0)
+    try:
+        assert tcp.loopback_listener_owners(listener.getsockname()[1]) == {os.getpid()}
+    finally:
+        listener.close()

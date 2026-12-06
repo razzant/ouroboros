@@ -108,7 +108,7 @@ function refusalWords(code, error, alias) {
         peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
         peer_door_unsupported: tr('peer.door.unsupported', 'Hosting a cross-machine invitation requires macOS or Linux; start Connect from Windows instead.'),
         ssh_config_forwards: detail || tr('peer.ssh.config_forwards', 'Your SSH config adds port forwards for this host; use a host entry without LocalForward, RemoteForward or DynamicForward.'),
-        remote_is_windows: fmt('{alias} runs Windows, which cannot host the channel. Start Connect from that Windows computer instead.', { alias: there }),
+        remote_is_windows: detail || fmt('{alias} runs Windows, which cannot host the channel. Start Connect from that Windows computer instead.', { alias: there }),
         ssh_containment_failed: detail || tr('peer.ssh.containment', 'Windows could not contain ssh.exe, so it was not started.'),
     }[code] || '';
 }

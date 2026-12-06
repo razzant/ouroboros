@@ -103,13 +103,12 @@ def run_ssh_command(
 ) -> PeerSshCommandResult:
     """Execute one standalone SSH command without agent or port/socket forwardings."""
     if IS_WINDOWS:  # Win32 OpenSSH only, resolved and contained like the channel's own ssh.exe
-        from ouroboros.peer_win_ssh import resolve_windows_ssh
+        from ouroboros.peer_win_ssh import resolve_windows_ssh_for_command
 
-        ssh_executable = resolve_windows_ssh(pathlib.Path(drive_root), explicit=ssh_executable,
-                                             shutdown_begun=_helper_shutdown_begun)
-        if ssh_executable is None:
-            return PeerSshCommandResult(255, "", "Windows OpenSSH Client (ssh.exe) was not found", False,
-                                        REASON_SSH_NOT_FOUND)
+        ssh_executable, refused = resolve_windows_ssh_for_command(pathlib.Path(drive_root), ssh_executable,
+                                                                  _helper_shutdown_begun)
+        if refused is not None:
+            return refused
     return _exec.run_oneshot_command(
         alias,
         command,
@@ -864,6 +863,7 @@ class PeerSshHolder:
             REASON_SOCKET_PATH_TOO_LONG,
             REASON_PLATFORM_UNSUPPORTED,
             _exec.REASON_SSH_CONFIG_FORWARDS,
+            _exec.REASON_SSH_CONTAINMENT_FAILED,
             _exec.REASON_REMOTE_IS_WINDOWS,
         ) or (failure.reason == REASON_FORWARDING_REFUSED and failure.subreason == "disabled")
         state = STATE_WAITING_OWNER if failure.reason == REASON_AUTH_REQUIRED else STATE_FAILED
@@ -989,10 +989,10 @@ class PeerSshHolder:
                     _ACTIVE_HOLDERS = _ACTIVE_HOLDERS - {self}
 
 
-def active_peer_ssh_pids() -> List[int]:
-    """Return live ``ControlMaster`` and foreground helper PIDs owned by ``peer_ssh``."""
+def active_peer_ssh_pids(*, helpers: bool = True) -> List[int]:
+    """Return live ``ControlMaster`` (Windows: tunnel) PIDs owned by ``peer_ssh``, and its foreground helpers'."""
     with _HOLDERS_LOCK:
-        holders, subprocs = list(_ACTIVE_HOLDERS), list(_exec.active_helpers())
+        holders, subprocs = list(_ACTIVE_HOLDERS), list(_exec.active_helpers()) if helpers else []
     pids = [pid for h in holders for pid in (h.status().master_pid,) if isinstance(pid, int) and pid > 0]
     pids.extend(p.pid for p in subprocs if p.poll() is None and p.pid > 0)
     return list(dict.fromkeys(pids))

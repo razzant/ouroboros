@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
 import socket
 import threading
@@ -32,6 +33,7 @@ def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     births: dict[int, str] = {}
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir",
                         lambda path, **_k: (pathlib.Path(path).mkdir(parents=True, exist_ok=True), pathlib.Path(path))[1])
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account", lambda path: True)
     monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: births.get(pid, ""))
     return root, births
@@ -45,8 +47,8 @@ def test_descriptor_is_published_atomically_and_live_only_while_its_ssh_runs(win
     root, births = win_state
     path = peer_win_endpoint.write_descriptor(root, _endpoint())
     assert path.name == f"l-{peer_channel.link_tag(LINK)}.json"
-    assert json.loads(path.read_text())["generation"] == "0000000000a1"
-    assert not list(path.parent.glob(".l-*.tmp"))
+    assert json.loads(path.read_text(encoding="utf-8"))["generation"] == "0000000000a1"
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]  # no temporary left behind
     assert peer_win_endpoint.read_descriptor(root, LINK) == _endpoint()
     assert peer_win_endpoint.live_endpoint(root, LINK) is None  # pid 4242 has no birth: not running
     births[4242] = BIRTH
@@ -60,9 +62,9 @@ def test_descriptor_is_published_atomically_and_live_only_while_its_ssh_runs(win
 def test_malformed_descriptors_are_absent(win_state, field: str, value) -> None:
     root, _ = win_state
     path = peer_win_endpoint.write_descriptor(root, _endpoint())
-    raw = json.loads(path.read_text())
+    raw = json.loads(path.read_text(encoding="utf-8"))
     raw[field] = value
-    path.write_text(json.dumps(raw))
+    path.write_text(json.dumps(raw), encoding="utf-8")
     assert peer_win_endpoint.read_descriptor(root, LINK) is None
 
 
@@ -86,13 +88,35 @@ def test_descriptor_symlink_is_not_followed(win_state, tmp_path: pathlib.Path) -
     root, _ = win_state
     path = peer_win_endpoint.write_descriptor(root, _endpoint())
     elsewhere = tmp_path / "elsewhere.json"
-    elsewhere.write_text(path.read_text())
+    elsewhere.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     path.unlink()
     try:
         path.symlink_to(elsewhere)
     except OSError:
         pytest.skip("symlinks unavailable")
     assert peer_win_endpoint.read_descriptor(root, LINK) is None
+
+
+def test_descriptor_dacl_is_closed_before_its_first_byte(win_state, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _ = win_state
+    sizes: list[int] = []
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: sizes.append(os.path.getsize(path)),
+                        raising=False)
+    peer_win_endpoint.write_descriptor(root, _endpoint())
+    assert sizes == [0]
+
+
+def test_descriptor_owned_by_another_account_is_never_trusted(win_state, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file left in ``state/peer`` by another local account names a live process; nothing may send to it."""
+    root, births = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint())
+    births[4242] = BIRTH  # its ssh_pid and ssh_birth match a running process
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account",
+                        lambda candidate: pathlib.Path(candidate) != path)
+    assert peer_win_endpoint.read_descriptor(root, LINK) is None
+    assert peer_win_endpoint.live_endpoint(root, LINK) is None
+    assert peer_win_endpoint.sweep_dead_descriptors(root) == [path.name] and not path.exists()
 
 
 class _RecordingServer:
@@ -177,13 +201,38 @@ def test_async_transport_refuses_before_the_first_byte(recording_server, monkeyp
     endpoint = _endpoint(port=recording_server.port)
 
     async def send() -> None:
-        async with httpx.AsyncClient(transport=peer_win_endpoint.async_transport(endpoint),
+        async with httpx.AsyncClient(transport=await peer_win_endpoint.async_transport(endpoint),
                                      base_url="http://peer.localhost") as client:
             await client.post("/api/letters", content=b"body")
 
     with pytest.raises(httpx.ConnectError):
         asyncio.run(send())
     assert bytes(recording_server.received) == b""
+
+
+def test_transports_replace_and_close_httpx_private_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard on httpx's private ``_pool`` seam: if it moves, this fails instead of sending unverified."""
+    import httpcore
+
+    closed: list[object] = []
+    for cls, name in ((httpcore.ConnectionPool, "close"), (httpcore.AsyncConnectionPool, "aclose")):
+        original = getattr(cls, name)
+        if name == "close":
+            monkeypatch.setattr(cls, name, lambda self, _o=original: (closed.append(self), _o(self))[1])
+        else:
+            async def aclose(self, _o=original):
+                closed.append(self)
+                await _o(self)
+            monkeypatch.setattr(cls, name, aclose)
+    sync = peer_win_endpoint.sync_transport(_endpoint())
+    assert type(sync._pool) is httpcore.ConnectionPool
+    assert type(sync._pool._network_backend).__name__ == "VerifiedWindowsSyncBackend"
+    assert len(closed) == 1 and closed[0] is not sync._pool
+    asynchronous = asyncio.run(peer_win_endpoint.async_transport(_endpoint()))
+    assert type(asynchronous._pool) is httpcore.AsyncConnectionPool
+    assert type(asynchronous._pool._network_backend).__name__ == "VerifiedWindowsAsyncBackend"
+    assert len(closed) == 2 and closed[1] is not asynchronous._pool
+    sync.close()
 
 
 def test_windows_opener_resolution_reads_only_live_descriptors(win_state, monkeypatch: pytest.MonkeyPatch) -> None:

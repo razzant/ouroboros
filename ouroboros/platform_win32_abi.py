@@ -2,7 +2,9 @@
 
 Signatures and ctypes layouts share one identity; operations remain in the public
 platform layer, which re-exports the one owner-only DACL call beside its declarations
-(``restrict_to_owner``). Importing this module on another platform loads no native DLL.
+(``restrict_to_owner``), and in ``platform_tcp_owner`` (owner SID, kernel TCP table).
+No other module builds its own DLL handle: an undeclared call passes a 64-bit pointer
+as a C int. Importing this module on another platform loads no native DLL.
 """
 
 import sys
@@ -55,11 +57,24 @@ if sys.platform == "win32":
 
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
     _ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
+    _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)  # type: ignore[attr-defined]
     for _dll, _api_name, _result_type, _argument_types in (
         (_advapi32, "ConvertStringSecurityDescriptorToSecurityDescriptorW", ctypes.wintypes.BOOL,
          (ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)),
         (_advapi32, "SetFileSecurityW", ctypes.wintypes.BOOL,
          (ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.c_void_p)),
+        # Owner SID of a path and of this token (PSID/PSECURITY_DESCRIPTOR out-pointers stay full width).
+        (_advapi32, "GetNamedSecurityInfoW", ctypes.wintypes.DWORD,
+         (ctypes.wintypes.LPCWSTR, ctypes.c_int, ctypes.wintypes.DWORD, *(ctypes.POINTER(ctypes.c_void_p),) * 5)),
+        (_advapi32, "OpenProcessToken", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.wintypes.HANDLE))),
+        (_advapi32, "GetTokenInformation", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.wintypes.LPVOID, ctypes.wintypes.DWORD,
+          ctypes.POINTER(ctypes.wintypes.DWORD))),
+        (_advapi32, "EqualSid", ctypes.wintypes.BOOL, (ctypes.c_void_p, ctypes.c_void_p)),
+        (_iphlpapi, "GetExtendedTcpTable", ctypes.wintypes.DWORD,
+         (ctypes.wintypes.LPVOID, ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.wintypes.BOOL,
+          ctypes.wintypes.ULONG, ctypes.c_int, ctypes.wintypes.ULONG)),
         (_kernel32, "LocalFree", ctypes.c_void_p, (ctypes.c_void_p,)),
         # Full-width HANDLE, as in the kernel32 declarations above.
         (_ntdll, "NtResumeProcess", ctypes.c_int32, (ctypes.wintypes.HANDLE,)),

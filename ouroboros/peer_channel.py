@@ -291,7 +291,7 @@ def door_status(root: Any) -> dict[str, Any]:
     if registration is not None and registration[0] == os.getpid():
         return {**registration[1], "registered": True}
     code = "peer_door_unsupported" if not is_channel_supported() else "peer_door_not_running"
-    msg = ("the letters door is supported on POSIX systems only" if code == "peer_door_unsupported"
+    msg = (DOOR_UNSUPPORTED if code == "peer_door_unsupported"
            else "the letters door is not running on this installation")
     return {"registered": False, "listening": False, "door_dir": "", "socket_path": "", "error_code": code, "error": msg}
 
@@ -321,6 +321,7 @@ def require_door_running(root: Any) -> tuple[str, str]:
 
 _HOSTING_UNSUPPORTED = ("hosting a cross-machine invitation requires macOS or Linux; "
                         "start Connect from this Windows computer instead")
+DOOR_UNSUPPORTED = "the letters door needs Unix-domain sockets (macOS, Linux) or Windows"
 
 
 def require_local_door_running(root: Any) -> tuple[str, str]:
@@ -643,7 +644,7 @@ async def _read_channel_answer(sock_path: Any, headers: dict[str, str], body: di
     if IS_WINDOWS and not isinstance(sock_path, (str, pathlib.Path)):
         from ouroboros import peer_win_endpoint
 
-        transport = peer_win_endpoint.async_transport(sock_path)
+        transport = await peer_win_endpoint.async_transport(sock_path)
     else:
         transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
     async with httpx.AsyncClient(transport=transport, base_url=CHANNEL_BASE_URL, timeout=None, trust_env=False) as client:

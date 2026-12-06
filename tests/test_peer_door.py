@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import pathlib
 import shutil
+import socket
 import stat
 import tempfile
 import threading
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -502,6 +505,102 @@ def test_q6_introduce_enforces_listener_transport_identity(tmp_path, monkeypatch
             stop_door()
     finally:
         shutil.rmtree(short_dir, ignore_errors=True)
+
+
+# ── C2: a Windows door port stays bound while an owned ssh.exe -R may still forward to it ──
+
+def _port_free(port: int) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+@pytest.fixture()
+def windows_door(tmp_path, monkeypatch):
+    """The Windows door path on a real uvicorn; a plain loopback listener stands in for the exclusive bind."""
+    from ouroboros import peer_ssh_manager, peer_win_ssh
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    state = SimpleNamespace(port=listener.getsockname()[1], listener=listener, stops=[], alive=[], settled=[])
+
+    @contextlib.contextmanager
+    def bound(root, *, main_port):
+        try:
+            yield listener, tmp_path, f"127.0.0.1:{state.port}"
+        finally:
+            listener.close()
+
+    def stop_all(timeout_sec: float = 3.0):
+        state.stops.append(timeout_sec)
+        if isinstance(state.alive, BaseException):
+            raise state.alive
+        return list(state.alive)
+
+    monkeypatch.setattr(peer_door, "IS_WINDOWS", True)
+    monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: True)
+    monkeypatch.setattr(peer_door, "bound_peer_door_socket", bound)
+    monkeypatch.setattr(peer_door, "main_server_port", lambda root: None)
+    monkeypatch.setattr(peer_win_ssh, "door_client_verifier", lambda door_port: (lambda client_port: (False, "test")))
+    monkeypatch.setattr(peer_ssh_manager, "stop_all_for_shutdown", stop_all)
+    state.root = tmp_path / "data"
+    (state.root / "memory").mkdir(parents=True)
+    yield state
+    listener.close()
+
+
+def _started(boot) -> None:
+    deadline = time.monotonic() + 10
+    while not getattr(boot.peer_door_server, "started", False):
+        assert time.monotonic() < deadline, "the door's uvicorn never started"
+        time.sleep(0.02)
+
+
+def _join_settle_threads() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "peer-door-ssh-settle":
+            thread.join(timeout=10)
+
+
+@pytest.mark.parametrize("outcome,held", [([4242], True), (RuntimeError("stop raised"), True), ([], False)])
+def test_c2_shutdown_keeps_the_windows_door_port_until_owned_ssh_is_confirmed_stopped(windows_door, outcome, held):
+    windows_door.alive = outcome
+    boot, stop = _serve_door_in_thread(windows_door.root)
+    try:
+        _started(boot)
+        stop()  # stop_embedded_services: uvicorn shuts down and closes what it served
+        _join_settle_threads()
+        assert windows_door.stops == [3.0]  # one SSH stop: the door's own done-callback does not stop again
+        assert _port_free(windows_door.port) is (not held)
+        assert (windows_door.listener.fileno() != -1) is held
+    finally:
+        boot.peer_door_listener.close()
+    assert _port_free(windows_door.port)
+
+
+@pytest.mark.parametrize("outcome,held", [([4242], True), ([], False)])
+def test_c2_a_door_that_ends_by_itself_settles_ssh_before_releasing_its_port(windows_door, outcome, held):
+    windows_door.alive = outcome
+    boot, stop = _serve_door_in_thread(windows_door.root)
+    try:
+        _started(boot)
+        boot.peer_door_server.should_exit = True  # the door ended without a server shutdown
+        deadline = time.monotonic() + 10
+        while not boot.peer_door_task.done():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        _join_settle_threads()
+        assert windows_door.stops == [3.0]
+        assert _port_free(windows_door.port) is (not held)
+    finally:
+        stop()
+        boot.peer_door_listener.close()
 
 
 def test_p6_peer_door_endpoints_and_shapes_match_mounted_routes():

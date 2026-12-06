@@ -1073,7 +1073,9 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 540 -> 541: the immutable review-menu capture (``context_review_menu._SOURCE_ID``), documented in its own
 # persistence row.
 # 541 -> 542: pending answers to a particular child Resume, owned by the requesting task drive.
-EXPECTED_SCAN_PATHS = 542
+# 542 -> 543: a Windows channel descriptor ``state/peer/l-*.json`` (``peer_win_endpoint.write_descriptor``), in the
+# ``state/peer/`` row.
+EXPECTED_SCAN_PATHS = 543
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

@@ -6,10 +6,16 @@ Ouroboros opens its channel as one foreground ``ssh.exe -N`` whose command line 
 ``ssh.exe`` starts suspended, enters a kill-on-close Job (no breakaway) and only then runs;
 if it cannot be contained it never runs. The Job dies with this process, so a crashed server
 leaves no SSH behind. Every rise uses a fresh session (a dead ``ssh.exe`` leaves its remote
-``-R`` socket bound). Forwards from the owner's SSH config are refused before spawn (``ssh -G``)
-and audited from ``-v`` output after it. Once the ``-L`` listener is proven to belong to this
-``ssh.exe`` and the peer's door answers, the holder publishes the owner-only descriptor
-(``peer_win_endpoint``) through which every sender reaches the channel.
+``-R`` socket bound). Forwards from the owner's SSH config are refused before spawn (``ssh -G``
+with the tunnel's own options) and every ``-v`` forward line is audited until the descriptor is
+published: only our two forwards and the exact ``-R`` reply for our return socket pass. Once the
+``-L`` listener is proven to belong to this ``ssh.exe`` and the peer's door answers, the holder
+publishes the owner-only descriptor (``peer_win_endpoint``) through which every sender reaches
+the channel. ``ssh.exe`` runs only from a fixed admin-controlled location (never PATH).
+
+Sleep and resume: Windows ``time.monotonic()`` counts suspended time, so the shared wall/monotonic
+drift check stays near zero there; the periodic channel check and ``ServerAlive`` (``ssh.exe``
+exits after three missed replies and the holder rises again) carry the recovery instead.
 
 Gate 0 (windows-2022/2025, Win32 OpenSSH 9.5p2) measured the environment ``ssh.exe`` needs
 (``PROGRAMDATA`` and ``SYSTEMROOT`` are mandatory) and showed that another local account can
@@ -22,7 +28,6 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
-import shutil
 import socket
 import subprocess
 import threading
@@ -64,8 +69,10 @@ _WIN_ENV_ALLOW = frozenset((
 ))
 _CONFIG_FORWARD_KEYS = ("localforward", "remoteforward", "dynamicforward")
 _LOCAL_PORT_TAKEN = ("cannot listen to port", "could not request local forwarding", "bind [127.0.0.1]")
-_R_SUCCESS, _R_FAILURE = "remote forward success for: listen", ("remote forward failure for: listen",
-                                                                "remote port forwarding failed for listen")
+# Every ``-v`` line that sets up, reports or allocates a forward (OpenSSH ssh.c, channels.c, clientloop.c).
+_FORWARD_MARKERS = ("local connections to ", "remote connections from ", "local forwarding listening on ",
+                    "remote forward success for: ", "remote forward failure for: ", "allocated port ",
+                    "remote port forwarding failed for ")
 _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command", "the term '/bin/sh' is not",
                            "the syntax of the command is incorrect", "'/bin/sh' is not recognized")
 _PORT_ATTEMPTS = 3
@@ -74,6 +81,32 @@ _VERSION_CACHE: dict[tuple[str, float], bool] = {}
 
 class WindowsSshContainmentError(RuntimeError):
     """``ssh.exe`` could not be placed in its kill-on-close Job; it was never resumed."""
+
+
+class WindowsSshSpawnStopped(RuntimeError):
+    """Stop or shutdown began while ``ssh.exe`` was still suspended; it was never resumed."""
+
+
+def windows_spawn_failure(exc: BaseException) -> Optional[Tuple[str, str]]:
+    """``(reason, subreason)`` of a typed contained-spawn refusal in ``exc`` or its cause, else ``None``."""
+    for err in (exc, exc.__cause__):
+        if isinstance(err, WindowsSshContainmentError):
+            return REASON_SSH_CONTAINMENT_FAILED, "job"
+        if isinstance(err, WindowsSshSpawnStopped):
+            return REASON_SESSION_CLOSED, "stopped"
+    return None
+
+
+def windows_spawn_refusal(exc: BaseException, proc: Optional[subprocess.Popen]) -> OSError:
+    """The typed ``OSError`` (``peer_ssh_reason``/``peer_ssh_subreason``) of a failed contained spawn.
+
+    The child's Job handle is closed whatever its state: kill-on-close ends anything still inside it, and a
+    child that custody could not record leaves no Job handle behind."""
+    if proc is not None and (job := vars(proc).pop("_ouroboros_job", None)) is not None:
+        _platform().close_job(job)
+    err = OSError(str(exc))
+    err.peer_ssh_reason, err.peer_ssh_subreason = windows_spawn_failure(exc) or (REASON_SESSION_CLOSED, "spawn_failed")
+    return err
 
 
 def _platform() -> Any:
@@ -118,7 +151,7 @@ def contain_suspended_ssh(proc: subprocess.Popen, should_exit: Callable[[], bool
         raise WindowsSshContainmentError("ssh.exe could not be placed in a kill-on-close Job; it was not started")
     proc._ouroboros_job = job
     if should_exit():
-        raise WindowsSshContainmentError("shutdown began before ssh.exe was resumed")
+        raise WindowsSshSpawnStopped("stopped before ssh.exe was resumed")
     if not layer.resume_process(proc.pid):
         raise WindowsSshContainmentError("ssh.exe could not be resumed inside its Job")
 
@@ -191,32 +224,59 @@ def _run_helper(argv: list[str], drive_root: pathlib.Path, timeout_sec: float, *
     except FileNotFoundError:
         return PeerSshCommandResult(255, "", "ssh executable not found", reason=REASON_SSH_NOT_FOUND)
     except OSError as exc:
-        return PeerSshCommandResult(255, "", str(exc), reason=REASON_SESSION_CLOSED)
+        return PeerSshCommandResult(255, "", str(exc), reason=getattr(exc, "peer_ssh_reason", REASON_SESSION_CLOSED))
 
 
 def _is_win32_openssh(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> bool:
+    """Whether ``ssh_bin -V`` reports ``OpenSSH_for_Windows``. Only a probe that completed normally is cached;
+    a containment failure or a stop raises instead of reading as "not OpenSSH" (a lasting ``ssh_not_found``)."""
     try:
         key = (os.path.normcase(os.path.realpath(ssh_bin)), os.path.getmtime(ssh_bin))
     except OSError:
         return False
-    if key not in _VERSION_CACHE:
-        done = _run_helper([ssh_bin, "-V"], drive_root, 5.0, shutdown_begun=shutdown_begun)
-        _VERSION_CACHE[key] = "openssh_for_windows" in f"{done.stdout}\n{done.stderr}".lower()
-    return _VERSION_CACHE[key]
+    if key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
+    done = _run_helper([ssh_bin, "-V"], drive_root, 5.0, shutdown_begun=shutdown_begun)
+    if done.reason == REASON_SSH_CONTAINMENT_FAILED:
+        raise WindowsSshContainmentError(done.stderr or "ssh.exe could not be contained")
+    if shutdown_begun(False):
+        raise WindowsSshSpawnStopped("stopped while checking ssh.exe")
+    verdict = "openssh_for_windows" in f"{done.stdout}\n{done.stderr}".lower()
+    if not (done.reason or done.timed_out or done.overflow):
+        _VERSION_CACHE[key] = verdict
+    return verdict
+
+
+def windows_ssh_candidates() -> list[str]:
+    """Admin-controlled locations only, never PATH: the Windows optional feature, then the official
+    Win32-OpenSSH MSI. An MSYS/Git ``ssh.exe`` resolves keys and agents differently and is not used."""
+    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
+    program_files = os.environ.get("ProgramFiles") or os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+    return [os.path.join(system_root, "System32", "OpenSSH", "ssh.exe"),
+            os.path.join(program_files, "OpenSSH", "ssh.exe")]
 
 
 def resolve_windows_ssh(drive_root: pathlib.Path, *, explicit: Optional[str] = None,
                         shutdown_begun: Callable[[bool], bool] = lambda _closing: False) -> Optional[str]:
-    """Win32 OpenSSH: ``%SystemRoot%\\System32\\OpenSSH\\ssh.exe`` first, then ``ssh`` on PATH only when it
-    also reports ``OpenSSH_for_Windows`` (an MSYS/Git ``ssh.exe`` resolves keys and agents differently)."""
-    if explicit is not None:
-        return explicit if pathlib.Path(explicit).exists() else None
-    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
-    candidates = [os.path.join(system_root, "System32", "OpenSSH", "ssh.exe"), shutil.which("ssh")]
-    for candidate in dict.fromkeys(c for c in candidates if c):
+    """The first candidate that reports ``OpenSSH_for_Windows``; an ``explicit`` path (tests, qualification)
+    passes the same check. Raises ``WindowsSshContainmentError``/``WindowsSshSpawnStopped`` from the probe."""
+    for candidate in ([explicit] if explicit is not None else windows_ssh_candidates()):
         if pathlib.Path(candidate).is_file() and _is_win32_openssh(candidate, drive_root, shutdown_begun):
             return candidate
     return None
+
+
+def resolve_windows_ssh_for_command(drive_root: pathlib.Path, explicit: Optional[str],
+                                    shutdown_begun: Callable[[bool], bool]
+                                    ) -> Tuple[Optional[str], Optional[PeerSshCommandResult]]:
+    """:func:`resolve_windows_ssh` for a one-shot command: ``(ssh_bin, None)`` or ``(None, typed refusal)``."""
+    try:
+        if ssh_bin := resolve_windows_ssh(drive_root, explicit=explicit, shutdown_begun=shutdown_begun):
+            return ssh_bin, None
+    except (WindowsSshContainmentError, WindowsSshSpawnStopped) as exc:
+        return None, PeerSshCommandResult(255, "", str(exc), reason=windows_spawn_failure(exc)[0])
+    return None, PeerSshCommandResult(255, "", "Windows OpenSSH Client (ssh.exe) was not found", False,
+                                      REASON_SSH_NOT_FOUND)
 
 
 def parse_config_forwards(dump: str) -> list[str]:
@@ -225,17 +285,34 @@ def parse_config_forwards(dump: str) -> list[str]:
             if line.strip().split(" ", 1)[0].lower() in _CONFIG_FORWARD_KEYS]
 
 
-def audit_windows_ssh_stderr_forwards(stderr: str, *, local_port: int, remote_return_sock: str) -> str:
-    """The first ``-v`` forward line other than our two, or ``""`` (config forwards that ``ssh -G`` missed)."""
-    for line in (stderr or "").splitlines():
-        text = line.strip()
-        if "local connections to " in text.lower():
-            if f"127.0.0.1:{local_port} forwarded" not in text:
-                return text
-        elif "remote connections from " in text.lower():
-            if remote_return_sock not in text:
-                return text
-    return ""
+def windows_forward_lines(*, local_port: int, remote_door_sock: str, remote_return_sock: str,
+                          door_port: int) -> dict[str, str]:
+    """The exact (lowercased) ``-v`` lines of our own two forwards, from their marker on (``-2``: a socket path)."""
+    reply = f"listen {remote_return_sock}:-2, connect 127.0.0.1:{door_port}"
+    return {key: line.lower() for key, line in (
+        ("local", f"local connections to 127.0.0.1:{local_port} forwarded to remote address {remote_door_sock}:-2"),
+        ("remote", f"remote connections from {remote_return_sock}:-2 forwarded to local address 127.0.0.1:{door_port}"),
+        ("listening", f"local forwarding listening on 127.0.0.1 port {local_port}."),
+        ("success", f"remote forward success for: {reply}"), ("failure", f"remote forward failure for: {reply}"),
+        ("refused", f"remote port forwarding failed for listen path {remote_return_sock}"))}
+
+
+def _forward_tails(stderr: str) -> list[str]:
+    """Each complete ``-v`` forward line from its marker on, lowercased (a still-growing last line waits)."""
+    lines = (stderr or "").split("\n")
+    tails = []
+    for line in (lines if (stderr or "").endswith("\n") else lines[:-1]):
+        low = line.strip().lower()
+        if marker := next((m for m in _FORWARD_MARKERS if m in low), ""):
+            tails.append(low[low.index(marker):])
+    return tails
+
+
+def audit_windows_ssh_stderr_forwards(stderr: str, *, expected: dict[str, str]) -> str:
+    """The first forward line (local, remote or dynamic, port or path, allocated port, any reply) that is not
+    one of ``expected``, or ``""``. Catches what ``ssh -G`` cannot show, e.g. a ProxyJump host's forwards."""
+    allowed = set(expected.values())
+    return next((tail for tail in _forward_tails(stderr) if tail not in allowed), "")
 
 
 def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = None, was_up: bool = False,
@@ -252,11 +329,11 @@ def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = Non
 
 
 def active_windows_ssh_owners() -> list[tuple[int, str]]:
-    """``(pid, birth)`` of every live ``ssh.exe`` this installation owns (holders and helpers)."""
+    """``(pid, birth)`` of every live tunnel ``ssh.exe`` this installation owns (one-shot helpers carry no ``-R``)."""
     from ouroboros.peer_ssh import active_peer_ssh_pids
 
     birth = _platform().process_start_time
-    return [(pid, born) for pid in active_peer_ssh_pids() if (born := birth(pid))]
+    return [(pid, born) for pid in active_peer_ssh_pids(helpers=False) if (born := birth(pid))]
 
 
 def door_client_verifier(door_port: int) -> Callable[[int], Tuple[bool, str]]:
@@ -287,7 +364,7 @@ def probe_windows_channel(endpoint: peer_win_endpoint.WindowsChannelEndpoint, ti
     try:
         with socket.create_connection(("127.0.0.1", endpoint.port), timeout=max(0.1, timeout_sec)) as sock:
             peer_win_endpoint.verify_endpoint_socket(endpoint, sock)
-            sock.sendall(b"HEAD / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n")
+            sock.sendall(b"HEAD / HTTP/1.1\r\nHost: peer.localhost\r\nConnection: close\r\n\r\n")
             buf = b""
             while len(buf) < 7 and (remaining := deadline - time.monotonic()) > 0:
                 sock.settimeout(remaining)
@@ -376,9 +453,22 @@ class WindowsPeerSshHolder(PeerSshHolder):
     def _fail(self, reason: str, subreason: str = "", detail: str = "") -> Tuple[None, None, None, None, PeerSshFailure]:
         return None, None, None, None, PeerSshFailure(reason, subreason, detail, occurred_at=utc_now_iso())
 
+    def _abandon(self, proc: subprocess.Popen, failure: PeerSshFailure) -> Tuple[None, None, None, None, Any]:
+        """Stop this rise's ``ssh.exe``. While its exit is unconfirmed it stays the current process and the rise
+        reports ``prior_master_alive``: no new spawn or port until it is gone (Revoke/Quit/Panic still see it)."""
+        if not self._teardown_master(proc, graceful=False):
+            return None, None, None, None, _unsettled_master()
+        return None, None, None, None, failure
+
+    def _tunnel_options(self) -> dict[str, Any]:
+        return {"allow_identity_agent": self._allow_identity_agent, "connect_timeout_sec": self._connect_timeout_sec,
+                "server_alive_interval_sec": self._server_alive_interval_sec,
+                "server_alive_count_max": self._server_alive_count_max}
+
     def _config_forwards_failure(self, ssh_bin: str) -> Optional[PeerSshFailure]:
-        done = _run_helper(build_ssh_config_dump_argv(ssh_bin, alias=self._raw_alias), self._drive_root,
-                           self._check_timeout_sec, owner=self, shutdown_begun=self._helper_stopping)
+        # The tunnel's own options (ClearAllForwardings=no among them): a configured "yes" hides no forward.
+        done = _run_helper(build_ssh_config_dump_argv(ssh_bin, alias=self._raw_alias, **self._tunnel_options()),
+                           self._drive_root, self._check_timeout_sec, owner=self, shutdown_begun=self._helper_stopping)
         if not done.ok:
             return PeerSshFailure(done.reason or REASON_INVALID_CONFIG, "ssh_config_unreadable",
                                   _exec._compact_stderr_detail(done.stderr), done.returncode, utc_now_iso())
@@ -388,7 +478,10 @@ class WindowsPeerSshHolder(PeerSshHolder):
         return None
 
     def _establish_rise(self) -> Tuple[Any, Any, Any, Any, Optional[PeerSshFailure]]:
-        ssh_bin = self._resolve_ssh_executable()
+        try:
+            ssh_bin = self._resolve_ssh_executable()
+        except (WindowsSshContainmentError, WindowsSshSpawnStopped) as exc:
+            return self._fail(*windows_spawn_failure(exc), str(exc))
         if not ssh_bin:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
         if (previous := self._current_proc) is not None and not self._teardown_master(previous, graceful=False):
@@ -422,27 +515,23 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return self._fail(REASON_SESSION_CLOSED, "local_port_taken", str(exc))
         remote_end = f"{self._remote_door_dir}/r-{self._link16}-{session}.sock"
         remote_door = f"{self._remote_door_dir}/door.sock"
-        argv = build_windows_tunnel_argv(
-            ssh_bin, alias=self._raw_alias, local_port=local_port, remote_door_sock=remote_door,
-            remote_return_sock=remote_end, local_door_port=door_port,
-            allow_identity_agent=self._allow_identity_agent, connect_timeout_sec=self._connect_timeout_sec,
-            server_alive_interval_sec=self._server_alive_interval_sec,
-            server_alive_count_max=self._server_alive_count_max,
-        )
+        argv = build_windows_tunnel_argv(ssh_bin, alias=self._raw_alias, local_port=local_port,
+                                         remote_door_sock=remote_door, remote_return_sock=remote_end,
+                                         local_door_port=door_port, **self._tunnel_options())
+        ours = windows_forward_lines(local_port=local_port, remote_door_sock=remote_door,
+                                     remote_return_sock=remote_end, door_port=door_port)
         self._master_retiring = False
         try:
             proc = self._spawn_master(argv, _exec._build_ssh_env(self._drive_root))
         except FileNotFoundError:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
-        except Exception as exc:  # noqa: BLE001 - custody wraps a containment refusal in RuntimeError
-            if isinstance(exc, WindowsSshContainmentError) or isinstance(exc.__cause__, WindowsSshContainmentError):
-                return self._fail(REASON_SSH_CONTAINMENT_FAILED, "", str(exc))
-            return self._fail(REASON_SESSION_CLOSED, "spawn_failed", str(exc))
+        except Exception as exc:  # noqa: BLE001 - custody wraps a typed spawn refusal in RuntimeError
+            refusal = windows_spawn_refusal(exc, self._current_proc)
+            return self._fail(refusal.peer_ssh_reason, refusal.peer_ssh_subreason, str(exc))
         snapshot, reader = self._start_stderr_drain(proc)
-        failure = self._await_tunnel(proc, snapshot, reader, local_port=local_port, remote_end=remote_end)
+        failure = self._await_tunnel(proc, snapshot, reader, local_port=local_port, expected=ours)
         if failure is not None:
-            self._teardown_master(proc, graceful=False)
-            return None, None, None, None, failure
+            return self._abandon(proc, failure)
         endpoint = peer_win_endpoint.WindowsChannelEndpoint(
             self._raw_link_id, session, session, local_port, proc.pid,
             str(_platform().process_start_time(proc.pid) or ""),
@@ -452,26 +541,27 @@ class WindowsPeerSshHolder(PeerSshHolder):
         if not probe_ok or proc.poll() is not None:
             reader.join(timeout=0.1)
             rc = proc.poll()
-            self._teardown_master(proc, graceful=False)
-            return None, None, None, None, classify_windows_ssh_failure(
+            return self._abandon(proc, classify_windows_ssh_failure(
                 f"{probe_err}\n{snapshot()}".strip(), returncode=rc if rc is not None else 255, was_up=False,
-                stage="master" if rc is not None else "probe")
+                stage="master" if rc is not None else "probe"))
         # Like the POSIX order: the reverse socket only counts once the peer's letters door answered.
-        if failure := self._await_reverse(proc, snapshot):
-            self._teardown_master(proc, graceful=False)
-            return None, None, None, None, failure
+        if failure := self._await_reverse(proc, snapshot, ours):
+            return self._abandon(proc, failure)
         self._endpoint = endpoint  # before publishing: a partial publish is still removed by its generation
         try:
             peer_win_endpoint.write_descriptor(self._drive_root, endpoint)
         except Exception as exc:  # noqa: BLE001 - PeerLinkError or OSError while publishing
-            self._teardown_master(proc, graceful=False)
-            return self._fail(REASON_INVALID_CONFIG, "descriptor_unwritable", str(exc))
+            return self._abandon(proc, PeerSshFailure(REASON_INVALID_CONFIG, "descriptor_unwritable", str(exc),
+                                                      occurred_at=utc_now_iso()))
         session_obj = PeerSshSession(self._raw_link_id, self._link16, session, self._raw_alias, endpoint.name,
                                      remote_end, f"127.0.0.1:{door_port}", remote_door, "", proc.pid, utc_now_iso())
         return session_obj, proc, snapshot, reader, None
 
+    def _stray(self, line: str) -> PeerSshFailure:
+        return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", line[:400], occurred_at=utc_now_iso())
+
     def _await_tunnel(self, proc: subprocess.Popen, snapshot: Callable[[], str], reader: threading.Thread, *,
-                      local_port: int, remote_end: str) -> Optional[PeerSshFailure]:
+                      local_port: int, expected: dict[str, str]) -> Optional[PeerSshFailure]:
         """Wait until ``127.0.0.1:local_port`` is listened on by exactly this ``ssh.exe``; audit its forwards."""
         tcp = _platform().windows_tcp_owner
         deadline = time.monotonic() + self._connect_timeout_sec + self._forward_timeout_sec
@@ -482,8 +572,8 @@ class WindowsPeerSshHolder(PeerSshHolder):
                 reader.join(timeout=0.5)
                 return classify_windows_ssh_failure(snapshot(), returncode=rc, was_up=False, stage="master")
             text = snapshot()
-            if stray := audit_windows_ssh_stderr_forwards(text, local_port=local_port, remote_return_sock=remote_end):
-                return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", stray[:400], occurred_at=utc_now_iso())
+            if stray := audit_windows_ssh_stderr_forwards(text, expected=expected):
+                return self._stray(stray)
             if any(marker in text.lower() for marker in _LOCAL_PORT_TAKEN):
                 return PeerSshFailure(REASON_SESSION_CLOSED, "local_port_taken",
                                       _exec._compact_stderr_detail(text), occurred_at=utc_now_iso())
@@ -500,15 +590,22 @@ class WindowsPeerSshHolder(PeerSshHolder):
             self._stop_event.wait(0.05)
         return classify_windows_ssh_failure(snapshot(), returncode=proc.poll(), was_up=False, stage="startup_timeout")
 
-    def _await_reverse(self, proc: subprocess.Popen, snapshot: Callable[[], str]) -> Optional[PeerSshFailure]:
-        """The ``-R`` reply (``ExitOnForwardFailure=no`` keeps ssh alive to report it)."""
+    def _await_reverse(self, proc: subprocess.Popen, snapshot: Callable[[], str],
+                       expected: dict[str, str]) -> Optional[PeerSshFailure]:
+        """The exact ``-R`` reply for our return socket (``ExitOnForwardFailure=no`` keeps ssh alive to report it).
+
+        The forward audit runs on every read and once more after the reply, before anything is published."""
         deadline = time.monotonic() + self._forward_timeout_sec
         while time.monotonic() < deadline and not self._should_exit():
-            low = snapshot().lower()
-            if any(marker in low for marker in _R_FAILURE):
-                return classify_windows_ssh_failure(snapshot(), returncode=proc.poll(), was_up=False, stage="forward")
-            if _R_SUCCESS in low:
-                return None
+            text = snapshot()
+            if stray := audit_windows_ssh_stderr_forwards(text, expected=expected):
+                return self._stray(stray)
+            tails = _forward_tails(text)
+            if expected["failure"] in tails or expected["refused"] in tails:
+                return classify_windows_ssh_failure(text, returncode=proc.poll(), was_up=False, stage="forward")
+            if expected["success"] in tails:
+                stray = audit_windows_ssh_stderr_forwards(snapshot(), expected=expected)
+                return self._stray(stray) if stray else None
             if proc.poll() is not None:
                 return classify_windows_ssh_failure(snapshot(), returncode=proc.poll(), was_up=False, stage="master")
             self._stop_event.wait(0.05)

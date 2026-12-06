@@ -469,13 +469,17 @@ def _default_uds_probe(local_end: pathlib.Path, timeout_sec: float) -> Tuple[boo
     )
 
 
+def _win() -> Any:
+    from ouroboros import peer_win_ssh  # the Windows twins (that module imports this one)
+
+    return peer_win_ssh
+
+
 def _build_ssh_env(drive_root: pathlib.Path) -> Dict[str, str]:
     from ouroboros.process_scope import SCOPE_VALUE, installation_marker, shed_scopes
 
     if IS_WINDOWS:
-        from ouroboros.peer_win_ssh import build_windows_ssh_env
-
-        return build_windows_ssh_env(drive_root)
+        return _win().build_windows_ssh_env(drive_root)
 
     in_pytest = "OUROBOROS_PYTEST_ACTIVE" in os.environ or "PYTEST_CURRENT_TEST" in os.environ
     base = {
@@ -511,10 +515,8 @@ def _read_bounded_command_output(
 ) -> PeerSshCommandResult:
     """Drain both pipes while the bounded command still belongs to a running channel."""
     if IS_WINDOWS:
-        from ouroboros.peer_win_ssh import read_bounded_windows_output
-
-        return read_bounded_windows_output(proc, argv, timeout_sec, stopping=stopping,
-                                           stdout_max=_STDOUT_MAX_BYTES, stderr_max=_STDERR_MAX_BYTES)
+        return _win().read_bounded_windows_output(proc, argv, timeout_sec, stopping=stopping,
+                                                  stdout_max=_STDOUT_MAX_BYTES, stderr_max=_STDERR_MAX_BYTES)
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
     out, err = bytearray(), bytearray()
     err_bytes = 0
@@ -579,9 +581,7 @@ def request_owned_ssh_stop(proc: subprocess.Popen, *, graceful: bool = False) ->
     without its witness; leave settlement to the holder and durable stop.
     """
     if IS_WINDOWS:  # Job-contained children: TerminateJobObject, no waitpid/process-group witness
-        from ouroboros.peer_win_ssh import request_windows_ssh_stop
-
-        return request_windows_ssh_stop(proc)
+        return _win().request_windows_ssh_stop(proc)
     row = {"pid": proc.pid, "requested": False}
     if proc.returncode is not None:
         return {**row, "exited": True}
@@ -629,9 +629,7 @@ def unsupported_command() -> PeerSshCommandResult:
 def retire_custody_row(drive_root: pathlib.Path, proc: subprocess.Popen) -> None:
     row = getattr(proc, "_ouroboros_custody", None)
     if IS_WINDOWS and proc.poll() is not None:
-        from ouroboros.peer_win_ssh import release_windows_job
-
-        release_windows_job(proc)
+        _win().release_windows_job(proc)
     if proc.poll() is not None and isinstance(row, dict):
         try:
             from ouroboros.owned_shutdown import forget_ledgered_rows
@@ -662,9 +660,7 @@ def _run_ssh_subproc(
         spawned = child
         child._peer_ssh_holder = owner
         if IS_WINDOWS:  # suspended → kill-on-close Job → resumed, or never run
-            from ouroboros.peer_win_ssh import contain_suspended_ssh
-
-            contain_suspended_ssh(child, lambda: shutdown_begun(False))
+            _win().contain_suspended_ssh(child, lambda: shutdown_begun(False))
         # Panic may have snapped its registries while Popen was in flight.
         if shutdown_begun(False):
             request_owned_ssh_stop(child)
@@ -688,12 +684,13 @@ def _run_ssh_subproc(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_build_ssh_env(drive_root),
-            **(_windows_spawn_kwargs() if IS_WINDOWS else {}),
+            **(_win().windows_suspended_spawn_kwargs() if IS_WINDOWS else {}),
         )
-    except RuntimeError as exc:
+    except RuntimeError as exc:  # typed on Windows: containment refused (non-retryable) or stopped while suspended
+        refusal = _win().windows_spawn_refusal(exc, spawned) if IS_WINDOWS else OSError(str(exc))
         if spawned is not None:
             _forget_ssh_subproc(spawned)
-        raise OSError(str(exc)) from exc
+        raise refusal from exc
     result = None
     try:
         result = _read_bounded_command_output(proc, argv, timeout_sec, stopping=lambda: shutdown_begun(False))
@@ -706,12 +703,6 @@ def _run_ssh_subproc(
         proc.stderr.close()
         retire_custody_row(drive_root, proc)
         _forget_ssh_subproc(proc)
-
-
-def _windows_spawn_kwargs() -> Dict[str, Any]:
-    from ouroboros.peer_win_ssh import windows_suspended_spawn_kwargs
-
-    return windows_suspended_spawn_kwargs()
 
 
 def _forget_ssh_subproc(proc: subprocess.Popen) -> None:
@@ -756,7 +747,7 @@ def run_bounded_command(
     except FileNotFoundError:
         return PeerSshCommandResult(255, "", "ssh executable not found", False, REASON_SSH_NOT_FOUND)
     except OSError as exc:
-        return PeerSshCommandResult(255, "", str(exc), reason=REASON_SESSION_CLOSED)
+        return PeerSshCommandResult(255, "", str(exc), reason=getattr(exc, "peer_ssh_reason", REASON_SESSION_CLOSED))
     if done.returncode == 255 and not done.overflow and not done.timed_out:
         return replace(done, reason=classify_ssh_failure(done.stderr, returncode=255, was_up=was_up).reason)
     return done

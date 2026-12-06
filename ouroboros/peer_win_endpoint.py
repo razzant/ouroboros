@@ -21,7 +21,6 @@ import logging
 import os
 import pathlib
 import re
-import tempfile
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -88,17 +87,23 @@ def _parse(raw: Any, link_id: str) -> WindowsChannelEndpoint | None:
     return WindowsChannelEndpoint(link_id, generation, session, port, pid, birth)
 
 
-def read_descriptor(root: Any, link_id: str) -> WindowsChannelEndpoint | None:
-    """The published endpoint of ``link_id``, or ``None`` when absent, unreadable, a reparse point or malformed."""
-    path = descriptor_path(root, link_id)
+def _load(path: pathlib.Path) -> Any:
+    """The JSON of a regular descriptor file owned by this account (no reparse point), else ``None``.
+
+    The one trust check for reading and for the startup sweep: a file another local account left in
+    ``state/peer`` before its owner-only DACL is never read, even when it names a live process."""
+    from ouroboros.platform_layer import windows_tcp_owner
+
     try:
-        st = os.lstat(path)
-        if getattr(st, "st_file_attributes", 0) & 0x400 or not os.path.isfile(path) or os.path.islink(path):
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        windows_tcp_owner.verify_windows_owned_path(path)
+        return json.loads(path.read_text(encoding="utf-8")) if os.path.isfile(path) else None
     except (OSError, ValueError, RecursionError):
         return None
-    return _parse(raw, link_id)
+
+
+def read_descriptor(root: Any, link_id: str) -> WindowsChannelEndpoint | None:
+    """The published endpoint of ``link_id``; ``None`` if absent, unreadable, foreign, redirected or malformed."""
+    return _parse(_load(descriptor_path(root, link_id)), link_id)
 
 
 def _alive(endpoint: WindowsChannelEndpoint) -> bool:
@@ -117,23 +122,12 @@ def live_endpoint(root: Any, link_id: str) -> WindowsChannelEndpoint | None:
 
 
 def write_descriptor(root: Any, endpoint: WindowsChannelEndpoint) -> pathlib.Path:
-    """Atomically publish ``endpoint`` owner-only (DACL applied before the rename makes it visible)."""
-    from ouroboros.platform_layer import restrict_to_owner
+    """Atomically publish ``endpoint`` owner-only: its temporary's DACL is closed before the first byte."""
+    from ouroboros.utils import write_owner_only_bytes
 
-    directory = ensure_descriptor_dir(root)
+    ensure_descriptor_dir(root)
     target = descriptor_path(root, endpoint.link_id)
-    fd, tmp = tempfile.mkstemp(prefix=".l-", suffix=".tmp", dir=str(directory))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(endpoint.to_dict(), handle, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        restrict_to_owner(tmp)
-        os.replace(tmp, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    write_owner_only_bytes(target, json.dumps(endpoint.to_dict(), sort_keys=True).encode("utf-8"))
     return target
 
 
@@ -165,10 +159,7 @@ def sweep_dead_descriptors(root: Any, *, link16: str | None = None) -> list[str]
         match = _DESCRIPTOR_RE.fullmatch(entry.name)
         if not match or (link16 is not None and match.group(1) != link16):
             continue
-        try:
-            raw = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            raw = None
+        raw = _load(entry)  # a foreign or redirected file is not trusted: removed like a dead one
         endpoint = _parse(raw, str(raw.get("link_id") or "")) if isinstance(raw, dict) else None
         if endpoint is None or not _alive(endpoint):
             with contextlib.suppress(OSError):
@@ -255,23 +246,35 @@ def _async_backend(endpoint: WindowsChannelEndpoint) -> Any:
     return VerifiedWindowsAsyncBackend()
 
 
+def _swap_pool(transport: Any, pool_type: type, pool: Any) -> Any:
+    """Install ``pool`` in place of httpx's private ``_pool`` and return the replaced one.
+
+    httpx exposes no ``network_backend`` argument; if that private seam ever moves, refuse rather than
+    leave requests on an unverified pool (``test_transports_replace_and_close_httpx_private_pool``)."""
+    old = getattr(transport, "_pool", None)
+    if type(old) is not pool_type:
+        raise RuntimeError("httpx transport has no replaceable connection pool")
+    transport._pool = pool
+    return old
+
+
 def sync_transport(endpoint: WindowsChannelEndpoint) -> Any:
     """``httpx.HTTPTransport`` whose one-shot pool connects only through the verified backend."""
     import httpcore
     import httpx
 
     transport = httpx.HTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
-    transport._pool.close()  # httpx exposes no network_backend argument; its pool is the documented seam below
-    transport._pool = httpcore.ConnectionPool(max_keepalive_connections=0, network_backend=_sync_backend(endpoint))
+    _swap_pool(transport, httpcore.ConnectionPool,
+               httpcore.ConnectionPool(max_keepalive_connections=0, network_backend=_sync_backend(endpoint))).close()
     return transport
 
 
-def async_transport(endpoint: WindowsChannelEndpoint) -> Any:
+async def async_transport(endpoint: WindowsChannelEndpoint) -> Any:
     """``httpx.AsyncHTTPTransport`` twin of :func:`sync_transport`."""
     import httpcore
     import httpx
 
     transport = httpx.AsyncHTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
-    transport._pool = httpcore.AsyncConnectionPool(max_keepalive_connections=0,
-                                                   network_backend=_async_backend(endpoint))
+    await _swap_pool(transport, httpcore.AsyncConnectionPool, httpcore.AsyncConnectionPool(
+        max_keepalive_connections=0, network_backend=_async_backend(endpoint))).aclose()
     return transport

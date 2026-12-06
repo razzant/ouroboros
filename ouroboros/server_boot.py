@@ -249,15 +249,16 @@ async def stop_embedded_services(boot: Any) -> None:
     """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
 
-    alive: list = []
+    boot.peer_door_stopping = True  # the door's own done-callback must not stop SSH a second time
+    alive = None  # a raising stop confirms nothing
     with suppress(Exception):
         from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
         alive = await asyncio.to_thread(stop_all_for_shutdown, 3.0)
     # A Windows door is a loopback TCP port: keep it bound while an owned ssh.exe may still forward to it.
-    from ouroboros.platform_layer import IS_WINDOWS
+    from ouroboros.peer_door import door_must_stay_bound
 
-    hold_door = bool(IS_WINDOWS and alive)
+    hold_door = door_must_stay_bound(alive)
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)
         task = getattr(boot, f"{prefix}_task", None)

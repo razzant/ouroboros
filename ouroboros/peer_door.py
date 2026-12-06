@@ -9,7 +9,8 @@ connections are refused regardless of network password or owner cookies.
 On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the door binds ``127.0.0.1:0`` with
 ``SO_EXCLUSIVEADDRUSE``, never the main port, serves without proxy headers, and additionally requires a direct
 numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
-While any of this installation's ``ssh.exe`` might still deliver to the port, the socket stays bound.
+uvicorn serves a duplicate of that socket and closes only the duplicate; the original stays bound until
+every owned ``ssh.exe`` is confirmed stopped (an unconfirmed or failed stop holds it until process exit).
 """
 from __future__ import annotations
 
@@ -212,7 +213,7 @@ async def serve_peer_door(
             root,
             listening=False,
             error_code="peer_door_unsupported",
-            error="the letters door is supported on POSIX systems only",
+            error=peer_channel.DOOR_UNSUPPORTED,
         )
         log.info("Peer letters door skipped: unsupported platform")
         return
@@ -239,18 +240,23 @@ async def serve_peer_door(
     peer_channel.register_door_status(root, listening=True, door_dir=str(door_dir), socket_path=str(sock_path),
                                       port=port)
 
+    serve_socket = door_socket
+    if IS_WINDOWS:  # uvicorn closes the sockets it served on shutdown: hand it a duplicate, keep the original
+        serve_socket = door_socket.dup()
+        boot.peer_door_listener.callback(serve_socket.close)
+
     def _on_done(_task: Any) -> None:
         peer_channel.unregister_door_status(root)
         if not IS_WINDOWS:
             boot.peer_door_listener.close()
-            return
-        # An ssh.exe -R still alive could hand the next binder of this port the peer's link key: stop every
-        # owned SSH child first and keep the port bound if any stop stays unconfirmed (until process exit).
-        threading.Thread(target=_close_after_ssh_settled, args=(boot,), name="peer-door-ssh-settle",
-                         daemon=True).start()
+        elif not getattr(boot, "peer_door_stopping", False):  # server shutdown settles SSH itself, once
+            # An ssh.exe -R still alive could hand the next binder of this port the peer's link key: stop every
+            # owned SSH child first and keep the port bound if any stop stays unconfirmed (until process exit).
+            threading.Thread(target=_close_after_ssh_settled, args=(boot,), name="peer-door-ssh-settle",
+                             daemon=True).start()
 
     boot.peer_door_task = asyncio.create_task(
-        boot.peer_door_server.serve(sockets=[door_socket]),
+        boot.peer_door_server.serve(sockets=[serve_socket]),
         name="peer-letters-door",
     )
     boot.peer_door_task.add_done_callback(_on_done)
@@ -262,21 +268,27 @@ def main_server_port(root: Any) -> int | None:
     try:
         from ouroboros.config import resolve_port_file
 
-        text = pathlib.Path(resolve_port_file(pathlib.Path(root), hosting_data_dir=pathlib.Path(root))).read_text()
+        text = pathlib.Path(resolve_port_file(pathlib.Path(root), hosting_data_dir=pathlib.Path(root))).read_text(
+            encoding="utf-8")
         return int(text.strip())
     except Exception:  # noqa: BLE001 - port 0 never yields the bound main port; this is a structural belt
         return None
 
 
+def door_must_stay_bound(alive: Any) -> bool:
+    """Whether the Windows door port stays bound after an SSH stop answered ``alive`` (``None``: it raised)."""
+    return bool(IS_WINDOWS and alive != [])
+
+
 def _close_after_ssh_settled(boot: Any) -> None:
     from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
+    alive = None
     try:
         alive = stop_all_for_shutdown(3.0)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - an unconfirmed stop holds the port
         log.warning("Peer letters door: SSH channel stop failed; keeping the door port bound", exc_info=True)
-        return
-    if alive:
+    if door_must_stay_bound(alive):
         log.warning("Peer letters door: SSH processes %s are not confirmed stopped; keeping the door port bound", alive)
         return
     boot.peer_door_listener.close()

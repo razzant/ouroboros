@@ -207,7 +207,19 @@ def build_windows_tunnel_argv(
             raise ValueError("forward ports must be integers in 1..65535")
     if local_port == local_door_port:
         raise ValueError("the channel port must differ from the letters door port")
-    opts = (
+    opts = _windows_tunnel_opts(allow_identity_agent, connect_timeout_sec, server_alive_interval_sec,
+                                server_alive_count_max)
+    return [
+        ssh_bin, "-N", "-T", "-v", *_ssh_opts(*opts),
+        "-L", f"127.0.0.1:{local_port}:{_windows_remote_path(remote_door_sock, 'remote_door_sock')}",
+        "-R", f"{_windows_remote_path(remote_return_sock, 'remote_return_sock')}:127.0.0.1:{local_door_port}",
+        alias,
+    ]
+
+
+def _windows_tunnel_opts(allow_identity_agent: bool, connect_timeout_sec: float, server_alive_interval_sec: float,
+                         server_alive_count_max: int) -> tuple[str, ...]:
+    return (
         *_foreground_opts("none"),
         "ControlMaster=no",
         "ControlPath=none",
@@ -225,15 +237,15 @@ def build_windows_tunnel_argv(
         f"ServerAliveInterval={max(1, int(round(server_alive_interval_sec)))}",
         f"ServerAliveCountMax={max(1, int(server_alive_count_max))}",
     )
-    return [
-        ssh_bin, "-N", "-T", "-v", *_ssh_opts(*opts),
-        "-L", f"127.0.0.1:{local_port}:{_windows_remote_path(remote_door_sock, 'remote_door_sock')}",
-        "-R", f"{_windows_remote_path(remote_return_sock, 'remote_return_sock')}:127.0.0.1:{local_door_port}",
-        alias,
-    ]
 
 
-def build_ssh_config_dump_argv(ssh_bin: str, *, alias: str) -> List[str]:
-    """``ssh -G``: print the owner's effective configuration for ``alias`` without connecting."""
+def build_ssh_config_dump_argv(ssh_bin: str, *, alias: str, allow_identity_agent: bool = True,
+                               connect_timeout_sec: float = 10.0, server_alive_interval_sec: float = 15.0,
+                               server_alive_count_max: int = 3) -> List[str]:
+    """``ssh -G`` for ``alias`` with the Windows tunnel's own options, without connecting: the forwards it lists
+    are exactly those the tunnel would carry (the first value wins, so a configured ``ClearAllForwardings yes``
+    cannot hide a ``LocalForward`` the tunnel's ``ClearAllForwardings=no`` would still open)."""
     validate_ssh_alias(alias)
-    return [ssh_bin, "-G", "-o", "BatchMode=yes", alias]
+    return [ssh_bin, "-G", *_ssh_opts(*_windows_tunnel_opts(allow_identity_agent, connect_timeout_sec,
+                                                            server_alive_interval_sec, server_alive_count_max)),
+            alias]

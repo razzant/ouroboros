@@ -199,8 +199,9 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
 
 
 def _remote_is_windows(who: str, raw: str = "") -> PeerLinkError:
-    return PeerLinkError(REASON_REMOTE_IS_WINDOWS, f"{who} runs Windows, which cannot host the channel. "
-                         "Start Connect from that Windows computer instead.", 422, raw_detail=raw)
+    text = (f"{who} runs Windows too; two Windows computers can't be linked in this version." if peer_channel.IS_WINDOWS
+            else f"{who} runs Windows, which cannot host the channel. Start Connect from that Windows computer instead.")
+    return PeerLinkError(REASON_REMOTE_IS_WINDOWS, text, 422, raw_detail=raw)
 
 
 def _remote_code_unreadable(alias: str) -> PeerLinkError:
