@@ -1555,7 +1555,8 @@ function mountWebSearch(container, { path, ctx }) {
     // Until a read has filled the form, it follows every read: one that lands, whoever made it, is adopted.
     const follow = () => { if (!asRead) adopt(settingsSnapshot()); };
     const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
-    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys); discard.hidden = false; say({}); void showPreview(); };
+    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys);
+        discard.hidden = false; say({}); void showPreview(); };
     const onClick = async (event) => {
         const button = event.target.closest?.('[data-editor-save]');
         if (event.target.closest?.('[data-editor-discard]')) { dirty = false; discard.hidden = true; void read(); return; }
