@@ -877,6 +877,7 @@
         "task_terminal_status": "completed",
         "_is_direct_chat": true,
         "initiator": "consciousness",
+        "suggested_name": "Ouroboros Autonomous Exploration",
         "rounds": 9,
         "continuation_offer": {
           "eligible": false,
@@ -900,8 +901,7 @@
         "non_final_rows": 13,
         "reserved_usd": 0.0,
         "unresolved_upper_bound_usd": 0.0,
-        "ledger_integrity_degraded": false,
-        "suggested_name": "Ouroboros Autonomous Exploration"
+        "ledger_integrity_degraded": false
       },
       {
         "text": "Done · no message",
@@ -1030,6 +1030,8 @@
         "_is_direct_chat": true,
         "initiator": "consciousness",
         "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
+        "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
+        "named_by_summary": true,
         "rounds": 9,
         "continuation_offer": {
           "eligible": false,
@@ -1053,8 +1055,7 @@
         "non_final_rows": 13,
         "reserved_usd": 0.0,
         "unresolved_upper_bound_usd": 0.0,
-        "ledger_integrity_degraded": false,
-        "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется."
+        "ledger_integrity_degraded": false
       },
       {
         "text": "Done. Root task w-spoke.",
@@ -1069,10 +1070,10 @@
         "client_message_id": "",
         "task_id": "w-spoke",
         "row_address": "row:1@2026-10-24T07:49:00+00:00#609021d8bff6",
-        "history_id": "chat:8308",
+        "history_id": "chat:8334",
         "history_position": {
           "source": "chat",
-          "offset": 8308
+          "offset": 8334
         },
         "reply_author_label": "System",
         "task_attempt": 0,
@@ -1181,6 +1182,7 @@
         "task_terminal_status": "completed",
         "_is_direct_chat": true,
         "initiator": "consciousness",
+        "suggested_name": "Ouroboros Autonomous Exploration",
         "rounds": 9,
         "continuation_offer": {
           "eligible": false,
@@ -1204,8 +1206,7 @@
         "non_final_rows": 13,
         "reserved_usd": 0.0,
         "unresolved_upper_bound_usd": 0.0,
-        "ledger_integrity_degraded": false,
-        "suggested_name": "Ouroboros Autonomous Exploration"
+        "ledger_integrity_degraded": false
       },
       {
         "text": "",
@@ -1284,6 +1285,7 @@
         "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
         "wake_silent": true,
         "quiet_effective": true,
+        "named_by_summary": true,
         "terminal_time": {
           "v": 1,
           "occurred_at": "2026-10-23T07:49:41.071005+00:00",
@@ -1317,6 +1319,7 @@
           "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
           "wake_silent": true,
           "quiet_effective": true,
+          "named_by_summary": true,
           "terminal_time": {
             "v": 1,
             "occurred_at": "2026-10-23T07:49:41.071005+00:00",
@@ -1331,7 +1334,7 @@
           },
           "task_attempt": 0
         },
-        "row_address": "row:1@2026-10-24T07:50:00+00:00#1692acb40d1a",
+        "row_address": "row:1@2026-10-24T07:50:00+00:00#3f1e25b4f087",
         "history_id": "chat:5833",
         "history_position": {
           "source": "chat",
@@ -1397,10 +1400,10 @@
           "task_attempt": 0
         },
         "row_address": "row:1@2026-10-24T07:50:00+00:00#cd25fb0aea74",
-        "history_id": "chat:10142",
+        "history_id": "chat:10168",
         "history_position": {
           "source": "chat",
-          "offset": 10142
+          "offset": 10168
         },
         "reply_author_label": "System"
       }
@@ -1413,13 +1416,13 @@
       "v": 1,
       "view": "7cb1b390c16a71fc9cbee8510e3c5f5b0640e09f7ce368cfe41f3f2a3b93e4a6",
       "upper": {
-        "chat": 12193,
+        "chat": 12219,
         "progress": 0
       },
       "spans": {
         "chat": {
           "from": 0,
-          "to": 12193,
+          "to": 12219,
           "chain": "dialog",
           "gaps": []
         },
@@ -1433,8 +1436,8 @@
     },
     "has_more": false,
     "next_cursor": null,
-    "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMTkzLCJwcm9ncmVzcyI6MH0sInVuZmluaXNoZWQiOltdLCJxdW90YXMiOnsiaHVtYW4iOjUwLCJwcm9ncmVzcyI6MjAwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MTIxOTMsInByb2dyZXNzIjowfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
-    "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMTkzLCJwcm9ncmVzcyI6MH0sInVuZmluaXNoZWQiOltdLCJxdW90YXMiOnsiaHVtYW4iOjUwLCJwcm9ncmVzcyI6MjAwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjEyMTkzLCJwcm9ncmVzcyI6MH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyIyMTRhMzFiNiI6MSwidy1zcG9rZSI6MSwidy1zdW1tYXJ5IjoxfSwibmV3ZXN0IjoiIiwibGlmZWN5Y2xlIjpmYWxzZX0"
+    "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMjE5LCJwcm9ncmVzcyI6MH0sInVuZmluaXNoZWQiOltdLCJxdW90YXMiOnsiaHVtYW4iOjUwLCJwcm9ncmVzcyI6MjAwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MTIyMTksInByb2dyZXNzIjowfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+    "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMjE5LCJwcm9ncmVzcyI6MH0sInVuZmluaXNoZWQiOltdLCJxdW90YXMiOnsiaHVtYW4iOjUwLCJwcm9ncmVzcyI6MjAwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjEyMjE5LCJwcm9ncmVzcyI6MH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyIyMTRhMzFiNiI6MSwidy1zcG9rZSI6MSwidy1zdW1tYXJ5IjoxfSwibmV3ZXN0IjoiIiwibGlmZWN5Y2xlIjpmYWxzZX0"
   },
   "running_history": {
     "messages": [
@@ -1539,10 +1542,10 @@
           "last_llm_error_kind": null,
           "source": "usable_solve_response"
         },
+        "suggested_name": "Own time",
         "reason_code": "final_message",
         "continuation_offer": null,
-        "accounted_upper_bound_usd": null,
-        "suggested_name": "Own time"
+        "accounted_upper_bound_usd": null
       }
     ],
     "window": {
@@ -1553,13 +1556,13 @@
       "v": 1,
       "view": "7cb1b390c16a71fc9cbee8510e3c5f5b0640e09f7ce368cfe41f3f2a3b93e4a6",
       "upper": {
-        "chat": 12193,
+        "chat": 12219,
         "progress": 233
       },
       "spans": {
         "chat": {
           "from": 0,
-          "to": 12193,
+          "to": 12219,
           "chain": "dialog",
           "gaps": []
         },
@@ -1573,8 +1576,8 @@
     },
     "has_more": false,
     "next_cursor": null,
-    "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMTkzLCJwcm9ncmVzcyI6MjMzfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjoyMDB9LCJraW5kIjoicGFnZSIsImJlZm9yZSI6eyJjaGF0IjoxMjE5MywicHJvZ3Jlc3MiOjIzM30sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
-    "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMTkzLCJwcm9ncmVzcyI6MjMzfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjoyMDB9LCJraW5kIjoiYWZ0ZXIiLCJiZWZvcmUiOnsiY2hhdCI6MTIxOTMsInByb2dyZXNzIjoyMzN9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiMjE0YTMxYjYiOjEsInctcnVubmluZyI6MSwidy1zcG9rZSI6MSwidy1zdW1tYXJ5IjoxfSwibmV3ZXN0IjoiIiwibGlmZWN5Y2xlIjpmYWxzZX0"
+    "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMjE5LCJwcm9ncmVzcyI6MjMzfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjoyMDB9LCJraW5kIjoicGFnZSIsImJlZm9yZSI6eyJjaGF0IjoxMjIxOSwicHJvZ3Jlc3MiOjIzM30sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
+    "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjEyMjE5LCJwcm9ncmVzcyI6MjMzfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjoyMDB9LCJraW5kIjoiYWZ0ZXIiLCJiZWZvcmUiOnsiY2hhdCI6MTIyMTksInByb2dyZXNzIjoyMzN9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiMjE0YTMxYjYiOjEsInctcnVubmluZyI6MSwidy1zcG9rZSI6MSwidy1zdW1tYXJ5IjoxfSwibmV3ZXN0IjoiIiwibGlmZWN5Y2xlIjpmYWxzZX0"
   },
   "terminal_only_history": [
     {
@@ -1704,6 +1707,7 @@
           "task_terminal_status": "completed",
           "_is_direct_chat": true,
           "initiator": "consciousness",
+          "suggested_name": "Ouroboros Autonomous Exploration",
           "rounds": 9,
           "continuation_offer": {
             "eligible": false,
@@ -1727,8 +1731,7 @@
           "non_final_rows": 13,
           "reserved_usd": 0.0,
           "unresolved_upper_bound_usd": 0.0,
-          "ledger_integrity_degraded": false,
-          "suggested_name": "Ouroboros Autonomous Exploration"
+          "ledger_integrity_degraded": false
         },
         {
           "text": "",
@@ -1954,6 +1957,7 @@
           "task_terminal_status": "completed",
           "_is_direct_chat": true,
           "initiator": "consciousness",
+          "suggested_name": "Ouroboros Autonomous Exploration",
           "rounds": 9,
           "continuation_offer": {
             "eligible": false,
@@ -1977,8 +1981,7 @@
           "non_final_rows": 13,
           "reserved_usd": 0.0,
           "unresolved_upper_bound_usd": 0.0,
-          "ledger_integrity_degraded": false,
-          "suggested_name": "Ouroboros Autonomous Exploration"
+          "ledger_integrity_degraded": false
         },
         {
           "text": "",
