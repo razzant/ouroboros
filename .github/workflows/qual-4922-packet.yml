@@ -1,0 +1,114 @@
+# Qualification only, never merged: one Windows / Python 3.10 run, in one process, of the tests that
+# decide razzant/ouroboros#4922's packet correction, keeping the raw evidence whatever the outcome.
+#
+# Use: commit .github/qual-4922/ and this file, and nothing else, as ONE commit whose only parent is
+# SUBJECT_COMMIT; push it to qual/4922-packet (no pull request, no merge); read the artifact
+# (subject.txt, pytest.log, run/focused/results.json, verdict.json); then delete the branch.
+# The bind step refuses any other parent, tree or product change.
+name: qual-4922-packet
+
+on:
+  push:
+    branches: ['qual/4922-packet']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The product commit d3eebb1b952d641956bb9e3366b00cf16445715f (tree 7b260ec120f02f0635757b61baefa0cd7abe83c6)
+  # joined with its target 0153ca607ee024ffc1d6b2481306a6dbcc424057.
+  SUBJECT_COMMIT: b6819ba6822d247e0261171598b0d124f64bbe26
+  SUBJECT_TREE: 9fa43e1e6535222c641b19dfb8efefe3463b7147
+  # Every file #4922 changes against that target: the sha256 of its reviewed bytes.
+  CHANGED: |
+    6aac1bd6a96a5b37e08121ad5f87b92df1fa7cd6b7995ee856bfdad7dff3687b docs/architecture/06-4-self-change-and-review.md
+    cc44e7bf4d914691ca038800288ef98d428ed1e38449594f04f0c4287eb0d364 ouroboros/size_ratchet_manifest.py
+    735182acd9a456a0965969c945eeecb89bf0bceb21a60e1a7935fb956b86fb16 ouroboros/tools/governance_context.py
+    4b58dbc8be104daddee05447e7074fa1e1976a1924597323be928031e3bb23b7 ouroboros/tools/review.py
+    c0c7b3a24ee3317a6315863dc2543f6eeab8102ceb439a87d1b87be75f850947 ouroboros/tools/review_admission.py
+    dd58388b95a10d35eb4653a0fd8f250444ed1482b983543af3047bc94e252fd2 ouroboros/tools/review_file_pack.py
+    9f01e9933ad6a460dd74e16c3eac226d9223aab9aef4a5f41b0781b3a0a40118 tests/test_git_review_enforcement.py
+    19f8946a9968f69a1c5272bda8a698dd968422e48a875477f06a85a3349c30b3 tests/test_governance_context_layers.py
+    21aa140416016bda6b0a0ef6fd1016cfca480567eb2790e54af0240b3a91a07b tests/test_reference_book_readers.py
+    87eb165d0ed65ba204422b622a0b060aa149d0b0813c06dffd2fe64fc521e284 tests/test_two_part_brief.py
+
+jobs:
+  windows:
+    name: 'Windows / Python 3.10 / #4922 targets'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # as ci.yml's test legs: the tests read the checkout as their governance root
+          persist-credentials: false
+
+      # Test temp on the runner's work disk beside the checkout, as ci.yml's Windows legs.
+      - name: Test temp on the work disk
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qual"
+
+      # Before the environment is built: its lock check rewrites a tracked file.
+      - name: Bind the bytes under test
+        run: |
+          {
+            set +e
+            echo "qualification commit $(git rev-parse HEAD)"; git cat-file -p HEAD | sed -n '/^parent /p'
+            echo "subject $(git rev-parse 'HEAD^') tree $(git rev-parse 'HEAD^^{tree}')"
+            git cat-file -p 'HEAD^' | sed -n '/^parent /p'
+            echo "pinned subject $SUBJECT_COMMIT tree $SUBJECT_TREE"
+            echo "the qualification commit adds:"; git diff --name-status 'HEAD^' HEAD
+            git ls-tree -r HEAD -- .github/qual-4922 .github/workflows/qual-4922-packet.yml
+            echo "files under test: reviewed sha256, subject blob sha256, checkout sha256, path"
+            while read -r want path; do
+              [ -n "$path" ] || continue
+              echo "$want $(git cat-file blob "HEAD^:$path" | sha256sum | cut -d' ' -f1) $(sha256sum < "$path" | cut -d' ' -f1) $path"
+            done <<< "$CHANGED"
+            git ls-files --eol -- $(awk '{print $2}' <<< "$CHANGED") .github/qual-4922
+            echo "core.autocrlf: $(git config --show-origin --get-all core.autocrlf || echo unset)"
+          } 2>&1 | tee "$RUNNER_TEMP/qual/subject.txt"
+          bad=0
+          refuse() { echo "::error::$*"; bad=1; }
+          [ "$(git rev-parse 'HEAD^')" = "$SUBJECT_COMMIT" ] || refuse "HEAD^ is not SUBJECT_COMMIT"
+          [ "$(git rev-parse 'HEAD^^{tree}')" = "$SUBJECT_TREE" ] || refuse "the subject's tree is not SUBJECT_TREE"
+          [ "$(git cat-file -p HEAD | grep -c '^parent ')" = 1 ] || refuse "the qualification commit has more than one parent"
+          extra=$(git diff --name-only 'HEAD^' HEAD -- . ':(exclude).github/qual-4922' ':(exclude).github/workflows/qual-4922-packet.yml')
+          [ -z "$extra" ] || refuse "the qualification commit changes the product: $extra"
+          while read -r want path; do
+            [ -n "$path" ] || continue  # the block's own last newline
+            [ "$(git cat-file blob "HEAD^:$path" | sha256sum | cut -d' ' -f1)" = "$want" ] || refuse "$path: the subject holds other bytes"
+            [ "$(sha256sum < "$path" | cut -d' ' -f1)" = "$want" ] || refuse "$path: the checkout changed its bytes"
+          done <<< "$CHANGED"
+          # An empty or blank line would reach pytest as a bare path and widen the run to the suite.
+          [ -s .github/qual-4922/targets.txt ] && ! grep -q '^$' .github/qual-4922/targets.txt || refuse "targets.txt is empty or has a blank line"
+          exit "$bad"
+
+      - uses: ./.github/actions/setup-python-env  # setup-python's 3.10 and the locked dependencies
+
+      - name: Run the targets
+        id: tests
+        timeout-minutes: 14
+        run: |
+          set -o pipefail
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qual/run" -o addopts= -n 0 -v -rA --tb=long --timeout=300 @.github/qual-4922/targets.txt 2>&1 | tee "$RUNNER_TEMP/qual/pytest.log"
+
+      - name: Read every target's outcome
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          python .github/qual-4922/read_results.py "$RUNNER_TEMP/qual" .github/qual-4922/targets.txt | tee "$RUNNER_TEMP/qual/verdict.json"
+
+      - name: Keep the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4922-packet-windows-py310-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual
+          retention-days: 14
+          if-no-files-found: error
