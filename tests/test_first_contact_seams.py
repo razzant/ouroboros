@@ -1248,10 +1248,11 @@ def test_only_this_calls_own_hinted_dispatch_spends_the_ordinary_form(seam, tmp_
         dispatched(capture("dispatched", "hinted"))
         assert ctx.context_fit_plan.first_contact_normal is None
         assert ctx.tools._ctx.context_fit_plan is ctx.context_fit_plan
-        assert hint(lambda _request: True)(moved) is True and not hint.rebound  # shown: it stays
+        assert hint(lambda _request: True)(moved) is True and not hint.refused  # shown: it stays
         dispatched(capture("released", "hinted"))  # that send was proven never to have left
         assert ctx.context_fit_plan.first_contact_normal is start.plan.first_contact_normal
-        assert hint(lambda _request: True)(moved) is False and hint.rebound
+        # The check's verdict; only this call's own refusal reaching the guard names a rebound for its resend.
+        assert hint(lambda _request: True)(moved) is False and hint.refused and not hint.rebound
         sender = contextvars.copy_context()  # a sender thread's context, copied while the call was live
     armed = ctx.context_fit_plan
     sender.run(dispatched, capture("settled", "late"))  # heard after the call returned: no later plan changes

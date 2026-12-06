@@ -522,12 +522,10 @@ def _context_overflow_retries(tool_ctx: Any, record: str = "_context_overflow_re
 
 
 def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundContext) -> List[Dict[str, Any]]:
-    """The round's transcript maintenance before the send: the mind's pending authored
-    view (Main fit owns every automatic decision), then -- on the transcript that will
-    actually go out -- the host roster of independent roots as a TAIL row when it changed
-    (owner 6C; held back one round after an applied fold), and the mark changes no row or memory_mark result in view states yet
-    (``mark_anchors.append_mark_changes``). These rows follow any view so they are never
-    folded into a rewrite, and precede the acceptance observation and the seal."""
+    """Apply the authored view; Main fit owns automatic cuts. Append changed roster and mark facts to the outgoing
+    tail, after the rewrite but before acceptance and sealing. A fresh fold defers the roster one round (owner 6C);
+    append_mark_changes adds only changes no visible row or memory_mark result states yet."""
+    from ouroboros.loop_routes import settle_max_ask
     from ouroboros.mark_anchors import append_mark_changes
     from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.tools.owner_delivery import publish_pending_owner_dialogue
@@ -537,7 +535,8 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     selected_names = getattr(ctx.tools._ctx, "_pending_tool_schema_names", None)
     authored = isinstance(pending, dict) or (pending is None and selected_names is not None)
     if authored:
-        messages = _run_authored_context_view(messages, ctx, pending, selected_names)
+        viewed = _run_authored_context_view(messages, ctx, pending, selected_names)
+        messages = settle_max_ask(ctx.tools._ctx, pending, viewed)
     elif pending is not None:
         # A count-only request saved by an earlier version named a helper summarizer that no longer exists.
         ctx.tools._ctx._pending_compaction = None

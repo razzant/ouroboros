@@ -76,6 +76,8 @@ on:
       - 'docs/inventories/**'
       - 'tests/test_*context*.py'
       - 'tests/test_*window*.py'
+      - 'tests/test_max_return.py'
+      - 'tests/test_stream_timeout_recovery.py'
       - 'tests/test_size_refusal*.py'
       - 'tests/test_capability_route.py'
       - 'tests/test_image_refusal_retry.py'

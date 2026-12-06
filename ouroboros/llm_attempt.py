@@ -577,8 +577,10 @@ def main_context_response_reserve(request: AttemptRequest) -> int:
     return reserve
 
 
-def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]]:
-    """Final-candidate W/R/P for Main admission; exact local input outranks density."""
+def main_context_fit_refusal(request: AttemptRequest, *, start_room: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Final-candidate W/R/P for Main admission; exact local input outranks density. ``start_room``: the work's room a
+    start keeps (a Max I asked back, ``loop_routes.max_unfit``), beside the whole reply reserve instead of the line a
+    running request goes out at."""
     from ouroboros.context_fit import reclaim_low_water_margin
 
     physical = request.physical_context
@@ -594,8 +596,8 @@ def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]
     if not exact and physical.view_kind == "helper":
         size = max(size, request.prompt_tokens_bounded_estimate)  # same raw floor as the reply policy
     record = getattr(physical, "window_record", None) if not request.context_window_tokens_exact else None
-    room = record.input_room(reserve, under_way=True) if record is not None else None
-    free = (window - reserve if room is None else room) - size
+    room = record.input_room(reserve, under_way=start_room is None) if record is not None else None
+    free = (window - reserve if room is None else room) - size - int(start_room or 0)
     if free >= 0:
         return None  # only physical W gates; the owner target never vetoes a send
     boundary = getattr(physical, "window_boundary_tokens", None) or window
@@ -628,6 +630,24 @@ def _provider_receipt_binding(target: Dict[str, Any]) -> dict | None:
     surface = "messages" if provider == "anthropic" else ("responses" if responses_route(target) else "chat.completions")
     return {"endpoint": target["base_url"].rstrip("/"), "api_surface": surface,
             "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
+
+
+def recipient_scope(target: Dict[str, Any]) -> str:
+    """The opaque binding of the physical target a request resolved (``context_window.bound_target_scope``, as its
+    window observations are scoped), "" where nothing binds it: no credential and no keyless route. The local runtime
+    is keyless, as its route is, and bound by the endpoint it dispatches to (``local_dispatch_base_url``) and the server
+    instance its window evidence already confirmed, if any: read, never asked over the network. A recipient a Max I ask
+    back compares (``compact_context.bound_for``)."""
+    from ouroboros.context_window import bound_target_scope
+
+    try:
+        local = {"keyless": True, "base_url": target.get("local_dispatch_base_url") or target.get("base_url", "")
+                 } if target["provider"] == "local" else {}
+        instance = str(target.get("window_instance_id") or "") if local and target.get("context_window_confirmed") else ""
+        model = target.get("requested_model") or target.get("resolved_model") or target.get("usage_model") or ""
+        return bound_target_scope({**target, **local}, f"{model}@{instance}" if instance else str(model))
+    except Exception:  # an unreadable target binds nothing; the send itself is unchanged
+        return ""
 
 
 def _attempt_request(
@@ -697,9 +717,10 @@ def _attempt_request(
         candidate_context_sha256=hashlib.sha256(context).hexdigest(),
         candidate_context_size_bytes=len(context),
         candidate_measurement_kind="canonical_json_v1",
-        physical_context=with_sent_start(with_dispatch_account(
+        physical_context=with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
-            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or "")),
+            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
+            recipient_scope(target)),
             _sent_start(payload, layout.get("system_parts"))),
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         prompt_tokens_bounded_estimate=bounded_tokens,

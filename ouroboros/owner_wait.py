@@ -47,10 +47,10 @@ from ouroboros.transport_custody import legacy_transport_round, restore_transpor
 # about, a refusal), each JSON at its owner; carried by value, never decided here.
 _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", "_result_review_refused",
                         "_result_review_revision_asked")
-
+# Saved and restored across a resume: exposure gating compaction, ``mark_anchors``, Max wish, forms, breakage told.
 _CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
-                             "_historical_author_inputs", "_pending_owner_dialogue", "_mark_changes_since",
-                             *_SEND_OBSERVER_KEYS, "_capability_breakage_told")  # Resume tells only new breakage.
+                             "_max_wish", "_view_forms", "_historical_author_inputs", "_pending_owner_dialogue",
+                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told")
 log = logging.getLogger(__name__)
 
 
@@ -247,8 +247,6 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         # An armed hint has not gone out; its chosen form proves no start (``context_fit.restored_start``).
         "context_start": list(UNKNOWN_START if getattr(plan, "first_contact_normal", None) is not None
                               else getattr(plan, "start", None) or ("", "")),
-        # Exposure facts gate automatic compaction; a resumed task keeps them, and the journal boundary of its first
-        # memory capture, from which mark changes are read again after a new capture (``mark_anchors``).
         "context_observations": {key: value for key in _CONTEXT_OBSERVATION_KEYS
                                  if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
@@ -1472,6 +1470,7 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     from ouroboros.context_fit import restored_start
     from ouroboros.context_timing import timed
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.primary_route_observation import restored_selection
     from ouroboros.start_lease import rebind_kept
 
     ctx = tools._ctx
@@ -1490,6 +1489,7 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     frozen, sent, shown = state["tool_schemas"], list(messages), messages[0] if messages else None
     basis, _ = refresh_runtime_for_resume(ctx, messages, ctx.context_fit_plan)
     added, start = restore_omissions(tools), restore_mode or owner
+    basis = restored_selection(ctx, basis, added)  # my forms on the refreshed capture; a kept start tells it too
     source, limit = [*messages, *added], tool_schema_limit(route["model"], use_local=route["use_local"])
 
     @cache
