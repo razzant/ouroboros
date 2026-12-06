@@ -358,6 +358,307 @@ def test_continuation_delivers_a_new_selection_only_in_the_current_prompt(tmp_pa
                                                 "chars": len(new)}]}
 
 
+def _linked_world(tmp_path, monkeypatch, *said):
+    """A synthetic conversation a held note of room 1 links, its rows said: each as ``(address, memory_read print)``."""
+    from ouroboros import chat_chain, dialogue_store
+    from ouroboros.chronicle_import import row_lineage
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_provenance import render_memory_row, row_author
+    from tests.test_held_note_relay import LINK, _connect, _note, _room, _said
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    world = (SimpleNamespace(drive_root=tmp_path), None)
+    dialogue_store.ensure(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    _connect(world)
+    _note(world, "team-page", HEAD, sources=[LINK])
+    for words in said:
+        _said(world, words)
+    return [(chat_chain.format_address(address), render_memory_row(
+        address, row, author=row_author(row, pos=pos, **row_lineage(tmp_path)), root=tmp_path))
+        for address, row, pos in chat_chain.iter_room_rows(tmp_path, _room())]
+
+
+HEAD = "The team's working fact.\n"
+
+
+def _holds(text, printed):
+    """Every line of a row as ``memory_read`` prints it (address, speaker, words), whatever its indentation."""
+    return all(line.strip() in text for line in printed.splitlines() if line.strip())
+
+
+@pytest.mark.parametrize("carrier", ["auto", "packet"])
+def test_linked_rows_and_a_continuations_heads_ride_the_prompt_never_the_host_instructions(tmp_path, monkeypatch, carrier):
+    """A row of a conversation a held note links rides a session's START and each Continue in the request's prompt,
+    whole as ``memory_read`` prints it, after the caller's own text: another conversation's words are data, and the
+    host instructions of neither request hold one. No prose of the same request names a row away: an exact rendering
+    in the START's brief or a Continue's note, a row of equal words, a cut rendering and my human's equal words prove
+    nothing a session holds, so every row comes whole each time; my human's rows ride their own lane as they would.
+    The START's instructions carry the held heads; a Continue's prompt carries them as they stand now (a resumed
+    session may keep its first instructions), and its instructions only name them."""
+    from hashlib import sha256
+
+    from ouroboros import owner_words as ow
+    from ouroboros.held_notes import HELPER_NOTE
+    from ouroboros.subagent_work_order import HEADS_IN_PROMPT, START_TAIL_FACT
+
+    twin = "TWIN_WORDS: confirm the cover."
+    (first, a), (second, b), (third, c) = _linked_world(
+        tmp_path, monkeypatch, twin, twin, "CUT_ROW: keep the appendix.\nCUT_LAST: and its index.")
+    owner = ow._row(twin, source="initial_user", carrier="ctx", task_id="t-root", ts="2026-12-05T07:00:00+00:00",
+                    ref="chat 1 / msg-a")
+
+    def prepare(ctx):
+        ctx.task_metadata.update({"situation_names": ["room:1"], ow.FIELD: [owner]})
+
+    _select_transport_access(monkeypatch, "readonly")
+    brief = f"Answer the person. Their row as memory_read printed it:\n{a}\nThe next one, cut:\n{c.rsplit(chr(10), 1)[0]}"
+    start, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-linked", prompt=brief,
+                                          prepare=prepare)
+    assert payload["status"] == "started" and start["prompt"].startswith(brief + "\n\n")
+    rows = start["prompt"][len(brief):]  # after the caller's text, whose digest alone is the recorded brief
+    assert all(_holds(rows, printed) for printed in (a, b, c)) and rows.count(first) == rows.count(second) == 1
+    assert custody.replay(tmp_path)["run-linked"].work_order_fingerprint == sha256(brief.encode()).hexdigest()
+    for address in (first, second, third):  # the host instructions hold no row of that conversation
+        assert address not in start["instructions"]
+    assert "CUT_ROW" not in start["instructions"] and "CUT_LAST" not in start["instructions"]
+    tail = start["instructions"].split(ow._HEADINGS["session"], 1)[1].split(START_TAIL_FACT, 1)[0]
+    assert tail.count(f"\n{twin}\n") == 1  # my human's equal words ride their own lane, untouched
+    assert start["instructions"].count(HEAD.strip()) == 1 and HEAD.strip() not in start["prompt"]
+    assert HEADS_IN_PROMPT not in start["instructions"]
+    _settle(tmp_path, "run-linked", "t-nanny-read")
+    note = f"Go on. The twin row as memory_read printed it:\n{b}"
+    resumed, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-linked-next",
+                                            prompt=note, prepare=prepare,
+                                            start_kwargs={"continue_from": "run-linked", "continue_carrier": carrier})
+    assert payload["status"] == "started" and resumed["continueCarrier"] == carrier
+    before, _note_text, after = resumed["prompt"].partition(note)  # no START proves a row held: each comes once more
+    assert all(_holds(before, printed) for printed in (a, b, c)) and before.count(first) == before.count(second) == 1
+    assert after.count(HEAD.strip()) == 1 and resumed["prompt"].endswith(HELPER_NOTE)  # the heads as they stand now
+    assert HEADS_IN_PROMPT in resumed["instructions"] and HEAD.strip() not in resumed["instructions"]
+    assert HELPER_NOTE not in resumed["instructions"] and ow._HEADINGS["session"] not in resumed["instructions"]
+    for address in (first, second, third):
+        assert address not in resumed["instructions"]
+    assert "CUT_ROW" not in resumed["instructions"] and twin not in resumed["instructions"]
+
+
+@pytest.mark.parametrize("carrier", ["auto", "packet"])
+@pytest.mark.parametrize("missing", ["withdrawn", "unreadable"])
+def test_continue_explicitly_retires_earlier_held_heads_when_none_are_available_now(tmp_path, monkeypatch, carrier, missing):
+    from ouroboros import knowledge
+    from tests.test_held_note_relay import _note
+
+    (first, _), = _linked_world(tmp_path, monkeypatch, "FICTIONAL_LINKED_WORDS")
+
+    def prepare(ctx):
+        ctx.task_metadata.update({"situation_names": ["room:1"]})
+
+    _select_transport_access(monkeypatch, "readonly")
+    start, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-head", prepare=prepare)
+    assert payload["status"] == "started" and HEAD.strip() in start["instructions"] and first in start["prompt"]
+    _settle(tmp_path, "run-head", "t-nanny-read")
+    if missing == "withdrawn":
+        _note((SimpleNamespace(drive_root=tmp_path), None), "team-page", "Private fixture replacement.\n", claims=(), sources=[])
+    else:
+        def fail_held_selection(*args, **kwargs):
+            raise OSError("fictional note shelf unreadable")
+
+        monkeypatch.setattr(knowledge, "knowledge_write_lock", fail_held_selection)
+    resumed, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-no-head",
+                                            prompt="Go on.", prepare=prepare,
+                                            start_kwargs={"continue_from": "run-head", "continue_carrier": carrier})
+    assert payload["status"] == "started" and resumed["continueCarrier"] == carrier
+    state = "is empty" if missing == "withdrawn" else "could not be read"
+    assert f"the current linked or room-claiming note selection {state}" in resumed["prompt"]
+    assert "held note heads remain history only and are not current on this turn" in resumed["prompt"]
+    assert HEAD.strip() not in resumed["prompt"] + resumed["instructions"]
+    assert not _holds(resumed["prompt"], first) and HEAD.strip() in start["instructions"]
+
+
+def test_a_declared_session_stays_blind_at_its_start_and_its_continuation(tmp_path, monkeypatch):
+    """A helper whose input is declared starts blind and continues blind: neither request carries a linked row or a
+    held head anywhere, and each one's instructions name the omitted heads."""
+    from ouroboros.subagent_work_order import HEADS_IN_PROMPT
+
+    (first, _a), = _linked_world(tmp_path, monkeypatch, "DECLARED_ROW: nobody handed this over.")
+
+    def prepare(ctx):
+        ctx.task_metadata.update({"situation_names": ["room:1"]})
+        ctx.task_contract = {"objective": "Judge the figures", "input_sources": "declared"}
+
+    _select_transport_access(monkeypatch, "readonly")
+    start, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-blind",
+                                          prompt="Judge the figures.", prepare=prepare)
+    assert payload["status"] == "started" and start["prompt"] == "Judge the figures."
+    _settle(tmp_path, "run-blind", "t-nanny-read")
+    resumed, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-blind-next",
+                                            prompt="Go on.", prepare=prepare, start_kwargs={"continue_from": "run-blind"})
+    assert payload["status"] == "started" and resumed["prompt"].endswith("Go on.")
+    for request in (start, resumed):
+        text = request["prompt"] + request["instructions"]
+        assert "held note heads remain history only" not in text
+        assert first not in text and "DECLARED_ROW" not in text and HEAD.strip() not in text
+        assert HEADS_IN_PROMPT not in text and "because its input is declared: team-page.]" in request["instructions"]
+
+
+@pytest.mark.parametrize("later", ["new-row", "withdrawn", "withdrawn-but-accepted", "scope-only"])
+def test_retry_can_read_an_admitted_start_without_resending_old_linked_inputs(tmp_path, monkeypatch, later):
+    from ouroboros.delegate_custody_reconcile import _recover_pending_invocation
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests.test_held_note_relay import _note, _said, LINK
+
+    (address, quoted), = _linked_world(tmp_path, monkeypatch, "FICTIONAL_LINKED_START")
+
+    def prepare(ctx):
+        ctx.task_metadata["situation_names"] = ["room:1"]
+
+    _select_transport_access(monkeypatch, "readonly")
+    original, response, _, _ = _start(tmp_path, monkeypatch, acting=False, run_id="run-recovered", prepare=prepare,
+        start_error=ClaudexorUnavailable("daemon_unreachable", "Synthetic lost handoff", status_code=503))
+    invocation = response["pending_invocation_id"]
+    assert _holds(original["prompt"], quoted) and address in original["prompt"]
+    record = custody.invocation_record(tmp_path, invocation)
+    assert record["held_heads"] and record["linked_source_bindings"]
+    pending, = custody.pending_invocations(tmp_path)
+    assert pending["linked_source_bindings"] == record["linked_source_bindings"]
+    swept = _recover_pending_invocation(tmp_path, SimpleNamespace(), pending, may_read=False, may_replay=True)
+    assert swept["reason"] == "retry_linked_inputs_unverified"
+    world = SimpleNamespace(drive_root=tmp_path), None
+    if later == "new-row":
+        _said(world, "FICTIONAL_LATER_WORDS")
+    elif later == "scope-only":
+        # Same head text, different typed scope: checking only the body is not enough.
+        _note(world, "team-page", HEAD, claims=(LINK["to"],), sources=[])
+    else:
+        _note(world, "team-page", HEAD, claims=(), sources=[])
+
+    reads = []
+
+    def lookup(body, *, idempotency_key):
+        assert body == original and idempotency_key == invocation
+        reads.append(idempotency_key)
+        return {"status": "found", "storeId": "fixture-store", "handle": {
+            "jobId": "accepted-job", "runId": "run-recovered", "state": "running"}}
+
+    recovered, answer, _, calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-recovered", prepare=prepare,
+        prompt="", start_kwargs={"retry_of": invocation}, lookup=lookup if later.endswith("accepted") else None)
+    if later == "new-row":
+        assert answer["status"] == "started" and calls == [original] and recovered == original
+    elif later.endswith("accepted"):
+        assert answer["status"] == "started" and answer["run_id"] == "run-recovered" and reads == [invocation]
+        assert calls == []
+    else:
+        assert answer["reason"] == "retry_linked_inputs_unverified" and calls == []
+        assert custody.invocation_record(tmp_path, invocation)["state"] == "pending"
+
+
+@pytest.mark.parametrize("lane", ["start", "continue_from"])
+@pytest.mark.parametrize("case", ["current", "withdrawn", "zero-link"])
+def test_a_fresh_remote_start_with_linked_words_rechecks_them_after_staging(tmp_path, monkeypatch, case, lane):
+    """Delegate level, a staging engine stood in for (``_start(staging=)``), on the START and the ``continue_from`` lane:
+    a fresh start whose prompt quotes linked rows hands the engine the same proof a retry gets, to run between staging
+    and the POST. If it cannot confirm them then, no run request is submitted and the start is definitely unrun; a
+    start quoting nothing gets no such callback."""
+    from tests.test_held_note_relay import _note
+
+    (address, quoted), = _linked_world(tmp_path, monkeypatch, "FICTIONAL_LINKED_START")
+    seen = []
+
+    def prepare(ctx):
+        ctx.task_metadata["situation_names"] = ["room:1"] if case != "zero-link" else []
+
+    def staging(recovering, before_post):
+        seen.append((recovering, before_post is not None))
+        if case == "withdrawn":  # the link goes away while the files are copied
+            _note((SimpleNamespace(drive_root=tmp_path), None), "team-page", HEAD, claims=(), sources=[])
+        if before_post is not None:
+            before_post()
+
+    _select_transport_access(monkeypatch, "readonly")
+    kwargs = {}
+    if lane == "continue_from":
+        _start(tmp_path, monkeypatch, acting=False, run_id="run-first", prepare=prepare)
+        _settle(tmp_path, "run-first", "t-nanny-read")
+        kwargs = {"continue_from": "run-first"}
+    request, answer, _ctx, calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-staged", prepare=prepare,
+                                          staging=staging, start_kwargs=kwargs or None)
+    assert seen == [(False, case != "zero-link")]
+    if case == "withdrawn":
+        assert answer["reason"] == "linked_inputs_withdrawn" and answer["definitely_unrun"] is True and calls == []
+        assert not any(row["state"] == "pending" for row in custody.pending_invocations(tmp_path))
+    else:
+        assert answer["status"] == "started" and calls == [request]
+        assert _holds(request["prompt"], quoted) is (case == "current")
+
+
+@pytest.mark.parametrize("carrier", ["", "auto", "packet"])
+def test_session_heads_and_linked_words_follow_one_snapshot_after_document_preparation(tmp_path, monkeypatch,
+                                                                                     carrier, record_property):
+    from ouroboros import knowledge
+    from ouroboros.tools import delegate
+    from tests.test_held_note_relay import LINK, ROUTE, _connect, _note, _said
+
+    old, fresh, after = "OLD_SOURCE_WORDS", "FRESH_SOURCE_WORDS\nFRESH_LAST_LINE", "AFTER_RESOLVING_HEADS"
+    _linked_world(tmp_path, monkeypatch, old)
+    world = SimpleNamespace(drive_root=tmp_path), None
+    new_route = {**ROUTE, "conversation_id": "C-LATE"}
+    _connect(world, new_route, "late-fixture")
+    shift = {"source": "conversation:chat/T/C-LATE", "to": LINK["to"]}
+
+    def prepare(ctx):
+        ctx.task_metadata["situation_names"] = ["room:1"]
+
+    _select_transport_access(monkeypatch, "readonly")
+    kwargs = {}
+    if carrier:
+        initial, initial_result, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-before",
+                                                       prompt="Before preparation.", prepare=prepare)
+        assert initial_result["status"] == "started" and old in initial["prompt"]
+        _settle(tmp_path, "run-before", "t-nanny-read")
+        kwargs = {"continue_from": "run-before", "continue_carrier": carrier}
+
+    attach = delegate.attach_selected_documents
+    refs = delegate.session_host_references
+    scan = knowledge.inventory_knowledge
+    global_scans = []
+
+    def inventory(address, *args, **kwargs):
+        if address.scope == "global":
+            global_scans.append(address.scope)
+        return scan(address, *args, **kwargs)
+
+    def attach_while_rebinding(*args, **kwargs):
+        result = attach(*args, **kwargs)
+        _note(world, "team-page", "HEAD_AT_FINAL_SNAPSHOT\n", sources=[shift])
+        _said(world, fresh, route=new_route)
+        global_scans.clear()  # count only reads for the final request, not preparation
+        return result
+
+    def refs_while_revoking(*args, **kwargs):
+        result = refs(*args, **kwargs)
+        assert global_scans == ["global"], "the outline reused the same shelf scan as the heads and links"
+        # The already captured request is coherent: this revocation is for the NEXT snapshot; no second read here.
+        _note(world, "team-page", "HEAD_AFTER_CAPTURE\n", sources=[LINK])
+        _said(world, after)
+        return result
+
+    monkeypatch.setattr(knowledge, "inventory_knowledge", inventory)
+    monkeypatch.setattr(delegate, "attach_selected_documents", attach_while_rebinding)
+    monkeypatch.setattr(delegate, "session_host_references", refs_while_revoking)
+    request, result, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-final",
+                                           prompt="Read the current source.", prepare=prepare, start_kwargs=kwargs)
+    assert result["status"] == "started"
+    prompt, instructions = request["prompt"], request["instructions"]
+    for line in fresh.splitlines():
+        assert line in prompt and line not in instructions
+    assert "HEAD_AT_FINAL_SNAPSHOT" in (prompt if carrier else instructions)
+    assert all(marker not in prompt + instructions for marker in (old, after, "HEAD_AFTER_CAPTURE", HEAD.strip()))
+    # Keep exact transported excerpts rather than instrumenting or recording any production account.
+    excerpt = [line for line in instructions.splitlines() if "HEAD_AT_FINAL_SNAPSHOT" in line]
+    record_property("request_fields", json.dumps({"prompt": prompt, "held_head_lines_in_instructions": excerpt,
+                                                "continueCarrier": request.get("continueCarrier")}))
+
+
 def test_an_engine_without_continue_from_refuses_typed_and_starts_nothing(tmp_path, monkeypatch):
     _select_transport_access(monkeypatch, "readonly")   # a read-only child (#1609)
     _start(tmp_path, monkeypatch, acting=False, run_id="run-prev")

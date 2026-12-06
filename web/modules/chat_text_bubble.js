@@ -14,7 +14,7 @@ import { rawDetails } from './ui_primitives.js';
 import { attachmentCaption, attachmentViews } from './chat_attachments.js';
 import { renderSkillReviewDisclosure, wireSkillReviewDisclosure } from './skill_review_card.js';
 import { evidenceLinkHtml, formatMsgTime, senderLabel, stampNodeTimestamp } from './chat_activity.js';
-import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNode } from './chat_history_replay.js';
+import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNode, stampVersion } from './chat_history_replay.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { decorateContactSource } from './chat_media.js';
 import { recordAnswerWords } from './message_actions.js';
@@ -109,6 +109,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         }
         const captionKey = captionRevisionKey(opts.reply, role, { ...meta, ts });
         if (captionKey) bubble.dataset.captionKey = captionKey;
+        stampVersion(bubble, opts.reply, opts.historyId);
         if (legacyKey) bubble.dataset.messageKey = legacyKey;
         stampHistoryNode(bubble, opts.historyId, opts.historyPosition);
 
@@ -193,8 +194,12 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const nextAddress = String(opts.reply?.row_address || '');
         const sameStemRevised = Boolean(prevAddress && nextAddress && prevAddress !== nextAddress
             && rowAddressStem(prevAddress) && rowAddressStem(prevAddress) === rowAddressStem(nextAddress));
+        const versionOf = opts.reply?.version_of?.address || '';
+        const isVersion = Boolean(versionOf && (versionOf === prevAddress || versionOf === node.dataset.versionOf));
         const isCaption = Boolean(captionKey || node.dataset.captionKey);
-        if (!isCaption && !sameStemRevised) return false;
+        if (!isCaption && !sameStemRevised && !isVersion) return false;
+        // Words a later version took never give way to an earlier version a later page or a replay brings back.
+        if ((Number(opts.reply?.version_of?.version) || 1) < (Number(node.dataset.captionVersion) || 1)) return false;
         const fromHistory = isHistoryWrite(opts);
         if (prevAddress && nextAddress && prevAddress === nextAddress) {
             if (fromHistory && !isStaleHistoryWrite(node, opts)) recordRevision(node, opts, false);
@@ -218,6 +223,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         if (authored) body.setAttribute('data-reply-body', '');
         else body.removeAttribute('data-reply-body');
         if (captionKey) node.dataset.captionKey = captionKey;
+        stampVersion(node, opts.reply, opts.historyId);
         if (legacyKey) node.dataset.messageKey = legacyKey;
 
         const doc = node.ownerDocument || globalThis.document;

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
+from dataclasses import replace
 from time import monotonic
 from contextlib import asynccontextmanager
 from urllib.parse import urlencode
@@ -197,10 +198,12 @@ class GrokSession(JsonSession):
     # the host neither renews nor holds anything back for size (the owner's decision of 03.12.2026); admission and every
     # fresh fit still keep window less reserve.
     serves_past_window = True
+    # ``LiveSession``: the write that first carries a host-marked row goes through ``_write_opening`` or ``_write_rows``.
+    checks_rows_at_write = True
     def __init__(self, selected, options, *, connect, observe):
         super().__init__(selected, options, connect=connect, observe=observe)
         messages = json.loads(selected.messages_json)
-        system = []
+        total, system = len(messages), []
         while messages and messages[0]['role'] == 'system':
             system.extend(system_parts(messages.pop(0)['content']))
         self.tools = tuple(json.loads(selected.tools_json))
@@ -237,10 +240,14 @@ class GrokSession(JsonSession):
             config['voice'] = options.voice
         self.instructions = config['instructions']
         self.events = [{'type': 'session.update', 'session': config}]
-        for message in messages:
+        # The selected rows (positions) each opening write carries: the setup every row no item carries (the leading
+        # system rows, or all of them as the archive), each item its own row; by place in ``events`` (``_write_opening``).
+        self.opening_rows = [range(total - len(messages))]
+        for position, message in enumerate(messages, total - len(messages)):
             for item in item_rows(message):
                 self.events.append({'type': 'conversation.item.create', 'item': {
                     **item, 'id': f'setup_item_{len(self.events)}'}})
+                self.opening_rows.append((position,))
         self.wire = {'model': selected.model, 'input_sha256': selected.sha256, 'events': self.events}
         # No documented token limiter; the host prices connected time and reported axes.
         self.output_bound_tokens = None
@@ -256,6 +263,8 @@ class GrokSession(JsonSession):
         self.language_refused = False  # its refusal arrived; its trailing echo has not
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = self.vad_response_pending = False
+        self.before_answer_context = None
+        self.ordinary_tool_answer = False
         self.waiting_tools = set()
         self.input_transcripts, self.output_transcripts = set(), set()
         self.item_responses = {}  # output item -> the response it belongs to
@@ -303,8 +312,9 @@ class GrokSession(JsonSession):
     async def open(self):
         await self.connect_wire()
         self.opened_at = monotonic()
-        for outgoing in self.events:
-            await self.write(outgoing)
+        for index, outgoing in enumerate(self.events):  # every event is written and its answer checked
+            # An event nothing paired with its rows is written like any other; which rows it carries is not known.
+            await self._write_opening(outgoing, self.opening_rows[index] if index < len(self.opening_rows) else None)
             while True:
                 incoming = await self.read()
                 kind = incoming.get('type')
@@ -337,6 +347,27 @@ class GrokSession(JsonSession):
         self.ready = True
         await self.advance_context()
         self.pending.append(LiveEvent('ready', {'input_rate': 24000, 'output_rate': 24000, 'vision': False}))
+
+    async def _write_opening(self, payload, positions):
+        """One opening write of the selected rows at ``positions`` (None: not known). Where the host guards one of
+        them, its check runs inside that write, as the last await before it (``JsonSession.write_opening_rows``); a
+        host without that method checked the opening before this connection opened."""
+        checked = getattr(self, 'write_opening_rows', None)
+        return await (self.write(payload) if checked is None else checked(payload, positions))
+
+    async def _write_rows(self, rows, build, *, still=None):
+        """One write of host ``rows`` from a queued update or an answer's context, built by ``build(kept)`` from the
+        rows that go (None: nothing is written); returns the rows written. The rows the host marked are read again
+        inside the write, as the last await before it, and ``still()`` after that read: None when it no longer holds
+        (``JsonSession.write_rows``). A host without that method marked none it had not read when it handed them over."""
+        checked = getattr(self, 'write_rows', None)
+        if checked is not None:
+            return await checked(rows, build, still=still)
+        payload = build(rows)
+        if payload is None:
+            return ()
+        await self.write(payload)
+        return rows
 
     async def receive(self):
         if self.pending:
@@ -404,8 +435,7 @@ class GrokSession(JsonSession):
 
     async def advance_context(self):
         async with self.context_lock:
-            if (not self.ready or self.active_response or self.response_requested or self.vad_response_pending
-                    or self.outstanding or self.session_update is not None):
+            if not self.context_may_write():
                 return
             if self.language_request is not None:
                 update, applied, done = self.language_request
@@ -430,24 +460,70 @@ class GrokSession(JsonSession):
                 if update:
                     self.session_update = update
                     await self.write({'type': 'session.update', 'session': self.session_update})
-                for message in command.messages:
-                    if message.get('role') == 'system':
-                        self.want_response |= not isinstance(command, ContextUpdate) or command.respond
-                        continue
-                    for item in item_rows(message):
-                        self.number += 1
-                        item = {**item, 'id': f'host_item_{self.number}'}
-                        self.outstanding[item['id']] = item
+                    # That write carried every system row of this update: each is recorded now, whatever a later write does.
+                    self.hold_context([message for message in command.messages if message.get('role') == 'system'])
+                    self.want_response |= bool(system_rows) and (not isinstance(command, ContextUpdate) or command.respond)
+                rows = tuple(message for message in command.messages if message.get('role') != 'system')
+                for index, message in enumerate(rows):
+                    written = await self.write_host_row(message)
+                    if written is None:  # an answer began during the host's read: it and the rows after it go first later
+                        self.context_queue.insert(0, replace(command, messages=rows[index:]))
+                        return
+                    for item in written:
                         if item['type'] == 'function_call_output':
-                            self.waiting_tools.discard(item['call_id'])
-                        await self.write({'type': 'conversation.item.create', 'item': item})
+                            self.ordinary_tool_answer |= isinstance(command, ToolOutputs) and item['call_id'] not in command.silent
                         self.want_response |= (not isinstance(command, ContextUpdate) or command.respond) and (item['type'] != 'function_call_output' or
                             not isinstance(command, ToolOutputs) or item['call_id'] not in command.silent)
-                self.hold_context(command.messages)
-            if (self.want_response and not self.context_queue and not self.outstanding
-                    and self.session_update is None and not self.speech_active and not self.waiting_tools):
+            if self.answer_may_start():
+                if self.ordinary_tool_answer:
+                    self.ordinary_tool_answer = False
+                    rows = tuple(await self.before_answer_context()) if self.before_answer_context else ()
+                    for index, message in enumerate(rows):
+                        if await self.write_host_row(message) is None:
+                            self.context_queue.insert(0, ContextUpdate(rows[index:], respond=False))
+                            break
+                    # The read awaited: speech, a queued update or a server answer may have come meanwhile. The answer
+                    # stays owed (want_response) for the boundary that ends that, as before the read.
+                    if self.outstanding or not self.answer_may_start():
+                        return
                 self.want_response, self.response_requested = False, True
                 await self.write({'type': 'response.create'})
+
+    async def write_host_row(self, message):
+        """Caller holds context_lock. One host row's items in order, the row recorded (``hold_context``) right after
+        its own last write: a later write that fails keeps that receipt. A row the host marked is read again once,
+        inside the write of its first item (``_write_rows``; such a row is one item here): withdrawn there, it is
+        neither written nor recorded and awaits no echo. Returns the items written, or None for a row the host still
+        allows whose read met an answer begun or due meanwhile: it waits."""
+        written = []
+        for place, item in enumerate(item_rows(message)):
+            self.number += 1
+            item = {**item, 'id': f'host_item_{self.number}'}
+            self.outstanding[item['id']] = item
+            if item['type'] == 'function_call_output':
+                self.waiting_tools.discard(item['call_id'])
+            payload = {'type': 'conversation.item.create', 'item': item}
+            if place:
+                await self.write(payload)
+            else:
+                kept = await self._write_rows((message,), lambda kept, payload=payload: payload if kept else None,
+                                              still=lambda: not self.active_response and not self.vad_response_pending)
+                if not kept:
+                    self.outstanding.pop(item['id'], None)
+                    return None if kept is None else written
+            written.append(item)
+        self.hold_context([message])
+        return written
+
+    def context_may_write(self):
+        return (self.ready and not self.active_response and not self.response_requested and not self.vad_response_pending
+                and not self.outstanding and self.session_update is None)
+
+    def answer_may_start(self):
+        """This adapter's own conditions for writing ``response.create`` now."""
+        return (self.want_response and self.ready and not self.active_response and not self.response_requested
+                and not self.vad_response_pending and not self.context_queue and not self.outstanding
+                and self.session_update is None and not self.speech_active and not self.waiting_tools)
 
     def tool_call(self, call):
         call_id = call['call_id']

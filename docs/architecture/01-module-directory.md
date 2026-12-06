@@ -241,7 +241,7 @@ ouroboros/ — agent core and shared runtime (§6)
   chronicle_import.py, memory_nomination_receipts.py, memory_inventory.py — `legacy` model-free import; frozen cursor/nominations; open/folded inventory (§6)
   consolidator.py, memory_fallback.py — Light transport; one signed draft per root when wakes OFF (no knowledge writes) (§6)
   memory.py — scratchpad, identity, chat history
-  knowledge.py, knowledge_edits.py, knowledge_versions.py, knowledge_rows.py, held_notes.py, text_change.py, memory_publication.py, memory_texts.py — Markdown notes, revision-checked writes (history row, then atomic replace); held_notes.py captures claimed/linked global heads once per work
+  knowledge.py, knowledge_edits.py, knowledge_versions.py, knowledge_rows.py, held_notes.py, held_note_relay.py, held_note_sources.py, text_change.py, memory_publication.py, memory_texts.py — Markdown notes, revision-checked writes (history row, then atomic replace); held_notes.py captures claimed/linked global heads once per work; held_note_relay.py tells a running work their later changes, and held_note_sources.py which linked sources' new rows it hears and owes
   project_facts.py — `project_id` and `projects/<id>/knowledge` isolated from `memory/knowledge`
   task_tree_ledger.py — `data/task_trees/<root>/blackboard.jsonl` (`tree_note`/`tree_read`), mirrored at root end
   projects_registry.py, project_registry_recovery.py, project_admission.py, project_closure.py, project_folder.py — Project lifecycle, exact recovery, admission, reversible closure, folder door (§6 Project registry and lease)

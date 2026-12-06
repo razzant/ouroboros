@@ -183,12 +183,37 @@ export function captionRevisionKey(row, role = row?.role, opts = {}) {
     return '';
 }
 
+/** A call row that is a later version of another's words (`version_of`: the first row's address and this version's
+ * number, `ConversationHost.caption`): its bubble keeps both, so the first row and each version find that one bubble
+ * and its number never falls; a version's history row is read where that bubble is (`holdsHistory`). */
+export function stampVersion(node, row, historyId = '') {
+    if (!row?.version_of?.address) return;
+    node.dataset.versionOf = row.version_of.address;
+    node.dataset.captionVersion = String(Math.max(Number(row.version_of.version) || 1, Number(node.dataset.captionVersion) || 1));
+    if (historyId) node.dataset.versionHistory = [...new Set([...versionHistory(node), historyId])].join(' ');
+}
+
+const versionHistory = (node) => (node.dataset.versionHistory || '').split(' ').filter(Boolean);
+
+/** Whether `node` shows history row `id`: its own row, or a later version its words took. */
+export const holdsHistory = (node, id) => node.dataset.historyId === id || versionHistory(node).includes(id);
+
+/** The mounted bubble that shows another version of `row`'s words: its first row's, or one a version already took. */
+export function versionBubble(bubbles, row, keys) {
+    const first = row?.version_of?.address || row?.row_address || '';
+    if (!first || (keys && !keys.address.has(first))) return null;
+    return bubbles().find(({ dataset }) => !dataset.originProjected
+        && (dataset.versionOf === first || (Boolean(row.version_of) && dataset.rowAddress === first))) || null;
+}
+
 export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
     const caption = captionRevisionKey(opts.reply, opts.reply?.role, opts);
     if (caption && (!keys || keys.caption.has(caption))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
         if (exact) return exact;
     }
+    const version = versionBubble(bubbles, opts.reply, keys);
+    if (version) return version;
     const address = opts.reply?.role === 'assistant' && !opts.originProjected && opts.reply.row_address;
     if (address && (!keys || keys.address.has(address))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.rowAddress === address);
@@ -208,6 +233,8 @@ export function livePriorBubble(bubbles, opts, keys, legacyKey, chatId) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
         if (exact) return exact;
     }
+    const version = versionBubble(bubbles, opts.reply, keys);
+    if (version) return version;
     const row = opts.reply;
     const address = ['user', 'assistant'].includes(row?.role) ? row.row_address : '';
     const room = ownerRowRoom(row, chatId);
@@ -238,12 +265,13 @@ export function createReplayKeys() {
         if (!node) return;
         const nodes = node.classList?.contains('chat-bubble') ? [node] : [];
         for (const bubble of [...nodes, ...(node.querySelectorAll?.('.chat-bubble') || [])]) {
-            const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey } = bubble.dataset || {};
+            const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey, versionOf } = bubble.dataset || {};
             if (historyId) keys.history.add(historyId);
             if (clientMessageId) keys.client.add(clientMessageId);
             if (originId) keys.origin.add(originId);
             if (messageKey) keys.legacy.add(messageKey);
             if (rowAddress) keys.address.add(rowAddress);
+            if (versionOf) keys.address.add(versionOf);
             if (captionKey) keys.caption.add(captionKey);
         }
     };
@@ -562,6 +590,19 @@ export function sortBySource(record) {
  * and the evolving lines that only locate their page by it (never a row stamp). */
 export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[data-source-history-id]', 'sourceHistoryId']]
     .flatMap(([selector, key]) => Array.from(root.querySelectorAll(selector), node => [node.dataset[key], node]));
+
+/** The mounted history stamps of `feed` by id, and which of the `due` ids (those not retained) hold a node that is
+ * protected: read before any row leaves, all in one layout. */
+export function classifyHistoryStamps(feed, ids, retained) {
+    const byId = new Map();
+    for (const [key, node] of historyStamps(feed)) {
+        if (!byId.has(key)) byId.set(key, []);
+        byId.get(key).push(node);
+    }
+    const due = new Set([...ids].filter(id => !retained.has(id)));
+    const held = new Set([...due].filter(id => (byId.get(id) || []).some(node => historyNodeIsProtected(node, feed))));
+    return { byId, due, held };
+}
 
 /** A page can leave the rendered window only outside reading, focus and selection. */
 export function historyNodeIsProtected(node, viewport, selection = globalThis.getSelection?.()) {

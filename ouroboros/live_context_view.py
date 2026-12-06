@@ -62,19 +62,396 @@ def record_live_exposure(view, response_id):
             exposed_units=list(exposed_context_units(rows, held)), exposure_basis='live_delivered_rows', **inherited)
         return context._last_context_observation
     def publish(observation):
-        if getattr(owner, '_connection_view', view) is view:
-            publish_context_observation(owner.ctx, observation, view.ctx)
+        if getattr(owner, '_connection_view', view) is not view:
+            return False
+        publish_context_observation(owner.ctx, observation, view.ctx)
+        return _states_held_notes(observation['messages'])
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        publish(calculate())  # synchronous callers have no media loop
+        observation = calculate()  # synchronous callers have no media loop
+        if publish(observation):
+            _credit_held_notes(owner, observation, held)
         return
     previous_job = getattr(owner, '_exposure_job', None)
     async def record():
         if previous_job is not None:
             await previous_job
-        publish(await asyncio.to_thread(calculate))
+        observation = await asyncio.to_thread(calculate)
+        if publish(observation):
+            async with owner._tools_lock:  # the relay's appends hold this lock too
+                if getattr(owner, '_connection_view', view) is view:
+                    await asyncio.to_thread(_credit_held_notes, owner, observation, held)
     owner._exposure_job = asyncio.create_task(record())
+
+
+def _states_held_notes(rows):
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.held_note_relay import HEAD_CHANGES_KIND, SOURCE_ROWS_KIND
+    return any(row.get(HOST_CONTEXT_KIND_KEY) in (HEAD_CHANGES_KIND, SOURCE_ROWS_KIND) for row in rows)
+
+
+def _relay_context(ctx, **shown):
+    """``ctx`` as my held notes' relay reads it at a Live boundary, ``shown`` in place of what the call has published,
+    with the carry-back of what the relay itself set there: its record stays on the call's own context."""
+    seen = copy.copy(ctx)
+    for name, value in shown.items():
+        setattr(seen, name, value)
+    given = dict(vars(seen))
+
+    def keep():
+        for name, value in vars(seen).items():
+            if given.get(name, given) is not value:
+                setattr(ctx, name, value)
+    return seen, keep
+
+
+def _credit_held_notes(owner, observation, delivered_rows):
+    """What an exposure proves of the rows my held notes' relay stated, as an accepted request does for an ordinary
+    round (``held_note_relay.credit_sent``): read against this observation itself, whatever was published since."""
+    from ouroboros.held_note_relay import credit_sent
+    credit_sent(owner.ctx, observation=observation, delivered_rows=delivered_rows)
+
+
+def held_note_changes(host, *, plan=None, measure=None, mandatory=False):
+    """The ordinary round tail's held-note relay (``held_note_relay.append_held_changes``) at a boundary of this call
+    that already carries rows to the engine: opening, adoption, room mail, a responding offer or an adapter's explicit
+    ordinary response boundary.
+    Under the tool lock, on a worker. Returns the rows it appended to the call's history;
+    that boundary delivers them, and none asks for a response. ``plan`` is an adopting candidate's while the published
+    one is still its predecessor's: the relay reads the projection that will carry its rows. ``mandatory`` (the relay's
+    least form past a crowded window) is for a boundary whose request is then fitted or refused as a whole, or a
+    serving connection the bundled call lets the engine's own admission judge (``_serving_held_changes``).
+    An adapter that cannot ask again at its own writes (``source_rows_wait``) is handed no source row here: those
+    the relay states leave at once, unpriced, and their positions stay owed; heads and notices travel."""
+    from ouroboros.held_note_relay import _source_stated, append_held_changes
+    before = list(host.messages)
+    known = set(map(id, before))
+    ctx, keep = _relay_context(host.ctx, **({} if plan is None else dict(
+        context_fit_plan=plan, active_context_mode=plan.initial_mode, messages=host.messages)))
+    wait = source_rows_wait(host)
+    if wait and measure is not None:
+        priced = measure
+
+        def measure(candidate):
+            return priced([row for row in candidate if id(row) in known or _source_stated(row) is None])
+    append_held_changes(ctx, host.messages, measure=measure, mandatory=mandatory)
+    if wait:
+        from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+        _owed_again(ctx, host.messages, {row.get(HOST_TEXT_SHA_KEY) for row in before if isinstance(row, dict)})
+    keep()
+    return [row for row in host.messages if id(row) not in known]
+
+
+def source_rows_wait(host):
+    """Whether this call's adapter does not ask again at its own writes (it declares no ``checks_rows_at_write``; each
+    lease records what its fitted session declares, ``live_connections``). A write it buffers or delays could then
+    carry a source row of mine whose link is no longer heard, so no boundary of the call hands it one that no provider
+    holds and no accepted request carried: such rows stay owed for the next ordinary request. Unknown before the
+    call's first fit: that opening is checked before its connection opens and fitted again without them."""
+    return getattr(getattr(host, '_connection_owner', None) or host, '_rows_checked_at_write', True) is False
+
+
+def _owed_again(ctx, rows, retained):
+    """Take every source row of mine out of ``rows`` that no accepted request carried and ``retained`` does not name,
+    as if no link were heard now (``held_note_relay._withdraw_unaccepted``): its positions are owed again. The rows
+    ``rows`` hold decide, never the relay record's ``shown`` (``revalidate_restored`` reads the same)."""
+    from ouroboros.held_note_relay import _withdraw_unaccepted
+    _withdraw_unaccepted(ctx, rows, {}, retained_digests=retained)
+
+
+def _serving_held_changes(host, rows=()):
+    """What my held notes owe at a serving connection's boundary, priced with ``rows`` it delivers beside them.
+
+    Crowded, a call that serves past its estimate (``state["serving_policy"]``, as a saved tool range does) sends the
+    relay's least form, a head no reader of mine reads whole, and the engine's own refusal of that write is the real
+    capacity refusal. A host without that policy adds only what fits, and asks the coming fit (``state["refit"]``) to
+    price the rest whole or refuse: what waits is never dropped."""
+    crowded = []
+
+    def measure(candidate, base=len(host.messages)):
+        room = serving_delivery_room(host, [*candidate[base:], *rows], host.schemas)
+        window, reserve = serving_frame(host)
+        if room is not None and room < 0:
+            crowded.append(room)
+        return {} if room is None else dict(capacity_total_tokens=window, response_reserve_tokens=reserve,
+                                            estimated_input_tokens=window - reserve - room)
+    state = getattr(host, 'state', None) or {}
+    serving = bool(state.get('serving_policy'))
+    held = held_note_changes(host, measure=measure, mandatory=serving)
+    if crowded and not serving:
+        state['refit'] = True
+    return held
+
+
+def delivered_held_digests(host):
+    """The exact bindings (``HOST_TEXT_SHA_KEY``) of my held source rows a provider of this call holds: those the last
+    adopted connection's opening sealed (``_opening_held``; a native resume keeps its predecessor's) and those its
+    adapter's own delivery record holds after a successful write (``held_context_rows``, whose rows keep the binding as
+    a Live delivery mark: ``realtime_setup._held_marks``). Presence in the call's history or a transcript is not
+    delivery."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    view = getattr(host, '_connection_view', None)
+    session = getattr(view, '_context_session', None)
+    return getattr(view, '_opening_held', frozenset()) | {
+        row[HOST_TEXT_SHA_KEY] for row in getattr(session, 'held_context_rows', None) or ()
+        if isinstance(row, dict) and isinstance(row.get(HOST_TEXT_SHA_KEY), str)}
+
+
+def _withdrawn(host, rows, ctx=None, held=frozenset()):
+    """``rows`` less my undelivered source rows not heard now (``held_note_relay.revalidate_restored`` with the
+    delivered bindings retained, ``held`` among them), on the relay state of ``ctx`` (default ``host.ctx``). With none
+    undelivered the links are not read. For an adapter that cannot ask again at its own writes (``source_rows_wait``)
+    none of them counts as heard: every one no accepted request carried leaves."""
+    from ouroboros.held_note_relay import revalidate_restored
+    kept, delivered = list(rows), delivered_held_digests(host) | held
+    if held_source_digests(kept) - delivered:
+        if source_rows_wait(host):
+            _owed_again(host.ctx if ctx is None else ctx, kept, delivered)
+        else:
+            revalidate_restored(host.ctx if ctx is None else ctx, kept, retained_digests=delivered)
+    return kept
+
+
+def withdraw_unsent_held_rows(host, held=frozenset()):
+    """Before any connection seals the call's history, before a delayed delivery and before an adoption's catch-up,
+    the source rows of mine that no provider of this call holds (``delivered_held_digests``; ``held``: an adopted
+    candidate's own opening) stand only under the links heard now; delivered words are history and stay. Under the
+    tool lock, on a worker."""
+    _withdraw_unwritten(host)
+    kept = _withdrawn(host, host.messages, held=held)
+    if len(kept) != len(host.messages):
+        host.messages[:] = kept
+        host._context_changed()
+
+
+def unsent_context_rows(host, rows):
+    """My source rows among ``rows`` a delivery took down unwritten or with an unknown outcome (an adapter queue's
+    check, a failed offer) were not delivered: the next boundary under the tool lock withdraws them, so the positions
+    they covered are owed again and come under the link that stands then; nothing replays them. Synchronous."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    digests = {row[HOST_TEXT_SHA_KEY] for row in rows if isinstance(row, dict) and isinstance(row.get(HOST_TEXT_SHA_KEY), str)}
+    if digests:
+        _unwritten(host).update(digests)
+
+
+def _unwritten(host):
+    found = getattr(host, '_unwritten_held', None)
+    if found is None:
+        found = host._unwritten_held = set()
+    return found
+
+
+def _withdraw_unwritten(host):
+    """What ``unsent_context_rows`` recorded and no provider of this call holds after all leaves the call's history and
+    my relay's record, as a row no accepted request carried does (``held_note_relay._withdraw_unaccepted``); every
+    other row stands. Under the tool lock, on a worker."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    from ouroboros.held_note_relay import _withdraw_unaccepted
+    unwritten = _unwritten(host)
+    taken = set(unwritten)
+    if not taken:
+        return
+    others = {row.get(HOST_TEXT_SHA_KEY) for row in host.messages if isinstance(row, dict)} - (
+        taken - delivered_held_digests(host))
+    before = len(host.messages)
+    _withdraw_unaccepted(host.ctx, host.messages, {}, retained_digests=others)
+    unwritten.difference_update(taken)
+    if len(host.messages) != before:
+        host._context_changed()
+
+
+def held_source_digests(rows):
+    """The exact bindings of my held source rows among ``rows``; an opening's are its delivery record beside the
+    adapter's ``held_context_rows``."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY
+    from ouroboros.held_note_sources import SOURCE_ROWS_KIND
+    return frozenset(row[HOST_TEXT_SHA_KEY] for row in rows if isinstance(row, dict)
+                     and row.get(HOST_CONTEXT_KIND_KEY) == SOURCE_ROWS_KIND
+                     and isinstance(row.get(HOST_TEXT_SHA_KEY), str))
+
+
+def sealed_rows_unheard(host, view):
+    """Whether the opening ``view`` sealed holds an undelivered source row of mine no longer heard, judged on copies of
+    its relay state and rows: that opening is fitted again rather than sent. Under the tool lock, on a worker."""
+    return len(_withdrawn(host, view.messages, copy_held_note_state(view.ctx))) != len(view.messages)
+
+
+async def opening_still_heard(view):
+    """Raise ``prepared_stale`` while the opening ``view`` sealed holds such a row (``sealed_rows_unheard``): before
+    its connection opens and, bound by ``guard_opening_writes``, as the last await before an opening write that carries
+    a row ``opening_unproved`` names, so that row is never written; the connection closes and the opening is fitted
+    again. The tool lock is held for the read only; that write's own send lock is the candidate's alone."""
+    import asyncio
+
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.realtime_session import joined
+
+    host = view._connection_owner
+    async with host._tools_lock:
+        if await joined(asyncio.to_thread(sealed_rows_unheard, host, view)):
+            raise RealtimeSetupError('prepared_stale', 'a sealed source row is no longer heard')
+
+
+def opening_unproved(view):
+    """Where the input the opening ``view`` sealed holds my held source rows that no provider of this call is proved
+    to hold (``delivered_held_digests``): their ``messages_json`` positions, one selected row per canonical row
+    (``realtime_setup.rows_for_engine``). Only an opening write that carries one of them is checked again."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY
+    from ouroboros.held_note_sources import SOURCE_ROWS_KIND
+
+    delivered = delivered_held_digests(view._connection_owner)
+    return frozenset(place for place, row in enumerate(view.messages) if isinstance(row, dict)
+                     and row.get(HOST_CONTEXT_KIND_KEY) == SOURCE_ROWS_KIND
+                     and isinstance(row.get(HOST_TEXT_SHA_KEY), str) and row[HOST_TEXT_SHA_KEY] not in delivered)
+
+
+def guard_opening_writes(view, session):
+    """An adapter that declares ``checks_rows_at_write`` checks again (``opening_still_heard``) inside its own opening
+    write that carries a row ``opening_unproved`` names (``JsonSession.write_opening_rows``). In process only: nothing
+    reaches the wire."""
+    from functools import partial
+
+    session._opening_unproved = opening_unproved(view)
+    session._before_opening_write = partial(opening_still_heard, view)
+
+
+async def standing_context_rows(host, rows):
+    """``rows`` a delayed delivery is about to write, less my source rows withdrawn now (``withdraw_unsent_held_rows``),
+    matched by their exact binding; the caller awaits nothing after this before its write."""
+    import asyncio
+
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    from ouroboros.realtime_session import joined
+
+    def held(row):
+        return isinstance(row, dict) and isinstance(row.get(HOST_TEXT_SHA_KEY), str)
+    if not any(map(held, rows)):
+        return list(rows)
+    async with host._tools_lock:
+        await joined(asyncio.to_thread(withdraw_unsent_held_rows, host))
+        standing = {row[HOST_TEXT_SHA_KEY] for row in host.messages if held(row)}
+    return [row for row in rows if not held(row) or row[HOST_TEXT_SHA_KEY] in standing]
+
+
+async def queued_context_rows(view, rows):
+    """The marked rows one adapter write carries, read as the last await before that write
+    (``JsonSession.write_rows``, under the session's send lock). Adoption can call send under the tool lock, so check
+    a private relay snapshot on a worker, without taking that lock or editing the call's history or relay state.
+    The queue owns the attempted rows, not authority: read exact canonical bindings, not provider projections."""
+    import asyncio
+
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    from ouroboros.held_note_relay import revalidate_restored
+    from ouroboros.realtime_session import joined
+
+    host = view._connection_owner
+    pending = {digest for row in rows if isinstance(digest := row.get(HOST_TEXT_SHA_KEY), str)}
+    delivered = delivered_held_digests(host) | view._opening_held
+    unchecked = pending - delivered
+    if not unchecked:
+        return rows
+    canonical = [row for row in host.messages if row.get(HOST_TEXT_SHA_KEY) in unchecked]
+    if canonical:
+        await joined(asyncio.to_thread(revalidate_restored, copy_held_note_state(host.ctx), canonical))
+    standing = {row.get(HOST_TEXT_SHA_KEY) for row in host.messages}
+    allowed = delivered | (held_source_digests(canonical) & standing)
+    unsent_context_rows(host, [row for row in rows if row.get(HOST_TEXT_SHA_KEY) in pending - allowed])  # owed again
+    return tuple(row for row in rows if row.get(HOST_TEXT_SHA_KEY) not in pending or row[HOST_TEXT_SHA_KEY] in allowed)
+
+
+def _relay_fields():
+    from ouroboros.held_note_relay import STATE_ATTR, _READ_ATTR
+    from ouroboros.held_notes import SEED_ATTR
+
+    return STATE_ATTR, _READ_ATTR, SEED_ATTR
+
+
+def copy_held_note_state(ctx):
+    """One provisional Live boundary owns its state until it is selected. Its read cache starts from the call's (the
+    shelf stamp, the notices already said), its two mutable members copied; the rest is read-only and stays shared."""
+    state, read, _seed = _relay_fields()
+    trial = copy.copy(ctx)
+    setattr(trial, state, copy.deepcopy(getattr(ctx, state, None)))
+    cache = getattr(ctx, read, None)
+    setattr(trial, read, {**cache, **{key: copy.copy(cache[key]) for key in ('quiet', 'named') if key in cache}}
+            if isinstance(cache, dict) else None)
+    return trial
+
+
+def adopt_held_note_state(target, selected):
+    for key in _relay_fields():
+        if hasattr(selected, key):
+            setattr(target, key, getattr(selected, key))
+
+
+def fit_opening_held_notes(host, plan, rows, measure):
+    """A fresh sequential opening (``live_connections``: no connection serves while it fits) prices what my held notes
+    owe before its start room, admission and recovery: the rows join ``rows`` as a round's tail joins its request, in
+    their least form past the window when crowded (``mandatory``), and the ladder then fits or refuses the complete
+    candidate. Returns the candidate; the view adopts the relay's record only when it added rows."""
+    trial = copy.copy(host)
+    trial.messages = list(rows)
+    if held_note_changes(trial, plan=plan, mandatory=True, measure=measure):
+        host._held_in_opening = True
+    return trial.messages
+
+
+async def offer_context_rows(host, session, rows, quiet):
+    """Prepend held changes to one already due ContextUpdate, never turn a quiet read into an offer."""
+    import asyncio
+
+    from ouroboros.realtime_session import joined
+    from ouroboros.realtime_setup import rows_for_engine
+
+    await drain_exposure(host)
+    async with host._tools_lock:
+        view = host._connection_view
+        if not quiet() or getattr(view, '_context_session', None) is not session:
+            return None
+        await joined(asyncio.to_thread(_withdraw_unwritten, host))
+        revision = host._history_version
+        trial = copy.copy(host)
+        trial.ctx, trial.messages = copy_held_note_state(host.ctx), list(host.messages)
+        held = await joined(asyncio.to_thread(_serving_held_changes, trial, rows))
+        if not quiet() or host._connection_view is not view or host._history_version != revision:
+            return None
+        adopt_held_note_state(host.ctx, trial.ctx)
+        if held:
+            host.messages[:] = trial.messages
+            host._context_changed()
+        return rows_for_engine(held, vision=host.model.vision, schemas=view.schemas)
+
+
+def take_room_mail(host, rows):
+    """Room mail joins the call's history behind the held changes in the same delivery, owner's words last."""
+    _withdraw_unwritten(host)
+    held = _serving_held_changes(host, rows) if rows else []
+    host.messages.extend(rows)
+    return [*held, *rows]
+
+
+async def native_answer_rows(view):
+    """A serving adapter asks only before an already owed native response. Reading and fitting stay off its audio path."""
+    import asyncio
+
+    from ouroboros.realtime_session import joined
+    from ouroboros.realtime_setup import rows_for_engine
+
+    host = view._connection_owner
+    await drain_exposure(host)
+    async with host._tools_lock:
+        if host._connection_view is not view:
+            return []
+
+        def state():
+            _withdraw_unwritten(host)
+            rows = _serving_held_changes(host)
+            if rows:
+                host._context_changed()
+            return rows_for_engine(rows, vision=host.model.vision, schemas=host.schemas)
+
+        return await joined(asyncio.to_thread(state))
 
 
 async def drain_exposure(host):

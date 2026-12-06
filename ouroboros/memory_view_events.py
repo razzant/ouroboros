@@ -5,6 +5,7 @@ source openings used by event forms survive capture; readers retain the words.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -178,7 +179,19 @@ def _encode_component(value: str) -> str:
     return value.replace("%", "%25").replace("/", "%2F")
 
 
-def _route_names(route: Mapping[str, Any]) -> tuple[str, ...]:
+def decode_component(value: str) -> str:
+    """Undo the escaping of one situation-name component, once (``%252F`` is the literal ``%2F``)."""
+    return value.replace("%2F", "/").replace("%25", "%")
+
+
+def room_of_name(name: str) -> str | None:
+    """The canonical decimal chat id a room name spells, not proof the room exists or is readable."""
+    match = re.fullmatch(r"room:(0|-?[1-9][0-9]*)", name) if isinstance(name, str) else None
+    return match[1] if match else None
+
+
+def route_names(route: Mapping[str, Any]) -> tuple[str, ...]:
+    """The exact conversation name and, if present, thread name of a recorded route."""
     provider, account, conversation, thread = (route.get(key) for key in FOCUS_ROUTE_FIELDS)
     if not (isinstance(provider, str) and provider and isinstance(account, str)
             and isinstance(conversation, str) and conversation and isinstance(thread, (str, type(None)))):
@@ -190,11 +203,32 @@ def _route_names(route: Mapping[str, Any]) -> tuple[str, ...]:
     return (name,)
 
 
+def route_of_name(name: str) -> dict[str, Any] | None:
+    """The route a ``conversation:`` or ``thread:`` name spells, read back through ``route_names``: ``None`` unless
+    that route spells this very name again (one spelling, the host's; never a second parser's guess)."""
+    if not isinstance(name, str) or not name.isprintable():
+        return None
+    for prefix, count in (("conversation:", 3), ("thread:", 4)):
+        if name.startswith(prefix):
+            parts = name[len(prefix):].split("/")
+            if len(parts) != count:
+                return None
+            values = [decode_component(part) for part in parts]
+            route = dict(zip(FOCUS_ROUTE_FIELDS, [*values, None][:4]))
+            return route if name in route_names(route) else None
+    return None
+
+
 def _place_name(place_id: str) -> str:
     return f"place:{_encode_component(place_id)}"
 
 
 CARRIED_NAMES = "situation_names"  # a helper's situation names, written by value by the work that scheduled it
+CARRIED_PLACE_REVISION = "situation_place_revision"  # beside them: the place revision that work was admitted under
+# Beside them: the names reach later claims and links only; the helper's view keeps the room it resolves without them
+# (``carried_room``). Set when the scheduling work found no claim then, and inherited down a helper's line, so a later
+# claim never moves the room its view and marks read.
+CARRIED_NAMES_ONLY = "situation_names_only"
 
 
 def carried_names(task: Mapping[str, Any]) -> tuple[str, ...] | None:
@@ -203,8 +237,30 @@ def carried_names(task: Mapping[str, Any]) -> tuple[str, ...] | None:
     return tuple(name for name in value if isinstance(name, str)) if isinstance(value, list) else None
 
 
+def admitted_place_revision(task: Mapping[str, Any]) -> int | None:
+    """The revision of its place's row this work's situation was admitted under, read where its names are: a helper's
+    carried beside them (``CARRIED_PLACE_REVISION``, under ``metadata`` or at the top level), else a Presence turn's own
+    admission (``metadata.presence.place``, ``places.place_summary`` of the place it admitted); ``None`` when none is
+    recorded. Connecting a place again gives it a newer ``connected_revision`` than any work admitted before
+    (``place_reply``'s rule); an ordinary edit of the same connection does not."""
+    metadata = _mapping(task.get("metadata"))
+    if carried_names(task) is not None:
+        value = metadata.get(CARRIED_PLACE_REVISION, task.get(CARRIED_PLACE_REVISION))
+    else:
+        value = _mapping(_mapping(metadata.get("presence")).get("place")).get("revision")
+    return value if type(value) is int and value >= 0 else None
+
+
+def names_only(task: Mapping[str, Any]) -> bool:
+    """Whether a helper's carried names stay apart from its view's room (``CARRIED_NAMES_ONLY``)."""
+    return _mapping(task.get("metadata")).get(CARRIED_NAMES_ONLY, task.get(CARRIED_NAMES_ONLY)) is True
+
+
 def carried_room(task: Mapping[str, Any]) -> str | None:
-    """The room a helper's carried names name, which its memory view reads; ``None`` when it carries none."""
+    """The room a helper's carried names name, which its memory view reads; ``None`` when it carries none or carries
+    them apart from its view (``names_only``)."""
+    if names_only(task):
+        return None
     return next((name.removeprefix("room:") for name in carried_names(task) or () if name.startswith("room:")), None)
 
 
@@ -238,7 +294,7 @@ def situation_names(task: Mapping[str, Any], room_id: str) -> tuple[str, ...]:
     names = (f"room:{room_id}",)
     if place_id:
         names += (_place_name(place_id),)
-    return names + _route_names(route) + ((WAKE,) if own_clock else ())
+    return names + route_names(route) + ((WAKE,) if own_clock else ())
 
 
 @dataclass(frozen=True)
@@ -248,6 +304,35 @@ class SituationReceipt:
     places: Mapping[str, Any] | None
     witnessed: tuple[str, ...]
     line: str
+
+    def _witnessed_names(self, names: set[str], skip: set[int]) -> set[str]:
+        from ouroboros.places import conversation_chat_id
+        from ouroboros.presence_bindings import conversation_key
+
+        rooms, wider = set(), set()
+        for name in names:
+            if (room := room_of_name(name)) is not None:
+                # SQLite chat_id is signed 64-bit; longer decimals can never be stored.
+                if len(room) <= 20 and -(1 << 63) <= (chat := int(room)) < 1 << 63:
+                    rooms.add(chat)
+            elif (route := route_of_name(name)) is not None:
+                rooms.add(conversation_chat_id(conversation_key(**route)))
+                if name.startswith("conversation:"):
+                    wider.add(name)  # a thread can witness its conversation, even without an unthreaded row
+            elif not name.startswith("room:"):
+                wider.add(name)  # preserve matching for older route spellings the parser does not accept
+
+        def proved(rows):
+            for chat, route in rows:
+                spellings = route_names(route)
+                if spellings and _derives(route, chat):
+                    yield f"room:{chat}"
+                    yield from spellings
+
+        known = set(proved(dialogue_store.transport_witnesses(self.root, skip_chat_ids=skip, chat_ids=rooms))) if rooms else set()
+        if wider - known:
+            known.update(proved(dialogue_store.transport_witnesses(self.root, skip_chat_ids=skip | rooms)))
+        return known
 
     def matching(self, names: list[str]) -> tuple[set[str], set[str]]:
         """The proved matches and the names whose evidence could not be read."""
@@ -264,11 +349,7 @@ class SituationReceipt:
                 if dialogue_store.present(self.root):
                     coverage = dialogue_store.range_coverage(self.root, "chat")
                     skip = self.room_labels.project_chat_ids | {WEB_UI_CHAT_ID, HIDDEN_CHAT_ID}
-                    for chat, route in dialogue_store.transport_witnesses(self.root, skip_chat_ids=skip):
-                        route_names = _route_names(route)
-                        if route_names and _derives(route, chat):
-                            known.add(f"room:{chat}")
-                            known.update(route_names)
+                    known.update(self._witnessed_names(unresolved, skip))
                     if not coverage["imported"] or coverage["gaps"]:
                         unverified.update(unresolved - known)
             except (OSError, StoreError):
@@ -298,8 +379,8 @@ def receipt_situation(ctx: Any, root: Path, *, claims_written: bool = False) -> 
     place_id, route = _place_facts(task)
     focus = _mapping(metadata.get("focus"))
     source_room, _ = labels._chat_id({"chat_id": focus.get("room_chat_id", room if role == "presence" else None)})
-    route_names = _route_names(route)
-    witnessed = (f"room:{source_room}", *route_names) if source_room is not None and route_names and _derives(route, source_room) else ()
+    spellings = route_names(route)
+    witnessed = (f"room:{source_room}", *spellings) if source_room is not None and spellings and _derives(route, source_room) else ()
     if not integrating:
         return SituationReceipt(root, labels, places, witnessed, "")
 
@@ -311,8 +392,8 @@ def receipt_situation(ctx: Any, root: Path, *, claims_written: bool = False) -> 
     if place_id:
         descriptions[_place_name(place_id)] = place.label if place else carried_place.get("label", "")
     conversation = _mapping(route.get("conversation"))
-    if route_names:
-        descriptions[route_names[0]] = next((conversation[key] for key in ("title", "name", "full_name", "username")
+    if spellings:
+        descriptions[spellings[0]] = next((conversation[key] for key in ("title", "name", "full_name", "username")
                                              if isinstance(conversation.get(key), str) and conversation[key]), "")
     rendered = []
     for name in names:

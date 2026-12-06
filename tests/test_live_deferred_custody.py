@@ -535,6 +535,26 @@ def test_mail_measured_across_a_native_resume_reaches_it_once():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('stands', [True, False])
+def test_a_delayed_delivery_writes_only_what_the_host_says_still_stands(stands):
+    """The host's read of what still stands (``standing_context_rows``) is the last wait before a delayed
+    ContextUpdate: a row it withdrew is never written, and leaves the pending list all the same."""
+    async def scenario():
+        async with withheld(holds=holding_mail, mail=True) as world:
+            await asyncio.wait_for(world.entered.wait(), 2)
+            asked = []
+
+            async def standing(rows):
+                asked.append((list(rows), world.call.connected.is_set()))
+                return list(rows) if stands else []
+            world.host.standing_context_rows = standing
+            world.release.set()
+            await settled(world)
+            assert asked == [([{'role': 'user', 'content': MAIL}], True)]
+            assert len(mail_updates(world.first)) == int(stands) and not world.call.pending_context_rows
+    asyncio.run(scenario())
+
+
 def test_the_private_answer_marker_leaves_no_copy_of_a_row_for_a_wire():
     from ouroboros.llm_messages import project_wire_messages
     row = {'role': 'user', 'content': 'Pointer.', '_tool_answer': ['kept']}

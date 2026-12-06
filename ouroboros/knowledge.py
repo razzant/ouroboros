@@ -535,13 +535,15 @@ def knowledge_index_views(address: KnowledgeAddress, *, overview: KnowledgeNote 
             render_knowledge_outline(rows, legacy, scope=address.scope))
 
 
-def active_claims(drive_root: Path, *, inventory: tuple[dict[str, Any], ...] | None = None) -> dict[str, list[KnowledgeAddress]]:
-    """Exact names to global note addresses, reusing the start's navigation inventory when supplied."""
+def active_claims(drive_root: Path, *, inventory: tuple[dict[str, Any], ...] | None = None,
+                  strict: bool = False) -> dict[str, list[KnowledgeAddress]]:
+    """Exact names to global note addresses, reusing the start's navigation inventory when supplied; ``strict``: an
+    unreadable claim record raises rather than reading as no claim."""
     shelf = resolve_knowledge_address(drive_root, OVERVIEW_TOPIC, "global")
     rows = inventory_knowledge(shelf, navigation=True) if inventory is None else inventory
     found: dict[str, list[KnowledgeAddress]] = {}
     eligible = (row for row in rows if row.get("scope") == "global" and row.get("state") == "active" and row.get("claims"))
-    for topic, names in knowledge_versions.inventory_claim_names(shelf.shelf, eligible):
+    for topic, names in knowledge_versions.inventory_claim_names(shelf.shelf, eligible, strict=strict):
         address = replace(shelf, topic=topic)
         for name in names:
             found.setdefault(name, []).append(address)
@@ -744,10 +746,13 @@ def _merged_fields(old: Mapping[str, Any], supplied: Mapping[str, Any]) -> dict[
     return merged
 
 
+_RECORDED_FIELDS = frozenset({"claims", "sources"})  # fields only a write's own YAML records (``prepare_claim_write``)
+
+
 def _write_content(current: KnowledgeNote | None, content: str, mode: str,
                    old_str: str | None = None, summary: str | None = None,
-                   items: list | None = None, fields: dict[str, Any] | None = None) -> tuple[bytes, bool]:
-    """Prepare the bytes and say whether the supplied frontmatter set claims."""
+                   items: list | None = None, fields: dict[str, Any] | None = None) -> tuple[bytes, frozenset]:
+    """Prepare the bytes and say which recorded fields (``claims``, ``sources``) the supplied frontmatter set."""
     proposed = content.encode("utf-8")
     if mode == "edit":
         if current is None or current.parse_error:
@@ -760,7 +765,7 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
             body = compile_anchored_edits(body, [(old_str, content)])
         revised = {**(fields or {}), **({"summary": summary} if summary is not None else {})}
         if yaml_form({**current.metadata, **revised}) == yaml_form(current.metadata):
-            return current.raw[:body_start] + body.encode("utf-8"), "claims" in revised
+            return current.raw[:body_start] + body.encode("utf-8"), _RECORDED_FIELDS & frozenset(revised)
         # Revised fields (a YAML-only edit's, a summary) take the ordinary overwrite
         # merge below: each replaces its own field, every other field (unknown ones
         # too) survives, and the YAML preamble is re-rendered; the body bytes are kept as-is.
@@ -768,7 +773,7 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
         proposed = f"---\n{front}---\n{body}".encode("utf-8")
     elif mode == "append" and current is not None:
         separator = b"\n" if current.raw and not current.raw.endswith(b"\n") else b""
-        return current.raw + separator + proposed, False
+        return current.raw + separator + proposed, frozenset()
     source = parse_markdown_source(proposed, str(current.address.path) if current else "")
     old = current.metadata if current is not None else {}
     if source.frontmatter is None:
@@ -776,18 +781,18 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
             if current.parse_error:
                 raise ValueError("The current preamble is malformed; preserve its complete source when editing")
             if current.source.frontmatter_span:
-                return current.raw[:current.source.body_span.start_byte] + proposed, False
-            return proposed, False  # No forced migration of an existing plain Markdown note.
-        return b"---\ntype: note\n---\n\n" + proposed, False
+                return current.raw[:current.source.body_span.start_byte] + proposed, frozenset()
+            return proposed, frozenset()  # No forced migration of an existing plain Markdown note.
+        return b"---\ntype: note\n---\n\n" + proposed, frozenset()
     merged = _merged_fields(old, source.frontmatter)
     if current is None and (not isinstance(merged["type"], str) or not merged["type"].strip()):
         raise ValueError("A new note's type must be a non-empty string; any authored type is allowed")
-    explicit_claims = "claims" in source.frontmatter
+    explicit_fields = _RECORDED_FIELDS & frozenset(source.frontmatter)
     if yaml_form(merged) == yaml_form(source.frontmatter):
-        return proposed, explicit_claims
+        return proposed, explicit_fields
     # Unknown fields survive even when an author only supplies changed fields.
     front = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False).encode("utf-8")
-    return b"---\n" + front + b"---\n" + proposed[source.body_span.start_byte:], explicit_claims
+    return b"---\n" + front + b"---\n" + proposed[source.body_span.start_byte:], explicit_fields
 
 
 def _lifecycle_content(current: KnowledgeNote, mode: str, reason: str) -> bytes:
@@ -816,6 +821,7 @@ class KnowledgeWriteResult:
     held: dict[str, Any] | None = None  # a stale revision this note's tail holds: knowledge_versions.held_version
     show_source: bool = True  # a refused edit item or revert says why instead of resending the note
     claims: knowledge_versions.ClaimWrite | None = None
+    source_links: tuple[dict[str, Any], ...] = ()  # the accepted write's projection, captured under the shelf lock
 
 
 def _body_text(note: KnowledgeNote) -> str:
@@ -856,8 +862,8 @@ def write_knowledge_note(
     (``knowledge_edits.compile_edit_items``: exact ``{old_str, new_str}`` items in the
     original body, all or nothing; a refused item is ``edit_refused``, named). A
     ``content`` alone that is only a YAML block (``yaml_fields``) sets its fields
-    through the overwrite's merge and keeps every body byte; its ``claims`` field is
-    the turn's explicit write, adopted as an overwrite's.
+    through the overwrite's merge and keeps every body byte; its ``claims`` and
+    ``sources`` fields are the turn's explicit write, adopted as an overwrite's.
     ``mode=revert`` publishes the stored bytes of an earlier ``version`` of this
     note exactly (``knowledge_versions.find_version``: verified by sha256), so the
     new revision is that version; a version with other archive metadata is
@@ -959,13 +965,13 @@ def write_knowledge_note(
         if mode == "revert" and version != revision and isinstance(target, Exception):
             return KnowledgeWriteResult(False, f"version_unavailable: {target}", current, revision, show_source=False)
         try:
-            explicit_claims = False
+            explicit_fields: frozenset = frozenset()
             if mode == "revert":
                 raw = current.raw if version == revision else target.encode("utf-8")
             elif lifecycle:
                 raw = _lifecycle_content(current, mode, reason)
             else:
-                raw, explicit_claims = _write_content(current, content, mode, old_str, summary, items, fields)
+                raw, explicit_fields = _write_content(current, content, mode, old_str, summary, items, fields)
             if mode in {"append", "overwrite"} and summary is not None:  # the written note's summary-only edit
                 raw, _ = _write_content(_note(address, raw), "", "edit", None, summary)
         except EditRefused as exc:
@@ -973,12 +979,13 @@ def write_knowledge_note(
         except (ValueError, yaml.YAMLError) as exc:
             return KnowledgeWriteResult(False, f"invalid_note: {exc}", current, revision)
         updated = _note(address, raw)
-        if (mode == "overwrite" and writer == "turn" and explicit_claims and current is not None
+        explicit_claims = "claims" in explicit_fields
+        if (mode == "overwrite" and writer == "turn" and explicit_fields and current is not None
                 and _body_text(current).strip() and not _body_text(updated).strip()):
-            # An overwrite replaces the whole note: claims sent alone would erase it; a YAML-only edit keeps the body.
-            return KnowledgeWriteResult(False, "invalid_note: this overwrite sets claims and carries no body, so it would "
+            names = " and ".join(sorted(explicit_fields))
+            return KnowledgeWriteResult(False, f"invalid_note: this overwrite sets {names} and carries no body, so it would "
                                         f"erase the note's body ({body_chars(current)} characters); an overwrite replaces the "
-                                        "whole note: send its whole text with the claims list in its YAML, or the YAML alone "
+                                        f"whole note: send its whole text with the {names} list in its YAML, or the YAML alone "
                                         "with mode=edit, which keeps the body", current, revision)
         old_archive = {"archive": current.metadata["archive"]} if current and "archive" in current.metadata else {}
         new_archive = {"archive": updated.metadata["archive"]} if "archive" in updated.metadata else {}
@@ -993,18 +1000,20 @@ def write_knowledge_note(
                                         revision, show_source=False)
         claims = knowledge_versions.prepare_claim_write(
             address, current, updated, explicit=writer in ("turn", SEED_WRITER) and explicit_claims,
+            explicit_sources=writer in ("turn", SEED_WRITER) and "sources" in explicit_fields,
             **({"publication": knowledge_versions.latest_publication(rows, address),
                 "restored": not knowledge_versions.publication_bound_to_source(rows, address, writer, writer_input_ref)}
                if rows is not None else {}))
         unchanged = current is not None and raw == current.raw
         if unchanged and not (claims and claims.changed):
+            source_links = ()
             try:
                 if lifecycle or (claims and claims.needs_publication(revision)):
                     # Equal note bytes are no proof a prior index publication landed.
                     rebuild_knowledge_index(address)
                 if claims is not None:
                     # A restored publication is committed for this very source, so this write's identity lands with it.
-                    claims.publish(address, {key: value for key, value in (
+                    source_links = claims.publish(address, {key: value for key, value in (
                         ("task_id", task_id), ("mode", mode), ("writer", writer), ("focus", focus),
                         ("reason", reason), ("new_sha256", revision)) if value} if claims.restored else {}, revision)
             except (OSError, UnicodeDecodeError):
@@ -1014,7 +1023,7 @@ def write_knowledge_note(
                                          "old_body_chars": body_chars(current), "new_body_chars": body_chars(current),
                                          "change_chars": 0, "removed_chars": 0, "added_chars": 0, "removed_headings": [],
                                          "added_headings": [], "removed_sections": [], "body_changed": False,
-                                         "summary_changed": False}, claims=claims)
+                                         "summary_changed": False}, claims=claims, source_links=source_links)
         # A body edit keeps the preamble bytes; revised fields (a YAML-only edit's,
         # a summary beside an edit or append) may re-render them only if every other
         # field keeps its value (``type`` defaults, as the merge does), compared by exact YAML spelling.
@@ -1068,8 +1077,7 @@ def write_knowledge_note(
                 address.path.parent.mkdir(parents=True, exist_ok=True)
                 write_bytes_atomic(address.path, raw)
             rebuild_knowledge_index(address)
-            if claims is not None:
-                claims.publish(address, history, updated.revision)
+            source_links = claims.publish(address, history, updated.revision) if claims is not None else ()
             knowledge_versions.held_write(address, history)
         except (OSError, UnicodeDecodeError):
             try:
@@ -1078,4 +1086,5 @@ def write_knowledge_note(
                 observed = None
             return KnowledgeWriteResult(False, "publication_incomplete", observed, revision,
                                         delta if observed is not None and observed.raw == raw else None, history_ref)
-        return KnowledgeWriteResult(True, "saved", updated, revision, delta, history_ref, previous, claims=claims)
+        return KnowledgeWriteResult(True, "saved", updated, revision, delta, history_ref, previous, claims=claims,
+                                    source_links=source_links)
