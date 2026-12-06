@@ -531,12 +531,11 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const glyphs = liveGlyphs(facts);
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
-            const answer = answers[to];
-            if (answer) {
-                const words = row.querySelector('[data-settings-answer]');
-                if (words.textContent !== answer.text) words.textContent = answer.text;
-                paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
-            }
+            // A row whose facts no longer say anything (its last page-module case went before its reads) says nothing.
+            const answer = answers[to] || { text: '', owner: false };
+            const words = row.querySelector('[data-settings-answer]');
+            if (words.textContent !== answer.text) words.textContent = answer.text;
+            paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
         });

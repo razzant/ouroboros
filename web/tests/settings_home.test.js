@@ -400,6 +400,25 @@ test('the card and the Extensions row follow the page\'s module facts in place; 
     assert.equal(listeners.size, 0, 'the home lets the runtime go');
 });
 
+test('the Extensions row keeps no count of a case that is gone, also before its skills and MCP reads settled', async (t) => {
+    const { content } = world(t);
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+    t.after(() => store.dispose());
+    let facts = moduleFacts({ faults: ['voice:stt'] });
+    const listeners = new Set();
+    const modules = { pageModuleFacts: () => facts, onFactsChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    // Mounted and not yet on screen: nothing is read, so the case alone answers the row.
+    const home = mountSettingsHome(content, { open() {}, store, modules, ctx: { ws: { isConnected: () => true } } });
+    t.after(() => home.dispose());
+    const row = content.querySelector('[data-settings-open="page:skills"]');
+    const said = () => [row.querySelector('[data-settings-answer]').textContent, row.querySelector('.settings-door-mark').dataset.hue || ''];
+    assert.deepEqual(said(), ['1 needs you', 'owner']);
+    facts = moduleFacts();
+    listeners.forEach((fn) => fn());
+    assert.deepEqual(said(), ['', 'ink'], 'the case cleared: the row says nothing of it and has no owner mark from it');
+    assert.equal(row.querySelector('.settings-door-mark').hidden, true);
+});
+
 test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {
     const { content } = world(t);
     const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
