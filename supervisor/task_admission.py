@@ -22,6 +22,7 @@ from ouroboros.task_results import (
     STATUS_REQUESTED,
     STATUS_SCHEDULED,
     load_task_result,
+    initial_card,
     write_task_result,
 )
 from ouroboros.store import StoreError, acquisition_budget
@@ -473,61 +474,57 @@ def prestart_returned_unsent(task: dict, stored: Optional[dict] = None) -> dict:
     return {}
 
 
-def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bool = True,
-                                   prepare_admission: Optional[Callable[[dict], bool]] = None, **enqueue_kwargs: Any) -> Any:
-    """Admit a host producer's row together with its positive scheduled receipt.
+# A host admission's own hold on its row while its receipt is undecided: published outside Q (a durable one), or read
+# back unknown (a required one). The chooser, the tick's unreadable-store terminalization and a returning stop's names
+# skip it, readers judge it held (``room_reader.DISPATCH_HOLDS``), and no snapshot field or answer carries it, so a
+# saved copy is an ordinary unnamed row the next start holds for Resume (``queue_snapshot``). An admitted answer ends
+# it, or later its own receipt read accepted once written (``queue.release_read_receipts``); otherwise it stays on its
+# object, queued or withdrawn (no earlier copy reads as accepted). ``queue.enqueue_with_admission_receipt`` sets it.
+ADMISSION_RECEIPT_HOLD = "_admission_receipt_hold"
 
-    Optional host preparation runs after queue validation and before the receipt;
-    a refusal removes the still-unobserved row. It must never dispatch work.
-    Append and receipt are ONE Q transaction, so no worker observes the row
-    first; hold release later reads this receipt, never an absent result. A
-    receipt proved missing rolls the unobserved row back as a typed refusal, or
-    keeps it receipt-less when not ``receipt_required``. An unreadable readback
-    retains custody with the receipt unconfirmed: that return proves no receipt,
-    so hold release still reads it and assignment still persists dispatch first.
-    A consciousness root's allowance is read before Q, as ``enqueue_task`` does.
-    """
-    from supervisor import queue
 
-    if enqueue_kwargs.get("consciousness_window") is None and not enqueue_kwargs.get("restoring_snapshot"):
-        window = queue.consciousness_admission_window(task)
-        if window is not None:
-            enqueue_kwargs["consciousness_window"] = window
-    with queue.prepared_root_billing(task), queue._queue_lock:  # the ledger read happens before the lock
-        admitted = queue.enqueue_task(task, **enqueue_kwargs)
-        if not isinstance(admitted, dict) or admitted.get("_admission_blocked"):
-            return admitted
-        if prepare_admission is not None:
-            try:
-                prepared = prepare_admission(admitted)
-            except Exception:
-                log.warning("Host admission preparation failed; unobserved row removed", exc_info=True)
-                prepared = False
-            if not prepared:
-                queue.PENDING[:] = [row for row in queue.PENDING if row is not admitted]
-                return {**admitted, "_admission_blocked": "admission_preparation_failed",
-                        "_admission_never_admitted": True}
-        tid, token = str(admitted.get("id") or ""), uuid.uuid4().hex
-        try:
-            write_task_result(queue.DRIVE_ROOT, tid, STATUS_SCHEDULED, strict_existing_dict=True, create_only=True,
-                              chat_id=admitted.get("chat_id"), root_task_id=admitted.get("root_task_id") or tid,
-                              metadata=admitted.get("metadata") if isinstance(admitted.get("metadata"), dict) else {},
-                              **{key: admitted[key] for key in ("suggested_name",) if admitted.get(key)},
-                              host_admission={"token": token, "status": "accepted"},
-                              result="Task accepted and scheduled.")
-        except Exception:
-            log.warning("Host admission receipt write raised for %s; reading it back", tid, exc_info=True)
-        try:
-            stored = load_task_result(queue.DRIVE_ROOT, tid, strict=True) or {}
-        except Exception:
-            log.warning("Host admission receipt for %s is unreadable; custody retained", tid, exc_info=True)
-            return admitted
-        if (stored.get("status") == STATUS_SCHEDULED and (stored.get("host_admission") or {}).get("token") == token
-                or not receipt_required):
-            return admitted
-        queue.PENDING[:] = [row for row in queue.PENDING if row is not admitted]
-        return {**admitted, "_admission_blocked": "scheduled_result_persist_failed", "_admission_never_admitted": True,
-                "_admission_detail": "its durable scheduled receipt could not be persisted"}
+def _host_receipt(drive_root: Any, row: Dict[str, Any], token: str, *, write: bool = True,
+                  physical_root: bool = False) -> str:
+    """Under Q, this admission's scheduled receipt: ``landed``, ``absent`` (read back: no record), ``unknown``
+    (unreadable, or its own seed left pending) or ``occupied`` (another record, never rewritten). It is the row's whole
+    first card (``initial_card``), its input and kind included. Only a control's ``pending`` seed of this row is
+    completed, with what it lacks, in the write that checks it; a returned receipt needs no readback.
+    ``write=False`` reads only: no receipt of it may land (unsaved, or missed by a returning stop's list).
+    ``physical_root``: an update's optional resolver keeps its former independent card root (its row's
+    ``root_task_id`` or its own id); its metadata still names the earlier budget's root."""
+    tid = str(row.get("id") or "")
+    fields = {**initial_card(row), "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+              "host_admission": {"token": token, "status": "accepted"}, "result": "Task accepted and scheduled."}
+    if physical_root:
+        fields["root_task_id"] = row.get("root_task_id") or tid
+    def completed_seed(existing: Dict[str, Any], _incoming: Any) -> Optional[Dict[str, Any]]:  # None: nothing written
+        return None if _own_receipt(existing, token) != "pending" else {
+            key: value for key, value in fields.items() if key == "host_admission" or key not in existing}
+    try:
+        stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
+                                   create_only=True, **fields) if write else {}
+        if _own_receipt(stored, token) == "pending":
+            stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
+                                       _field_projector=completed_seed, **fields)
+        if _own_receipt(stored, token) == "accepted":
+            return "landed"
+    except Exception:
+        log.warning("Host admission receipt write raised for %s; reading it back", tid, exc_info=True)
+    try:
+        stored = load_task_result(drive_root, tid, strict=True) or {}
+    except Exception:
+        log.warning("Host admission receipt for %s is unreadable; custody retained", tid, exc_info=True)
+        return "unknown"
+    own = _own_receipt(stored, token)
+    if stored and not own:
+        log.warning("Host admission %s: its task id holds a record it did not write; that record is kept", tid)
+    return {"accepted": "landed", "pending": "unknown"}.get(own) or ("occupied" if stored else "absent")
+
+
+def _own_receipt(stored: Any, token: str) -> str:  # "accepted", "pending" (a control's seed, still scheduled) or ""
+    receipt = stored.get("host_admission") if isinstance(stored, dict) else None
+    status = receipt.get("status") if isinstance(receipt, dict) and receipt.get("token") == token else ""
+    return status if status == "accepted" or (status == "pending" and stored.get("status") == STATUS_SCHEDULED) else ""
 
 
 def record_project_dispatch_possible(task: dict) -> bool:

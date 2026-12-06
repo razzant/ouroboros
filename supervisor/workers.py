@@ -2087,6 +2087,7 @@ def _drop_cancelled_pending() -> bool:
         )
         from supervisor.ended_work_helpers import closes_only_parked_row
         from supervisor.restart_retention import conserve_unreadable_pending
+        from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
         log.error(
             "Pending task-result authority imports are unavailable; assignment is blocked",
@@ -2161,9 +2162,10 @@ def _drop_cancelled_pending() -> bool:
                 )
                 survivors.extend(pending_rows[index:])
                 break
-            if marker is not None or not tid or conserve_unreadable_pending(t):
+            if marker is not None or not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
                 # Saved pauses and accepted Project work keep their same row;
-                # each continuation's existing hold remains its authority.
+                # each continuation's existing hold remains its authority. An
+                # admission held for its receipt stays unknown, never failed here.
                 survivors.append(t)
             else:
                 survivors.append(_make_terminalization_retry_task(

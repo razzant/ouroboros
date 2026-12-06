@@ -175,7 +175,7 @@ _PENDING_FIELDS = (
     '_skip_post_task_synthesis',
     'image_source_ref', 'image_mime', 'image_caption',
     'attachment_manifest', 'attachment_images', 'attachments',
-    '_attempt', 'review_reason', 'review_source_task_id', '_budget_pause', '_park_confirmation',
+    '_attempt', 'review_reason', 'review_source_task_id', 'reviewer', '_budget_pause', '_park_confirmation',
     'budget_resumed_at', '_terminalization_retry', '_cancel_intent_authority_hold', '_owner_wait_resume',
     '_budget_pause_resume', '_budget_pause_hold', '_resume_selection', '_continuation_prepared', '_admission_owner_token',
     '_is_direct_chat', '_presence_turn', 'source', 'detached_at', 'detached_by', '_placement_folder',
@@ -319,7 +319,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     from supervisor.budget_resume import resume_hold_requires_fence, revoke_exact_budget_resume
     from supervisor.events_budget import (HOLD_OWNER_RESTART, HOLD_PANIC, HOLD_RESTORE_REFUSED_PREFIX,
                                           budget_hold_fact, hold_budget_row, hold_restored_budget_pause)
-    from supervisor.restart_retention import (fresh_return_transaction, hold_after_stop, hold_for_owner_restart,
+    from supervisor.restart_retention import (fresh_return_transaction, hold_after_stop,
                                               hold_stopped_queue, never_started, park_saved_pause, pause_ids,
                                               recover_saved_running, resettle_pause, returned_before_body, retained_pending,
                                               saved_step_refusal, HOLD_SAVED_SLEEP_RECOVERY, unseen_pause)
@@ -543,7 +543,9 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                 row = hold_stopped_queue(dict(task), _queue().DRIVE_ROOT, stop_door, proof=returned,
                                          persist_result=returned is not None)
             elif owner_restart and (never_started(task) and schedule_replay or recheck):
-                row = hold_for_owner_restart(dict(task), _queue().DRIVE_ROOT)
+                # A saved row with no card (an admission whose receipt is unknown, saved unnamed) gets no new one:
+                # a held queue row stays its only record, as every other door keeps it (``hold_stopped_queue``).
+                row = hold_after_stop(dict(task), _queue().DRIVE_ROOT, HOLD_OWNER_RESTART, existing_result_only=True)
             elif (owner_restart and (not schedule_replay or not never_started(task))
                   or (dispatch == "possible" or verdict == "possible") and not project_hold and (
                       not schedule_replay or (saved_refusal := saved_step_refusal(task, _queue().DRIVE_ROOT)))):

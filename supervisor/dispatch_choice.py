@@ -156,10 +156,11 @@ def _kept(queue: Any, row: Dict[str, Any], index: tuple, memo: Dict[tuple, str])
 def _repairable(row: Dict[str, Any]) -> bool:
     """A selection C2 decides and, when superseded, repairs: no other hold owns the row (the chooser's condition)."""
     from supervisor.events_budget import budget_hold_fact
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
     return bool(_carrier(row) and not row.get("_owner_hold") and not row.get("_project_admission_restore_hold")
-                and not row.get(_assignment()._LAUNCH_CLAIM) and not isinstance(row.get("_budget_pause"), dict)
-                and budget_hold_fact(row) is None)
+                and not row.get(ADMISSION_RECEIPT_HOLD) and not row.get(_assignment()._LAUNCH_CLAIM)
+                and not isinstance(row.get("_budget_pause"), dict) and budget_hold_fact(row) is None)
 
 
 def _drives(queue: Any) -> Dict[str, Any]:
