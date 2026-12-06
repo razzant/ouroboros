@@ -283,6 +283,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     chat_annotation: Dict[str, Any]  # the routing outcome shown on an owner message
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
+    project_row_address: str  # a Main completion copy's answer row in its Project, as live (an older copy's, derived on read)
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
     # retained card input, not bubble text.
     opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]

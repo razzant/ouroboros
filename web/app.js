@@ -775,21 +775,25 @@ function closeProjectPanel({ sync = true, reveal = false } = {}) {
     void acknowledgeMainAfterPaint();  // Main is the room on screen again: what came while it was covered is read now
 }
 
-async function openProjectPanel(project, { closeDrawer = true, openOnly = false, taskId = '', quizId = '', sourceReveal = null, pointer = false, latest = false, map = false } = {}) {
+async function openProjectPanel(project, { closeDrawer = true, openOnly = false, taskId = '', quizId = '', sourceReveal = null, answer = null, pointer = false, latest = false, map = false } = {}) {
     if (sourceReveal && !sourceReveal.current()) return null;
     // A reference may carry a stale deleting/closed projection. It still names an id that must be checked against the
     // registry before we decide whether to stay put; rejecting it here would skip the exact lookup and hide the reason.
     if (!project?.id) return;
     const navigation = ++projectNavigationGeneration;
+    // A door's jump (`answer`) and the reveal it starts are one navigation, by its claim: the generation it holds and the
+    // return layer it pushed (page_navigation.js `continues`). A row that moved continues it and takes it over here.
+    const claim = sourceReveal?.continues || (answer ? { navigation, layer: null } : null);
+    if (claim) claim.navigation = navigation;
     if (navState.activeProjectId === project.id) {
         if (map) layers.batch(() => pageNavigation.clear());
         if (closeDrawer && navState.mobileDrawerOpen) setMobileDrawerOpen(false);
         if (!openOnly) { layers.back('project-toggle'); return; }
-        if (!sourceReveal && !latest && !(taskId && quizId)) return;
+        if (!sourceReveal && !answer && !latest && !(taskId && quizId)) return;
         const inst = projectInstances.get(project.id);
         // A notification also supersedes an older reveal and its paint in the room already on screen.
         if (latest && !sourceReveal && !(taskId && quizId)) { projectReveals.delete(project.id); cancelProjectPaint(project.id, inst); }
-        return landInProject(freshProjectRow(project), inst, { taskId, quizId, latest, sourceReveal, navigation });
+        return landInProject(freshProjectRow(project), inst, { taskId, quizId, latest, sourceReveal, answer, navigation, claim });
     }
     const origin = pageNavigation.capture();
     // The room is the registry's. A row that names its room is its caller's own answer (or the row pressed in the list)
@@ -805,7 +809,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
         // One paint for the whole step (the sync below): a handover leaves the room that was on screen.
         let inst, built = false;
         const movedToChat = await showPage('chat', { map, origin, key: `project:${project.id}`, closeProject: false, closeDrawer: false, sync: false,
-            current: () => navigation === projectNavigationGeneration && (!sourceReveal || sourceReveal.current()),
+            continues: claim, current: () => navigation === projectNavigationGeneration && (!sourceReveal || sourceReveal.current()),
             enter: () => {
         // A document Main had open (a modal over the whole app) closes rather than sit over the room. Covered (a phone,
         // a finger's docked column), Main leaves with it; docked beside the room it stays on screen and live.
@@ -846,7 +850,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
         syncNavigationState();
         } });
         if (movedToChat === false || navigation !== projectNavigationGeneration) return;
-        return await landInProject(project, inst, { taskId, quizId, latest, sourceReveal, navigation,
+        return await landInProject(project, inst, { taskId, quizId, latest, sourceReveal, answer, navigation, claim,
             forcePaint: !inst.hasPaintedHistory?.(), why: built ? { reason: 'open' } : null });
     } finally {
         projectPanelOpeningSince = 0;
@@ -855,23 +859,64 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
 
 // Once visible, the room returns where it was left; following the newest message, unread lands on what arrived last
 // (DESIGN "Unread"); left reading older history, it is put back there (chat.js `resume`); a notification lands latest.
-async function landInProject(project, inst, { taskId, quizId, latest, sourceReveal, navigation, forcePaint = false, why = null }) {
+async function landInProject(project, inst, { taskId, quizId, latest, sourceReveal, answer = null, navigation, claim = null, forcePaint = false, why = null }) {
     if (sourceReveal) {
         const reveal = {};
         projectReveals.set(project.id, reveal);
         cancelProjectPaint(project.id, inst);
         try {
-            return await inst.revealSource(sourceReveal.address,
-                () => navigation === projectNavigationGeneration, sourceReveal.page, { locate: sourceReveal.locate });
+            // The reveal claims the navigation it begins in, this one (chat_reply.js `reveal`): a later one drops its
+            // landing; the reading claim it holds is the room's own.
+            return await inst.revealSource(sourceReveal.address, undefined, sourceReveal.page, { locate: sourceReveal.locate });
         } finally {
             if (projectReveals.get(project.id) === reveal) projectReveals.delete(project.id);
         }
     }
+    if (answer?.address || answer?.task_id) return landOnAnswer(project, inst, answer, navigation, claim, { forcePaint, why });
     if (taskId && quizId) return revealProjectQuestion(project, inst, taskId, quizId);
     void (latest ? inst?.showLatest?.({ arrive: projectUnread(project) }) : inst?.resume?.(projectUnread(project)));
     void inst?.revealQuestion?.();  // a plain landing cancels any pending question reveal
     // ACK the exact painted revision; chat.js owns the receipt and skips redundant reads.
     await acknowledgeProjectAfterPaint(project, inst, { forcePaint, why });
+}
+
+// A Main completion copy's door (DESIGN "Project completion mirror"): the answer's own saved row, landed like an exact
+// quote from inside its Project (another room's row is followed there once). A copy naming no row, or a row the room
+// cannot show, lands on the work it ended and says so in that room, above its composer; with neither, the room opens
+// as it would. A door that names only its work (an ending without an authored answer) says just that this work could
+// not be shown. A gesture or a later navigation drops the rest of it (`null`), toasts included.
+async function landOnAnswer(project, inst, { address = '', task_id: taskId = '', shown = false }, navigation, claim, plain) {
+    const current = () => navigation === projectNavigationGeneration;
+    const reveal = {};
+    projectReveals.set(project.id, reveal);
+    cancelProjectPaint(project.id, inst);
+    let result = null, work = null;
+    try {
+        // Each reveal is the room's own, as a quote's jump is (chat_reply.js `reveal`: a gesture, a newer reveal or the
+        // room leaving the screen drops it), and the door's by its `claim` alone: any other navigation drops its landing
+        // and what it would say, never the live edge of a reader who was following it. A row that moved is followed into
+        // its room by a navigation that continues the door's jump (that claim), so one Back returns where the door was
+        // pressed; it takes the claim over, and this landing's own generation guards the rest.
+        if (address) {
+            result = await inst.revealSource(address, undefined, null, { continues: claim });
+            if (!result || result.state === 'found' || !current()) return result;
+        }
+        if (taskId) {
+            work = await inst.revealSource(`task:${taskId}`, undefined, null, { continues: claim });
+            if (!work || !current()) return work;
+        }
+    } finally {
+        if (projectReveals.get(project.id) === reveal) projectReveals.delete(project.id);
+    }
+    const name = project.name || project.id, landed = work?.state === 'found';
+    const said = address ? (landed ? 'Could not show this answer in “{name}”. Showing its work.' : 'Could not show this answer in “{name}”.')
+        : shown ? (landed ? 'This answer’s exact place in “{name}” is not known. Showing its work.' : 'This answer’s exact place in “{name}” is not known.')
+            : landed ? '' : 'Could not show this work in “{name}”.';
+    if (said) showToast(fmt(said, { name }), 'info', { host: inst?.page });
+    if (landed || work?.left || result?.left) return work || result;
+    void inst?.resume?.(projectUnread(project));
+    await acknowledgeProjectAfterPaint(project, inst, plain);
+    return work || result;
 }
 
 // The data profile a registry answer speaks for (CLIENT_CONTRACT §6): the one it names, else this document's where its
@@ -912,11 +957,13 @@ async function resolveProjectRoom(project, navigation) {
     return null;
 }
 
-// Resolve and read the exact destination before switching; failed lookups retain room/composer state.
-async function revealQuotedSource(address, chatId, isCurrent, locate = null) {
-    const navigation = projectNavigationGeneration;
+// Resolve and read the exact destination before switching; failed lookups retain room/composer state. A jump is the
+// navigation it was pressed in (`continues`: its claim, minted at the press by `claim` below): a later one drops it.
+async function revealQuotedSource(address, chatId, isCurrent, locate = null, continues = null) {
+    const navigation = continues ? continues.navigation : projectNavigationGeneration;
     const origin = pageNavigation.capture();
     const current = () => navigation === projectNavigationGeneration && isCurrent();
+    if (!current()) return null;
     let project = null, page = null;
     if (chatId !== 1) {
         const data = await fetchJson(`/api/projects?chat_id=${encodeURIComponent(chatId)}`);
@@ -935,12 +982,16 @@ async function revealQuotedSource(address, chatId, isCurrent, locate = null) {
         const matches = address.startsWith('task:') ? page.anchor.task_id === address.slice(5)
             : page.anchor.row_address === address && page.anchor.chat_id === chatId;
         if (!matches) return { state: 'unknown' };
-        if (project) return openProjectPanel(project, { openOnly: true, sourceReveal: { address, page, current: isCurrent, locate } });
+        if (project) return openProjectPanel(project, { openOnly: true, sourceReveal: { address, page, current: isCurrent, locate, continues } });
     }
-    if (await showPage('chat', { reveal: true, origin }) === false) return null;
-    const showing = projectNavigationGeneration;
-    return mainChat.revealSource(address, () => showing === projectNavigationGeneration, page, { locate });
+    if (await showPage('chat', { reveal: true, origin, continues }) === false) return null;
+    return mainChat.revealSource(address, undefined, page, { locate });  // it claims the navigation it begins in, this one
 }
+// A reveal's claim (chat_reply.js `reveal`): the navigation it belongs to, and the return layer its jump pushes. A press
+// (a quote's or a row link's jump) begins its own, which supersedes one still on its way (a door awaiting its room);
+// `current` says whether a later navigation superseded a claim, a door's or a press's alike.
+revealQuotedSource.claim = (press = false) => ({ navigation: press ? ++projectNavigationGeneration : projectNavigationGeneration, layer: null });
+revealQuotedSource.current = (claim) => claim.navigation === projectNavigationGeneration;
 
 window.addEventListener('ouro:open-task', async ({ detail }) => {
     if (!detail?.task_id || !Number.isSafeInteger(detail.chat_id) || detail.chat_id < 1) return;
@@ -1351,7 +1402,7 @@ window.addEventListener('ouro:open-project', (event) => {
     const project = event?.detail?.project;
     if (!project?.id) return;
     openProjectPanel({ id: String(project.id), name: project.name }, { openOnly: true, taskId: event.detail.task_id || '',
-        quizId: event.detail.quiz_id || '', pointer: event.detail.pointer === true });
+        quizId: event.detail.quiz_id || '', pointer: event.detail.pointer === true, answer: event.detail.answer || null });
 });
 
 // A contribution's `open.tab` or a placed card's door (contributions.js): the Widgets page, at the card it names once

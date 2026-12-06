@@ -4659,6 +4659,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-underline-offset: 2px;
 }
 .md-link:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.md-row-link { cursor: pointer; }
 
 /* Prevent wide tables from breaking bubble layout. */
 .md-table-wrap {
@@ -11669,12 +11670,6 @@ html[data-layout="stack"] .project-panel {
 .document-reader-markdown p { margin-block: var(--space-3); }
 /* Headings take the chat reading ladder (with the rich-answer rules above). */
 .document-reader-markdown > :first-child { margin-block-start: 0; }
-
-/* A relative or refused link has no destination here: it reads as its words. */
-.document-reader-markdown a.md-link:not([href]) {
-    color: inherit;
-    text-decoration: none;
-}
 
 .document-reader-source {
     margin-block: 0;

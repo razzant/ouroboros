@@ -548,6 +548,14 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                     log.debug("legacy completion metadata unavailable for %s; keeping retained text", task_id, exc_info=True)
                     result = {}
             progress_meta = completion_event_view(ctx.DRIVE_ROOT, {**evt, "progress_meta": progress_meta or {}}, result).get("progress_meta")
+        if evt.get("system_type") == "project_completion_summary" and progress_meta and not progress_meta.get("project_row_address"):
+            # A copy that did not name its answer's row (queued before, or unknown when published) names it as a history
+            # read does (``copied_answer_row``), so its door opens that answer at once; the event's own bytes stay.
+            from ouroboros.project_completion_facts import copied_answer_row
+
+            if named := copied_answer_row(ctx.DRIVE_ROOT, {**progress_meta, "system_type": "project_completion_summary", "task_id": task_id}):
+                progress_meta = dict(progress_meta)
+                progress_meta["project_row_address"] = named["project_row_address"]
         if progress_meta and "executor_observation" in progress_meta:
             progress_meta = dict(progress_meta)
             observation = executor_observation_meta(

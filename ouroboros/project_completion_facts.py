@@ -1,10 +1,14 @@
 """Task completion facts frozen in the Main mirror and projected from recorded room history."""
 from __future__ import annotations
 
+import logging
+
 from ouroboros.chat_references import origin_reply
 from ouroboros.cost_projection import carry_cost_meta
 from ouroboros.outcomes import _merge_objective_warning, normalize_outcome_axes
 from ouroboros.task_finalization import schedule_report_run
+
+log = logging.getLogger(__name__)
 
 
 def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) -> dict:
@@ -25,6 +29,9 @@ def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) 
         facts["wake_summary"] = result["wake_summary"]  # the root's own closing sentence, for its Main portal (DESIGN)
         if _sentence_gave_name(task, result, metadata):  # frozen: the only proof its portal's name has that origin
             facts["named_by_summary"] = True
+    # Main is published once the answer is no longer owed (``terminal_projection._publication_inputs``), so its row
+    # is saved by now; unknown now, the copy's read derives it from the whole answer it keeps (``copied_answer_row``).
+    facts.update(answer_row(root, {**result, "task_id": task_id}))
     return facts
 
 
@@ -38,6 +45,29 @@ def _sentence_gave_name(task: dict, result: dict, metadata) -> bool:
     titled = any(str(row.get("title") or "").strip() for row in (task, result))
     return (bool(names) and not titled and names[0] == first_sentence(result["wake_summary"])
             and summary_names_run(metadata, {**task, **result}.get("task_contract")))
+
+
+def answer_row(root, row: dict, *, answer: str = "") -> dict:
+    """``{project_row_address}``: the saved row that delivered the answer of ``row``'s task, where its Main copy's
+    door lands (DESIGN "Project completion mirror"; ``terminal_projection.delivered_answer_address``), else ``{}``."""
+    from ouroboros.terminal_projection import delivered_answer_address
+
+    try:
+        address = delivered_answer_address(root, row, answer=answer)
+    except Exception:
+        log.debug("Answer row of %s unknown", row.get("task_id"), exc_info=True)
+        return {}
+    return {"project_row_address": address} if address else {}
+
+
+def copied_answer_row(root, entry: dict) -> dict:
+    """A Main completion copy that did not name its answer's row: the row of the answer whose whole text it kept
+    (``completion_answer``), derived when it is read, or delivered late (``events_chat_delivery``, a copy queued before
+    or unknown when published). ``{}`` for every other row."""
+    answer, tid = entry.get("completion_answer"), str(entry.get("task_id") or "")
+    if (entry.get("system_type") or entry.get("type")) != "project_completion_summary" or entry.get("project_row_address"):
+        return {}
+    return answer_row(root, {"task_id": tid}, answer=answer) if tid and isinstance(answer, str) and answer else {}
 
 
 def recorded_attempt(row):

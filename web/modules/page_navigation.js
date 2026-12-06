@@ -20,10 +20,17 @@ export function createPageNavigation({ layers, capture, canLeave, land = () => {
         const target = pressed?.eventPhase ? pressed.target : null;
         return capture(opener || target?.closest?.('button, a, [role="button"], [role="tab"]') || target || doc.activeElement);
     };
-    async function go(key, commit, { map = false, row = '', opener, origin = currentPlace(opener), current = () => true, resume = false } = {}) {
+    async function go(key, commit, { map = false, row = '', opener, origin = currentPlace(opener), current = () => true, resume = false,
+        continues = null } = {}) {
         const fromKey = pressed?.eventPhase ? pressed.detail === 0 : false;  // a key's click (Enter, Space) counts none
         // A source owns its claim until this commit; covering its room then transfers ownership to the destination.
         if (await canLeave(key) === false || !current()) return false;
+        // A jump that continues another (`continues`: its claim, app.js; a door's landing following its row into another
+        // room) is that one jump: its Back returns where the first was pressed, never through the room between. Only
+        // the return layer that jump pushed is its own; one it found on screen belongs to an earlier visit.
+        const through = continues?.layer && !map && layers.returnPage?.()?.id === continues.layer ? layers.returnPage() : null;
+        const skipped = through ? origin : null;
+        if (through) origin = through.returnTo;
         // A jump lets go of the page it leaves. A map choice is pressed in the sidebar or drawer, which stays: its row
         // keeps the focus, the opener a layer the commit opens gives it back to (layers.js), and the room it leaves
         // keeps its selection (WebKit drops a selection with the focus a blur takes from its room); a jump's room keeps
@@ -31,6 +38,7 @@ export function createPageNavigation({ layers, capture, canLeave, land = () => {
         if (map !== true && origin.key !== key) { leave(); doc.activeElement?.blur?.(); }
         let id = null;
         layers.batch(() => {
+            if (through) layers.remove(through.id);  // its return is this jump's now
             if (map === true) clear(); // sidebar/drawer; a section's own list and tabs keep the visit
             else if (!map && origin.key !== key) {
                 id = `page-return-${++serial}`;
@@ -49,9 +57,12 @@ export function createPageNavigation({ layers, capture, canLeave, land = () => {
                         return true;
                     } });
             }
+            if (continues) continues.layer = id;
             commit();
             if (!map && origin.key !== key && !row && !resume) land();
         });
+        skipped?.release?.();
+        if (through && !id) origin.release?.();  // it came back where the first was pressed: nothing to return to
         // A jump made from a key leaves focus on the active layer's round Back (a row it asked for keeps its own); a
         // pointer's jump leaves focus where the page puts it.
         const backId = layers.page?.()?.id || id;
