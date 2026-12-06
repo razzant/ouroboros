@@ -678,17 +678,40 @@ def disclose_subject_delta(ctx, pre_fingerprint):
     return fact
 
 
+def subject_moves(repo, targets) -> bool:
+    """Whether staging TARGETS would change the index: one differs from its working file, or the release sync
+    would write. Asked before the lock (``collected_open_peer``) and again under it, before staging."""
+    from ouroboros.commit_admission import _version_sync_due
+    from ouroboros.tools.git_vcs_ops import _scope_changes
+    from ouroboros.tools.release_sync import sync_release_metadata
+
+    moved = bool(targets) and any(state[1] != " " for state, _path in _scope_changes(
+        repo, [f":(literal){name}" for name in targets]))
+    return moved or (_version_sync_due(repo, targets) and bool(sync_release_metadata(str(repo), write=False)))
+
+
+def moved_peer_refusal(attribution, staged):
+    """Under the lock, a pre-lock peer whose subject moved lends no retained composition (``_selection_changed``): a
+    call relying on it, an uncertain staged path it did not name, is refused before any sync or staging, its index
+    as the open wave left it; ``None`` lets any other call stage as a new subject under the ordinary rules."""
+    selection = (attribution or {}).get("selection") or {}
+    unnamed = sorted((set((attribution or {}).get("uncertain") or []) & set(staged))
+                     - set(selection.get("explicit_uncertain") or []))
+    return {"status": "blocked", "block_reason": "review_binding", "message": (
+        "⚠️ REVIEW_SELECTION_CHANGED_BLOCKED: a selected file changed after this call matched its retained open "
+        f"review, and this call did not explicitly select its uncertain paths: {', '.join(unnamed)}. Nothing was "
+        "synced, staged or dispatched and no commit was created; the index stays as that review left it and the "
+        "files remain. Name the paths you intend to review.")} if unnamed else None
+
+
 def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths):
     """The open frozen attempt this call collects exactly, known before any effect: the index already
     holds its subject under this intent (``commit_gate.exact_open_peer``) and staging changes nothing
     (each path to stage, the retained ones when omitted, equals its working file; the release sync
     writes nothing). Only that collection keeps a retained composition; a distinct intent, or newer
     bytes under the same intent, is a new subject under the ordinary selection rules."""
-    from ouroboros.commit_admission import _version_sync_due
     from ouroboros.tools import git as git_mod
     from ouroboros.tools.commit_gate import exact_open_peer
-    from ouroboros.tools.git_vcs_ops import _scope_changes
-    from ouroboros.tools.release_sync import sync_release_metadata
 
     if not getattr(ctx, "_review_open_peers", None):
         return None
@@ -701,12 +724,10 @@ def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths
             return None
         targets = ([git_mod.safe_relpath(path) for path in paths if str(path).strip()] if paths is not None
                    else sorted(git_mod._staged_index(repo)))
-        moved = bool(targets) and any(state[1] != " " for state, _path in _scope_changes(
-            repo, [f":(literal){name}" for name in targets]))
-        synced = _version_sync_due(repo, targets) and bool(sync_release_metadata(str(repo), write=False))
+        moved = subject_moves(repo, targets)
     except Exception:
         return None
-    return None if moved or synced else peer
+    return None if moved else peer
 
 
 def _selection_changed(ctx, retry_key):

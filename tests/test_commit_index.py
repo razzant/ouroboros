@@ -12,6 +12,9 @@ every attributed candidate, and says before Git how the staged tree differs from
 
 #2715: a staged merge keeps MERGE_HEAD, MERGE_MODE and MERGE_MSG through preparation, every unstaging
 exit and the author's continuation, so the commit lands with the reviewed ordered parents.
+
+#3544: a version, flag or intent the index already holds is never staged over; every exit without a commit
+undoes only what the call itself changed, while it can still tell, and the owner's staged version is what lands.
 """
 from __future__ import annotations
 
@@ -29,7 +32,10 @@ from ouroboros.mutation_attribution import capture_mutation_baseline, resolve_at
 from ouroboros.review_ledger import CouplingOutcome
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.tools import git, review_helpers
+from ouroboros.tools.git_plumbing import OwnStaging, _head_identity
+from ouroboros.tools.patch_staging import index_entries
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.tool_result import _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar
 from tests._review_change_fixtures import CONTINUATION_DROPS, LANDING_DECISION, returned_reference
 
 
@@ -1047,19 +1053,23 @@ def _public_door():
 
 @pytest.mark.parametrize(("selection", "cwd"), [("whole_tree", "."), ("whole_tree", "contrib"), ("selected", ".")])
 def test_unstaging_resets_the_staged_paths_and_keeps_a_staged_merge(task, selection, cwd):
-    """Both unstaging forms are path resets and keep MERGE_HEAD, MERGE_MODE and MERGE_MSG byte for byte; the
-    whole-tree form names ``:/``, so from a subdirectory it still resets the whole index. Files stay as they are."""
+    """Both unstaging forms keep MERGE_HEAD, MERGE_MODE and MERGE_MSG byte for byte: the whole-tree form is a path
+    reset naming ``:/``, so from a subdirectory it still resets the whole index; an own record writes back exactly
+    the entries it changed, here both paths as they were before it staged them. Files stay as they are."""
     from types import SimpleNamespace
 
     from ouroboros.tools.git_plumbing import WHOLE_INDEX
 
     repo = task.repo_dir
+    orig = index_entries(repo, ["a.txt", "contrib/feature.txt"])  # before any staging: contrib/ has no entry
     _staged_merge(task, "diverged")
     (repo / "a.txt").write_text("also staged\n", encoding="utf-8")
     _git(repo, "add", "a.txt")
     merging = _merge_state(repo)
     assert _index(repo) == {"a.txt": "M", "contrib/feature.txt": "A"}
-    staged = WHOLE_INDEX if selection == "whole_tree" else ["a.txt", "contrib/feature.txt"]
+    after = index_entries(repo, ["a.txt", "contrib/feature.txt"])
+    staged = WHOLE_INDEX if selection == "whole_tree" else OwnStaging(
+        _head_identity(repo), "", {path: (orig.get(path), orig.get(path), entry) for path, entry in after.items()})
 
     git._unstage_candidate(SimpleNamespace(repo_dir=repo / cwd, _staged_selection=staged))
 
@@ -1118,7 +1128,8 @@ def test_a_staged_merge_lands_with_both_parents_on_the_first_call(task, monkeypa
 @pytest.mark.parametrize("shape", ["diverged", "ancestor"])
 def test_a_staged_merge_survives_each_refusing_exit_and_lands_with_its_parents(task, monkeypatch, shape, staging):
     """Through the public commit_reviewed handler, real Git throughout: a red tests preflight, a FAIL returned before
-    Git and its identical retry (the same outcome collected again) each undo this call's staging and keep MERGE_HEAD,
+    Git and its identical retry (the same outcome collected again) each leave the merge's staged entry, which no call
+    staged (#3544), and keep MERGE_HEAD,
     MERGE_MODE and MERGE_MSG byte for byte; the rebutted retry's PASS, continued by the author, lands one commit with
     the reviewed ordered parents and the contributor's commit as its second parent. Omitted paths stage the whole tree without a baseline, or the task's
     attributed paths with a baseline taken before the merge; named paths stage just those."""
@@ -1134,7 +1145,7 @@ def test_a_staged_merge_survives_each_refusing_exit_and_lands_with_its_parents(t
     returned = "Review outcome returned before commit"
     for result, marker in zip(exits, ("1 failed", returned, returned)):
         assert marker in result, result
-    assert _git(repo, "rev-parse", "HEAD").strip() == parents[0] and _index(repo) == {}
+    assert _git(repo, "rev-parse", "HEAD").strip() == parents[0] and _index(repo) == {"contrib/feature.txt": "A"}
     assert _merge_state(repo) == merging
     landed = _commit(task, monkeypatch, paths, door=door, review_rebuttal="the inert critic's finding is answered")
     _assert_landed_merge(repo, parents, landed)
@@ -1169,3 +1180,501 @@ def test_an_ordinary_commit_on_the_current_branch_keeps_one_parent(task, monkeyp
 
     commit = _git(repo, "rev-parse", "HEAD").strip()
     assert "OK: committed" in result and _git(repo, "rev-list", "--parents", "-n", "1", commit).split()[1:] == [head]
+
+
+# --- #3544: what the index already holds is reviewed, kept through every exit and landed --------------------------
+
+def _gate(repo: pathlib.Path, seen: list, verdict=None):
+    """A tests preflight stand-in that records the staged ``own.txt`` it ran over."""
+    def tests(*_a, **_kw):
+        seen.append(_git(repo, "show", ":own.txt"))
+        return verdict
+    return tests
+
+
+@pytest.mark.parametrize("paths", [None, ["own.txt"]])
+@pytest.mark.parametrize("disk", [b"on disk C\n", b"base\n"])  # a third version, or HEAD's own bytes
+def test_a_prestaged_version_stays_through_each_exit_and_lands(task, monkeypatch, disk, paths):
+    """The owner's staged version B is what the index holds when the tests gate stand-in reads ``:own.txt``, what a red
+    tests gate and a FAIL returned before Git leave staged, and what lands; the file on disk is never staged over it."""
+    repo, seen = task.repo_dir, []
+    (repo / "own.txt").write_bytes(b"staged B\n")
+    _git(repo, "add", "own.txt")
+    (repo / "own.txt").write_bytes(disk)
+    staged = _git(repo, "ls-files", "-s", "own.txt")
+
+    for result in (_commit(task, monkeypatch, paths, tests=_gate(repo, seen, "1 failed")),
+                   _commit(task, monkeypatch, paths, verdict="FAIL", tests=_gate(repo, seen))):
+        assert _git(repo, "ls-files", "-s", "own.txt") == staged and (repo / "own.txt").read_bytes() == disk, result
+    landed = _commit(task, monkeypatch, paths, tests=_gate(repo, seen),
+                     review_rebuttal="the inert critic's finding is answered")
+
+    assert "OK: committed" in landed and _committed(repo)["own.txt"] == "M", landed  # omitted paths add .gitignore
+    assert _git(repo, "show", "HEAD:own.txt") == "staged B\n" and (repo / "own.txt").read_bytes() == disk
+    assert len(seen) >= 3 and set(seen) == {"staged B\n"}
+
+
+def test_flags_intents_and_binaries_stay_and_a_later_hand_wins(task, monkeypatch):
+    """A whole-tree call's red tests gate leaves an intent-to-add, a skip-worktree and an assume-unchanged entry with
+    their flags and a binary the owner staged; of what the call staged, an entry the owner re-staged or flagged during
+    the tests stays as the owner left it, and only the rest is undone."""
+    repo = task.repo_dir
+    (repo / "intent.txt").write_text("intended\n", encoding="utf-8")
+    _git(repo, "add", "-N", "intent.txt")
+    _git(repo, "update-index", "--skip-worktree", "gone.txt")
+    _git(repo, "update-index", "--assume-unchanged", "old.txt")
+    (repo / "native.so").write_bytes(b"\0owner's build")
+    _git(repo, "add", "-f", "native.so")
+    for name in ("gone.txt", "old.txt", "a.txt", "b.txt", "own.txt"):
+        (repo / name).write_text("changed on disk\n", encoding="utf-8")
+    held = index_entries(repo, ["intent.txt", "gone.txt", "old.txt", "native.so"])
+
+    def late_hand(*_a, **_kw):
+        (repo / "a.txt").write_text("the owner's later version\n", encoding="utf-8")
+        _git(repo, "add", "a.txt")
+        _git(repo, "update-index", "--assume-unchanged", "b.txt")
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, tests=late_hand)
+
+    assert "1 failed" in result and index_entries(repo, list(held)) == held, result
+    assert _index(repo) == {"native.so": "A", "a.txt": "M", "b.txt": "M"}
+    assert _git(repo, "show", ":a.txt") == "the owner's later version\n"
+    assert "+assume-unchanged" in index_entries(repo, ["b.txt"])["b.txt"]
+
+
+@pytest.mark.parametrize("case", ["peer", "resumed", "moved", "moved_unnamed"])
+def test_an_exact_rejoin_syncs_and_adds_nothing(task, monkeypatch, case):
+    """A collected peer whose subject did not move under the lock, or a resumed call, runs no release sync and no add:
+    the index stays byte for byte and the record carries the open wave's own staging. A peer whose file moved after
+    it was matched stages it as a new subject over that staging, unless the call relies on an uncertain path it did
+    not name: then the typed refusal comes before any sync or add."""
+    from ouroboros.tools import patch_staging
+    from ouroboros.tools.git_review_cycle import _stage_candidate_for_review
+
+    repo = task.repo_dir
+    orig = index_entries(repo, ["own.txt"])["own.txt"]
+    (repo / "own.txt").write_text("reviewed\n", encoding="utf-8")
+    _git(repo, "add", "own.txt")
+    held = index_entries(repo, ["own.txt"])["own.txt"]
+    attribution = None
+    if case == "moved_unnamed":
+        (repo / "maybe.txt").write_text("uncertain\n", encoding="utf-8")
+        _git(repo, "add", "maybe.txt")
+        attribution = {"candidates": ["own.txt"], "uncertain": ["maybe.txt"], "selection": {"explicit_uncertain": []}}
+    if case != "peer":
+        (repo / "own.txt").write_text("moved after the peer was matched\n", encoding="utf-8")
+    task._own_staging_tail = OwnStaging(_head_identity(repo), "open-wave", {"own.txt": (orig, held, held)})
+    _wave_rows(task, "open-wave", "reviewing")  # the tail's own wave, still open
+    task._review_resume_pending = case == "resumed"
+    task._review_collected_peer = None if case == "resumed" else object()
+    synced, adds, git_paths, run_cmd = [], [], patch_staging._git_paths, git.run_cmd
+    monkeypatch.setattr(commit_admission, "auto_sync_release_metadata_if_needed",
+                        lambda *a, **kw: synced.append(a) or [])
+    monkeypatch.setattr(patch_staging, "_git_paths", lambda target, args, names, *rest: (
+        adds.append(names) if "add" in args else None) or git_paths(target, args, names, *rest))
+    monkeypatch.setattr(git, "run_cmd", lambda cmd, *a, **kw: (adds.append(cmd) if "add" in cmd else None) or run_cmd(
+        cmd, *a, **kw))
+    entries = _git(repo, "ls-files", "-s", "-z")
+
+    classified, _snapshot, refused = _stage_candidate_for_review(
+        task, "candidate", 0.0, paths=["own.txt"], came_from_detached_checkout=False, attribution=attribution)
+
+    if case == "moved_unnamed":
+        assert "REVIEW_SELECTION_CHANGED_BLOCKED" in refused["message"] and "maybe.txt" in refused["message"]
+    if case != "moved":
+        assert synced == adds == [] and _git(repo, "ls-files", "-s", "-z") == entries
+    if case in {"peer", "resumed"}:
+        assert refused is None and classified == ["own.txt"]
+        assert task._staged_selection == OwnStaging(_head_identity(repo), "open-wave", {"own.txt": (orig, held, held)})
+    if case == "moved":
+        assert refused is None and synced and adds == [["own.txt"]]
+        assert _git(repo, "show", ":own.txt") == "moved after the peer was matched\n"
+        moved = index_entries(repo, ["own.txt"])["own.txt"]
+        assert task._staged_selection == OwnStaging(_head_identity(repo), "open-wave", {"own.txt": (orig, held, moved)})
+
+
+@pytest.mark.parametrize("case", ["head_moved", "foreign_lock"])
+def test_an_exit_that_cannot_prove_its_staging_leaves_the_index(task, monkeypatch, case):
+    """A red tests gate undoes nothing once HEAD moved under the call (another file committed during the tests), and a
+    foreign ``index.lock`` is neither removed nor written around: the call's staging stays."""
+    repo, lock = task.repo_dir, task.repo_dir / ".git" / "index.lock"
+    (repo / "own.txt").write_text("the call's change\n", encoding="utf-8")
+
+    def tests(*_a, **_kw):
+        if case == "head_moved":
+            (repo / "late.txt").write_text("late\n", encoding="utf-8")
+            _git(repo, "add", "late.txt")
+            _git(repo, "commit", "-qm", "late", "--", "late.txt")
+        else:
+            lock.write_bytes(b"another Git\n")
+        return "1 failed"
+
+    sentinel = object()
+    token = _install_tool_result_sidecar(task, sentinel)
+    try:
+        result = _commit(task, monkeypatch, paths=["own.txt"], tests=tests)
+        typed = _published_tool_result(task, sentinel)
+    finally:
+        _restore_tool_result_sidecar(token)
+
+    assert "1 failed" in result and (not lock.exists() if case == "head_moved" else lock.read_bytes() == b"another Git\n")
+    lock.unlink(missing_ok=True)
+    assert _git(repo, "show", ":own.txt") == "the call's change\n" and _index(repo) == {"own.txt": "M"}
+    # The caller reads what the exit did not undo and why, beside the unchanged outcome (status and code kept).
+    head, warning = result.split("\n\n---\n⚠️ GIT_WARNING (reset): ")
+    assert "1 failed" in head and (typed is sentinel or typed.text == result), typed  # a typed result stays paired
+    assert warning == ("HEAD moved during this call, so its staging of own.txt was left in the index as it is; compare "
+                       "it with the new HEAD before staging again." if case == "head_moved" else warning)
+    if case == "foreign_lock":
+        assert warning.startswith("Git refused to undo this call's staging (") and "index.lock" in warning, warning
+        assert warning.endswith("the index still holds the staging of own.txt; no lock was removed or worked "
+                                "around."), warning
+
+
+@pytest.mark.parametrize("flow", ["commit", "review_only"])
+def test_a_returned_outcome_names_the_staging_a_foreign_lock_kept(task, monkeypatch, flow):
+    """The reviewed outcome still comes back (a commit's with its ``review_reference``) when a foreign
+    ``index.lock`` appears at the exit's undo; the caller reads, once, what the index still holds. The operator's
+    review-only cycle (``scripts/run_external_review.py``; public ``review_change`` stages nothing) builds its index
+    sentence from that cleanup, never saying the index was unstaged."""
+    repo, lock = task.repo_dir, task.repo_dir / ".git" / "index.lock"
+    (repo / "own.txt").write_text("the call's change\n", encoding="utf-8")
+    from ouroboros.tools import git_review_cycle
+
+    settle = git._settle_own_staging  # the lock appears after the reviewed bytes were fingerprinted (``write-tree``)
+    for module in (git, git_review_cycle):
+        monkeypatch.setattr(module, "_settle_own_staging", lambda ctx, **kw: (
+            kw.get("retain") or lock.write_bytes(b"another Git\n"), settle(ctx, **kw))[1])
+    door = None if flow == "commit" else lambda ctx, message, paths=None, **_kw: (
+        git._run_non_committing_review_cycle(ctx, message, paths=paths)["message"])
+
+    result = _commit(task, monkeypatch, paths=["own.txt"], door=door, land=False)
+
+    assert lock.read_bytes() == b"another Git\n", result
+    lock.unlink()
+    assert _git(repo, "show", ":own.txt") == "the call's change\n" and _index(repo) == {"own.txt": "M"}
+    head, warning = result.split("\n\n---\n⚠️ GIT_WARNING (reset): ")
+    assert warning.startswith("Git refused to undo this call's staging (") and "index.lock" in warning, warning
+    assert "still holds the staging of own.txt" in warning and "none of its paths" not in warning, warning
+    if flow == "commit":
+        assert returned_reference(head)["review_record_id"], head
+    else:
+        assert head == ("Review-only cycle passed. Commit was not created, and this call's staging was not all "
+                        "undone (see below)."), head
+
+
+@pytest.mark.parametrize("rows,owns", [
+    ([("reviewed", "review_only", False)], "closed"),
+    ([("blocked", "preflight", False)], ""),  # another terminal row proves no handed-back outcome
+    ([("failed", "review", False)], ""),
+    ([("reviewed", "review_only", False), ("reviewed", "review_only", False)], ""),  # collected or ambiguous
+    ([("reviewed", "late_wait", True)], "open"),
+])
+def test_only_one_handed_back_outcome_proves_a_closed_wave(task, monkeypatch, rows, owns):
+    """A tail is closed only on exactly one row of its task and record, ``reviewed`` in ``review_only`` with no
+    custody; an open late_wait keeps its staging carried; anything else proves nothing (#3544)."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_state
+    from ouroboros.tools.git_plumbing import _wave_owns_staging
+
+    attempts = [SimpleNamespace(review_record_id="rec", task_id=str(task.task_id), status=status, phase=phase,
+                                active=active) for status, phase, active in rows]
+    monkeypatch.setattr(review_state, "load_state", lambda _root: SimpleNamespace(attempts=attempts))
+    monkeypatch.setattr(review_state, "_attempt_has_active_review_custody", lambda row: row.active)
+
+    assert _wave_owns_staging(task, "rec") == owns
+
+
+def test_a_partly_refused_undo_says_what_the_reread_index_holds(task, monkeypatch):
+    """Git may write one of the undo's steps before refusing the next: the warning names the entry that is neither
+    the call's staging nor its earlier state, never "none of its paths", and claims nothing it did not reread."""
+    from ouroboros.tools import patch_staging
+
+    repo = task.repo_dir
+    (repo / "own.txt").write_text("the call's change\n", encoding="utf-8")
+
+    def partly(top, names, _entries):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=top, input=b"partly\n", check=True,
+                              capture_output=True).stdout.decode().strip()
+        _git(top, "update-index", "--cacheinfo", f"100644,{blob},own.txt")
+        return "the flag step failed"
+
+    def tests(*_a, **_kw):
+        monkeypatch.setattr(patch_staging, "restore_index", partly)
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, paths=["own.txt"], tests=tests)
+
+    warning = result.split("\n\n---\n⚠️ GIT_WARNING (reset): ")[1]
+    assert warning == ("Git refused to undo this call's staging (the flag step failed); own.txt only partly returned "
+                       "to its earlier entry; no lock was removed or worked around."), warning
+    assert _git(repo, "show", ":own.txt") == "partly\n"
+
+
+def test_a_refused_recreated_deletion_returns_to_the_staged_deletion(task, monkeypatch):
+    """#2417 is the staged entry a selection does re-stage; a refusal returns it to the deletion the index held."""
+    repo = task.repo_dir
+    _git(repo, "rm", "-q", "gone.txt")
+    (repo / "gone.txt").write_bytes(b"recreated\n")
+
+    result = _commit(task, monkeypatch, paths=["gone.txt"], tests=lambda *_a, **_kw: "1 failed")
+
+    assert "1 failed" in result and _index(repo) == {"gone.txt": "D"}, result
+    assert (repo / "gone.txt").read_bytes() == b"recreated\n"
+
+
+def test_a_carrier_the_sync_rewrote_returns_to_its_staged_version_on_refusal(task, monkeypatch):
+    """The real sync rewrites and stages a release carrier over the version already staged; a refusal writes that
+    version back to the index, and the file keeps the sync's rewrite."""
+    repo = task.repo_dir
+    (repo / "pyproject.toml").write_text('[project]\nname = "ouroboros"\nversion = "1.0.0"\n', encoding="utf-8")
+    _git(repo, "add", "pyproject.toml")
+    _git(repo, "commit", "-qm", "version carrier")
+    with (repo / "pyproject.toml").open("a", encoding="utf-8") as stream:
+        stream.write('description = "owner work"\n')
+    _git(repo, "add", "pyproject.toml")
+    staged = _git(repo, "ls-files", "-s", "pyproject.toml")
+    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+
+    result = _commit(task, monkeypatch, paths=["VERSION"], tests=lambda *_a, **_kw: "1 failed")
+
+    assert "1 failed" in result and _git(repo, "ls-files", "-s", "pyproject.toml") == staged, result
+    assert _index(repo) == {"pyproject.toml": "M"}
+    assert 'version = "1.0.1"' in (repo / "pyproject.toml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, OSError])
+def test_a_refused_commit_undoes_only_the_calls_staging(task, monkeypatch, failure):
+    """Git refusing the reviewed commit (its run raises RuntimeError) undoes this call's staging and keeps the owner's
+    staged version; an unknown outcome (an OSError at the boundary) undoes nothing, since the commit may have run."""
+    repo, real = task.repo_dir, git.run_cmd
+    (repo / "own.txt").write_text("staged B\n", encoding="utf-8")
+    _git(repo, "add", "own.txt")
+    (repo / "a.txt").write_text("the call's change\n", encoding="utf-8")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    def run_cmd(cmd, *args, **kwargs):
+        if list(cmd[:2]) == ["git", "commit"]:
+            raise failure("refused")
+        return real(cmd, *args, **kwargs)
+    monkeypatch.setattr(git, "run_cmd", run_cmd)
+
+    result = _commit(task, monkeypatch, ["own.txt", "a.txt"])
+
+    assert "GIT_ERROR (commit)" in result and _git(repo, "rev-parse", "HEAD") == head, result
+    assert _git(repo, "show", ":own.txt") == "staged B\n"
+    assert _index(repo) == ({"own.txt": "M"} if failure is RuntimeError else {"own.txt": "M", "a.txt": "M"})
+
+
+def _wave_rows(ctx, record_id, *statuses):
+    """This task's review-state rows naming RECORD_ID, one per status ("reviewing" keeps custody)."""
+    from ouroboros.review_state import CommitAttemptRecord, make_repo_key, update_state
+
+    def add(state):
+        for number, status in enumerate(statuses, start=len(state.attempts) + 1):
+            state.attempts.append(CommitAttemptRecord(
+                ts="2026-12-06T00:00:00Z", commit_message="candidate", status=status, task_id=ctx.task_id,
+                repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)), attempt=number, review_record_id=record_id))
+    update_state(pathlib.Path(ctx.drive_root), add)
+
+
+@pytest.mark.parametrize("case", ["file_to_dir", "file_to_dir_named", "dir_to_file", "flagged_below"])
+def test_a_kept_entry_is_never_taken_by_a_directory_or_file_at_its_name(task, monkeypatch, case):
+    """#3544 across Git's file/directory replacement: a staged ``own.txt`` whose name now holds a directory, a staged
+    ``d/x`` (or a skip-worktree one, which no status row names) under a name that now holds a file. The call's add and
+    removal never take the kept entry, at the gate or after the red exit; the working files stay as written."""
+    repo, name = task.repo_dir, "own.txt" if case.startswith("file_to_dir") else "d/x"
+    if case == "flagged_below":
+        (repo / "d").mkdir()
+        (repo / "d" / "x").write_bytes(b"tracked below\n")
+        _git(repo, "add", "d/x")
+        _git(repo, "commit", "-qm", "d/x")
+        _git(repo, "update-index", "--skip-worktree", "d/x")
+    else:
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_bytes(b"already staged B\n")
+        _git(repo, "add", "--", name)
+    before = index_entries(repo, [name])
+    if name == "own.txt":
+        (repo / "own.txt").unlink()
+        (repo / "own.txt").mkdir()
+        (repo / "own.txt" / "child.txt").write_bytes(b"new unstaged file\n")
+    else:
+        (repo / "d" / "x").unlink()
+        (repo / "d").rmdir()
+        (repo / "d").write_bytes(b"a file now\n")
+    at_gate = []
+
+    def tests(*_a, **_kw):
+        at_gate.append(index_entries(repo, [name, "own.txt/child.txt", "d"]))
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, ["own.txt"] if case == "file_to_dir_named" else None, tests=tests)
+
+    assert "1 failed" in result and len(at_gate) == 1, result
+    assert at_gate[0] == before == index_entries(repo, [name, "own.txt/child.txt", "d"]), (at_gate, result)
+    disk = repo / "own.txt" / "child.txt" if name == "own.txt" else repo / "d"
+    assert disk.read_bytes() == (b"new unstaged file\n" if name == "own.txt" else b"a file now\n")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a carriage return is no Windows file name")
+def test_a_prestaged_name_with_a_carriage_return_is_what_the_gate_sees(task, monkeypatch):
+    """The read of what the index stages keeps a name's carriage return: read as text it became a line feed, so the
+    owner's staged ``cr\\r.txt`` looked unstaged and the call's add put the file on disk over it before the gate."""
+    repo, name, at_gate = task.repo_dir, "cr\r.txt", []
+    (repo / name).write_bytes(b"staged B\n")
+    _git(repo, "add", "--", name)
+    (repo / name).write_bytes(b"on disk C\n")
+    staged = index_entries(repo, [name])
+
+    def tests(*_a, **_kw):
+        at_gate.append(index_entries(repo, [name]))
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, tests=tests)
+
+    assert "1 failed" in result and at_gate == [staged] and index_entries(repo, [name]) == staged, (at_gate, result)
+    assert (repo / name).read_bytes() == b"on disk C\n"
+
+
+@pytest.mark.parametrize("name", ["plain.py", pytest.param("cr\r.py", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="a carriage return is no Windows file name"))])
+def test_a_prestaged_name_with_a_carriage_return_lands_its_staged_bytes(task, monkeypatch, name):
+    """The CR name through the public commit_reviewed and the author's acceptance, real Git, an inert panel: the
+    syntax check compiles the staged B (the broken C on disk would block) and the commit takes B under its literal
+    name, C staying on disk. The agent-repo marker is committed and empty: present by its entry, not its bytes."""
+    repo = task.repo_dir
+    (repo / "ouroboros").mkdir()
+    (repo / "ouroboros" / "__init__.py").write_bytes(b"")
+    _git(repo, "add", "ouroboros/__init__.py")
+    _git(repo, "commit", "-qm", "marker")
+    staged, disk = b"value = 1\n", b"value = (\n"
+    (repo / name).write_bytes(staged)
+    _git(repo, "add", "--", name)
+    (repo / name).write_bytes(disk)
+    blob_b = subprocess.run(["git", "hash-object", "--stdin"], cwd=repo, input=staged, check=True,
+                            capture_output=True).stdout.decode("ascii").strip()
+    head, door = _git(repo, "rev-parse", "HEAD").strip(), _public_door()
+
+    first = _commit(task, monkeypatch, door=door, land=False)
+
+    assert first.startswith("Review outcome returned before commit") and "syntax errors" not in first, first
+    assert _git(repo, "rev-parse", "HEAD").strip() == head and _git(repo, "rev-parse", f":{name}").strip() == blob_b
+    landed = door(task, "candidate", skip_advisory_review=True, review_reference=returned_reference(first),
+                  author_disposition=dict(LANDING_DECISION))
+
+    assert "OK: committed" in landed and _git(repo, "rev-parse", "HEAD~1").strip() == head, landed
+    assert {path: kind for path, kind in _committed(repo).items() if path != ".gitignore"} == {name: "A"}
+    assert _git(repo, "rev-parse", f"HEAD:{name}").strip() == blob_b == _git(repo, "rev-parse", f":{name}").strip()
+    assert (repo / name).read_bytes() == disk
+
+
+@pytest.mark.parametrize("removed, hand", [("own.txt", "own.txt/q"), ("d/x", "d")])
+def test_an_undo_never_restores_over_an_entry_staged_since_above_or_below_it(task, monkeypatch, removed, hand):
+    """#3544 at the exit: the call staged the removal of ``own.txt`` (or of ``d/x``) and a change of ``a.txt``; while
+    its tests ran a hand staged ``own.txt/q`` below that name (or a file ``d`` above it). Restoring the earlier entry
+    would make Git drop the hand's entry, so that removal stays, named in the warning; the rest is undone."""
+    repo = task.repo_dir
+    if removed == "d/x":
+        (repo / "d").mkdir()
+        (repo / "d" / "x").write_bytes(b"tracked below\n")
+        _git(repo, "add", "d/x")
+        _git(repo, "commit", "-qm", "d/x")
+    (repo / removed).unlink()
+    (repo / "a.txt").write_text("the call's other change\n", encoding="utf-8")
+
+    def tests(*_a, **_kw):
+        if removed == "d/x":
+            (repo / "d").rmdir()
+        else:
+            (repo / "own.txt").mkdir()
+        (repo / hand).write_bytes(b"the hand's file\n")
+        _git(repo, "add", "--", hand)
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, [removed, "a.txt"], tests=tests)
+
+    head, warning = result.split("\n\n---\n⚠️ GIT_WARNING (reset): ")
+    assert "1 failed" in head and warning == (
+        f"this call's staging of {removed} was left as it is: its earlier entry would displace {hand}, staged above "
+        "or below that name since (Git replaces a file by a directory's files at its name and the reverse); the rest "
+        "of its staging was undone. Compare them before staging again."), result
+    assert _index(repo) == {removed: "D", hand: "A"} and _git(repo, "show", f":{hand}") == "the hand's file\n"
+
+
+@pytest.mark.parametrize("old, new", [("own.txt", "own.txt/child.txt"), ("d/x", "d")])
+def test_the_calls_own_file_directory_switch_is_undone_without_a_warning(task, monkeypatch, old, new):
+    """The positive control: the call itself staged both sides of Git's file/directory replacement (``own.txt``
+    became ``own.txt/child.txt``, or ``d/x`` became a file ``d``); its exit returns both to HEAD and warns nothing."""
+    repo, at_gate = task.repo_dir, []
+    if old == "d/x":
+        (repo / "d").mkdir()
+        (repo / "d" / "x").write_bytes(b"tracked below\n")
+        _git(repo, "add", "d/x")
+        _git(repo, "commit", "-qm", "d/x")
+    head = _git(repo, "ls-files", "-s", "-z")
+    (repo / old).unlink()
+    (repo / old).parent.rmdir() if old == "d/x" else (repo / old).mkdir()
+    (repo / new).write_bytes(b"the call's file\n")
+
+    def tests(*_a, **_kw):
+        at_gate.append(_index(repo))
+        return "1 failed"
+
+    result = _commit(task, monkeypatch, [new.partition("/")[0]], tests=tests)
+
+    assert "1 failed" in result and "GIT_WARNING" not in result and at_gate == [{old: "D", new: "A"}], (at_gate, result)
+    assert _git(repo, "ls-files", "-s", "-z") == head and (repo / new).read_bytes() == b"the call's file\n"
+
+
+def test_the_release_sync_is_refused_before_it_takes_a_kept_entry_below_its_carrier(task, monkeypatch):
+    """The sync's own native add would replace a staged ``README.md/part`` by the carrier file at that name: a VERSION
+    change refuses before any sync, with nothing written or staged; the kept entry and the carrier file stay."""
+    from ouroboros.tools import release_sync
+
+    repo, writes = task.repo_dir, []
+    (repo / "README.md").mkdir()
+    (repo / "README.md" / "part").write_bytes(b"staged part\n")
+    _git(repo, "add", "README.md/part")
+    (repo / "README.md" / "part").unlink()
+    (repo / "README.md").rmdir()
+    (repo / "README.md").write_bytes(b"Version 1.0.0\n")
+    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+    before = _git(repo, "ls-files", "-s", "-z")
+
+    def sync(repo_dir, *, write=True, **_kw):  # a carrier writer; the add after it is the production one
+        if write:
+            writes.append(repo_dir)
+            (pathlib.Path(repo_dir) / "README.md").write_bytes(b"Version 1.0.1\n")
+        return ["README.md"]
+
+    monkeypatch.setattr(release_sync, "sync_release_metadata", sync)
+    result = _commit(task, monkeypatch)
+
+    assert "release sync would stage README.md" in result and not writes, result
+    assert _git(repo, "ls-files", "-s", "-z") == before and (repo / "README.md").read_bytes() == b"Version 1.0.0\n"
+
+
+@pytest.mark.parametrize("rows", [(), ("reviewed", "reviewed")])
+def test_equal_bytes_staged_after_the_wave_closed_stay_the_hand_s(task, monkeypatch, rows):
+    """A carried tail adopts only while its own wave still holds custody (``_wave_owns_staging``): once the wave was
+    collected (a second row of this task names it) or the review state holds no row of it, an equal add by hand is that
+    hand's.
+    It stays staged through the call and its red exit, never replaced by the newer working file nor undone."""
+    repo = task.repo_dir
+    orig = index_entries(repo, ["own.txt"])["own.txt"]
+    (repo / "own.txt").write_text("reviewed\n", encoding="utf-8")
+    _git(repo, "add", "own.txt")  # the hand's add, equal to what the closed wave once held
+    held = index_entries(repo, ["own.txt"])["own.txt"]
+    task._own_staging_tail = OwnStaging(_head_identity(repo), "closed-wave", {"own.txt": (orig, held, held)})
+    _wave_rows(task, "closed-wave", *rows)
+    (repo / "own.txt").write_text("later on disk\n", encoding="utf-8")
+    at_gate = []
+
+    result = _commit(task, monkeypatch, tests=lambda *_a, **_kw: at_gate.append(_git(repo, "show", ":own.txt"))
+                     or "1 failed")
+
+    assert "1 failed" in result and at_gate == ["reviewed\n"], (at_gate, result)
+    assert index_entries(repo, ["own.txt"])["own.txt"] == held and task._own_staging_tail is None
