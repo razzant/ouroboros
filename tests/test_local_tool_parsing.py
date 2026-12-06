@@ -2643,12 +2643,12 @@ def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path,
 
 
 @contextlib.contextmanager
-def _text_loop(tmp_path, monkeypatch):
+def _text_loop(tmp_path, monkeypatch, constraint=None):
     """A real registry bound as the text loop binds it (``bind_resident_schemas`` with ``gateway=True``) inside a task's
     model wait whose tool context is the registry's own, so the resident Nano schemas come out marked as that loop's
     selection. ``(registry, resident, run)``: ``run(call)`` dispatches one read call as the loop does
     (``resolve_gateway_call``, ``_execute_single_tool``), after the wait (a bare test task has no pause authority to
-    read); Safety's model is not asked."""
+    read); Safety's model is not asked. With ``constraint`` the actor is a delegated subagent under it."""
     import queue
 
     import ouroboros.safety as safety
@@ -2666,6 +2666,8 @@ def _text_loop(tmp_path, monkeypatch):
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path, task_id="root-task", is_direct_chat=True, current_chat_id=1,
                       event_queue=queue.Queue())
     ctx.owner_wait_callback = direct_owner_wait
+    if constraint is not None:
+        ctx.is_direct_chat, ctx.task_contract, ctx.task_constraint = False, {"delegation_role": "subagent"}, constraint
     registry = ToolRegistry(repo_dir=repo, drive_root=tmp_path)
     registry.set_context(ctx)
     with task_model_wait_scope(task={"id": "root-task"}, drive_root=tmp_path, event_queue=None, worker_slot_held=False):
@@ -2719,21 +2721,40 @@ def test_a_cold_calls_values_take_the_types_its_catalog_schema_declares(tmp_path
         ("start_task", {"objective": "Summarize the notes.", "mine": "true"})]
 
 
-@pytest.mark.parametrize("reply,disabled,answer", [
-    ("<tool_call>\n<function=rm_rf>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>", [],
+_WRITE_FILE_XML = ("<tool_call>\n<function=write_file>\n<parameter=path>\nx.txt\n</parameter>\n<parameter=content>\nhi\n"
+                   "</parameter>\n</function>\n</tool_call>")
+_READONLY_CHILD = {"mode": "local_readonly_subagent"}
+
+
+@pytest.mark.parametrize("reply,disabled,constraint,answer", [
+    ("<tool_call>\n<function=rm_rf>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>", [], None,
      ("error", "UNKNOWN_TOOL", "Nothing was executed")),
-    (None, ["start_task"], ("blocked", "RESOURCE_CONSTRAINT_BLOCKED", "disabled_tools withholds 'start_task'")),
-], ids=["a-name-no-catalog-has", "a-tool-the-task-withholds"])
-def test_a_call_read_in_the_text_loop_meets_the_registrys_own_gates(tmp_path, monkeypatch, reply, disabled, answer):
+    (None, ["start_task"], None, ("blocked", "RESOURCE_CONSTRAINT_BLOCKED", "disabled_tools withholds 'start_task'")),
+    (None, None, _READONLY_CHILD, ("blocked", "ACCESS_BLOCKED", "LOCAL_READONLY_SUBAGENT_BLOCKED")),
+    (_WRITE_FILE_XML, None, _READONLY_CHILD, ("blocked", "ACCESS_BLOCKED", "LOCAL_READONLY_SUBAGENT_BLOCKED")),
+], ids=["a-name-no-catalog-has", "a-tool-the-task-withholds", "a-readonly-subagents-start_task",
+        "a-readonly-subagents-write_file"])
+def test_a_call_read_in_the_text_loop_meets_the_registrys_own_gates(tmp_path, monkeypatch, reply, disabled,
+                                                                    constraint, answer):
     """Reading any name in the text loop admits nothing by itself: a name outside the actor's catalog is unknown and
-    nothing runs; a tool the task's contract withholds is blocked, as for a call the server returned."""
-    with _text_loop(tmp_path, monkeypatch) as (registry, resident, run):
-        registry._ctx.task_contract = {"disabled_tools": disabled}
+    nothing runs; a tool the task's contract withholds is blocked, as for a call the server returned; and a read-only
+    subagent's recorded ``start_task`` or a ``write_file`` meets the subagent's own gate (review nv-r16): blocked,
+    the tool's handler never entered, and its catalog gives the reader no schema for a tool it may not call."""
+    from ouroboros.tools.tool_discovery import local_catalog_schema_lookup
+
+    entered = []
+    with _text_loop(tmp_path, monkeypatch, constraint) as (registry, resident, run):
+        if disabled is not None:
+            registry._ctx.task_contract = {"disabled_tools": disabled}
+        for name in ("start_task", "write_file"):
+            registry.override_handler(name, lambda *_args, _name=name, **_kwargs: entered.append(_name) or "ran")
+        assert (local_catalog_schema_lookup(resident)("write_file") is None) is (constraint is not None)
         message, _payload = _local_lane(tmp_path, monkeypatch, [reply or _server_text("c4-S5-start_task")])(
             _ASK_S5, resident)
         [call] = message["tool_calls"]
     result = run(call)
     assert (result.status, result.code) == answer[:2] and answer[2] in result.text, result.text
+    assert entered == [] and not (tmp_path / "repo" / "x.txt").exists()
 
 
 def test_outside_the_text_loop_or_under_a_named_choice_only_the_requests_own_tools_are_read(tmp_path, monkeypatch):
