@@ -379,6 +379,8 @@ def test_settings_mcp_flags_survive_browser_json(settings_client, settings_refre
     flag_keys = ("enabled", "schemas_at_start", "task_session", "browser_policy")
     rows = [dict(id=f"example-{i}", url="https://example.test/mcp", enabled=value, schemas_at_start=value)
             for i, value in enumerate(values)]
+    server_name = "Example → Browser"
+    rows[0]["name"] = server_name
     rows[1].update(task_session=1.0, browser_policy=1.0)
     on_disk.update(MCP_ENABLED=False, MCP_SERVERS=rows)
     original = json.dumps(rows)
@@ -390,13 +392,14 @@ def test_settings_mcp_flags_survive_browser_json(settings_client, settings_refre
         body = subprocess.run([node, "-e", "const {MCP_SERVERS} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));"
                                "MCP_SERVERS[process.argv[1]][process.argv[2]] = JSON.parse(process.argv[3]);"
                                "process.stdout.write(JSON.stringify({MCP_SERVERS}));", str(index), field, json.dumps(value)],
-                              input=response.text, capture_output=True, text=True, check=True, timeout=10).stdout
+                              input=response.text, capture_output=True, encoding="utf-8", check=True, timeout=10).stdout
         posted = client.post("/api/settings", content=body, headers={"content-type": "application/json"})
         assert posted.status_code == 200, posted.text
 
     save_field(0, "schemas_at_start", True)
     assert json.dumps(rows) == original, "the reader must not edit its input"
     stored = saved["MCP_SERVERS"]
+    assert stored[0]["name"] == server_name
     assert stored[0]["enabled"] is False and stored[0]["schemas_at_start"] is True
     assert all(stored[1][key] is False for key in flag_keys)
     assert json.dumps([row["enabled"] for row in stored[2:]]) == json.dumps(values[2:])
