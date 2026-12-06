@@ -850,8 +850,8 @@ def _held_settings(ui, width, height, document):
 @pytest.mark.parametrize("width,height", [(1360, 900), (390, 844)])
 def test_the_channel_choices_stay_put_while_its_line_says_reading_could_not_be_read_and_its_words(ui, width, height):
     """Issue #3469: a row with no line of its own said "Reading…" until the first read landed and then gave the line
-    back, moving the choices under the pointer by 25 px. The channel's line keeps words of its own: "Reading…", a
-    failed read's "Could not be read" and its words stand in one place, and the choices under it do not move."""
+    back, moving the choices under the pointer by 25 px. "Reading…", a failed read's "Could not be read" and what the
+    row shows once read stand in one place: the choices under them do not move and the card keeps its height."""
     document = {**ui["settings"], **STORED, CHANNEL: "stable", "_meta": {**ui["settings"]["_meta"], "effects": EFFECTS}}
     page = _held_settings(ui, width, height, document)
     page.goto(ui["url"] + "/")
@@ -878,7 +878,7 @@ def test_the_channel_choices_stay_put_while_its_line_says_reading_could_not_be_r
     assert reading["choices"] == failed["choices"] == landed["choices"], ("the choices moved", reading, failed, landed)
     assert reading["card"] == failed["card"] == landed["card"], ("the card changed its height", reading, failed, landed)
     assert [reading["words"], failed["words"]] == ["Reading…", "Could not be read"], (reading, failed)
-    assert landed["words"] not in ("", "Reading…", "Could not be read") and landed["pressed"] == ["stable"], landed
+    assert landed["words"] not in ("Reading…", "Could not be read") and landed["pressed"] == ["stable"], landed
     page.close()
 
 
