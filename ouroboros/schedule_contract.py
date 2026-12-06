@@ -427,3 +427,10 @@ def timezone_error(name: str) -> str:
         return ""
     except Exception as exc:
         return f"invalid timezone: {type(exc).__name__}: {exc}"
+
+
+def owner_door_intent(project_id: object = "") -> dict:
+    """The resource the owner's Schedules door gives a schedule: the named room's current folder,
+    else Main's system repo. A chat address never selects a room."""
+    pid = str(project_id or "").strip()
+    return {"kind": "room_default", "project_id": pid} if pid else {"kind": "system_repo"}

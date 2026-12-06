@@ -11,7 +11,8 @@ from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY
 from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
-    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, schedule_id_error, timezone_error,
+    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, owner_door_intent, schedule_id_error,
+    timezone_error,
 )
 
 
@@ -100,8 +101,7 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         ignored = sorted(f"task.metadata.{key}" for key in HOST_ATTESTED_TEMPLATE_FIELDS & set(task["metadata"]))
         for key in HOST_ATTESTED_TEMPLATE_FIELDS:
             task["metadata"].pop(key, None)
-        project_id = str(task.get("project_id") or "").strip()
-        new_intent = {"kind": "room_default", "project_id": project_id} if project_id else {"kind": "system_repo"}
+        new_intent = owner_door_intent(task.get("project_id"))
         enabled = _enabled_value(body)
         if isinstance(enabled, str):
             return json_error(enabled, 400)
