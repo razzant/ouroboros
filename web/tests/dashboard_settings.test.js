@@ -2402,10 +2402,11 @@ test('a tab drawn before any read is no value; a read made elsewhere paints its 
     assert.deepEqual(facts(), [[], [true, true, true], 'Reading…']);
     assert.deepEqual(server.calls, [], 'a tab not shown reads nothing');
     await readSettings();  // Settings read it for one of its pages
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    // The row's own line takes its words back in the place "Reading…" held: the choices under it stay where they were.
+    assert.deepEqual(facts(), [['qa'], [false, false, false], 'What Update installs.']);
     // A row of another page saved: the tab repaints from the last read, which it never made itself.
     server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'models', row: 'OUROBOROS_MODEL' } }));
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    assert.deepEqual(facts(), [['qa'], [false, false, false], row.meta]);
     mounted.dispose();
 });
 
@@ -2437,7 +2438,7 @@ test('a shown Dashboard tab recovers its failed first read on reconnect; first o
     document.hidden = false;
     await reconnect();
     assert.equal(reads(), failed + 1);
-    assert.equal(meta.textContent, '');
+    assert.equal(meta.textContent, rowById('OUROBOROS_UPDATE_CHANNEL').meta);
     assert.ok(choices.every((button) => !button.disabled), 'the shown tab recovered without reopening');
     state.dashboardActiveSubtab = 'logs'; await reconnect();
     assert.equal(reads(), failed + 1, 'a tab with no settings needs no read');

@@ -802,6 +802,16 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)
 
 
+# The channel row as it rests: its line's words, the choices' top and the card's height, against the row's own top.
+CHANNEL_REST = """(row) => {
+    const node = document.querySelector(row);
+    const card = node.closest('section.ui-card');
+    const top = node.getBoundingClientRect().top;
+    const choices = node.querySelector('.settings-choices').getBoundingClientRect();
+    return { words: node.querySelector('[data-setting-meta]').textContent, choices: Math.round((choices.top - top) * 10) / 10,
+             card: Math.round(card.getBoundingClientRect().height * 10) / 10,
+             pressed: [...node.querySelectorAll('[aria-pressed="true"]')].map((choice) => choice.dataset.settingValue) };
+}"""
 AT_REST = """() => !document.querySelector('[data-leaving]') && document.getAnimations().every((animation) =>
     animation.playState !== 'running' || animation.effect?.getComputedTiming?.().iterations === Infinity)"""
 
@@ -835,6 +845,41 @@ def _held_settings(ui, width, height, document):
     page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query, read)
     page.release = release
     return page
+
+
+@pytest.mark.parametrize("width,height", [(1360, 900), (390, 844)])
+def test_the_channel_choices_stay_put_while_its_line_says_reading_could_not_be_read_and_its_words(ui, width, height):
+    """Issue #3469: a row with no line of its own said "Reading…" until the first read landed and then gave the line
+    back, moving the choices under the pointer by 25 px. The channel's line keeps words of its own: "Reading…", a
+    failed read's "Could not be read" and its words stand in one place, and the choices under it do not move."""
+    document = {**ui["settings"], **STORED, CHANNEL: "stable", "_meta": {**ui["settings"]["_meta"], "effects": EFFECTS}}
+    page = _held_settings(ui, width, height, document)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    _nav(page, "dashboard", width)
+    page.click('[data-dashboard-tab="updates"]')
+    row = f'#page-dashboard [data-setting-row="{CHANNEL}"]'
+    page.wait_for_function("(row) => document.querySelector(row)?.querySelector('[data-setting-meta]')?.textContent === 'Reading…'", arg=row)
+    page.wait_for_function(AT_REST)
+    reading = page.evaluate(CHANNEL_REST, row)
+    shot = f"3469-channel-{page.context.browser.browser_type.name}-{width}"
+    capture(page, f"{shot}-reading")
+    page.release("fail")
+    page.wait_for_function("(row) => document.querySelector(row).querySelector('[data-setting-meta]').textContent === 'Could not be read'", arg=row)
+    page.wait_for_function(AT_REST)
+    failed = page.evaluate(CHANNEL_REST, row)
+    capture(page, f"{shot}-failed")
+    page.release("answer")
+    page.evaluate("window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }))")
+    page.wait_for_selector(f'{row} [data-setting-value="stable"][aria-pressed="true"]')
+    page.wait_for_function(AT_REST)
+    landed = page.evaluate(CHANNEL_REST, row)
+    capture(page, f"{shot}-landed")
+    assert reading["choices"] == failed["choices"] == landed["choices"], ("the choices moved", reading, failed, landed)
+    assert reading["card"] == failed["card"] == landed["card"], ("the card changed its height", reading, failed, landed)
+    assert [reading["words"], failed["words"]] == ["Reading…", "Could not be read"], (reading, failed)
+    assert landed["words"] not in ("", "Reading…", "Could not be read") and landed["pressed"] == ["stable"], landed
+    page.close()
 
 
 def test_a_card_whose_rows_are_all_left_out_hides_after_a_reconnect_read_as_after_its_own(ui):
