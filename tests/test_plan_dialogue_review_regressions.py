@@ -146,7 +146,7 @@ def _record_facts_lines(drive, task_id):
     return [line for text in json.loads(done.stdout) for line in text.split('\n')]
 
 
-def _late_custody(drive, request, slot, operation, *, refused):
+def _late_custody(drive, request, slot, operation, *, refused, checkpoint):
     """What the real coordinator and engine leave for a released session seat: its prompt retained under the coordinator's
     own identity, the engine's start request and, for a refusal, the engine's definite refusal of that start."""
     from dataclasses import asdict
@@ -161,13 +161,17 @@ def _late_custody(drive, request, slot, operation, *, refused):
                  manifest={'surface': 'plan_review', 'slot_id': slot.slot_id, 'model': slot.model,
                            'review_operation_binding': review_operation_binding(request, slot, operation)})
     start = {'invocation_id': f'inv-{operation}', 'task_id': 'task-1'}
-    custody.emit(drive, custody.START_REQUESTED, {**start, 'operation_id': operation, 'slot_id': slot.slot_id, 'surface': 'plan_review',
-                                                  'root_task_id': 'task-1', 'request': {'prompt': 'review', 'harnesses': ['cursor']}})
+    assert custody.record_start_requested(drive, **start, operation_id=operation, slot_id=slot.slot_id,
+                                          surface='plan_review', root_task_id='task-1',
+                                          request={'prompt': 'review', 'harnesses': ['cursor']})
+    if checkpoint is not None:
+        checkpoint(slot.slot_id, operation, start['invocation_id'])  # before the simulated transport outcome
     if refused:
         custody.emit(drive, custody.START_FAILED, {**start, 'definite': True, 'error': 'the engine refused this start'})
 
 
-@pytest.mark.parametrize('outcome', ['answered', 'refused', 'unknown', 'refused late', 'unknown late'])
+@pytest.mark.parametrize('outcome', ['answered', 'refused', 'unknown', 'refused late', 'unknown late',
+                                    'refused late legacy', 'unknown late legacy'])
 def test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went(harness, outcome):  # noqa: F811
     """The rows a seat's delivery carries inline are counted when the ask is prepared, before any send, and the record keeps
     that count. Both readers, the mind's plan_task() and Record facts over the real task detail, join it to the seat's own
@@ -175,9 +179,12 @@ def test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went(
     settled it later from the engine's refusal of the recorded start. An unknown outcome (an exception after the hand-off, a
     start no run was ever bound to) names the rows as counted for a delivery that may not have been sent. An answer keeps
     them as delivered."""
+    from ouroboros import review_operation, task_store
     from tests._store_shared import seed_result
     from tests.test_plan_task_tool import _call, _record, _slots
 
+    legacy = outcome.endswith(' legacy')
+    outcome = outcome.removesuffix(' legacy')
     seed_result(harness.drive, 'task-1', {'task_id': 'task-1', 'status': 'running'})
     ctx = harness.make_ctx()
     _room_conversation(harness.drive, ctx)
@@ -193,10 +200,34 @@ def test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went(
     _write(ctx, ask='council')
     prepared = {'conversation_rows': 2, 'conversation_inline_rows': 2, 'other_rows': 1}
     if outcome.endswith('late'):
-        [seat] = _record(harness)['asks'][0]['participants']
+        [ask] = _record(harness)['asks']
+        [seat] = ask['participants']
         assert seat['status'] == 'pending' and seat['room_delivery'] == prepared, seat
-        _late_custody(harness.drive, sub.calls[0]['request'], sub.calls[0]['slots'][0], seat['operation_id'], refused=outcome == 'refused late')
+        assert seat['checkpoint_required'] and not seat.get('pending_invocation_id')  # only the dispatch barrier so far
+        [dispatch] = sub.calls
+        if legacy:
+            def legacy_shape(document):
+                [saved] = document['plan_record']['asks']
+                saved.pop('dispatch_controller')
+                saved['participants'][0].pop('checkpoint_required')
+                return document
+
+            task_store.patch_document(harness.drive, 'task-1', legacy_shape)
+        else:
+            assert callable(dispatch['checkpoint'])
+
+            def ended(identity):
+                assert identity == ask['dispatch_controller']
+                return 'dead'  # the cold reader sees the sending controller as positively ended
+
+            harness.monkeypatch.setattr(review_operation, 'controller_state', ended)
+        _late_custody(harness.drive, dispatch['request'], dispatch['slots'][0], seat['operation_id'],
+                      refused=outcome == 'refused late', checkpoint=None if legacy else dispatch['checkpoint'])
+        [stored] = _record(harness)['asks'][0]['participants']
+        assert stored['operation_id'] == seat['operation_id']
+        assert stored.get('pending_invocation_id', '') == ('' if legacy else f"inv-{seat['operation_id']}")
     text, _result = _call(ctx)  # the mind's free read, which collects a late seat at $0
+    assert len(sub.calls) == 1
     [seat] = _record(harness)['asks'][0]['participants']
     assert seat['room_delivery'] == prepared, 'the record keeps what preparation counted'
     assert (seat['status'], bool(seat.get('unresolved'))) == {

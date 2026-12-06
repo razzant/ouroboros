@@ -52,8 +52,6 @@ PLAN_RECORD_VERSION = 3
 _PLAN_RECORD_MAX_BYTES = 1_000_000
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PARTICIPANT_STATUSES = frozenset({"pending", "answered", "unparseable", "failed", "not_dispatched"})
-GATE_STATUSES = frozenset({"not_required", "held", "objections_open", "awaiting", "clear",
-                           "rail_degraded", "unreadable"})
 LEGACY_ASK_ID = "legacy"
 _DONE_WHEN_KEYS = ("id", "claim", "support", "surface")
 
@@ -264,27 +262,25 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
 
 # ------------------------------------------------------------------ folds
 
-def _reply_rows(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+def _reply_rows(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = None) -> Iterable[Dict[str, Any]]:
     """Every participant row that carries a reply to a stored revision, in ask order, legacy
     first. A reading of the request (an ask before any plan, ``revision: None``) is not among
     them, whenever it settles: its reply is advice that raises, restates and withdraws no
     standing objection, and its replies, history and panel rows keep showing it."""
-    rows: List[Dict[str, Any]] = []
     for objection in (legacy or {}).get("open_objections") or []:
-        rows.append({"ask_id": LEGACY_ASK_ID, "revision": 0, "seat_id": str(objection.get("seat_id") or ""),
-                     "owner_marked": bool(objection.get("owner_marked", True)),
-                     "reply": {"objections": [{"id": str(objection.get("id") or ""), "text": str(objection.get("text") or "")}],
-                               "withdrawn": []}, "legacy": True})
+        yield {"ask_id": LEGACY_ASK_ID, "revision": 0, "seat_id": str(objection.get("seat_id") or ""),
+               "owner_marked": bool(objection.get("owner_marked", True)),
+               "reply": {"objections": [{"id": str(objection.get("id") or ""), "text": str(objection.get("text") or "")}],
+                         "withdrawn": []}, "legacy": True}
     for ask in record.get("asks") or []:
         if ask.get("revision") is None:
             continue
         for participant in ask.get("participants") or []:
             if participant.get("status") == "answered" and isinstance(participant.get("reply"), dict):
-                rows.append({"ask_id": ask.get("ask_id"), "revision": ask.get("revision"),
-                             "seat_id": str(participant.get("seat_id") or ""),
-                             "owner_marked": bool(participant.get("owner_marked")),
-                             "reply": participant["reply"], "legacy": False})
-    return rows
+                yield {"ask_id": ask.get("ask_id"), "revision": ask.get("revision"),
+                       "seat_id": str(participant.get("seat_id") or ""),
+                       "owner_marked": bool(participant.get("owner_marked")),
+                       "reply": participant["reply"], "legacy": False}
 
 
 def fold_objections(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
@@ -649,14 +645,11 @@ def ask_evidence(ask: Mapping[str, Any]) -> Dict[str, Any]:
         row, why = rows.get(locator), reasons.get(locator, [])
         if not locator:
             continue
+        state = "unknown"  # a declared locator alone proves neither attachment nor omission
         if row is not None:
             state = "attached_unknown" if omissions is None else "part" if any(reason.startswith(_PART_REASONS) for reason in why) else "whole"
-        elif attached is None:
-            state = "unknown"
-        elif why or omissions is None:
+        elif attached is not None and (why or omissions is None):
             state = "not_attached"
-        else:  # declared, yet neither attached nor named absent: no row says what became of it
-            state = "unknown"
         items.append({"locator": locator, "state": state, "reasons": why,
                       **({key: copy.deepcopy(row[key]) for key in ("bytes", "sha256", "ref") if row.get(key) is not None}
                          if row is not None else {})})
@@ -732,9 +725,7 @@ def load_plan_record(root: Any, task_id: str) -> Dict[str, Any]:
     from ouroboros.task_results import validate_task_id
 
     document = read_document(root, validate_task_id(task_id))
-    if document is None:
-        return empty_record()
-    return validate_record(document.get(PLAN_RECORD_KEY))
+    return validate_record(document.get(PLAN_RECORD_KEY) if document is not None else None)
 
 
 def read_reply_source(root: Any, task_id: str, ask_id: str, seat_id: str, *,
@@ -768,28 +759,28 @@ def _fit(record: Dict[str, Any]) -> Dict[str, Any]:
             revision.update(plan="", plan_inline=False)
             if _size(record) <= _PLAN_RECORD_MAX_BYTES:
                 return record
-    for ask in record.get("asks", [])[:-1]:
-        for participant in ask.get("participants") or []:
-            reply = participant.get("reply")
-            if isinstance(reply, dict) and reply.get("prose_inline", True) and reply.get("prose"):
-                reply.update(prose="", prose_inline=False)
-                if _size(record) <= _PLAN_RECORD_MAX_BYTES:
-                    return record
+    replies = (seat.get("reply") for ask in record.get("asks", [])[:-1] for seat in ask.get("participants") or [])
+    for reply in replies:
+        if isinstance(reply, dict) and reply.get("prose_inline", True) and reply.get("prose"):
+            reply.update(prose="", prose_inline=False)
+            if _size(record) <= _PLAN_RECORD_MAX_BYTES:
+                return record
     return record
 
 
-def _update_plan_record(root: Any, task_id: str, mutator: Callable[[Dict[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
-    """Strict transactional update of the task's plan record (no fallback write)."""
+def _update_plan_record(root: Any, task_id: str, mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+    """Strict transactional update without fallback; a mutator returning None leaves the task unwritten."""
     from ouroboros.task_results import STATUS_RUNNING, validate_task_id
 
     path = f"task:{validate_task_id(task_id)}"
 
-    def _merge(existing: Dict[str, Any]) -> Dict[str, Any]:
+    def _merge(existing: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         require_writable_task_result_schema(existing, path)
-        record = validate_record(_fit(mutator(validate_record(existing.get(PLAN_RECORD_KEY)))))
+        if (record := mutator(validate_record(existing.get(PLAN_RECORD_KEY)))) is None:
+            return None
         now = utc_now_iso()
         return stamp_task_result_schema({
-            **existing, PLAN_RECORD_KEY: record, "task_id": task_id,
+            **existing, PLAN_RECORD_KEY: validate_record(_fit(record)), "task_id": task_id,
             "status": str(existing.get("status") or STATUS_RUNNING),
             "ts": str(existing.get("ts") or now), "updated_at": now,
         })
@@ -882,24 +873,37 @@ def append_ask(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, Any
     return _update_plan_record(root, task_id, _append)
 
 
+_PARTICIPANT_ADDRESS = ("operation_id", "pending_invocation_id")
+
+
+def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Reduce one seat observation the same way in the free reader and under the record lock."""
+    if participant.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""):
+        return {}  # only the successor can update a reopened seat
+    pending = facts.get("status") == "pending"
+    if pending or facts.get("continuation_return_lost"):
+        unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
+        if participant["status"] != "pending" or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))):
+            return {}  # neither the barrier nor a lost return undoes newer custody
+    if not pending:
+        return facts
+    observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
+    return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
+
+
 def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False) -> Dict[str, Any]:
-    """Bind the start under the record lock; neither the barrier nor a lost return undoes a later settlement."""
-    def _merge(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge observations under the record lock; a checkpoint binds the start compare-and-set."""
+    def _merge(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), {})
         participant = next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == str(seat_id)), None)
         if participant is None:
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: no participant {seat_id!r} in ask {ask_id!r}")
-        pending, address = str(participant.get("status") or "pending") == "pending", ("operation_id", "pending_invocation_id")
-        if checkpoint and (not pending or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
-                           or any(not facts.get(k) or participant.get(k) not in (None, "", facts[k]) for k in address)):
+        if checkpoint and (participant["status"] != "pending" or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
+                           or any(not facts.get(k) or participant.get(k) not in (None, "", facts[k]) for k in _PARTICIPANT_ADDRESS)):
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: invocation conflicts with seat {seat_id!r} in ask {ask_id!r}")
-        echo = facts.get("status") == "pending" or facts.get("continuation_return_lost")
-        unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
-        stale_echo = echo and (not pending or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))))
-        other_operation = str(facts.get("operation_id") or "") != str(participant.get("operation_id") or "")
-        if not checkpoint and (stale_echo or (participant.get("superseded_operation_ids") and other_operation)):
-            return record  # neither a stale barrier nor a superseded attempt replaces a later outcome
-        participant.update(copy.deepcopy({k: v for k, v in facts.items() if v or k not in address or facts.get("status") != "pending"}))
+        if not (updates := facts if checkpoint else participant_patch(participant, facts)):
+            return None  # includes another collector winning after the unlocked read
+        participant.update(copy.deepcopy(dict(updates)))
         _ask_panel_outcomes(ask)
         return record
 
@@ -980,9 +984,7 @@ def collection_pending(value: Any) -> bool:
         return False
     if not isinstance(value, dict) or value.get("schema_version") != PLAN_RECORD_VERSION:
         return True
-    if not isinstance(asks := value.get("asks"), list):
-        return True
-    return any(
+    return not isinstance(asks := value.get("asks"), list) or any(
         not isinstance(ask, dict) or not isinstance(ask.get("participants"), list)
         or any(not isinstance(p, dict) or not isinstance(status := p.get("status"), str)
                or status == "pending" or status not in PARTICIPANT_STATUSES for p in ask["participants"])
