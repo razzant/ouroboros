@@ -37,7 +37,10 @@ The budget share of tiers 2 and 3 is a first selection, not the last word: a
 packet's own size settles it once its fit ladder has chosen a rendering
 (:func:`settled_by_fit`), carrying what the share left out where the packet
 holds it and giving the share's units up, in its order, before a review is
-refused.
+refused. A unit the share does not inline rides in its document's full file
+while the packet carries that file with the installed text; a differing,
+withheld or dropped file leaves it out, returned and named like any other
+matched unit (``GovernanceContext.without_full_files``).
 
 The tiers above are the **body layer**: they govern a change to Ouroboros's own
 body. A change review of another repository runs the **core layer**
@@ -215,6 +218,12 @@ class GovernanceContext:
     share_admitted: list = field(default_factory=list)
     left_out: list = field(default_factory=list)
     resettle: Any = field(default=None, compare=False, repr=False)
+    # A matched unit the share does not inline whose document the packet's touched-file pack carries whole with the
+    # installed text rides in that file, neither named nor carried twice. ``without_full_files`` renders this selection
+    # for the packet that has dropped the files (the fit ladder's fit note): every such unit is then left out like any
+    # other, returned by ``settled_by_fit`` in the same order or named. None when the pack holds no matched unit's
+    # document.
+    without_full_files: Any = field(default=None, compare=False, repr=False)
 
 
 def _normalize(path: Any) -> str:
@@ -334,6 +343,38 @@ def _opening_units(source) -> list:
                                                      if not re.match(r"\s*(```|~~~)", line)), is_code)
              for offset, text, is_code in units]
     return [(offset, text.strip(), is_code) for offset, text, is_code in units if text.strip()]
+
+
+def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[list, bool]:
+    """Tier 3's matched units in the order the share considers them, ``(order, "<chapter>#<title>", text, reason)``:
+    each chapter's top-level sections and opening blocks whose text names a touched file. A listing (the module
+    directory) gives only its lines that name one, and comes after the authored prose: by count alone its lines would
+    displace the sections that explain those files. An opening the packet navigation carries anyway (the chapter's
+    preamble) is skipped unless ``resident_selectable``; the flag returned says a skipped one named a touched file."""
+    from ouroboros.reference_books import _preamble
+
+    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
+    units, skipped_resident = [], False
+    for chapter in chapters:
+        if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1, whole
+            continue
+        found = [(start, f"opening block {number}", text, is_code)
+                 for number, (start, text, is_code) in enumerate(_opening_units(chapter), 1)]
+        found += [(heading.span.start_byte, heading.title, chapter.text_at(heading.section), False)
+                  for heading in _top_sections(chapter)]
+        resident = chapter.text_at(_preamble(chapter)).strip()
+        for start, title, body, is_code in found:
+            if not is_code and body.strip() == resident and not resident_selectable:
+                skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
+                continue
+            if is_code:
+                body = "\n".join(line for line in body.splitlines() if any_name.search(line))
+                title += " (excerpt: its lines naming a touched file)"
+            files, mentions = _mentions(body, names)
+            if files:
+                units.append(((is_code, -files * 1000 - mentions, chapter.source_path, start),
+                              f"{chapter.source_path}#{title}", body, f"mentions {files} touched file(s), {mentions} time(s)"))
+    return sorted(units), skipped_resident
 
 
 def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructions: bool = True,
@@ -601,8 +642,10 @@ def governance_context(
     subject_root: Any = None,
     manifest_facts: Any = None,
     review_words: Any = None,
+    full_files: Any = None,
     resident_openings_selectable: bool = False,
     settled: Any = None,
+    fallback: Any = None,
 ) -> GovernanceContext:
     """Tier the governance corpus for ONE reviewer of ONE change.
 
@@ -617,9 +660,13 @@ def governance_context(
     body) runs the three tiers; ``core`` (any other subject) runs
     :func:`_core_layer_context` over ``subject_root``; ``skill`` (a skill payload)
     runs :func:`_skill_layer_context` over ``manifest_facts`` (``type`` and the
-    manifest's ``declares``)."""
-    call = {key: value for key, value in locals().items() if key not in ("resident_openings_selectable", "settled")}
+    manifest's ``declares``). ``full_files(document, text)`` says whether this
+    packet's touched-file pack carries that document whole with exactly that text
+    (``review_admission.pack_carries``); ``fallback`` hands a selection derived
+    from this one the fallback this one already built."""
+    call = dict(locals())  # this selection's arguments: a selection derived from it overrides only what differs
     settled = dict(settled or {})
+    from ouroboros.context_layout import PACKET_INDEX, design_bible_section, design_navigation
     from ouroboros.tools.review_helpers import load_checklist_section, load_governance_doc
 
     if layer not in GOVERNANCE_LAYERS:
@@ -697,21 +744,25 @@ def governance_context(
 
     admitted: list[tuple[str, int]] = []
     left_out: list[tuple[str, int]] = []
+    rides: dict[str, bool] = {}  # a matched unit's document: whether this packet's pack holds its installed text whole
 
     def _admit(path: str, title: str, text: str, tier: int, reason: str) -> bool:
         """The share's decision on one matched unit, unless the packet's own size overruled it (``settled``): one
         taken out because no rendering of the packet fit is treated as refused (its smaller form, where it has
         one, is tried in its place), and one not in the packet is carried, uncharged, where the finished packet
-        holds it."""
+        holds it. A refused unit whose document (a section's chapter) the pack carries whole with the installed
+        text rides in that file instead (``full_files``)."""
         nonlocal remaining
-        cost = estimate_tokens(_render(title, text))
+        cost, document = estimate_tokens(_render(title, text)), path.split("#", 1)[0]
+        if document not in rides:
+            rides[document] = bool(full_files) and full_files(document, chapter_text.get(document, ""))
         why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
                "limit beside the units carried before it" if settled.get(path) is False
                else f"inline share exhausted ({cost} tokens needed, {remaining} of {budget} left)"
                if cost > remaining and settled.get(path) is not True else "")
         if why:
             rows.append(_row(path, tier, "navigation", len(text), f"{reason}; {why}"))
-            if path not in touched:  # a touched document is the change's own evidence: its pack and diff carry it
+            if not rides[document]:  # else that file carries it, and the diff its change
                 left_out.append((path, cost))
             return False
         if cost > remaining:
@@ -753,8 +804,6 @@ def governance_context(
     design_missing = design_text.startswith("[⚠️ OMISSION") or not design_text.strip()
     # The design bible alone: its whole section, principles, seed table and recipes, the
     # very slice its author carries (``context_layout.design_bible_section``).
-    from ouroboros.context_layout import PACKET_INDEX, design_bible_section, design_navigation
-
     bible_path, principles_path = _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
     bible = None if design_missing else design_bible_section(design_text)
     principles = None
@@ -813,41 +862,13 @@ def governance_context(
         else "this reviewer reads sections on demand with its own tools")
     rows.append(_row("docs/ARCHITECTURE.md", 3, "navigation", 0, arch_reason if arch_chapters
                      else arch_problem or "no chaptered membership: navigation only"))
-    sections: list[tuple[tuple, str, str, str]] = []
-    skipped_resident = False
-    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group)) if names else None
-    for chapter in arch_chapters:
-        if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1 above, whole
-            continue
-        rows.append(_row(chapter.source_path, 3, "navigation", len(chapter.text),
-                         "the map is never inlined whole; chapter navigation above"))
-        if not packet or not names:
-            continue
-        units = [(start, f"opening block {number}", text, is_code)
-                 for number, (start, text, is_code) in enumerate(_opening_units(chapter), 1)]
-        units += [(heading.span.start_byte, heading.title, chapter.text_at(heading.section), False)
-                  for heading in _top_sections(chapter)]
-        from ouroboros.reference_books import _preamble
-
-        resident = chapter.text_at(_preamble(chapter)).strip()  # the packet navigation carries it either way
-        for start, title, body, is_code in units:
-            if not is_code and body.strip() == resident and not resident_openings_selectable:
-                skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
-                continue
-            if is_code:  # a listing (the module directory) gives its lines that name a touched file, not all of itself
-                body = "\n".join(line for line in body.splitlines() if any_name.search(line))
-                title += " (excerpt: its lines naming a touched file)"
-            files, mentions = _mentions(body, names)
-            if not files:
-                continue
-            path = f"{chapter.source_path}#{title}"
-            # Authored prose first: a listing's lines name many files, so by count alone they would displace
-            # the sections that explain those files; they take what share is left.
-            sections.append(((is_code, -files * 1000 - mentions, chapter.source_path, start),
-                             path, path, f"mentions {files} touched file(s), {mentions} time(s)"))
-            chapter_text[path] = body
-    for order, path, title, reason in sorted(sections):
-        _admit(path, title, chapter_text.get(path, ""), 3, reason)
+    rows.extend(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole; "
+                     "chapter navigation above") for chapter in arch_chapters if chapter.source_path != BODY_INVARIANTS_CHAPTER)
+    units, skipped_resident = (_architecture_units(arch_chapters, names, resident_selectable=resident_openings_selectable)
+                               if packet and names else ([], False))
+    chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
+    for _order, path, body, reason in units:
+        _admit(path, path, body, 3, reason)
 
     # --- navigation -------------------------------------------------------
     pointers = [_checklist_pointer(bool(checklist_text.strip()), shared_inline), invariants_pointer]
@@ -872,6 +893,8 @@ def governance_context(
                                                                                   (ARCHITECTURE_BOOK_ID, arch_book))),
     ])
 
+    if skipped_resident and not settled:  # built once: a selection derived from this one is handed the same object
+        fallback = fallback or governance_context(**{**call, "resident_openings_selectable": True})
     stable_inline = _join(_render(title, text) for title, text in tier1)
     selected_inline = _join(_render(title, text) for title, text in selected)
     return GovernanceContext(
@@ -882,11 +905,11 @@ def governance_context(
         stable_inline=stable_inline,
         selected_inline=selected_inline,
         inline_whole_documents=inline_texts,
-        fallback=(governance_context(**call, resident_openings_selectable=True)
-                  if skipped_resident and not settled else None),
+        fallback=fallback if skipped_resident and not settled else None,  # the ladder restarts it with the full files
         share_admitted=admitted, left_out=left_out,
-        resettle=lambda decisions: governance_context(
-            **call, resident_openings_selectable=resident_openings_selectable, settled={**settled, **decisions}),
+        resettle=lambda decisions: governance_context(**{**call, "settled": {**settled, **decisions}}),
+        without_full_files=(lambda: governance_context(**{**call, "full_files": None, "fallback": fallback}))
+        if any(rides.values()) else None,
     )
 
 

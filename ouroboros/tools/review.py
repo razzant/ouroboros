@@ -452,7 +452,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
                               checklist_section: str, api_models: list, api_slots: list,
                               *, delivery: str = "packet", governance_root=None,
                               layer: str = "body", subject_root: Optional[pathlib.Path] = None,
-                              review_words=None, votes=None):
+                              review_words=None, votes=None, full_files=None):
     """The triad's shared governance tiers for either delivery class.
 
     ``governance_root`` is the installed body (a frozen subject names it; the
@@ -464,7 +464,8 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
     receives BIBLE.md inline from this shared builder. Core layer (the subject
     is not the Ouroboros body): neither document is owed, so nothing is
     declared already inline; ``subject_root`` is the reviewed repository whose
-    own documents the navigation names."""
+    own documents the navigation names. ``full_files`` is a packet's word on its
+    own touched-file pack (``review_admission.pack_carries``)."""
     from ouroboros.tools.governance_context import GovernanceContext, governance_context
 
     if not api_models:
@@ -485,6 +486,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
         layer=layer,
         subject_root=subject_root,
         review_words=review_words,
+        full_files=full_files,
     )
 
 
@@ -658,7 +660,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.reviewer_slot_config import commit_triad_delivery, row_plan_retrieves
     from ouroboros.tools.review_admission import (
-        assemble_packet_prompt, counted_retrieving_seats, prepare_retrieving_seats, seat_vectors)
+        assemble_packet_prompt, counted_retrieving_seats, pack_carries, prepare_retrieving_seats, seat_vectors)
     try:
         row_plan = seat_vectors(commit_triad_delivery())
     except ValueError as exc:
@@ -686,28 +688,22 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     words = (frozen.review_words if frozen is not None and frozen.diff_text == diff_text
              else words_for_diff(target_repo, diff_text))
     words_section = words.render(section_budget(_triad_governance_usable_window(api_models, api_slots, votes))) if api_models else ""
-    governance = _triad_governance_context(
-        ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes,
-        governance_root=governance_root, layer=layer, subject_root=subject_root, review_words=words)
 
     # Build touched-file pack for full current context (managed: the reviewed
     # resolution set; binary rows carry the M0 baseline identity). A plain
     # commit withholds the two disclosed pack-exclusion classes (span-only
     # release carriers, prefix-duplicated governance docs); a managed subject
     # keeps every full text — its reviewed delta is M0→staged, not HEAD→staged.
+    pack = {"represent_binary": subject is not None, "m0_tree": getattr(subject, "m0_tree", "") or "",
+            "staged_tree": getattr(subject, "staged_tree", "") or "", "exclude_paths": set()}
+    carries = pack_carries(target_repo, touched_paths, pack, build_touched_file_pack)
+    governance = _triad_governance_context(
+        ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes, governance_root=governance_root,
+        layer=layer, subject_root=subject_root, review_words=words, full_files=carries)
     try:
-        exclude_paths, exclusion_note = (set(), "") if subject is not None else triad_pack_exclusions(
-            pathlib.Path(target_repo), touched_paths,
-            prefix_texts=dict(governance.inline_whole_documents),
-        )
-        current_files_section, _omitted = build_touched_file_pack(
-            pathlib.Path(target_repo),
-            touched_paths,
-            represent_binary=subject is not None,
-            m0_tree=getattr(subject, "m0_tree", "") or "",
-            staged_tree=getattr(subject, "staged_tree", "") or "",
-            exclude_paths=exclude_paths,
-        )
+        pack["exclude_paths"], exclusion_note = (set(), "") if subject is not None else triad_pack_exclusions(
+            pathlib.Path(target_repo), touched_paths, prefix_texts=dict(governance.inline_whole_documents))
+        current_files_section, _omitted = carries.section()
         if _omitted:
             current_files_section += f"\n\n{pack_omission_note(_omitted)}"
         if exclusion_note:
@@ -717,6 +713,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     except Exception as e:
         log.warning("Failed to build touched file pack for triad review: %s", e)
         current_files_section = f"(touched file pack unavailable: {e})"
+        pack["exclude_paths"] = set(touched_paths)  # no file carries a document now: the selection is made again
+        governance = governance.resettle({}) if getattr(governance, "resettle", None) else governance
 
     from ouroboros.preflight_receipts import execution_section
     from ouroboros.review_evidence import commit_review_evidence_section, materialize_commit_review_session_view
@@ -763,7 +761,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     full_words = words_section
     _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
 
-    def _settle(candidate):  # the fit ladder's last word on what the inline share selected
+    def _settle(candidate):  # the fit ladder's word on the governance: without full files, then settled by fit
         nonlocal governance
         governance = candidate
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
