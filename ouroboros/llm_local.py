@@ -249,48 +249,93 @@ def split_message_reasoning(message: Dict[str, Any]) -> None:
             message["reasoning"] = reasoning
 
 
-_FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")  # a fence line, as ``_code_spans`` reads one
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")  # a fence's marker: up to three spaces before it, never a tab (CommonMark)
+_BACKTICKS = re.compile(r"`+")
 _THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
 
 
+def _inline_code(text: str, start: int, end: int, ranges: List[Tuple[int, int]]) -> None:
+    """Add to ``ranges`` the inline code of the paragraph ``text[start:end]``: each run of backticks to the next run of
+    the same length, across its lines, as the chat shows it (``web/modules/chat_markdown.js`` ``INLINE_CODE``); a run
+    with no such partner is literal text. Linear, as ``_code_spans`` pairs a line's."""
+    runs = list(_BACKTICKS.finditer(text, start, end))
+    later: Dict[int, deque] = {}
+    for index, run in enumerate(runs):
+        later.setdefault(run.end() - run.start(), deque()).append(index)
+    index = 0
+    while index < len(runs):
+        partners = later[runs[index].end() - runs[index].start()]
+        while partners and partners[0] <= index:
+            partners.popleft()
+        if partners:
+            close = partners.popleft()
+            ranges.append((runs[index].start(), runs[close].end()))
+            index = close + 1
+        else:
+            index += 1
+
+
 def code_ranges(text: str) -> List[Tuple[int, int]]:
-    """``(start, end)`` of the Markdown code a call's reader steps over, in order and in linear time: the closed fences
-    and inline code of ``_code_spans``, and also a fence still open at the end of ``text`` (to its end) and every line
-    indented as code, four spaces or a tab before its first character (``local_reply_grammar._code_line``)."""
+    """``(start, end)`` of the Markdown code in a reply, in order and in linear time: the one model the call reader's
+    scans share (where the thought ends, which think tags are the model's, where a call opens a line).
+
+    A fenced block runs from its marker line, three or more backticks (no backtick after them on that line) or tildes
+    behind at most three spaces, to a closing line of at least as many of the same behind at most three spaces, or to
+    the end of ``text`` where none closes it. Outside fences, a line indented four spaces or by a tab is a code line
+    (``local_reply_grammar._code_line``). The other lines up to a blank one form a paragraph, whose inline code runs
+    between matching backtick runs, across its lines (``_inline_code``). ``_code_spans`` stays the plain answer's."""
     ranges: List[Tuple[int, int]] = []
-    fence, fence_start, offset = "", 0, 0
-    for line in text.splitlines(keepends=True):
-        opener = _FENCE.match(line)
+    fence, fence_start, offset, paragraph = "", 0, 0, -1
+    for line in text.split("\n"):
+        end, marker = offset + len(line), _FENCE.match(line)
         if fence:
-            if opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence) \
-                    and not line[opener.end():].strip():
-                ranges.append((fence_start, offset + len(line)))
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) \
+                    and not line[marker.end():].strip():
+                ranges.append((fence_start, end))
                 fence = ""
-        elif opener:
-            fence, fence_start = opener.group(1), offset
         else:
             lead = line[:len(line) - len(line.lstrip(" \t"))]
-            if "\t" in lead or lead.count(" ") >= 4:
-                ranges.append((offset, offset + len(line)))
-            elif "`" in line:
-                ranges.extend((offset + start, offset + end) for start, end in _code_spans(line))
-        offset += len(line)
+            opens = marker is not None and not (marker.group(1)[0] == "`" and "`" in line[marker.end():])
+            code_line = bool(line.strip()) and ("\t" in lead or lead.count(" ") >= 4)
+            if opens or code_line or not line.strip():
+                if paragraph >= 0:
+                    _inline_code(text, paragraph, offset, ranges)
+                    paragraph = -1
+                if opens:
+                    fence, fence_start = marker.group(1), offset
+                elif code_line:
+                    ranges.append((offset, end))
+            elif paragraph < 0:
+                paragraph = offset
+        offset = end + 1
+    if paragraph >= 0:
+        _inline_code(text, paragraph, len(text), ranges)
     if fence:
         ranges.append((fence_start, len(text)))
     return ranges
 
 
-def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator["re.Match[str]"]:
-    """The matches of ``pattern`` in ``text`` that start outside its Markdown code (``code_ranges``), in order."""
+def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Match[str]", int, int]]:
+    """``(match, first, last)`` for the matches of ``pattern`` in ``text`` that start outside its Markdown code
+    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on,
+    found once per line, so one pass serves any number of matches on a line."""
     ranges: Optional[List[Tuple[int, int]]] = None
-    at = 0
+    at, line_start, line_end, first, last = 0, 0, -1, 0, 0
     for match in pattern.finditer(text):
         if ranges is None:
             ranges = code_ranges(text)
         while at < len(ranges) and ranges[at][1] <= match.start():
             at += 1
-        if not (at < len(ranges) and ranges[at][0] <= match.start()):
-            yield match
+        if at < len(ranges) and ranges[at][0] <= match.start():
+            continue
+        if line_end < match.start():
+            while line_end < match.start():
+                line_start = line_end + 1
+                line_end = text.find("\n", line_start)
+                line_end = len(text) if line_end < 0 else line_end
+            line = text[line_start:line_end]
+            first, last = line_start + len(line) - len(line.lstrip()), line_start + len(line.rstrip())
+        yield match, first, last
 
 
 def leading_thought(text: str) -> Optional[Tuple[str, int]]:
@@ -298,24 +343,21 @@ def leading_thought(text: str) -> Optional[Tuple[str, int]]:
     ``text[start:]`` as written, or None where no thought closes; for the reader of a reply's calls.
 
     The two shapes of ``_split_leading_reasoning``, found on the raw text with every tag in Markdown code stepped over
-    (``code_ranges``: a fence open to the end of the reply and a code-indented line too). After the reply's own opening
-    ``<think>`` the first ``</think>`` closes it; a thought the template opened is closed by a ``</think>`` alone on
-    its line, and only if no opening tag comes first. So a closing tag inside a fence the thought never closed, or
-    indented as code, closes nothing, and a thought may start with any words, ``<tool_call>`` among them."""
-    lead = len(text) - len(text.lstrip())
-    opened = text[lead:lead + 7].lower() == "<think>"
-    if "</think>" not in text.lower():
-        return None
-    for tag in outside_code(text, _THINK_TAG):
-        if opened:
+    (``code_ranges``). A reply whose first visible character opens ``<think>`` outside code wrote its own thought: the
+    first ``</think>`` closes it. Any other thought is one the template opened: a ``</think>`` alone on its line closes
+    it, and only if no opening tag comes first. So a closing tag in a fence the thought never closed, in inline code or
+    on a code-indented line closes nothing, an opening tag indented as code opens nothing, and a thought may start
+    with any words, ``<tool_call>`` among them."""
+    lead, own = len(text) - len(text.lstrip()), None
+    for tag, first, last in outside_code(text, _THINK_TAG):
+        if own is not None:
             if tag.group(1):
-                return text[lead + 7:tag.start()].strip(), tag.end()
-            continue  # the reply's own opening tag, or another inside its thought
-        if not tag.group(1):
-            return None
-        first = text.rfind("\n", 0, tag.start()) + 1
-        last = text.find("\n", tag.end())
-        if not text[first:tag.start()].strip() and not text[tag.end():len(text) if last < 0 else last].strip():
+                return text[own.end():tag.start()].strip(), tag.end()
+        elif not tag.group(1):
+            if tag.start() != lead:
+                return None
+            own = tag
+        elif first == tag.start() and last == tag.end():
             return text[:first].strip(), tag.end()
     return None
 

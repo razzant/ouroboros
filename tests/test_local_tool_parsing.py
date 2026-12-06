@@ -2047,14 +2047,20 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
      "</tool_call>", True),
     ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
     (QCALL, True),
+    ("    <think>\nThe example ends with </think> here.\n" + QCALL, False),
+    ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, False),
+    ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
 ], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
-        "only-a-call-where-the-template-opened-the-thought"])
+        "only-a-call-where-the-template-opened-the-thought", "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
+        "a-tab-before-a-fence-marker-is-a-code-line"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
     the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
     example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a call written
     after words inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15),
-    and a reply that is only the call is one in both, though that thought never closes (review nv-r16)."""
+    and a reply that is only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17
+    (Astra's Setup probes): a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
+    sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2541,6 +2547,7 @@ _Q = ("get_time", {})
 _THOUGHT_SHUT = "A call looks like this:\n" + QCALL
 _XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
                   "</function>\n</tool_call>")
+_FENCES = (("tilde", "~~~"), ("backtick", "```"))
 # reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
 # (None where they are the same); _AS_TEXT: the reply stays its text.
 THOUGHT_AND_CODE = {
@@ -2581,6 +2588,43 @@ THOUGHT_AND_CODE = {
     "an-opener-in-the-words": ("Plan.\n</think>\nThe tag <think> opens a thought.\n" + QCALL, _AS_TEXT, _AS_TEXT),
     "a-pair-in-the-words": ("Plan.\n</think>\nSo <think>x</think> it is.\n" + QCALL,
                             ("So  it is.", "Plan.\n\nx", [_Q]), None),
+    # Astra 2: a fence's marker stands behind at most three spaces; behind a tab or four it is a code line.
+    **{f"{name}-marker-after-{gap_name}-opens-no-fence": (
+        f"Markdown example:\n\n{gap}{marker}xml\n\n</think>\n" + QCALL,
+        (None, f"Markdown example:\n\n{gap}{marker}xml", [_Q]), None)
+       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
+    **{f"{name}-marker-after-{gap_name}-closes-no-fence": (
+        f"Markdown example:\n{marker}xml\n{gap}{marker}\n</think>\nThe example is:\n" + QCALL, _AS_TEXT, _AS_TEXT)
+       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
+    **{f"{name}-marker-after-three-spaces-closes-its-fence": (
+        f"Markdown example:\n{marker}xml\n   {marker}\n</think>\nThe example is:\n" + QCALL,
+        ("The example is:", f"Markdown example:\n{marker}xml\n   {marker}", [_Q]), None) for name, marker in _FENCES},
+    "backticks-with-a-backtick-after-them-open-no-fence": (
+        "Plan: ```x``` then.\n```x``` is inline.\n</think>\n" + QCALL,
+        (None, "Plan: ```x``` then.\n```x``` is inline.", [_Q]), None),
+    # Astra 3: only the reply's first visible character, outside code, opens a thought of its own.
+    "own-opening-tag-indented-four-spaces": (
+        "    <think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
+        ("<think>\nThe example ends with </think> here.", "", [_Q])),
+    "own-opening-tag-indented-by-a-tab": (
+        "\t<think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
+        ("<think>\nThe example ends with </think> here.", "", [_Q])),
+    "own-opening-tag-indented-then-a-closing-line": (
+        "    <think>\nAn example.\n</think>\n" + QCALL, (None, "<think>\nAn example.", [_Q]), None),
+    "own-opening-tag-indented-three-spaces": (
+        "   <think>\nIt ends with </think> here.\n" + QCALL, ("here.", "It ends with", [_Q]), None),
+    # Astra 4: inline code runs between matching backticks across the lines of its paragraph, as the chat shows it.
+    "a-closing-line-in-inline-code-across-lines": (
+        "The notation is `start\n</think>\nend`.\nExample:\n" + QCALL, _AS_TEXT,
+        ("The notation is `start\n</think>\nend`.\nExample:", "", [_Q])),
+    "an-opener-in-inline-code-across-lines": (
+        "Plan.\n</think>\nThe notation is `start\n<think>\nend`.\n" + QCALL,
+        ("The notation is `start\n<think>\nend`.", "Plan.", [_Q]), None),
+    "a-pair-in-inline-code-across-lines": (
+        "Plan.\n</think>\nThe notation is `start\n<think>x</think>\nend`.\n" + QCALL,
+        ("The notation is `start\n<think>x</think>\nend`.", "Plan.", [_Q]), None),
+    "a-blank-line-ends-the-paragraph-of-a-lone-backtick": (
+        "A lone ` tick.\n\n</think>\nThe ` tick.\n" + QCALL, ("The ` tick.", "A lone ` tick.", [_Q]), None),
 }
 
 
@@ -2600,6 +2644,39 @@ def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(cas
         assert parsed is msg
     else:
         assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
+
+
+class _CountedText(str):
+    """A text that counts the characters its searches for a line break cover."""
+
+    covered = 0
+
+    def find(self, word, start=0, end=None):
+        end = len(self) if end is None else end
+        at = super().find(word, start, end)
+        if word == "\n":
+            self.covered += (end if at < 0 else at + 1) - start
+        return at
+
+    def rfind(self, word, start=0, end=None):
+        end = len(self) if end is None else end
+        at = super().rfind(word, start, end)
+        if word == "\n":
+            self.covered += end - (start if at < 0 else at)
+        return at
+
+
+@pytest.mark.parametrize("tag", ["</think>", "<tool_call>"])
+def test_a_line_of_many_tags_has_its_ends_found_once(tag):
+    """Review nv-r17, Astra 6 (the decision's O(n)): one line holding a tag a thousand times is searched for its ends
+    once, not once per tag (it covered 15.7 million characters for 15 thousand), by the thought's reader and by the
+    call line's."""
+    from ouroboros.llm import _first_call_line
+    from ouroboros.llm_local import leading_thought
+
+    for read, miss in ((leading_thought, None), (_first_call_line, -1)):
+        line = _CountedText((f"quote {tag} " * 1024) + "\nmore")
+        assert read(line) == miss and line.covered <= 2 * len(line), (read.__name__, line.covered, len(line))
 
 
 def test_an_example_call_in_a_fence_the_thought_never_closed_reaches_no_registry(tmp_path, monkeypatch):

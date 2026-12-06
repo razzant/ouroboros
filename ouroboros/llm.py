@@ -72,7 +72,6 @@ from ouroboros.context_budget import estimate_message_chars as _estimate_message
 from ouroboros.llm_local import (
     _LocalLaneMixin,  # noqa: F401
     LocalContextTooLargeError,  # noqa: F401
-    _FENCE,
     leading_thought,
     outside_code,
 )
@@ -180,32 +179,15 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
 
 _WRAPPER_TAG = re.compile(r"<(/?)(think|reasoning)>", re.IGNORECASE)  # what ``_strip_reasoning_wrappers`` pairs
 _THOUGHT_OPENER = re.compile(r"<(?:think|reasoning)>", re.IGNORECASE)
+_CALL_MARKER = re.compile("<tool_call>")
 
 
 def _first_call_line(text: str) -> int:
-    """Where the first ``<tool_call>`` that opens a line of a reply's visible ``text`` stands, else -1. Up to three
-    spaces may stand before it on its line (the visible text's own start counts as a line's start), never a tab or four
-    spaces: that is a Markdown code line (``local_reply_grammar._code_line``). A marker inside a fenced block, closed or
-    still open at the end of the reply, is an example as well; a blockquote's ``>`` or any other text before it on its
-    line keeps it inside that line, and inline code opens and closes on one line. One pass over the lines."""
-    fence, at, n = "", 0, len(text)
-    while at <= n:
-        end = text.find("\n", at)
-        end = n if end < 0 else end
-        line = text[at:end]
-        opener = _FENCE.match(line)
-        if fence:
-            if (opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence)
-                    and not line[opener.end():].strip()):
-                fence = ""
-        elif opener:
-            fence = opener.group(1)
-        else:
-            lead = len(line) - len(line.lstrip())
-            if line.startswith("<tool_call>", lead) and not _code_line(text, at + lead, 0):
-                return at + lead
-        at = end + 1
-    return -1
+    """Where the first ``<tool_call>`` that opens a line of a reply's visible ``text`` stands, else -1: the first
+    visible character of its line (the visible text's own start counts as a line's start), outside Markdown code
+    (``llm_local.code_ranges``: a fenced block, closed or still open at the end of the reply, a line indented four
+    spaces or by a tab, inline code). A blockquote's ``>`` or any other text before it keeps it inside that line."""
+    return next((call.start() for call, first, _last in outside_code(text, _CALL_MARKER) if first == call.start()), -1)
 
 
 def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
@@ -652,7 +634,7 @@ class LLMClient(
         call = re.search(r"<tool_call\b", text, re.IGNORECASE)
         cut = call.start() if call else len(text)
         kept, pos, opener = [], 0, None
-        for tag in outside_code(text, _WRAPPER_TAG):
+        for tag, _first, _last in outside_code(text, _WRAPPER_TAG):
             if tag.start() >= cut:
                 break
             if opener is None:
