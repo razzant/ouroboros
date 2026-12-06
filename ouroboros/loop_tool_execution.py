@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.model_wait import execution_deadline_scope, future_result, monotonic_now
+from ouroboros.model_wait import ModelWaitInterrupted, execution_deadline_scope, future_result, monotonic_now
 
 import concurrent.futures
 import copy
@@ -35,6 +35,7 @@ from ouroboros.tool_capabilities import (
     STATEFUL_BROWSER_TOOLS,
     requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
 )
+from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
     FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
     split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
@@ -49,7 +50,7 @@ from ouroboros.tools.tool_result import (
     ToolResult,
 )
 from ouroboros.usage_accounting import UsageAccountingError
-from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind, typed_model_control
+from ouroboros.model_wait import pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
     emit_cognitive_operation_event,
@@ -514,7 +515,8 @@ def _typed_result_metadata(
     if fn_name == "submit_skill_to_hub":
         from ouroboros.skill_publish_result import extract_skill_publish_result_metadata
 
-        meta.update(extract_skill_publish_result_metadata(result))
+        own = getattr(tool_result, "producer_text", None)  # the producer's own JSON, before any host note
+        meta.update(extract_skill_publish_result_metadata(result if own is None else own))
     return meta
 
 
@@ -582,8 +584,8 @@ def _execute_single_tool(
     Its ``tool_call`` row is the settlement of ``invocation`` (the wrapper's frozen
     identity; a direct caller gets a fresh one), whatever the caller's wait did.
     """
-    requested_fn_name = tc["function"]["name"]
-    fn_name = str(requested_fn_name or "").strip()
+    requested_fn_name = str(tc["raw_tool"] if tc.get("raw_tool") is not None else tc["function"]["name"] or "")  # as sent
+    fn_name = str(tc["function"]["name"] or "").strip()
     tool_call_id = tc["id"]
     is_code_tool = fn_name in tools.CODE_TOOLS
     invocation = invocation or new_invocation(
@@ -598,13 +600,14 @@ def _execute_single_tool(
                       **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
+    from ouroboros.tools.tool_discovery import with_gateway_schema
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
-        from ouroboros.tools.tool_discovery import with_gateway_schema
         tool_result = with_gateway_schema(tools, fn_name, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
-            text=f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for '{requested_fn_name}': {e}"), via=tc.get("via"))
+            text=f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for {miss_label(fn_name)}: {e}"
+            + miss_form(fn_name, "\n")), via=tc.get("via"))
         result = tool_result.text
         result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
         trace_ref = {}
@@ -615,7 +618,7 @@ def _execute_single_tool(
                 call_id=new_call_id("tool_arg_error"),
                 call_type="tool_call",
                 payload={
-                    **trace_identity,
+                    **trace_identity, **({"raw_tool": requested_fn_name} if requested_fn_name != fn_name else {}),
                     "raw_arguments": tc.get("function", {}).get("arguments"),
                     "result": result,
                     "result_meta": result_meta,
@@ -661,9 +664,8 @@ def _execute_single_tool(
 
         with staged_read_delivery_scope():
             tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
-        if tc.get("via") or tool_result.code in ("MCP_ERROR", "TOOL_ARG_ERROR"):
-            from ouroboros.tools.tool_discovery import with_gateway_schema
-            tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"))
+        if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
+            tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
         from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
@@ -676,7 +678,7 @@ def _execute_single_tool(
     except Exception as e:
         tool_ok = False
         safe_error = sanitize_tool_result_for_log(f"{type(e).__name__}: {e}")
-        result = f"⚠️ TOOL_ERROR ({fn_name}): {safe_error}"
+        result = f"⚠️ TOOL_ERROR ({call_label(fn_name)}): {safe_error}"
         tool_result = ToolResult(status="error", code="EXECUTOR_ERROR", text=result)
         append_jsonl(drive_logs / "events.jsonl", _with_correlation({
             "ts": utc_now_iso(), "type": "tool_error", "task_id": task_id,
@@ -712,10 +714,10 @@ def _execute_single_tool(
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_{fn_name}", str(invocation.get("invocation_id") or "")),
+            call_id=record_call_id("tool_call", str(invocation.get("invocation_id") or "")),
             call_type="tool_call",
             payload={
-                **trace_identity,
+                **trace_identity, **({"raw_tool": requested_fn_name} if requested_fn_name != fn_name else {}),
                 "args": args,
                 "result": result,
                 **({"producer_result": tool_result.producer_text,
@@ -814,11 +816,10 @@ def tool_timeout_text(fn_name: str, timeout_sec: float, reset_msg: str = "") -> 
     this same timeout policy: two spellings of "your tool did not come back"
     would be two contracts for one host fact.
     """
-    return (
-        f"⚠️ TOOL_TIMEOUT ({fn_name}): no answer within {timeout_sec}s, so control is returned to you. {reset_msg}"
-        "The call's outcome is unknown: an effect may already have happened, or may happen later. "
-        "Before repeating a call that changes something, check what the original did (a plain read needs no check)."
-    )
+    return (  # values pasted into a name are not repeated (``call_label``)
+        f"⚠️ TOOL_TIMEOUT ({call_label(fn_name)}): no answer within {timeout_sec}s, so control is returned to you. "
+        f"{reset_msg}The call's outcome is unknown: an effect may already have happened, or may happen later. "
+        "Before repeating a call that changes something, check what the original did (a plain read needs no check).")
 
 
 @contextlib.contextmanager
@@ -892,14 +893,15 @@ def _make_timeout_result(
         "timeout_sec": timeout_sec,
         **{key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation},
     }
+    sent = str(tc["raw_tool"] if tc.get("raw_tool") is not None else (tc.get("function") or {}).get("name", fn_name) or "")
     try:
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_timeout_{fn_name}", str(shared.get("invocation_id") or "")),
+            call_id=record_call_id("tool_timeout", str(shared.get("invocation_id") or "")),
             call_type="tool_timeout",
             payload={
-                **shared,
+                **shared, **({"raw_tool": sent} if sent != fn_name else {}),
                 "args": raw_args,
                 "args_redacted_preview": args_for_log,
                 "result": tool_result.text,
@@ -991,8 +993,7 @@ def _execute_with_timeout(
     BEFORE submission (#1316): that row means host processing began, not that the
     handler ran. A failed append is disclosed on the later rows, never a veto."""
     tc = copy.deepcopy(tc)  # caller mutation during executor delay cannot change the dispatched request
-    requested_fn_name = tc["function"]["name"]
-    fn_name = str(requested_fn_name or "").strip()
+    fn_name = str(tc["function"]["name"] or "").strip()
     tool_call_id = tc["id"]
     is_code_tool = fn_name in tools.CODE_TOOLS
     is_reviewed_mutative = fn_name in REVIEWED_MUTATIVE_TOOLS
@@ -1208,13 +1209,13 @@ def _unexpected_batch_error(tools: ToolRegistry, tc: Dict[str, Any], exc: BaseEx
 def _left_by_control(tools: ToolRegistry, tc: Dict[str, Any], control: BaseException, *, started: bool,
                      skipped: bool = False) -> Dict[str, Any]:
     """What ending the batch left of one call. Only a never-entered call can say its effect did not happen."""
-    fn_name = str(tc.get("function", {}).get("name", "unknown") or "").strip()
+    label = call_label(str(tc.get("function", {}).get("name", "unknown") or "").strip())
     facts = batch_member_settlement(control, started=started, skipped=skipped)
     reason = facts.get("control_reason") or getattr(control, "control_reason", "") or type(control).__name__
     return _batch_error_result(tools, tc, (
-        f"⚠️ TOOL_ERROR ({fn_name}): {reason} interrupted this call before it returned. Its effect may have "
+        f"⚠️ TOOL_ERROR ({label}): {reason} interrupted this call before it returned. Its effect may have "
         "happened and may still finish; check before repeating it." if started else
-        f"⚠️ TOOL_ERROR ({fn_name}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
+        f"⚠️ TOOL_ERROR ({label}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
 
 
 def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
@@ -1243,7 +1244,7 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
         receipt = validation_by_id.get(str(tc.get("id") or ""))
         if receipt is not None and not receipt.allows_execution:
             fn_name = str((tc.get("function") or {}).get("name") or "").strip()
-            result = custom_tool_argument_error(fn_name, receipt)
+            result = custom_tool_argument_error(fn_name, receipt, label=miss_label(fn_name), form=miss_form(fn_name, ""))
             return _batch_error_result(tools, tc, result, meta=_extract_result_metadata(fn_name, result, True))
         from ouroboros.presence_context import confirmed_delivery_receipts
         from ouroboros.tools.extension_dispatch import extension_call_scope

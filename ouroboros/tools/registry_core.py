@@ -31,7 +31,8 @@ from ouroboros.runtime_mode_policy import (
     protected_paths_in,
     protected_write_block_message,
 )
-from ouroboros.tool_policy import BUILTIN_NAMESPACE, name_miss_guidance, tool_namespace, usable_selectors
+from ouroboros.tool_policy import (BUILTIN_NAMESPACE, call_label, miss_form, miss_label, miss_namespace,
+                                   name_miss_guidance, tool_namespace, unaddressed_miss_guidance, usable_selectors)
 from ouroboros.tool_capabilities import (
     ACTING_SUBAGENT_MODE,
     acting_tool_names_for_context,
@@ -198,11 +199,9 @@ def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any]
                         "requires the presence's host-selected repo argument binding."
                     )
         bound = apply_presence_argument_bindings(ctx, name, dict(args or {}))
-        if not _presence_tool_allowed(ctx, name):
-            return {}, (
-                "⚠️ PRESENCE_CAPABILITY_BLOCKED: "
-                f"{name!r} is outside this presence task's positive capability ceiling."
-            )
+        if not _presence_tool_allowed(ctx, name):  # a name that is no bare token is not repeated; its form is said
+            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(name)} is outside this presence task's "
+                        f"positive capability ceiling.{miss_form(name)}")
         if ceiling is not None and name == "forward_to_worker":
             # A selected forward keeps its own tree and reaches only this binding's work.
             from ouroboros.presence_authority import presence_work_refusal
@@ -1013,13 +1012,16 @@ class ToolRegistry:
         addresses — never another namespace, never a policy-hidden name — plus, for
         a genuine MCP miss, an exact naming-rule identity. Nothing is called.
         """
+        refused, namespace, requested = reason is not None, miss_namespace(name), name.partition("__")[2]
         if extension_unavailable:
-            text = f"⚠️ Unknown tool: {name!r}: its extension is not live for this task right now. Nothing was executed."
+            text = f"⚠️ Unknown tool: {miss_label(name)}: its extension is not live for this task right now. Nothing was executed."
             reason = ToolResult(status="unavailable", code="EXTENSION_UNAVAILABLE", text=text, meta={"dynamic_provider": True})
-        elif reason is None:
-            text = f"⚠️ Unknown tool: {name!r} is not in this task's current callable catalog. Nothing was executed."
+        elif reason is None:  # a source's own refusal keeps its words; it never repeats a name that is no bare token
+            text = f"⚠️ Unknown tool: {miss_label(name)} is not in this task's current callable catalog. Nothing was executed."
             reason = ToolResult(status="error", code="UNKNOWN_TOOL", text=text)
-        namespace, requested = tool_namespace(name), name.partition("__")[2]
+        if namespace is None:
+            guidance = unaddressed_miss_guidance(name, self, refused=refused)
+            return _replace_tool_result(reason, text="\n".join([reason.text, *guidance]))
         rows = self.callable_rows(namespace)
         identity = []
         if rows and reason.code == "UNKNOWN_TOOL" and namespace.startswith("mcp_"):
@@ -1045,7 +1047,7 @@ class ToolRegistry:
         try:
             resolution = self._mcp_dispatch_resolution(name)
         except Exception as exc:
-            text = f"⚠️ TOOL_ERROR ({name}): MCP catalog lookup failed: {type(exc).__name__}: {exc}"
+            text = f"⚠️ TOOL_ERROR ({call_label(name)}): MCP catalog lookup failed: {type(exc).__name__}: {exc}"
             return ToolResult(status="error", code="TOOL_ERROR", text=text)
         return None if resolution.status == "callable" else self._name_miss_result(name, resolution.refusal(name))
 

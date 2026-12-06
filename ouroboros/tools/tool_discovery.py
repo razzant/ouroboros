@@ -29,11 +29,13 @@ from ouroboros.tool_policy import (
     BUILTIN_NAMESPACE,
     CAPABILITY_OMISSION_HEADER,
     adopt_route_omissions,
+    call_label,
     catalog_row_lines,
     compact_tool_catalog,
     fit_tool_schemas_to_limit,
     format_capability_omissions as _format_omissions,
     initial_tool_schemas,
+    miss_label,
     route_omitted_names,
     route_tool_omission_details,
     route_tool_omission_purposes,
@@ -616,21 +618,33 @@ def resolve_gateway_call(
     if name == outer:
         return call
     resolved = {**function, "name": name, "arguments": json.dumps(inner, ensure_ascii=False)}
-    return {**call, "function": resolved, "via": outer}
+    sent = args["name"] if isinstance(args.get("name"), str) else name  # as the model wrote it, before any binding
+    return {**call, "function": resolved, "via": outer, **({"raw_tool": sent} if sent != name else {})}
 
 
-def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via: Optional[str] = None) -> Any:
+def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via: Optional[str] = None,
+                        args: Any = None) -> Any:
     """A cold or gateway call's typed MCP or argument error carries its tool's catalog schema, so the next
-    call can be composed from it; the typed code decides, no error text is read."""
+    call can be composed from it; the typed code decides, no error text is read. So does any other error of
+    a call whose own ``args`` leave out a key that schema requires (#4830: a handler with Python defaults
+    reports its own failure, never an argument code; an explicit null is a key given). Status, code and meta
+    stay the tool's own; the block is a host note (``host_annotations``) after the result it annotates, which
+    ``producer_text`` keeps whole, and it is added once. A name dispatch did not find has no schema to read."""
     import dataclasses
 
-    if getattr(result, "code", "") not in ("MCP_ERROR", "TOOL_ARG_ERROR"):
+    code = getattr(result, "code", "")
+    typed = code in ("MCP_ERROR", "TOOL_ARG_ERROR")
+    if code == "UNKNOWN_TOOL" or not typed and (getattr(result, "status", "") != "error"
+                                                 or not isinstance(args, Mapping)):
         return result
     resident = getattr(getattr(registry, "_ctx", None), "_resident_tool_schemas", None)
     if not via and resident is not None and any(s["function"]["name"] == name for s in resident):
         return result
-    wanted = _load_set(registry, [name])[0]
-    if name not in wanted:
+    schema = registry.get_schema_by_name(name)  # the exact admitted name: what _load_set reads for it
+    parameters = ((schema or {}).get("function") or {}).get("parameters")
+    required = parameters.get("required") if isinstance(parameters, dict) else None
+    if schema is None or not typed and not (isinstance(required, list) and any(
+            isinstance(key, str) and key not in args for key in required)):
         return result
     door: Optional[str] = via if via in GATEWAY_TOOL_NAMES else None
     if door is None:
@@ -641,7 +655,13 @@ def with_gateway_schema(registry: "ToolRegistry", name: str, result: Any, *, via
             door = TOOL_GATEWAY_NAME
         elif MCP_GATEWAY_TOOL_NAME in callable_doors and tool_namespace(name).startswith("mcp_"):
             door = MCP_GATEWAY_TOOL_NAME
-    return dataclasses.replace(result, text=f"{result.text}\n\n{_gateway_schemas({name: wanted[name]}, {}, door=door)}")
+    note = _gateway_schemas({name: schema}, {}, door=door)
+    if note in result.host_annotations:
+        return result
+    return dataclasses.replace(  # the composition rule of every host note (place_guard.with_destination_facts)
+        result, text=f"{result.text}\n\n{note}", host_annotations=(*result.host_annotations, note),
+        producer_text=result.producer_text if result.host_annotations or result.producer_text is not None
+        else result.text)
 
 
 def _invalid_gateway_args_result(registry: "ToolRegistry", ctx: Any, door: str, name: str, arguments: Any) -> Any:
@@ -658,9 +678,10 @@ def _invalid_gateway_args_result(registry: "ToolRegistry", ctx: Any, door: str, 
         received = "object rejected by the argument normalizer"
     else:
         received = type(arguments).__name__
+    target = call_label(name)  # values pasted into a name are not repeated either
     return publish_no_effect(ctx, with_gateway_schema(registry, name, ToolResult(
         status="error", code="TOOL_ARG_ERROR", text=(
-            f"TOOL_ARG_ERROR: nothing was sent to {name}: received {received}; {door}'s arguments must be one JSON object of "
+            f"TOOL_ARG_ERROR: nothing was sent to {target}: received {received}; {door}'s arguments must be one JSON object of "
             "that tool's arguments, or be omitted when it takes none. Text that is not JSON, an array, a "
             "number, a boolean or doubly encoded JSON is refused, never guessed at.")), via=door))
 
@@ -681,7 +702,8 @@ def call_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any
     inner = mcp_gateway_arguments(arguments)
     if inner is None:
         return _invalid_gateway_args_result(registry, ctx, TOOL_GATEWAY_NAME, name, arguments)
-    return registry.execute_result(name, dict(inner))
+    return with_gateway_schema(registry, name, registry.execute_result(name, dict(inner)),
+                               via=TOOL_GATEWAY_NAME, args=inner)
 
 
 def call_mcp_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments: Any = None) -> Any:
@@ -696,11 +718,12 @@ def call_mcp_tool(registry: "ToolRegistry", ctx: Any, name: str = "", arguments:
                  else " Other tools are called directly.")
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             f"call_mcp_tool takes an MCP tool's callable name (mcp_<server>__<tool>) and a JSON object of its "
-            f"arguments; got name {name!r}.{other}")))
+            f"arguments; got name {miss_label(name)}.{other}")))
     inner = mcp_gateway_arguments(arguments)
     if inner is None:
         return _invalid_gateway_args_result(registry, ctx, MCP_GATEWAY_TOOL_NAME, name, arguments)
-    return registry.execute_result(name, dict(inner))
+    return with_gateway_schema(registry, name, registry.execute_result(name, dict(inner)),
+                               via=MCP_GATEWAY_TOOL_NAME, args=inner)
 
 
 def _namespace_skills() -> Dict[str, str]:

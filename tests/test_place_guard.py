@@ -255,6 +255,43 @@ def test_a_started_send_refused_a_further_step_carries_its_destination_facts(pub
     assert guard.with_destination_facts(ctx, name, args, started, ext_tool=tool) is started
 
 
+def test_a_schema_block_composes_like_every_host_note(published_tool, places, tmp_path):
+    """#4830: the schema block after a failed call that left out a required key is a host note of the same rule as
+    the destination line: the producer's text stays whole, the block is added once even under a later note, a
+    shortened delivery still ends with both notes and the producer's source, and a result whose text was never the
+    producer's own (a refused step's failure) keeps no producer text."""
+    from ouroboros.tool_result_delivery import prepare_producer_sources, with_producer_source
+    from ouroboros.tools.tool_discovery import with_gateway_schema
+    from ouroboros.tools.tool_result import ToolResult
+
+    _, ctx = places
+    name, tool = published_tool("message", target="room", conversation="room")
+    args = {"room": "C1", "text": "hi"}
+    schema = {"type": "function", "function": {"name": name, "description": "fixture", "parameters": {
+        "type": "object", "required": ["room", "text", "thread"],
+        "properties": {key: {"type": "string"} for key in ("room", "text", "thread")}}}}
+    registry = SimpleNamespace(_ctx=None, get_schema_by_name=lambda _name: schema)
+    failure = ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text='{"ok": false, "error": "no thread"}')
+    schemed = with_gateway_schema(registry, name, failure, via="call_tool", args=args)
+    [block] = schemed.host_annotations
+    assert schemed.producer_text == failure.text and schemed.text == f"{failure.text}\n\n{block}" and name in block
+    noted = guard.with_destination_facts(ctx, name, args, schemed, ext_tool=tool)
+    destination = noted.host_annotations[-1]
+    assert noted.host_annotations == (block, destination) and destination.startswith("[DESTINATION] Quiet")
+    assert noted.producer_text == failure.text
+    assert with_gateway_schema(registry, name, noted, via="call_tool", args=args) is noted, "added once"
+    [row] = prepare_producer_sources([{"tool_call_id": "c1", "fn_name": name, "result": noted.text,
+                                       "tool_result": noted}], tmp_path, "caller")
+    assert with_producer_source(row, noted.text[:20]).startswith(
+        f"{noted.text[:20]}\n\n{block}\n\n{destination}\nPRODUCER_RESULT_SOURCE_JSON=")
+    refusal = "⚠️ OWNER_OPERATION_REFUSED: the host refused this call a further action: stop (cancelled)."
+    no_report = ToolResult(status="error", code="EXTENSION_ERROR", text=f"handler error\n\n{refusal}",
+                           host_annotations=(refusal,))
+    kept = with_gateway_schema(registry, name, no_report, via="call_tool", args=args)
+    assert kept.producer_text is None and kept.host_annotations == (refusal, block)
+    assert kept.text == f"{no_report.text}\n\n{block}"
+
+
 def test_actual_registry_callsite_blocks_and_allows(published_tool, places):
     _, ctx = places
     name, tool = published_tool("message", target="room")

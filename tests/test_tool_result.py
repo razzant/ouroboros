@@ -711,6 +711,9 @@ def test_loop_dispatches_typed_result_once_and_reads_the_published_code(
             calls.append((name, args))
             return typed
 
+        def get_schema_by_name(self, _name: str) -> None:
+            return None
+
         def execute(self, _name: str, _args: dict[str, object]) -> str:
             raise AssertionError("the typed consumer must not dispatch twice")
 

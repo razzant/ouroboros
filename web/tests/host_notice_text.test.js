@@ -54,7 +54,7 @@ test('a call typed as failed loses the host\'s warning mark before its error; an
     assert.equal(toolErrorDisplayText({ is_error: true }, 'exit 1 ⚠️ later'), 'exit 1 ⚠️ later', 'only a leading mark');
     assert.equal(toolErrorDisplayText({ is_error: true }, undefined), undefined);
     const producer = readFileSync(new URL('../../ouroboros/loop_tool_execution.py', import.meta.url), 'utf8');
-    assert.ok(producer.includes('f"⚠️ TOOL_ERROR ({fn_name})') && producer.includes('f"⚠️ TOOL_TIMEOUT ({fn_name})'), 'the mark the host writes');
+    assert.ok(producer.includes('f"⚠️ TOOL_ERROR ({label})') && producer.includes('f"⚠️ TOOL_TIMEOUT ({call_label(fn_name)})'), 'the mark the host writes');
 });
 
 test('every table entry names a mark and words a backend producer actually writes', () => {
