@@ -1061,11 +1061,14 @@ def test_editor_dispatch_preserves_the_role_of_a_normalized_entry(tmp_path, monk
     from ouroboros.tools import registry, tool_resolution
 
     ctx = SimpleNamespace(active_repo_dir=lambda: tmp_path, repo_dir=tmp_path)
-    entry = str(tmp_path / "Makefile")
-    monkeypatch.setattr(registry, "normalize_root_relative", lambda _root, text: "notes.md" if text == entry else text)
+    entry = tmp_path / "Makefile"
+    # Dispatch normalizes separators before calling the root-relative normalizer.
+    entry_for_normalizer = entry.as_posix()
+    monkeypatch.setattr(registry, "normalize_root_relative",
+                        lambda _root, text: "notes.md" if text == entry_for_normalizer else text)
     resolved = _binding(tmp_path, "active_workspace", tmp_path / "notes.md")
     monkeypatch.setattr(registry, "build_resolved_resource_binding", lambda *a, **kw: resolved)
-    args = {**make_args(entry), "root": "active_workspace"}
+    args = {**make_args(str(entry)), "root": "active_workspace"}
     norm = tool_resolution._normalize_dispatch_path_args_result(ctx, tool, args)
     assert norm.checked_entries == {"notes.md"}
     [binding] = tool_resolution._build_builtin_target_binding(ctx, tool, args, checked_entries=norm.checked_entries)

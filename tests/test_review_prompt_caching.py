@@ -866,10 +866,13 @@ def test_safety_supervisor_prompt_text_is_unchanged_by_the_cache_block_shape(mon
     """Transport shape only: the supervisor must be asked the byte-identical question and
     its verdict parsed the same way. Compared against the live builders, never against a
     hardcoded copy of SAFETY.md."""
-    from ouroboros import safety
+    from types import SimpleNamespace
 
-    # One clock for both builds: the bundle's `work.now` would otherwise tell the sent prompt from the rebuilt one.
+    from ouroboros import safety, safety_gates
+
+    # Give both real builds the same clock and envelope nonce; compare all rendered text unchanged.
     monkeypatch.setattr(safety, "utc_now_iso", lambda timespec="auto": "2026-11-11T06:56:52+00:00")
+    monkeypatch.setattr(safety_gates, "secrets", SimpleNamespace(token_hex=lambda nbytes: "ab" * nbytes))
     calls, verdict = _capture_safety_messages(
         monkeypatch, "bash", {"command": "ls -la"}
     )
