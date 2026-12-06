@@ -676,7 +676,7 @@ def test_direct_openai_deep_review_sends_a_real_openai_model_id():
         "usage": {"prompt_tokens": 1, "completion_tokens": 1},
     }
     with mock.patch("openai.OpenAI") as mock_openai_cls:
-        mock_oa = mock.Mock()
+        mock_oa = mock.Mock(_custom_headers={})
         mock_oa.chat.completions.create.return_value = mock_resp
         mock_openai_cls.return_value = mock_oa
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-direct-test"}, clear=False):

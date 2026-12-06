@@ -169,10 +169,13 @@ class CapabilityEvidence:
     window_sequence: int = 0  # captured publication order, scoped to one observation route
     window_sequence_route: str = ""
     read: str = ""  # this resolution's own metadata read (``answered``/``failed``/none): a receipt fact, never stored
+    # Fresh catalog bytes before an owner assertion can replace their size/date. Never a pool estimate.
+    account_window: Optional[Tuple[str, int, str, str]] = None  # route fingerprint, tokens, kind, observed_at
 
     def to_json(self) -> Dict[str, Any]:
         stored = {**asdict(self), "window_tokens": int(self.window_tokens or 0), "stale": bool(self.stale)}
         stored.pop("read")
+        stored.pop("account_window")
         return stored
 
 
@@ -1448,6 +1451,11 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
         pool = _pool_bound(drive_root, evidence, route)
         lent = None if pool else _pinned_record(drive_root, route, identity)
         evidence = pool or lent or evidence
+    if (evidence.provider == "claudexor" and evidence.status == STATUS_CONFIRMED
+            and evidence.source == SOURCE_PROVIDER_METADATA and is_known(evidence, require_fresh=True)
+            and all((evidence.route_fp, evidence.source_id, evidence.credential_profile_id, evidence.account_fingerprint))):
+        # The accepted catalog identity and its original date survive either owner override, even at equal sizes.
+        evidence.account_window = (evidence.route_fp, evidence.window_tokens, evidence.window_kind, evidence.ts)
     ack = stored_window_ack(_read(drive_root), evidence.route_fp, **{
         key: route[key] for key in ("provider", "base_url", "model", "headers", "options") if key in route})
     options = {**(route.get("options") or {}), **{key: getattr(evidence, key) for key in (

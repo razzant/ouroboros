@@ -137,6 +137,109 @@ def test_only_current_round_physical_quota_refusals_count(earlier, extra_send, s
     assert usage["_quota_round"]["attempt_ids"] == (expected if eligible else None)
 
 
+@pytest.mark.parametrize("before_low", ["none", "local-max", "prior-unknown", "inner-send", "other-precondition"])
+def test_promoted_project_continue_after_local_max_and_quota(tmp_path, monkeypatch, before_low):
+    from dataclasses import replace
+
+    from ouroboros import loop_llm_call as calls, model_wait, usage_accounting as accounting
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, record_quota_refusal
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.physical_attempt_context import with_wire_admission
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_status import execution_owner_record
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setenv("DRIVE_ROOT", str(tmp_path))
+    project = create_project(tmp_path, "reports", name="Reports")
+    tid = "pred-1"
+    _running_predecessor(tmp_path, tid, chat_id=project["chat_id"])
+    task = {"id": tid, "root_task_id": tid, "type": "task", "source": "presence_promote",
+            "chat_id": project["chat_id"], "project_id": "reports", "_attempt": 2}
+    write_task_result(tmp_path, tid, "running", source=task["source"], task_attempt=2,
+                      execution_owner=execution_owner_record(tmp_path, task, "pooled"))
+    usage = {"execution_id": "trail-execution", "rounds": 1,
+             "llm_call_refs": [{"round": 1, "llm_call_id": "prior-read", "usable_solve_response": True}]}
+    rows = [{"role": "user", "content": "Read the trail report."}]
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    mode, capture, deferred = "max", None, model_wait.ResourceDeferral("main")
+    sent = []
+
+    def earlier_send():
+        sent.append("earlier payload entered its sender")
+        raise TimeoutError("Synthetic outcome unknown")
+
+    def other_precondition(_request, _candidate, reservation):
+        raise accounting.PhysicalAttemptPreconditionFailed("Synthetic wire guard", attempt_id=reservation.attempt_id)
+
+    def synthetic_send(_llm, _kwargs, **_):
+        nonlocal capture
+        if mode == "max":
+            physical = accounting.PhysicalAttemptContext(
+                "owner_max", "max", "cold_estimate", "trail-route", "trail-execution:round:2", 90_000, 80_000, True, False)
+            candidate = {"model": "trail", "messages": rows, "tools": []}
+            predicate = None if before_low == "other-precondition" else lambda _request: False
+            wire_guard = other_precondition if before_low == "other-precondition" else None
+            with (accounting.bind_physical_attempt_context(physical, predicate), with_wire_admission(wire_guard),
+                  accounting.capture_attempt_ids()):
+                request = replace(_attempt_request({"provider": "claudexor"}, candidate),
+                                  drive_root=tmp_path, reservation_usd=0.0)
+                if before_low == "inner-send":
+                    with pytest.raises(TimeoutError):
+                        accounting.execute_physical_attempt(request, earlier_send)
+                try:
+                    accounting.execute_physical_attempt(
+                        request, lambda: pytest.fail("The refused Max reached its sender"),
+                        before_dispatch=_candidate_before_dispatch(candidate, request))
+                except accounting.PhysicalAttemptPreconditionFailed as error:
+                    capture = error.physical_attempt_capture
+                    raise
+        error = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted", "message": "Synthetic quota"})
+        capture = error.physical_attempt_capture = accounting.PhysicalAttemptCapture(
+            "refused-low", "trail", "claudexor", "released", "canonical_json_v1")
+        error.presence_all_operations_not_started = True
+        record_quota_refusal((), error)
+        deferred.retain(None, error, {"model": "trail"})
+        raise error
+
+    monkeypatch.setattr(calls, "_send_main_candidate", synthetic_send)
+    monkeypatch.setattr(calls, "last_physical_attempt_capture", lambda: capture)
+
+    def once():
+        return calls.call_llm_with_retry(None, rows, "trail", [], "low", 1, logs, tid, 2, None, usage,
+                                         task_type="task", task_attempt=2, attempt_cap=1, initial_messages=rows)
+
+    previous = accounting.last_physical_attempt_capture()
+    try:
+        if before_low == "prior-unknown":
+            model_wait.RoundQuotaAttempt(usage, 2, 2).refused(TimeoutError("Earlier unknown route"), None)
+        if before_low != "none":
+            with pytest.raises(accounting.PhysicalAttemptPreconditionFailed) as max_error:
+                once()
+            assert capture.state == "released" and capture.attempt_id == max_error.value.attempt_id
+        mode = "low"
+        assert once()[0] is None
+    finally:
+        accounting.adopt_physical_attempt_capture(previous)
+    assert len(sent) == int(before_low == "inner-send")
+    usage.update(reason_code="resource_refusal_no_resend", execution_status="infra_failed", terminal_origin="host_notice",
+                 resource_refusal={**deferred.terminal(fallbacks_tried=[], owner_wait="not_allowed"), "round": 2})
+    trace = {"tool_calls": [{"tool": "read_file", "status": "ok"}, {"tool": "compact_context", "status": "ok"}]}
+    _store_task_result(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), task, "Synthetic quota refusal", usage, trace)
+    row = load_task_result(tmp_path, tid)
+    observed = row["model_execution"]["resource_refusal"]
+    offer = continuation_offer(row, tid)
+    eligible = before_low in {"none", "local-max"}
+    assert not workers.PENDING and not row.get("continued_by")
+    assert observed["transport_reason"] == "quota"
+    assert observed.get("unstarted_request") == ({"attempt": 2, "round": 2} if eligible else None)
+    assert offer == ({"eligible": True, "cause": "subscription_window_exhausted", "refusal": ""} if eligible else
+                     {"eligible": False, "cause": "resource_refusal_no_resend", "refusal": "resource_refusal_continue_unconfirmed"})
+
+
 def _prior_tool_calls(tmp_path, task, events, case):
     from ouroboros.loop_tool_execution import _left_by_control, _typed_result_metadata
     from ouroboros.tools.control_runtime import _finish_task, _send_user_message

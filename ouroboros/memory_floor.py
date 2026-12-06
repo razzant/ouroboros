@@ -182,7 +182,8 @@ class _Elements:
 
     def level(self, taken, by_budget: int = 0) -> mv.FloorLevel:
         """The level of ``(step, id)`` pairs, each step's ids in ladder order."""
-        chosen = ((step, tuple(i for i in self.ids.get(step, ()) if (step, i) in taken)) for step in LADDER)
+        steps = {step for step, _ in taken}
+        chosen = ((step, tuple(i for i in self.ids.get(step, ()) if (step, i) in taken)) for step in LADDER if step in steps)
         return mv.FloorLevel(tuple((step, ids) for step, ids in chosen if ids), by_budget=by_budget)
 
 
@@ -605,25 +606,30 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
+    # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
+    # Sealed project words render separately; a range newly selected by the window may still grow.
+    room = snapshot.room or {}
+    form = ("F7a", str(room.get('room_id')))
+    kept_range = form in old
+    open_rows = ({row['address'] for row in room.get('lane1') or ()}
+                 if kept_range and physical is not None and current > physical else set())
     for step, ident, _whole, _short in uncovered:
         if physical is None or current <= physical:
             break
         if (step, ident) not in taken:
             taken.add((step, ident))
+            if kept_range and ident in open_rows:
+                taken.discard(form)
             forced.update([(step, ident)] if floor is not None else ())  # the window's cut, never a floored target's
             current = measure(level(taken))
-            if current > physical:
-                form = ("F7a", str((snapshot.room or {})['room_id']))
-                if form[1] not in table.ids.get("F7a", ()):
-                    continue
-                had_form = form in taken
+            if current > physical and form not in taken and form[1] in table.ids.get("F7a", ()):
+                marked = floor is not None and form not in forced
                 taken.add(form)
-                marked = floor is not None and not had_form and form not in forced
                 forced.update([form] if marked else ())  # priced as the window's cut, its receipt included
                 after = measure(level(taken))
                 if after < current:
-                    current = after
-                elif not had_form:
+                    current, kept_range = after, False
+                else:
                     taken.discard(form)
                     if marked:
                         forced.discard(form)
@@ -682,65 +688,68 @@ def kept_level(snapshot: mv.MemoryViewSnapshot, facts: Mapping[str, Any]) -> mv.
 
 
 def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: Iterable[str], *,
-               owner_note: bool = False) -> mv.FloorLevel:
-    """Select exact inspected forms; a note's :whole address restores its captured source."""
-    table = _elements(snapshot)  # listed once per snapshot: a receipt prices many levels
-    eligible = table.eligible
+               owner_note: bool = False, refused: Optional[List[str]] = None) -> mv.FloorLevel:
+    """Select exact inspected forms; a note's :whole restores its captured source. A replay (``refused``) names there
+    only what this capture lacks; a list in it stands at its end beside its parts, unless a later note label unfolded it."""
+    table, lists = _elements(snapshot), set()  # one table per snapshot: a receipt prices many levels
+    eligible, note_lists = table.eligible, {('F8a', ident) for ident in table.ids.get('F8a', ())}
     taken = {(step, ident) for step, ids in kept.addressed for ident in ids}
     for address in addresses:
         if address.endswith(':whole') and address[:-6] in eligible and eligible[address[:-6]][0] == 'F8':
             taken.discard(eligible[address[:-6]])
-            if not any(s == 'F8' for s, _ in taken):
-                taken = {(s, i) for s, i in taken if s != 'F8a'}
+            taken.difference_update(() if any(s == 'F8' for s, _ in taken) else note_lists)  # no label left, no list
             continue
-        if address not in eligible:
-            raise ValueError(f"Unknown or protected view_address: {address}")
-        step, ident = eligible[address]
-        if step in _LIST_FORMS:
-            if not any(s in _LIST_FORMS[step] for s, _ in taken):
-                raise ValueError('Aggregate forms require already addressed rows, pages or notes')
-            if step == 'F7a' and not owner_note and any(
-                    ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1']):
-                raise ValueError('Uncovered owner commitments require an authored working_note before changing their form')
-        if step == "F7" and not owner_note and not owner_rows(snapshot)[ident].get("carried"):
+        step, ident = eligible.get(address, ('', ''))
+        if not step:  # an address this capture lacks: a replay names it, a selection refuses it
+            if refused is None:
+                raise ValueError(f"Unknown or protected view_address: {address}")
+            refused.append(address)
+            continue
+        if refused is None and step in _LIST_FORMS and not any(s in _LIST_FORMS[step] for s, _ in taken):
+            raise ValueError('Aggregate forms require already addressed rows, pages or notes')  # a replay's list waits
+        lists.update([(step, ident)] if refused is not None and step in _LIST_FORMS else ())
+        if not owner_note and (step == 'F7a' and any(
+                ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1'])
+                or step == 'F7' and not owner_rows(snapshot)[ident].get('carried')):
             raise ValueError("Uncovered owner commitments require an authored working_note before changing their form")
         taken.add((step, ident))
         if step in ('F5l', 'F5'):
             taken.discard(('F5' if step == 'F5l' else 'F5l', ident))
         if step == 'F8':
-            taken = {(s, i) for s, i in taken if s != 'F8a'}  # an explicit label selection unfolds the note list
+            taken.difference_update(note_lists)  # an explicit label selection unfolds the note list
+    taken.difference_update([pair for pair in lists if not any(s in _LIST_FORMS[pair[0]] for s, _ in taken)])
     return table.level(normalized(taken), kept.by_budget)
 
 
-def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool = False, tool_names=None):
+def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool = False, tool_names=None, refused=None):
     """Render selected forms, preserving other projections and the tail.
 
     The boundary's fit callback decides publication. Ordinary Main accepts an
     authored restore with an advisory capacity deficit; dispatch fits it later.
     ``tool_names``: the schemas the next request sends, which its floor note reads; else those its start priced.
-    """
+    ``refused``: a replay of forms I chose earlier, which collects there the addresses this capture lacks (``level_with``)."""
     from ouroboros.context_fit import _governance_blocks, _request_tokens
+    from ouroboros.context_measurement import BOOK_NOTE_KEY
 
     if plan is None or getattr(plan, "core", None) is None or not plan.core.memory_view_json:
         raise ValueError("This actor has no captured memory view")
     plan = own_view(plan)
     snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
     shown = plan.projection(mode)
-    level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note)
+    level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note, refused=refused)
     old = shown.memory_facts.get("floor") or {}
     switched = old.get("mode_switch") or {}
-    max_room = shown.memory_facts.get("max_room")  # the start's fact: a selection keeps its frame
     names = tool_names if tool_names is not None else plan.start_schema_names(mode)  # None: no claim
     note = floor_note(level, window_tokens=old.get("window_tokens"), mode=mode, tool_names=names,
                       target_tokens=old.get("target_tokens"), budget_mode=plan.preferred_mode,
-                      lowered_from=switched.get("from"), max_room=max_room, snapshot=snapshot,
-                      preference=old.get("preference"))
+                      lowered_from=switched.get("from"), max_room=shown.memory_facts.get("max_room"),  # the start's frame
+                      snapshot=snapshot, preference=old.get("preference"))
     facts = view_facts(snapshot, level, window_tokens=old.get("window_tokens"), mode=mode,
                        allowances={"margin": old.get("allowance_tokens"), "physical": old.get("physical_allowance_tokens"),
                                    "budget": old.get("budget_allowance_tokens")},
                        target_tokens=old.get("target_tokens"), lowered_from=switched.get("from"))
-    facts.update({key: value for key in ("max_room", "first_contact_preference", SENT_POINTER_KEY)  # the start's facts, carried as they are
-                  if (value := shown.memory_facts.get(key))})
+    facts.update({key: value for key in ("max_room", "first_contact_preference", "held_note_request_tokens", SENT_POINTER_KEY)
+                  if (value := shown.memory_facts.get(key))})  # the start's facts; a held note's price counts no form
     # Low's missed target was the start's: what its request took with no memory stays its fact (3A)
     facts["floor"].update({key: old[key] for key in ("no_memory_tokens", "preference") if key in old})
     governance = _governance_blocks(None, plan.core, mode="low" if mode == "nano" else mode)
@@ -752,9 +761,16 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     selected = ViewFit(snapshot, level, note, facts)
     story = selected.story
     room, data = selected.model_parts(plan.core.opening_program_address)
+    book_note = ""
+    if shown.book_placement is not None and shown.book_placement.note_span is not None:
+        # A redraw does not plan the start again. Move its exact notice with the book's measured placement.
+        first, end = shown.book_placement.note_span
+        book_note = shown.system_message()["content"][-1]["text"][first:end]
+        room = "\n\n".join(filter(None, (room, book_note)))
+        facts[BOOK_NOTE_KEY] = shown.memory_facts[BOOK_NOTE_KEY]
     system, observation = capture_system_projection(plan.core, governance, story, room, mode,
         section_views(sections, receipts), receipts, mv.story_is_whole(level), shown=selected,
-        facts=view_receipt(snapshot, story, room, facts, room_data=data))
+        facts=view_receipt(snapshot, story, room, facts, room_data=data), book_note_chars=len(book_note))
     tokens = _request_tokens(system, shown.user_content_json or plan.user_content_json,
                             current_messages=plan.messages_for(mode), room_data=data,
                             provider=plan.provider, base_url=plan.route_base_url)
@@ -764,21 +780,30 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     return dataclasses.replace(plan, **{f"{mode}_projection": projection})
 
 
+def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
+    """My human's uncovered rows a note of mine keeps with the forms ``addresses`` select on ``plan``'s view in ``mode``
+    (``owner_note_capsule``), by id with their lines: the rows I name (``F7``) and, beside a range of rows (``F7a``),
+    the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
+    wanted = {address[3:] for address in addresses if address.startswith("F7:")}
+    ranged = any(address.startswith("F7a:") for address in addresses)
+    memory = getattr(getattr(plan, "core", None), "memory_view_json", "")
+    if not memory or not (wanted or ranged):
+        return {}
+    snap = mv.snapshot_from_json(memory)
+    if ranged and f"F7a:{(snap.room or {}).get('room_id')}" in addresses:
+        shown = set(dict(kept_level(snap, own_view(plan).projection(mode).memory_facts).addressed).get("F7", ()))
+        wanted.update(row["address"] for row in (snap.room or {}).get("lane1", ())
+                      if row["address"] in shown and not row.get("immune"))
+    return {ident: row["line"] for ident, row in owner_rows(snap).items() if ident in wanted and not row.get("carried")}
+
+
 def owner_note_capsule(plan, addresses, note, request, *, drive_root, task_id, mode="max", written_at=None):
     """Keep the mind's account of selected owner commitments with their exact captured source, dated like the call's
     other notes by ``written_at`` (when the mind wrote it; else now, as for a request queued before it carried one)."""
     from ouroboros import context_compaction as cc
     from ouroboros.context_budget import _Selection
 
-    wanted = {address[3:] for address in addresses if address.startswith("F7:")}
-    if any(address.startswith("F7a:") for address in addresses):
-        wanted.update(dict(kept_level(mv.snapshot_from_json(plan.core.memory_view_json),
-                                     plan.projection(mode).memory_facts).addressed).get("F7", ()))
-    if not wanted:
-        return None
-    snap = mv.snapshot_from_json(plan.core.memory_view_json)
-    rows = [{"role": "user", "content": row["line"]} for ident, row in owner_rows(snap).items()
-            if ident in wanted and not row.get("carried")]
+    rows = [{"role": "user", "content": line} for line in capsule_rows(plan, addresses, mode).values()]
     if not rows:
         return None
     if not note.strip():
@@ -915,7 +940,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                          shortest: bool = False, level: Optional[mv.FloorLevel] = None,
                          report_nano_miss: bool = False, start_saving: int = 0, telling_only: bool = False,
                          telling_floor: bool = False, request_limit: Optional[int] = None,
-                         prices: Optional[Dict[Any, Any]] = None) -> ViewFit:
+                         prices: Optional[Dict[Any, Any]] = None, choose_level: Optional[Callable] = None) -> ViewFit:
     """One mode's projection, the floor decided once.
 
     The window counts only when known and fresh (``known_window``). An owner target binds
@@ -1000,10 +1025,12 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     measure_text = measure_text or (lambda story_chars, room_chars: tokens_of(story_chars) + tokens_of(room_chars))
     def measure(level):  # the two texts this level adds to a request, its receipt included
         return measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=receipt(level)))
-    walk = dict(kept=kept or mv.FULL_VIEW, measure=measure, floor=floor, keeps=keeps,
-                floor_bound=allowances["window"] if binds else None)
+    select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
+    priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
+    walk = dict(kept=select(kept or mv.FULL_VIEW), measure=priced,
+                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
-        level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=measure, floor=ORDINARY_STAGES, saving=math.inf)
+        level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)
     elif shortest and level is None:  # A saving no form can pay takes every form in walk order; no physical bound
         # stops it before owner rows. The physical judgment of host forms never stops at a Max start's telling floor:
         # what the window cannot hold beside the Body Map is the Map's own step (``context_fit``), not an outline's.
@@ -1016,13 +1043,14 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     if start_saving:
         # Another chat's refusal is not physical pressure: only memory with an in-view telling can pay this ask.
         asked_at = level
-        level = fit_memory_view(snapshot, {}, kept=level, saving=start_saving, measure=measure, floor=TELLING_STAGES,
+        level = fit_memory_view(snapshot, {}, kept=level, saving=start_saving, measure=priced, floor=TELLING_STAGES,
                                 keeps=ROOM_STEPS if owner_mode == "low" else frozenset())
+    level = select(level)
     facts = view_facts(snapshot, level, window_tokens=named, mode=mode, allowances=allowances,
                        target_tokens=target, lowered_from=lowered_from)
     facts["floor"].update({"preference": soft} if (soft := softly(level)) is not None else {})
     bound, note = allowances["margin"], receipt(level)
-    facts["floor"]["ordinary_unfit"] = bound is not None and measure(ordinary_level(snapshot)) > bound
+    facts["floor"]["ordinary_unfit"] = bound is not None and priced(ordinary_level(snapshot)) > bound
     facts["floor"]["target_missed"] = reports_miss and total(level, note) > target
     if facts["floor"]["target_missed"]:  # where the mode is chosen it says what the rest of the request took (3A)
         facts["floor"]["no_memory_tokens"] = math.ceil(non_memory_tokens * ratio) + reserve

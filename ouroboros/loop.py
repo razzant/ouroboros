@@ -463,8 +463,9 @@ def _resolve_loop_max_rounds(ctx: Any = None) -> Optional[int]:
 
 
 def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
-                              event_queue, task_id, drive_logs, tool_schemas) -> None:
-    """Observe the usable Main source after fallback/reclaim, before its reply.
+                              event_queue, task_id, drive_logs, tool_schemas, answer=None) -> None:
+    """Observe the usable Main source after fallback/reclaim, before its reply (``answer``, beside the route of the
+    operation that produced it: the recipient a Claudexor view went to, ``compact_context.answered_recipient``).
 
     This boundary captures canonical authored-view exposure; physical provider
     projections stay in request artifacts. Within one execution, whole-request
@@ -477,7 +478,8 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
 
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
-    record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None))
+    record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
+                        answer=(answer, accumulated_usage.get("_model_route")))
     note_view(ctx, accumulated_usage, messages)  # what this accepted request delivered whole (``memory_reading``)
     from ouroboros.own_time_seed import spend_offer  # the same usable answer's physical request spends a one-time fact
 
@@ -729,7 +731,6 @@ def run_llm_loop(
                 continue
             if isinstance(_held, tuple):  # the unknown no-resend terminal: zero provider calls
                 return _held
-            # The ordered pre-round exit owns supervisor grace, deadline and cost.
             _early_final = _maybe_early_finalize(
                 limit_ctx, tools, _controls, transport_episode=transport_wait, cost_ceiling=cost_ceiling)
             if _early_final is not None:
@@ -859,7 +860,8 @@ def run_llm_loop(
                     interactive=transport_wait.interactive if transport_wait is not None else False)
                 return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
 
-            _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs, tool_schemas)
+            _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
+                                      tool_schemas, answer=msg)
             from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 
             tools._ctx._request_wire_custom_receipts = accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, ())
@@ -1066,7 +1068,7 @@ from ouroboros.loop_forced_finalization import (  # noqa: E402, F401 -- intentio
     _prepare_forced_prompt,
 )
 
-from ouroboros.loop_routes import _apply_round_route_overrides  # noqa: E402, F401 -- loop facade
+from ouroboros.loop_routes import _apply_round_route_overrides, final_request  # noqa: E402, F401 -- loop facade
 from ouroboros.loop_routes import bind_round_route, after_mail
 from ouroboros.context_input_selection import project_start_input
 from ouroboros.route_choice import initial_round_route as _initial_round_route

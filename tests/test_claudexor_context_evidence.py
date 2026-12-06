@@ -49,6 +49,61 @@ def _binding(evidence):
             "accountFingerprint": evidence.account_fingerprint}
 
 
+@pytest.mark.parametrize("role_window", [128_000, 184_000, 200_000])
+def test_role_window_keeps_independent_catalog_evidence_for_max(tmp_path, catalog, role_window):
+    from types import SimpleNamespace
+    from ouroboros.context_window import resolve_window
+    from ouroboros.llm_substitution import account_bounded_window, plan_account
+
+    catalog["value"]["models"][0].update(contextWindow=184_000, maxContextWindow=184_000)
+    evidence = _probe(tmp_path)
+    ordinary = resolve_window(ce.with_role_window(evidence, role_window), 16_000, root=tmp_path)
+    assert ordinary.usable == role_window - 16_000  # the ordinary role declaration stays in force
+    assert (ordinary.contradicted_by is None) == (role_window == 184_000)  # equality still carries a separate proof
+    target = {"connection": "", "source": "test-source", "resolved_model": "exact-model"}
+    plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=_binding(evidence),
+                           window_record=ordinary, status="asserted", stale=False, window_witness_bound=True)
+    assert plan_account(plan, target, "main") == _binding(evidence)
+    assert not plan_account(plan, target, "main", require_window_proof=False)  # no new ordinary Auto preference
+    assert account_bounded_window(ordinary, ordinary.route_fp).usable == min(role_window, 184_000) - 16_000
+
+
+@pytest.mark.parametrize("gap", ["missing", "expired", "wrong-account", "wrong-fingerprint", "pool-after-restore"])
+def test_a_claim_without_fresh_exact_account_evidence_cannot_offer_max(tmp_path, catalog, monkeypatch, gap):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from ouroboros.context_window import resolve_window
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_substitution import plan_account
+
+    evidence = _probe(tmp_path)
+    carried = _binding(evidence)
+    if gap == "pool-after-restore":
+        carried.update(credentialProfileId="account-not-in-catalog", accountFingerprint="unproven")
+        monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(
+            lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("synthetic catalog failure"))))
+        _, restored = _resolve(monkeypatch, tmp_path, model_route=carried, preferred=True)
+        assert restored.source == "pool" and restored.account_window is None  # the pool's only member was another account
+        evidence = restored
+    record = resolve_window(ce.with_role_window(evidence, 872_000), 16_000, root=tmp_path)
+    if gap == "missing":
+        record = replace(record, account_window=None)
+    elif gap == "expired":  # a once-fresh view is now resumed, no new catalog attestation
+        later = ce.utc_now() + timedelta(hours=25)
+        monkeypatch.setattr(ce, "utc_now", lambda: later)
+    elif gap in {"wrong-account", "wrong-fingerprint"}:
+        if gap == "wrong-account":
+            carried.update(credentialProfileId="account-b")
+        carried.update(accountFingerprint="identity-new")
+        # Even a re-keyed frame does not rewrite where its proof came from.
+        new = ce.route_fingerprint(provider="claudexor", model=MODEL, options={"source_id": carried["source"],
+            "credential_profile_id": carried["credentialProfileId"], "account_fingerprint": carried["accountFingerprint"]})
+        record = replace(record, route_fp=new)
+    plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=carried,
+                           window_record=record, status="asserted", stale=False, window_witness_bound=True)
+    assert not plan_account(plan, {"connection": "", "source": "test-source", "resolved_model": "exact-model"}, "main")
+
+
 @pytest.mark.parametrize("changed", [
     {"source_id": "other-source"},
     {"credential_profile_id": "account-b"},

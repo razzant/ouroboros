@@ -594,9 +594,11 @@ def test_voice_connections_omission_full_descriptions_config_list_and_pin_collis
     tok = skill_standing_pin_token("read_file")
     assert skill_schemas_at_start("read_file", configured=[tok]) is True
 
-    # 5. D11: start_schema_names & counterfactual_start_shape preserve pins captured at start time.
+    # 5. D11: replay the captured pin with the normal gateway enabled, not the full legacy envelope.
+    reg = _make_registry(tmp_path)
     monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "plan_task")
     start_schemas = reg.schemas()
+    assert 'call_tool' in _names(start_schemas) and 'plan_task' not in STANDARD_STANDING_SEED
     plan_stub = SimpleNamespace(
         start_tool_price=None,
         start_tool_schemas_json=json.dumps(start_schemas),
@@ -613,6 +615,8 @@ def test_voice_connections_omission_full_descriptions_config_list_and_pin_collis
         standing_pins=plan_stub.start_standing_pins,
     )
     assert "plan_task" in _names(tools_for("low").schemas)
+    plan_stub.start_standing_pins = ()
+    assert "plan_task" not in ContextFitPlan.start_schema_names(plan_stub, "low")
 
 
 def test_block_b_indents_untrusted_skill_newlines_and_gateway_fallback_ignores_disabled_history_door(tmp_path, monkeypatch):

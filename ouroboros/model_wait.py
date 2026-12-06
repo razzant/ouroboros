@@ -140,19 +140,19 @@ def owner_wait_allowed(waiter: Any, transport_reason: str) -> bool:
 
 
 class RoundQuotaAttempt:
-    """An unfinished send invalidates the round until every physical refusal is accounted for."""
+    """An unfinished send invalidates the round; a proven local Max rejection adds no quota attempt."""
 
     def __init__(self, usage, attempt, round_idx):
         previous = usage.get("_quota_round") or {}
         same = previous.get("attempt") == attempt and previous.get("round") == round_idx
-        self.previous_ids = previous.get("attempt_ids") if same else ()
-        if same and (type(previous.get("attempt")) is not int or type(previous.get("round")) is not int):
-            self.previous_ids = None
+        self.previous_ids = () if not same else (
+            previous.get("attempt_ids") if type(previous.get("attempt")) is type(previous.get("round")) is int else None)
         self.seen = set()
         self.record = {"attempt": attempt, "round": round_idx, "attempt_ids": None}
         usage["_quota_round"] = self.record
 
     def refused(self, error, prior_id):
+        from ouroboros.llm_attempt import released_local_max_refusal
         ids = getattr(error, "unstarted_quota_attempt_ids", None)
         last_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
         if (self.previous_ids is not None and ids and last_id == ids[-1] and prior_id not in ids
@@ -160,6 +160,8 @@ class RoundQuotaAttempt:
                 and self.seen.issubset(ids) and set(getattr(error, "ledger_attempt_ids", ()) or ()).issubset(ids)
                 and not getattr(error, "route_caution_used", None)):
             self.record["attempt_ids"] = (*self.previous_ids, *ids)
+        elif released_local_max_refusal(error, prior_id, self.seen):
+            self.record["attempt_ids"] = self.previous_ids
 
 
 def _confirmed_resource_refusal(error: Exception) -> bool:
