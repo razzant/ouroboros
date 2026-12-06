@@ -664,7 +664,8 @@ class LLMClient(
         A reply that is nothing but whole calls, from its first visible character to its end, is those calls: its
         arguments are no reasoning, whatever they hold, and a call refused there (a name outside
         ``allowed_tool_names``) leaves all of it text, never read again past a tag in an argument. The same holds for
-        the whole package a reply ends with after words: a ``</think>`` in its arguments ends no thought. Any other is
+        the whole package a reply ends with after words: a ``</think>`` in its arguments ends no thought, unless a
+        ``<tool_call>`` opens a line between that tag and the block's end (an unfinished block of the thought). Any other is
         read as written after its reasoning (``_strip_reasoning_wrappers``): its calls start at the first ``<tool_call>`` that opens a line outside
         Markdown code (``_first_call_line``) and run to its end, nothing but whole blocks (``_tool_call_bodies``) of
         tools in ``allowed_tool_names``; anything else, or a thought opened before them outside code and never closed,
@@ -714,11 +715,14 @@ class LLMClient(
             if thought is not None and 0 <= at < thought[1]:
                 # The closing tag stands after a call line. Inside the arguments of the package the reply ends with
                 # it closes no thought: the package is looked for where the reply's first call line opens and where
-                # the last one before the tag does, so two readings at most, whatever the reply holds.
-                last = at
+                # the last one before the tag does, so two readings at most, whatever the reply holds. A block that
+                # holds, after the tag and before its own end, a ``<tool_call>`` opening a line is one the thought left
+                # unfinished: it swallowed the thought's end and the reply's real call, so there the tag does close.
+                last, block_end = at, content.find("</tool_call>", thought[1])
                 for call, first, _last in outside_code(content[:thought[1]], _CALL_MARKER):
                     last = call.start() if first == call.start() else last
-                if ending is not None or (last != at and package(content, last) is not None):
+                if (_first_call_line(content[thought[1]:max(block_end, thought[1])]) < 0
+                        and (ending is not None or (last != at and package(content, last) is not None))):
                     thought = None
             if thought is None and (whole or think_opened is True):
                 return msg

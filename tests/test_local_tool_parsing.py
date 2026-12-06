@@ -2567,6 +2567,13 @@ _NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</p
 _FENCES = (("tilde", "~~~"), ("backtick", "```"))
 _NOTE_JSON = '<tool_call>{"name":"note","arguments":{}}</tool_call>'
 _MARKER_WORDS = "<tool_call> is an XML tag."
+_UNFINISHED = "<tool_call>\n<function=get_time>\n<parameter=x>\nhm\n"
+_REAL_XML = ("<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nhello\n"
+             "</parameter>\n</function>\n</tool_call>")
+_REAL = ("write_file", {"path": "notes.md", "content": "hello"})
+_MARKER_ARG = ("<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n<parameter=content>\nThe tag\n"
+               "<tool_call>\nopens a call.\n</parameter>\n</function>\n</tool_call>")
+_MARKER_ARG_READ = ("write_file", {"path": "doc.md", "content": "The tag\n<tool_call>\nopens a call."})
 # reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
 # (None where they are the same); _AS_TEXT: the reply stays its text.
 THOUGHT_AND_CODE = {
@@ -2676,6 +2683,32 @@ THOUGHT_AND_CODE = {
     "an-example-call-in-the-thought-then-words-and-a-call": (
         "An example:\n" + QCALL + "\n</think>\nLet me check.\n" + QCALL,
         ("Let me check.", "An example:\n" + QCALL, [_Q]), None),
+    # Fix round 3b: a block the thought left unfinished swallows the thought's closing tag and the real call after it;
+    # a ``<tool_call>`` opening a line between the tag and that block's end says so, and the tag closes the thought.
+    "an-unfinished-xml-block-in-the-thought-then-the-real-call": (
+        "I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
+    "an-unfinished-xml-block-in-the-thought-then-a-blank-line-and-the-real-call": (
+        "I might write\n" + _UNFINISHED + "</think>\n\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
+    "an-unfinished-xml-block-in-the-replys-own-thought-then-the-real-call": (
+        "<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML, (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL]), None),
+    # Pinned as they are (known limit): with no words before it the unfinished block is the reply's first call.
+    "only-an-unfinished-xml-block-swallowing-the-real-call": (
+        _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "", [("get_time", {"x": "hm\n</think>\n<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md",
+                                  "content": "hello"})]), None),
+    # Known limit: marker words before the package and a marker line in the refused argument escape both readings.
+    "marker-words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
+        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL,
+        ("</parameter>\n</function>\n</tool_call>",
+         _MARKER_WORDS + "\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n<tool_call>", [_Q]), None),
+    # An argument holding a line that opens with the marker stays the argument (no closing tag is in play).
+    "only-a-call-holding-a-marker-line": (_MARKER_ARG, (None, "", [_MARKER_ARG_READ]), None),
+    "words-then-a-call-holding-a-marker-line": (
+        "Writing it.\n" + _MARKER_ARG, _AS_TEXT, ("Writing it.", "", [_MARKER_ARG_READ])),
+    "a-closing-line-then-a-call-holding-a-marker-line": (
+        "Plan.\n</think>\n\n" + _MARKER_ARG, (None, "Plan.", [_MARKER_ARG_READ]), None),
     # Review nv-r18, Astra 5: a refusal is final only for a whole package, every block of it parsing; marker words
     # after a refused example make the text no package, so the thought's real closing line is found.
     "a-refused-call-then-marker-words-then-the-closing-line": (
