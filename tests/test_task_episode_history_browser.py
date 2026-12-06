@@ -33,6 +33,11 @@ isCurrent:()=>true,apply(){},fail(){}}});
 </script></body></html>'''
 
 
+def _room_html(chat_id=1, project_chats=()):
+    """The one render of HTML: Main (chat 1, no Project rooms) unless a test names its own room."""
+    return HTML.replace('ROOM_CHAT', str(chat_id)).replace('PROJECT_CHATS', json.dumps(list(project_chats)))
+
+
 @pytest.mark.ui_browser
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_physical_episode_content_survives_continue(tmp_path, engine):
@@ -44,11 +49,12 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
 def test_project_quota_episode_survives_continue(tmp_path, engine, monkeypatch):
     from ouroboros import config
     from ouroboros.gateway.history import make_chat_history_endpoint
-    from ouroboros.outcomes import public_task_result
+    from ouroboros.outcomes import normalize_outcome_axes, public_task_result
     from ouroboros.projects_registry import bind_task_to_project, create_project
     from ouroboros.task_results import write_task_result
     from ouroboros.task_status import execution_owner_record
-    from ouroboros.terminal_projection import _project_row
+    from ouroboros.terminal_projection import _project_row, live_terminal_event
+    from supervisor import message_bus
     from tests.test_chat_history_paging_browser import _append, _store_promoted_quota_refusal
 
     monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
@@ -68,14 +74,34 @@ def test_project_quota_episode_survives_continue(tmp_path, engine, monkeypatch):
     [quota_row] = [r for r in json.loads(response.body)['messages']
                    if r.get('task_id') == 'e2' and r.get('system_type') == 'task_summary']
     assert quota_row['continuation_offer'] == {'eligible': True, 'cause': 'subscription_window_exhausted', 'refusal': ''}
-    _exercise_episode_history(tmp_path, engine, chat_id, quota_case=(public_task_result(quota), quota_row))
+    # The task's settled ending, not a row held on "Finalizing…" (outcome_final False) by an open phase.
+    assert quota_row.get('outcome_final') is True and 'task_phase' not in quota_row, quota_row
+    # Its live ending is no chat frame (the summary row is stored quietly; a history row has no chat_id of its own and
+    # as a chat frame reads as Main's) but task_done on the bus, through the producer's own seam
+    # (events_task_done._push_terminal_log: live_terminal_event -> LocalChatBridge.push_log, broadcast captured here).
+    # The body is the producer's task_done_event type, address and outcome fields, in its forms, from the stored
+    # record; the rest of _handle_task_done (cost, file recovery, queue, notices) is not under test.
+    monkeypatch.setattr(message_bus, 'DATA_DIR', tmp_path)
+    bridge, frames = message_bus.LocalChatBridge(), []
+    bridge._broadcast_fn = frames.append
+    done = {'ts': T, 'type': 'task_done', 'task_id': 'e2', 'task_type': 'task', 'chat_id': quota['chat_id'],
+            **{key: str(quota[key]) for key in ('root_task_id', 'parent_task_id') if quota.get(key)},
+            'status': quota['status'], 'execution_owner': quota.get('execution_owner') or {},
+            'root_phase_checkpoint': quota.get('root_phase_checkpoint') or {},
+            'outcome_axes': normalize_outcome_axes(quota), 'reason_code': quota.get('reason_code'),
+            **{key: quota[key] for key in ('cancel_origin', 'finalization_recovery', 'review_status', 'model_execution')
+               if isinstance(quota.get(key), dict)},
+            **({'terminal_origin': str(quota['terminal_origin'])} if quota.get('terminal_origin') else {})}
+    bridge.push_log(live_terminal_event(tmp_path, done, quota))
+    [ending] = frames
+    assert ending['type'] == 'log' and ending['chat_id'] == chat_id and ending.get('project_thread') is True, ending
+    _exercise_episode_history(tmp_path, engine, chat_id, quota_case=(public_task_result(quota), quota_row, ending))
 
 
 def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
     from playwright.sync_api import expect, sync_playwright
 
-    project_chats = [chat_id] if quota_case is not None else []
-    room_html = HTML.replace('ROOM_CHAT', str(chat_id)).replace('PROJECT_CHATS', json.dumps(project_chats))
+    room_html = _room_html(chat_id, [chat_id] if quota_case is not None else ())
 
     review_bytes = b'Original physical review source\nREVIEW_SOURCE_TAIL\n'
     review_ref = {'kind': 'task_source', 'root': 'artifact_store',
@@ -186,12 +212,14 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                                    'kind': 'managed_task', 'phase': 'working', 'started_at': 1792224000})
 
                 if quota_case is not None:
-                    quota_detail, quota_row = quota_case
+                    quota_detail, quota_row, ending = quota_case
                     second_row = narrate('e2', 'Continue: check totals', 'Checking new totals')
                     second = page.locator('.chat-live-card[data-task-id="e2"]')
                     expand(second)
                     details['e2'].update(quota_detail, continuation_offer=quota_row['continuation_offer'])
-                    emit('chat', {**quota_row, 'ts': T})
+                    emit('log', ending)  # the bus frame the producer broadcast for this ending
+                    phase = second.locator(':scope > [data-live-summary-button] [data-live-phase]')
+                    expect(phase).to_contain_text('Failed')
                     expect(second.locator('[data-continue-task]')).to_have_text('Continue')
                     set_continuation('e2', 'e3', 'admitted')
                     third_row = narrate('e3', 'Continue: publish totals', 'Publishing totals')
@@ -430,7 +458,7 @@ def test_an_adoption_announced_before_its_card_mounts_keeps_the_head(engine):
         path = urlsplit(route.request.url).path
         source = (ROOT / path.lstrip('/')).resolve()
         if path == '/':
-            route.fulfill(body=HTML, content_type='text/html')
+            route.fulfill(body=_room_html(), content_type='text/html')
         elif source.is_relative_to(ROOT / 'web') and source.is_file():
             route.fulfill(body=source.read_bytes(), content_type=mimetypes.guess_type(source.name)[0] or 'text/plain')
         elif path == '/api/chat/history':

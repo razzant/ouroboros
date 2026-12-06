@@ -368,7 +368,9 @@ def _store_promoted_quota_refusal(root, task):
     usage.update(reason_code="resource_refusal_no_resend", execution_status="infra_failed", terminal_origin="host_notice",
                  resource_refusal=deferred.terminal(fallbacks_tried=[], owner_wait="not_allowed"))
     usage["resource_refusal"]["round"] = 1
-    _store_task_result(SimpleNamespace(drive_root=root, repo_dir=root), task, "Quota unavailable.", usage, {"tool_calls": []})
+    # This history fixture starts after the quota ending, not during post-task synthesis.
+    _store_task_result(SimpleNamespace(drive_root=root, repo_dir=root), {**task, "_skip_post_task_synthesis": True},
+                       "Quota unavailable.", usage, {"tool_calls": []})
     stored = load_task_result(root, task["id"], strict=True)
     assert stored["model_execution"]["resource_refusal"]["unstarted_request"] == {"attempt": task["_attempt"], "round": 1}
     return stored
@@ -481,17 +483,16 @@ def _seed_project_terminal_history(root, *, late_answer_receipt=True):
                     failed = load_task_result(root, tid, strict=True)
                     _, queued = project_completion_delivery_outcome(root, {}, tid, task, failed, {}, event_queue=queue)
                     assert queued
+            elif tid == _QUOTA_TASK:
+                # Use the same publication token for the Project row and its Main receipt.
+                settle_terminal_projection(root, tid, task=task, event_queue=queue)
             else:
-                # Replay already retained Project history, including an answer still owed.
+                # Replay the retained Project row of an answer that is still owed.
                 _append(root, "chat", [_project_row(tid, stored, {}, {})])
-                if tid == _OWED_ANSWER:
-                    waits = {}
-                    settle_terminal_projection(root, tid, task=task, event_queue=queue, waits=waits)
-                    assert waits.get("on") == "terminal_delivery"
-                    continue
-                # Exercise the publication writer with the persisted refusal, as for a retained result.
-                _, queued = project_completion_delivery_outcome(root, {}, tid, task, stored, {}, event_queue=queue)
-                assert queued
+                waits = {}
+                settle_terminal_projection(root, tid, task=task, event_queue=queue, waits=waits)
+                assert waits.get("on") == "terminal_delivery"
+                continue
             notice = queue.get_nowait()
             assert (notice["delivery_id"], notice["role"]) == (f"project-completion:{tid}", "system")
             expected_phase = "done" if tid == _LATE_ANSWER and late_answer_receipt else "error"
