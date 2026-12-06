@@ -22,7 +22,7 @@ jobs:
         id: checkout
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify product commit, tree and exact QA overlay before setup
         shell: bash

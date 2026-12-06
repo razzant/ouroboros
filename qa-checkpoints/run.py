@@ -62,7 +62,9 @@ def identity(out):
     if (os.environ.get("GITHUB_REF"), os.environ.get("GITHUB_SHA")) != (QA_REF, head):
         raise ValueError("Not the pushed commit of the explicit QA ref.")
     first_qa = "79b3caeb602764d8b5361d4deba8adf87fa153c1"
-    if (git("rev-list", "--parents", "-n", "1", head).split() != [head, first_qa]
+    previous_qa = "44f0e74f75edbceabd92980420108ef1cdcc65b7"
+    if (git("rev-list", "--parents", "-n", "1", head).split() != [head, previous_qa]
+            or git("rev-list", "--parents", "-n", "1", previous_qa).split() != [previous_qa, first_qa]
             or git("rev-list", "--parents", "-n", "1", first_qa).split() != [first_qa, product]):
         raise ValueError("The two-view supplement must follow the first QA commit on the same product.")
     if git("rev-parse", f"{product}^{{tree}}") != tree:

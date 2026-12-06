@@ -221,7 +221,7 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
 
     specs = [
         (wait, "waiting", "pause_source_settling", "Waiting", PAUSE_WAIT, {"model", "stop"}, "still", "ink"),
-        (held, "paused", "pause_source_unreadable", "Paused", PAUSE_HELD, {"resume", "stop"}, "dot", "owner"),
+        (held, "paused", "pause_source_unreadable", "Paused", PAUSE_HELD, {"resume", "stop"}, "pause", "ink"),
         (normal, "queued", "queued", "Queued", "", {"pause", "stop"}, "still", "ink"),
     ]
     for task, activity, code, _, reason, actions, shape, _ in specs:
@@ -236,7 +236,7 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
             assert work["stop"]["fence_id"] == fences[tid]["fence_id"] and work["stop"]["by"]["actor"] == "owner"
         else:
             assert not work["stop"] and not work["turn"]
-        assert work["mark"] == ("pause" if task is held else shape)
+        assert work["mark"] == shape
         assert {(control["action"], control["target"]) for control in work["controls"]} == {
             (action, tid) for action in actions
         }, work
@@ -244,7 +244,11 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
     assert waiting["release"] == "self" and waiting["stop"]["release"] == "resume" and not waiting["turn"]
     assert waiting["refusal"]["reason"] == "pause_source_settling" and census[wait["id"]]["can_resume"] is False
     assert refusal["refusal"]["reason"] == "restore_refused:pause_source_unreadable"
-    assert refusal["turn"] == [{"kind": "action", "task_id": held["id"], "code": "pause_source_unreadable"}]
+    # An explicit whole-tree owner Pause has its Resume control, but the attention census
+    # does not ask the owner to undo their own Pause. A refusal supplies the reason, not a new turn.
+    assert census[held["id"]]["can_resume"] is False
+    assert (refusal["release"], refusal["turn"]) == ("mind", [])
+    assert held["id"] not in {a["task_id"] for a in state["main_attention"]}
     observations = {}
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
