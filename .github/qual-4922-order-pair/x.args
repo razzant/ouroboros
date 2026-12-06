@@ -1,0 +1,2 @@
+--deselect=tests/test_two_part_brief.py::test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails
+--deselect=tests/test_two_part_brief.py::test_the_original_change_is_covered_at_every_limit_of_the_gate

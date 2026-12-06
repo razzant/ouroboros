@@ -1,0 +1,98 @@
+# Qualification only, for PR #4922: in one fresh Linux pytest process, do its two new gate tests leave
+# ouroboros.tools.control.load_settings no longer ouroboros.config.load_settings for a later test?
+# X and Y collect the same targets (collection.args): tests/test_route_to_project.py is collected, so control is
+# imported at collection as in every CI worker, then deselected. X also deselects both gates (x.args); Y runs them
+# before the MCP case, whose `mcp` fixture asserts that identity in setup. Both runs keep their evidence whatever
+# their outcome; read_pair.py reports what each selected, ran and how, and judges nothing.
+# Push one commit on the subject that adds only these files to qual/4922-order-pair.
+name: qual-4922-order-pair
+
+on:
+  push:
+    branches: ['qual/4922-order-pair']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SUBJECT_COMMIT: b6819ba6822d247e0261171598b0d124f64bbe26
+  SUBJECT_TREE: 9fa43e1e6535222c641b19dfb8efefe3463b7147
+  QUAL_DIR: .github/qual-4922-order-pair
+
+jobs:
+  pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Before the environment step, which rewrites requirements-runtime.lock in the checkout.
+      - name: Bind the bytes under test
+        id: bind
+        run: |
+          mkdir -p "$RUNNER_TEMP/qual"
+          {
+            echo "qual commit: $(git rev-parse HEAD)"
+            echo "parents: $(git rev-list --parents -n 1 HEAD | cut -d' ' -f2-)"
+            echo "subject tree: $(git rev-parse 'HEAD^^{tree}')"
+            echo "runner: ${ImageOS:-?} ${ImageVersion:-?} $(uname -srm)"
+            echo "added by the qual commit:"
+            git diff --name-status 'HEAD^' HEAD
+            echo "sha256:"
+            sha256sum tests/test_route_to_project.py tests/test_two_part_brief.py tests/review_pool_rosters.py \
+              tests/test_mcp_result_images.py tests/conftest.py tests/ci_evidence.py \
+              scripts/run_tests.py scripts/safe_test.py ouroboros/config.py ouroboros/tools/control.py \
+              ouroboros/tools/review.py ouroboros/tools/review_admission.py ouroboros/tools/governance_context.py \
+              ouroboros/tools/review_file_pack.py "$QUAL_DIR"/* .github/workflows/qual-4922-order-pair.yml
+            echo "args, line ends shown:"
+            cat -A "$QUAL_DIR/collection.args" "$QUAL_DIR/x.args"
+          } | tee "$RUNNER_TEMP/qual/subject.txt"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$(git rev-list --parents -n 1 HEAD | wc -w)" == 2 ]] || fail "the qual commit must have exactly one parent"
+          [[ "$(git rev-parse 'HEAD^')" == "$SUBJECT_COMMIT" ]] || fail "the qual commit's parent is not the subject"
+          [[ "$(git rev-parse 'HEAD^^{tree}')" == "$SUBJECT_TREE" ]] || fail "the subject's tree differs"
+          other="$(git diff --name-only 'HEAD^' HEAD -- . ":(exclude)$QUAL_DIR" \
+            ':(exclude).github/workflows/qual-4922-order-pair.yml')"
+          [[ -z "$other" ]] || fail "the qual commit changes more than its own files: $other"
+      - uses: ./.github/actions/setup-python-env
+        id: setup
+        with:
+          interpreter: shipped  # what CI's Linux legs ran PR #4922 on
+      # The control: no gate runs. Exit codes are evidence only; the step stays green.
+      - name: X - both gates deselected
+        id: x
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' && steps.setup.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/qual/X"
+          set +e
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qual/X" -o addopts= -n 0 -v -rA --tb=long \
+            --timeout=80 "@$QUAL_DIR/collection.args" "@$QUAL_DIR/x.args" 2>&1 | tee "$RUNNER_TEMP/qual/X/pytest.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/qual/X/exit_code"
+      - name: Y - both gates, then the MCP case
+        id: y
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' && steps.setup.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/qual/Y"
+          set +e
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qual/Y" -o addopts= -n 0 -v -rA --tb=long \
+            --timeout=80 "@$QUAL_DIR/collection.args" 2>&1 | tee "$RUNNER_TEMP/qual/Y/pytest.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/qual/Y/exit_code"
+      - name: Read the pair
+        if: ${{ !cancelled() && steps.x.outcome != 'skipped' && steps.y.outcome != 'skipped' }}
+        run: python -I "$QUAL_DIR/read_pair.py" "$RUNNER_TEMP/qual" "$QUAL_DIR" | tee "$RUNNER_TEMP/qual/pair.json"
+      - name: Keep the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4922-order-pair-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual
+          retention-days: 14
+          if-no-files-found: error
