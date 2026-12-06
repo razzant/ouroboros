@@ -417,8 +417,8 @@ def test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_onl
     view, yet its largest single row was shown as "user ~36,406"). Kinds come from typed metadata only: a plain row
     that merely starts with the review heading is an ordinary delivered row. The largest single part stays named. The
     review rows are the review producer's own (``_index_message``), so the count follows whatever shape it writes."""
-    from ouroboros.context_view_facts import largest_parts, largest_parts_text
-    from ouroboros.review_history_view import _index_message
+    from ouroboros.context_view_facts import largest_parts, largest_parts_text, producer_parts
+    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, _index_message
 
     messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."},
                 *(_index_message({"open": "d" * 4000}, "commit", f"/copy-{n}") for n in range(19)),
@@ -430,7 +430,19 @@ def test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_onl
     kinds = largest_parts(ctx, measured=False)
     assert kinds[0][0] == "review decisions ×19" and kinds[0][1] > kinds[1][1]
     unit = next(unit for unit in cc.context_units(messages, scope="dialogue") if messages[unit.start].get("tool_calls"))
-    assert kinds[1] == [f"tool calls and results ×2 ({unit.unit_id})", unit.context_size_tokens]  # named once
+    rows = messages[unit.start:unit.end + 1]
+
+    def json_chars(value):
+        return len(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+    # The first dialogue unit contributes only its row bodies; the standalone price pays an envelope too.
+    part_tokens = (sum(map(json_chars, rows)) + 3) // 4
+    label = f"tool calls and results ×2 ({unit.unit_id})"
+    assert kinds[1] == [label, part_tokens] and sum(unit.unit_id in name for name, _ in kinds) == 1
+    assert unit.context_size_tokens == (json_chars({"messages": rows, "tools": []}) + 3) // 4 > part_tokens
+    visible = [{key: value for key, value in row.items() if key != REVIEW_CONTEXT_INDEX_KEY} for row in messages]
+    whole_tokens = (json_chars({"messages": visible, "tools": []}) + 3) // 4
+    assert sum(tokens for _kind, _name, _rows, tokens in producer_parts(messages, [])) == whole_tokens
     spoofed = largest_parts_text(largest_parts(SimpleNamespace(**{**vars(ctx), "messages": messages[:2] + messages[-1:]}),
                                                measured=False))
     assert "review decisions" not in spoofed and "other delivered rows" in spoofed

@@ -341,16 +341,18 @@ def test_transcript_remedies_precede_memory_when_exposed_and_follow_it_when_unse
         assert [r['rung'] for r in evidence['recovery']] == ['bodies']
 
 
-def test_exposure_records_only_delivered_rows_on_a_usable_adopted_connection(host_world):
+@pytest.mark.parametrize('distinct', [True, False], ids=['distinct', 'twins'])
+def test_exposure_records_only_delivered_rows_on_a_usable_adopted_connection(host_world, distinct):
     from types import SimpleNamespace
     from ouroboros.live_context_view import record_live_exposure
     from ouroboros.context_source_view import _exposed_units
     from ouroboros.context_compaction import context_units
     from ouroboros.realtime_setup import rows_for_engine
-    from tests.test_context_source_view import _tool
+    from tests._context_source_fixtures import _tool
     host = host_world.host
-    held = _tool('held', invocation='held-effect')
-    queued = _tool('queued', invocation='queued-effect')
+    held = _tool('held', invocation='held-effect', text='First synthetic result.')
+    queued = _tool('queued', invocation='queued-effect',
+                   text='Second synthetic result.' if distinct else held[-1]['content'])
     host.messages.extend([*held, *queued])
     view = copy.copy(host)
     view._connection_owner = host
@@ -361,12 +363,19 @@ def test_exposure_records_only_delivered_rows_on_a_usable_adopted_connection(hos
     host._connection_view = view
     record_live_exposure(view, 'usable')
     units = context_units(host.messages, scope='tool')
-    exposed = _exposed_units(host.messages, units, host.ctx._last_context_observation)
-    assert exposed == {unit.unit_id for unit in units if any(
-        call['id'] == 'held' for call in host.messages[unit.start].get('tool_calls', ()))}
+    held_unit, queued_unit = units
+    observed = host.ctx._last_context_observation
+    assert observed['exposure_basis'] == 'live_delivered_rows'
+    # Live has multiplicity but no ordered/ID proof. One copy of indistinguishable exchanges proves neither.
+    assert _exposed_units(host.messages, units, observed) == ({held_unit.unit_id} if distinct else set())
     view._context_session.response_context_rows['next'] = rows_for_engine([*held, *queued], vision=True)
     record_live_exposure(view, 'next')
-    assert _exposed_units(host.messages, units, host.ctx._last_context_observation) == {u.unit_id for u in units}
+    observed = host.ctx._last_context_observation
+    assert _exposed_units(host.messages, units, observed) == {held_unit.unit_id, queued_unit.unit_id}
+    view._context_session.response_context_rows['late'] = rows_for_engine(held, vision=True)
+    host._connection_view = None
+    record_live_exposure(view, 'late')
+    assert host.ctx._last_context_observation is observed, 'a retired connection cannot replace the proof'
 
 
 def test_seed_is_shared_when_individual_addresses_cannot_save_space(host_world, tmp_path):

@@ -222,8 +222,15 @@ def test_the_size_terminal_frame_reads_across_an_update_and_a_rollback(tmp_path)
     long_reply = {"role": "assistant", "content": "My long analysis. " * 1500}
     unit = next(u for u in cc.context_units([*head, long_reply], scope="dialogue") if u.start == len(head))
     restored = json.loads(json.dumps(_refused(tmp_path, [*head, long_reply, {"role": "assistant", "content": "Short."}])))
-    assert all(type(pair) is list and len(pair) == 2 for pair in restored["_context_refusal_frame"])
-    single = f"largest single {unit.unit_id} ~{unit.context_size_tokens:,} by raw estimate of the current view"
+    frame = restored["_context_refusal_frame"]
+    assert all(type(pair) is list and len(pair) == 2 for pair in frame)
+    # The first dialogue unit's contribution excludes the common request envelope.
+    options = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    tokens = (len(json.dumps(long_reply, **options)) + 3) // 4
+    standalone = (len(json.dumps({"messages": [long_reply], "tools": []}, **options)) + 3) // 4
+    assert unit.context_size_tokens == standalone > tokens
+    assert [pair for pair in frame if unit.unit_id in pair[0]] == [[f"largest single {unit.unit_id}", tokens]]
+    single = f"largest single {unit.unit_id} ~{tokens:,} by raw estimate of the current view"
     base = _base_refusal_frame_facts(restored, 3)
     assert base.startswith("largest parts: review decisions ×4 ~") and base.endswith(f", {single}")
     assert refusal_frame_facts(restored, 3).endswith(f"; {single}")
