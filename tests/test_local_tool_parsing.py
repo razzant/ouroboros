@@ -2051,10 +2051,13 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     ("    <think>\nThe example ends with </think> here.\n" + QCALL, False),
     ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, False),
     ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
+    ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n<tool_call> is an XML tag.\n</think>\n' + QCALL, True),
+    ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n' + QCALL, False),
 ], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
         "only-a-call-where-the-template-opened-the-thought", "a-refused-call-holding-a-closing-line-then-get_time",
         "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
-        "a-tab-before-a-fence-marker-is-a-code-line"])
+        "a-tab-before-a-fence-marker-is-a-code-line", "a-refused-example-and-marker-words-in-the-thought-then-get_time",
+        "a-refused-call-then-get_time-is-a-whole-package"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
     the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
@@ -2063,7 +2066,9 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     and a reply that is only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17
     (Astra's Setup probes): a package whose first call is refused is no call though a ``</think>`` line stands in that
     call's argument; a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
-    sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one."""
+    sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one.
+    Review nv-r18 (5): a refused example and marker words inside the thought are no whole package, so the call after
+    the thought's real closing line passes the Test; the refused call right before the offered one still fails it."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2552,6 +2557,8 @@ _XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline
                   "</function>\n</tool_call>")
 _NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>"
 _FENCES = (("tilde", "~~~"), ("backtick", "```"))
+_NOTE_JSON = '<tool_call>{"name":"note","arguments":{}}</tool_call>'
+_MARKER_WORDS = "<tool_call> is an XML tag."
 # reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
 # (None where they are the same); _AS_TEXT: the reply stays its text.
 THOUGHT_AND_CODE = {
@@ -2639,6 +2646,20 @@ THOUGHT_AND_CODE = {
     "a-reasoning-block-opened-with-a-long-s": (
         "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
     "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r18, Astra 5: a refusal is final only for a whole package, every block of it parsing; marker words
+    # after a refused example make the text no package, so the thought's real closing line is found.
+    "a-refused-call-then-marker-words-then-the-closing-line": (
+        _NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q]), None),
+    "a-nameless-call-then-marker-words-then-the-closing-line": (
+        '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS + "\n</think>\n" + QCALL,
+        (None, '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS, [_Q]), None),
+    "an-allowed-call-then-marker-words-then-the-closing-line": (
+        QCALL + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, QCALL + "\n" + _MARKER_WORDS, [_Q]), None),
+    "a-refused-call-then-ordinary-words-then-the-closing-line": (
+        _NOTE_JSON + "\nThis is just an example.\n</think>\n" + QCALL,
+        (None, _NOTE_JSON + "\nThis is just an example.", [_Q]), None),
+    "a-refused-call-then-the-closing-line": (_NOTE_JSON + "\n</think>\n" + QCALL, (None, _NOTE_JSON, [_Q]), None),
+    "a-refused-call-then-a-call-is-a-whole-package": (_NOTE_JSON + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
     # Review nv-r18, Astra 6: lines end as the chat's do, at "\r\n", a lone "\r" and "\n" and nowhere else, and only
     # spaces and tabs indent a line as code: U+00A0 is the line's text (Marked lexes a paragraph).
     **{f"only-a-call-after-{name}-is-a-code-line": (gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (

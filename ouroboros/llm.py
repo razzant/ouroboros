@@ -677,32 +677,33 @@ class LLMClient(
         content = str(msg.get("content", "") or "")
         allowed = {name for name in (allowed_tool_names or set()) if name}
 
-        def calls_from(text: str, at: int) -> Optional[List[Dict[str, Any]]]:
-            """The calls ``text[at:]`` is made of; [] where it is whole calls and one is refused (a name outside
-            ``allowed``, no name, arguments that are no object): that ends the reading; None where it is not whole
-            calls at all."""
-            tool_calls = []
-            for i, raw in enumerate(_tool_call_bodies(text, at) or ()):
+        def package(text: str, at: int) -> Optional[List[Tuple[str, Any, str]]]:
+            """``(name, arguments, body)`` of each block where ``text[at:]`` is a whole package: nothing but
+            ``<tool_call>`` blocks (``_tool_call_bodies``), every one of them parsing; else None."""
+            blocks = []
+            for raw in _tool_call_bodies(text, at) or ():
                 try:
-                    name, args = _parse_tool_call_block(raw, tool_schemas, schema_lookup)
+                    blocks.append((*_parse_tool_call_block(raw, tool_schemas, schema_lookup), raw))
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
                     log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], exc)
                     return None
+            return blocks or None
+
+        def calls_from(text: str, at: int) -> Optional[List[Dict[str, Any]]]:
+            """The calls ``text[at:]`` is made of; None where it is no whole package (``package``); [] where it is one
+            and a call of it is refused (a name outside ``allowed``, no name, arguments that are no object): only a
+            package whose every block parses is refused as a whole, and that ends the reading."""
+            blocks = package(text, at)
+            for name, args, raw in blocks or ():
                 refusal = ("tool_call missing function name" if not name else f"unknown tool '{name}'"
                            if allowed and name not in allowed else "" if isinstance(args, dict)
                            else "tool_call arguments must be an object")
                 if refusal:
                     log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], refusal)
                     return []
-                tool_calls.append({
-                    "id": f"call_local_{i}",
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": json.dumps(args),
-                    },
-                })
-            return tool_calls or None
+            return blocks and [{"id": f"call_local_{i}", "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)}}
+                               for i, (name, args, _raw) in enumerate(blocks)]
 
         visible, reasoning, at = content, "", _first_call_line(content)
         whole = at >= 0 and not content[:at].strip()
