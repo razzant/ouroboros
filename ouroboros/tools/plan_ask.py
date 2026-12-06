@@ -27,7 +27,6 @@ the record reads "asked, but no route" instead of "never asked".
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import logging
@@ -491,16 +490,11 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
 
 def run_plan_coroutine(coro: Any) -> Any:
     """Run one coroutine to completion from the synchronous tool handler (the ToolEntry
-    envelope is the outer bound; ``copy_context`` carries the registry's result sidecar)."""
-    import concurrent.futures
-    import contextvars
+    envelope is the outer bound; the copied context carries the registry's result sidecar).
+    An interrupted handler leaves without joining the council it started."""
+    from ouroboros.review_wave import run_review_coroutine
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
+    return run_review_coroutine(coro)
 
 
 def frozen_seat(slot: Any) -> Dict[str, Any]:
@@ -581,6 +575,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     is a reading of the request: the ask row and its ledger record name no revision."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_operation import controller_identity
+    from ouroboros.store import StoreError
     from ouroboros.tools.plan_review_runtime import plan_reviewer_config_fingerprint
 
     number = (revision or {}).get("n")
@@ -655,7 +650,17 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         current = next((p for a in record.get("asks") or [] if a.get("ask_id") == prepared.ask_id for p in a.get("participants") or []
                         if str(p.get("seat_id") or "") == sid), None)
         # a seat the custody hook settled meanwhile keeps its answer: ``update_participant`` refuses the pending echo
-        record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=facts)
+        try:
+            record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=facts)
+        except (OSError, StoreError, plan_record.PlanRecordInvalid) as exc:
+            if (facts.get("status") != "pending" or not facts.get("operation_id") or
+                    (isinstance(exc, plan_record.PlanRecordInvalid) and not isinstance(exc.__cause__, StoreError))):
+                raise
+            # The barrier released this seat to custody; a failed progress write is not failed dispatch.
+            log.warning("plan ask %s: could not record pending progress for %s", prepared.ask_id, sid, exc_info=True)
+            _progress(ctx, f"📐 Plan: {sid}'s dispatch progress could not be recorded ({type(exc).__name__}); "
+                           "the original ask is still pending. Collect it with plan_task(); do not send it again.")
+            continue
         if facts.get("status") != "pending":
             reply_ref = settle_ledger_seat(state_root, task_id, record_id, sid, facts, raw_text=str(row.get("text") or ""))
             if reply_ref:

@@ -1258,28 +1258,38 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
 
                 if (reserve_hit := review_deadline_reserve_exhausted(ctx)) is not None and wave.enforcement != "blocking":
                     return _refuse_deadline_reserve(ctx, wave, reserve_hit)
-            with _wave_context(ctx, wave):
-                outcome = _dispatch(ctx, wave)
-                forensic = _forensic(ctx)
-                forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
-                retention.update(_checkout_custody(ctx, forensic))
-                if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
-                    from ouroboros.tools.review_brief_coupling import release_wave_copies
+            from ouroboros.review_wave import producers_reading
 
-                    release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
-                from ouroboros import review_pause
+            try:
+                return _run_change_wave(ctx, wave, retention, unfrozen)
+            finally:
+                # A seat that registered before an interruption still reads the frozen checkout.
+                retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))
 
-                kind = request.surface if request.surface in SINGLE_QUESTION else "change"
-                settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
-                left = (review_pause.watch_left_review(ctx, surface=kind, retry_key=wave.retry_key,
-                        record_id=wave.record_id, reissue="review_change(review_reference=the original reference)")
-                        if settled.get("durable") else None)
-            if settled.get("state") == "pending" and left is None:
-                # Nobody waits for these seats any more: their record settles once they finish
-                # (at the latest when this task ended), whether or not the call is re-issued.
-                review_pause.owe_unwaited_review(ctx, surface=kind, retry_key=wave.retry_key,
-                                                 record_id=str(settled.get("record_id") or wave.record_id))
-            return {**settled, **_allowance(ctx, wave)}
+
+def _run_change_wave(ctx, wave, retention, unfrozen):
+    from ouroboros import review_pause
+
+    with _wave_context(ctx, wave):
+        outcome = _dispatch(ctx, wave)
+        forensic = _forensic(ctx)
+        forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
+        retention.update(_checkout_custody(ctx, forensic))
+        if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
+            from ouroboros.tools.review_brief_coupling import release_wave_copies
+
+            release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
+        kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
+        settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
+        left = (review_pause.watch_left_review(ctx, surface=kind, retry_key=wave.retry_key,
+                record_id=wave.record_id, reissue="review_change(review_reference=the original reference)")
+                if settled.get("durable") else None)
+    if settled.get("state") == "pending" and left is None:
+        # Nobody waits for these seats any more: their record settles once they finish
+        # (at the latest when this task ended), whether or not the call is re-issued.
+        review_pause.owe_unwaited_review(ctx, surface=kind, retry_key=wave.retry_key,
+                                         record_id=str(settled.get("record_id") or wave.record_id))
+    return {**settled, **_allowance(ctx, wave)}
 
 
 @contextlib.contextmanager

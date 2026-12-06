@@ -17,7 +17,6 @@ money admission prices the whole wave before the first paid call.
 """
 from __future__ import annotations
 
-import concurrent.futures as _cf
 import contextvars
 import copy
 import hashlib
@@ -418,18 +417,15 @@ def run_parallel_review(
                 try:
                     from ouroboros.review_wave import review_wave_scope
 
-                    with review_wave_scope(), _cf.ThreadPoolExecutor(max_workers=1) as pool:
-                        # The wave runs under a COPY of the admitting context
-                        # (contextvars.copy_context, the loop_tool_execution and
-                        # plan_review precedent): the usage scope the wave was
-                        # admitted with — its bound root fence included — is the
-                        # one every seat's reserve_attempt binds, so admission and
-                        # reservation share one fence even after a mid-turn
-                        # settings reload changed the environment's number.
-                        future = pool.submit(contextvars.copy_context().run, _dispatch_unified_review,
-                                             ctx, commit_message, prepared)
+                    with review_wave_scope():
+                        # In the caller's own thread, under a COPY of the admitting context: every
+                        # seat's reserve_attempt binds the usage scope this wave was admitted with,
+                        # and nothing the dispatch sets leaks back. The paid stamp and roster stay on
+                        # this ctx until the caller's finally reconciles them; only seat workers, a held
+                        # answer's save retry and a run its caller left (detach_review_call) outlive it.
                         try:
-                            review_err = future.result()
+                            review_err = contextvars.copy_context().run(
+                                _dispatch_unified_review, ctx, commit_message, prepared)
                         except Exception as e:
                             log.warning("Review dispatch raised unexpected exception: %s", e)
                             review_err = f"⚠️ REVIEW_BLOCKED: Review dispatch crashed — {e}\nFix the issue and retry."

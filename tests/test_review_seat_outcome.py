@@ -226,17 +226,399 @@ def test_no_detach_waits_for_settlement_and_outer_exception_is_durable_before_re
 
 
 def test_failed_durable_publication_never_marks_the_entry_ready(tmp_path):
-    import queue
     from ouroboros.review_wave import ReviewWave
 
     wave = ReviewWave(1)
     entry = review_custody.ActiveReviewAttempt("write-failed", "write-failed")
     actor = ReviewActorRecord("seat", "m", "ok", raw_text="[]\nNO_FINDINGS")
+    observer = queue.Queue()
     def refuse(*_args):
         raise OSError("disk unavailable")
-    with pytest.raises(OSError, match="disk unavailable"):
-        with wave.worker(entry):
-            review_custody._settle_review_attempt(entry, ReviewSlot("seat", "m"), actor,
-                usage_ctx=None, request=ReviewRequest(surface="multi_model_review", goal="g"), task_id="t",
-                result_queue=queue.Queue(), settle_actor=refuse)
-    assert not entry.event.is_set() and entry.actor is actor and wave.running == 1
+    with wave.worker(entry):
+        review_custody._settle_review_attempt(entry, ReviewSlot("seat", "m"), actor,
+            usage_ctx=None, request=ReviewRequest(surface="multi_model_review", goal="g"), task_id="t",
+            result_queue=observer, settle_actor=refuse)
+    pending = observer.get_nowait()
+    assert not entry.event.is_set() and entry.actor is actor and entry.save_requested is not None
+    assert (pending.operation_id, pending.operation_state, pending.late_result_pending) == ("write-failed", "in_flight", True)
+    assert "saving its answer failed" in pending.error and wave.running == 0  # frees capacity, not custody
+
+
+class _Disk:
+    """The real substrate writes, failing while ``down``; ``attempts`` counts the answer's own saves
+    (a pending row's best-effort error record is another write)."""
+
+    def __init__(self, monkeypatch):
+        from ouroboros import review_substrate
+
+        self.down, self.attempts, real = True, 0, review_substrate.persist_call
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.block = self.prompt_down = False
+        def persist(*args, **kwargs):
+            call_id = str(kwargs.get("call_id", ""))
+            if self.down and self.prompt_down and call_id.endswith("_prompt"):
+                raise OSError("prompt store unavailable")
+            if call_id.endswith("_response"):
+                self.attempts += 1
+                if self.block:
+                    self.entered.set()
+                    assert self.release.wait(10), "test did not unblock the response writer"
+                if self.down:
+                    raise OSError("disk unavailable")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(review_substrate, "persist_call", persist)
+
+
+def _answering_seat(monkeypatch, sends, release=None):
+    from ouroboros.review_dispatch import review_operation_binding
+
+    def run_slot(self, request, slot, **kw):
+        sends.append(kw["operation_id"])
+        if release is not None:
+            assert release.wait(10)
+        return ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text="[]\nNO_FINDINGS", operation_id=kw["operation_id"],
+                                 recovery_binding=review_operation_binding(request, slot, kw["operation_id"]))
+    monkeypatch.setattr(ReviewCoordinator, "_run_slot", run_slot)
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    """The failing store; at teardown it recovers and every held answer lands, ending its worker."""
+    disk = _Disk(monkeypatch)
+    yield disk
+    disk.down = False
+    disk.release.set()
+    for entry in list(review_custody._ACTIVE.values()):
+        if entry.save_requested is not None:
+            entry.save_requested.set()
+            assert entry.event.wait(10)
+
+
+def _held_threads():
+    return sorted(t.name for t in threading.enumerate() if t.name.startswith("ouroboros-review"))
+
+
+def test_an_answer_whose_save_fails_never_holds_its_waiter_and_lands_once_with_its_id(tmp_path, monkeypatch, disk):
+    """An exact retry after the model window nudges the writer without holding another observer."""
+    import contextvars
+    from ouroboros.review_wave import review_wave_scope
+
+    sends = []
+    _answering_seat(monkeypatch, sends)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 3600.0)  # only deliberate reads retry here
+    coordinator = ReviewCoordinator(llm=object(), drive_root=tmp_path, usage_ctx=SimpleNamespace())
+    request = ReviewRequest(surface="multi_model_review", task_id="held", goal="g", retry_key="held",
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model")
+    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_a: None)  # nothing bounds this wait
+    with review_wave_scope(1) as wave, ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(contextvars.copy_context().run, coordinator.run, request, [slot]).result(timeout=10).actors[0]
+        operation_id = first["operation_id"]
+        assert first["outcome"]["status"] == "pending" and first["late_result_pending"] and sends == [operation_id]
+        assert "saving its answer failed" in first["error"] and wave.running == 0
+        assert disk.attempts == 1
+        [entry] = review_custody._ACTIVE.values()
+        entry.logical_deadline = 0.0  # preceding model's window is spent
+        join_request = ReviewRequest(surface=request.surface, task_id=request.task_id, goal="g",
+                                     retry_key=request.retry_key, reconcile_only=True, policy=request.policy)
+        disk.block = True
+        try:
+            for reviewer in range(2):
+                again = pool.submit(coordinator.run, join_request, [slot]).result(timeout=3).actors[0]
+                assert (again["operation_id"], again["outcome"]["status"]) == (operation_id, "pending")
+                assert disk.entered.wait(3), reviewer
+            assert disk.attempts == 2 and sends == [operation_id]
+            disk.down = False
+        finally:
+            disk.release.set()
+        assert entry.event.wait(10)
+        landed = coordinator.run(request, [slot]).actors[0]
+    assert (landed["operation_id"], landed["status"], landed["outcome"]["status"]) == (operation_id, "ok", "responded")
+    assert read_call_payload(tmp_path, **landed["outcome"]["source_ref"])[0]["producer_complete"]
+    assert sends == [operation_id] and disk.attempts == 2 and not review_custody._ACTIVE
+    assert entry.save_requested is None
+    replay = coordinator.run(request, [slot]).actors[0]  # settled: the cached answer, nothing written or sent
+    assert (replay["operation_id"], replay["outcome"]["status"], sends) == (operation_id, "responded", [operation_id])
+
+
+def _held(tmp_path, monkeypatch, retry_first_sec, task):
+    sends = []
+    _answering_seat(monkeypatch, sends)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", retry_first_sec)
+    coordinator = ReviewCoordinator(llm=object(), drive_root=tmp_path, usage_ctx=SimpleNamespace())
+    request = ReviewRequest(surface="multi_model_review", task_id=task, goal="g", retry_key=task,
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model")
+    return sends, coordinator, request, slot, coordinator.run(request, [slot]).actors[0]
+
+
+def test_the_common_collector_retries_only_the_save_of_a_held_answer(tmp_path, monkeypatch, disk):
+    """The reference reader and background collection return promptly while the exact save is blocked."""
+    from ouroboros.review_operation import collect_recorded_review_actor
+
+    sends, coordinator, request, _slot, pending = _held(tmp_path, monkeypatch, 3600.0, "collector")
+    [entry] = review_custody._ACTIVE.values()
+    def collect(ctx=None):
+        return collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface,
+                                            row=pending, retry_key=request.retry_key, usage_ctx=ctx)
+
+    assert collect()["operation_state"] == "in_flight"
+    assert disk.attempts == 1  # passive maintenance does not put a writer on its own stack
+    disk.block = True
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            assert pool.submit(collect, coordinator.usage_ctx).result(timeout=3)["operation_state"] == "in_flight"
+            assert disk.entered.wait(3)
+            assert pool.submit(collect).result(timeout=3)["operation_state"] == "in_flight"
+            assert pool.submit(collect, coordinator.usage_ctx).result(timeout=3)["operation_state"] == "in_flight"
+            disk.down = False
+        finally:
+            disk.release.set()
+    assert entry.event.wait(10)
+    actor = collect()
+    assert (actor["operation_id"], actor["status"], actor["raw_text"], disk.attempts) == (
+        pending["operation_id"], "ok", "[]\nNO_FINDINGS", 2)
+    assert sends == [pending["operation_id"]] and not review_custody._ACTIVE
+
+
+@pytest.mark.parametrize("prompt_down", [False, True])
+def test_the_real_producer_does_not_retry_its_failed_save_in_the_initial_wait(tmp_path, monkeypatch, disk, prompt_down):
+    from ouroboros.review_operation import collect_recorded_review_actor
+
+    sends = []
+    class Answer:
+        def chat(self, **_kwargs):
+            sends.append("paid-response")
+            return {"content": "[]\nNO_FINDINGS"}, {"provider": "openai", "cost": 0.25}
+
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 3600.0)
+    request = ReviewRequest(surface="multi_model_review", task_id="real-writer", retry_key="real-writer", goal="g",
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model", native_retrieval_override=False)
+    coordinator = ReviewCoordinator(llm=Answer(), drive_root=tmp_path, usage_ctx=SimpleNamespace(drive_root=tmp_path))
+    disk.prompt_down = prompt_down
+    [pending] = coordinator.run(request, [slot]).actors
+    assert pending["outcome"]["status"] == "pending" and disk.attempts == 1
+    [entry] = review_custody._ACTIVE.values()
+    def collect(ctx=None, task_id=request.task_id):
+        return collect_recorded_review_actor(tmp_path, task_id=task_id, surface=request.surface,
+                                            row=pending, retry_key=request.retry_key, usage_ctx=ctx)
+
+    assert collect()["operation_state"] == "in_flight"
+    assert collect(task_id="unrelated-task")["operation_state"] == "custody_lost"
+    assert disk.attempts == 1
+    disk.down = False
+    collect(coordinator.usage_ctx)
+    assert entry.event.wait(10)
+    landed = collect()
+    assert collect(task_id="unrelated-task")["operation_state"] == "custody_lost"
+    [replayed] = coordinator.run(request, [slot]).actors
+    assert replayed["operation_id"] == landed["operation_id"] and replayed["raw_text"] == landed["raw_text"]
+    assert (landed["operation_id"], landed["raw_text"], disk.attempts, sends) == (
+        pending["operation_id"], "[]\nNO_FINDINGS", 2, ["paid-response"])
+
+
+from tests.test_plan_task_tool import harness as plan_harness  # noqa: E402, F401 — shared fixture
+
+
+def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_held_answer_once(
+        plan_harness, monkeypatch, disk):  # noqa: F811 — the imported shared fixture
+    from ouroboros import owner_mailbox, plan_record
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import plan_review_runtime
+    from tests.test_plan_task_tool import CLEAN, _call, _write
+
+    h = plan_harness
+    h.state["slots"] = h.state["slots"][:1]
+    ctx, sends, notices, failed = h.make_ctx(), [], [], []
+    sent = threading.Event()
+    real_patch, real_notice = plan_record.patch_document, owner_mailbox.write_task_message
+    caller = threading.current_thread()
+
+    class Answer:
+        def chat(self, **_kwargs):
+            sends.append(CLEAN)
+            sent.set()
+            return {"content": CLEAN}, {"provider": "openai", "cost": 0.25}
+
+    def patch_progress(root, task_id, mutator):
+        # The ask was durably appended; refuse the caller's next plan write at the actual store seam.
+        if threading.current_thread() is caller and not failed and plan_record.load_plan_record(root, task_id)["asks"]:
+            assert sent.wait(10)
+            [entry] = review_custody._ACTIVE.values()
+            assert entry.returned.wait(10), "the answer is held, not waiting on the model"
+            assert entry.released_early and not entry.event.is_set()
+            failed.append(entry)
+            raise StoreBusy("the pending plan participant could not be updated")
+        return real_patch(root, task_id, mutator)
+
+    def deliver(*args, **kwargs):
+        result = real_notice(*args, **kwargs)
+        if kwargs.get("msg_id", "").startswith("plan-complete:"):
+            notices.append((kwargs["msg_id"], result))
+        return result
+
+    monkeypatch.setattr(plan_review_runtime, "LLMClient", Answer)
+    monkeypatch.setattr(plan_record, "patch_document", patch_progress)
+    monkeypatch.setattr(owner_mailbox, "write_task_message", deliver)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 0.1)
+
+    def ask():
+        _write(ctx)
+        return _call(ctx, ask=["s1"])
+
+    try:
+        ask()
+        [entry] = failed
+        [original] = plan_record.load_plan_record(h.drive, ctx.task_id)["asks"]
+        assert original["participants"][0]["status"] == "pending"
+        assert not entry.event.is_set() and notices == [] and sends == [CLEAN]
+    finally:
+        disk.down = False
+        # On baseline the failure is deliberately allowed to escape, but the producer still drains.
+        if failed:
+            assert failed[0].event.wait(10)
+    from tests.test_plan_explicit_continuation import _eventually
+
+    expected = f"plan-complete:{ctx.task_id}:{original['ask_id']}"
+    _eventually(lambda: notices, lambda got: got == [(expected, True)], "one delivered settlement frame")
+    text, _ = _call(ctx)
+    [same] = plan_record.load_plan_record(h.drive, ctx.task_id)["asks"]
+    assert same["ask_id"] == original["ask_id"] and "Looks sound to me." in text
+    [participant] = same["participants"]
+    assert (participant["operation_id"], participant["status"]) == (entry.operation_id, "answered")
+    assert sends == [CLEAN] and notices == [(expected, True)]
+
+
+def test_detached_worker_reports_uncaught_exception_to_thread_hook(monkeypatch):
+    from ouroboros.review_wave import start_observed
+
+    error, seen, reported = RuntimeError("synthetic worker failure"), [], threading.Event()
+
+    def fail():
+        raise error
+
+    def hook(args):
+        seen.append(args.exc_value)
+        reported.set()
+
+    monkeypatch.setattr(threading, "excepthook", hook)
+    result = start_observed(fail, report_uncaught=True)
+    assert reported.wait(10) and seen == [error] and result.exception() is error
+
+
+def test_a_held_answer_lands_by_itself_when_writing_recovers(tmp_path, monkeypatch, disk):
+    """Nobody re-reads: the ended worker's own thread retries with backoff, then ends."""
+    sends, coordinator, request, slot, pending = _held(tmp_path, monkeypatch, 0.05, "auto")
+    [entry] = review_custody._ACTIVE.values()
+    disk.down = False
+    assert entry.event.wait(10), "the held answer's own worker saved it once writing recovered"
+    landed = coordinator.run(request, [slot]).actors[0]
+    assert (landed["operation_id"], landed["outcome"]["status"]) == (pending["operation_id"], "responded")
+    assert sends == [pending["operation_id"]]
+    for thread in [t for t in threading.enumerate() if t.name.startswith("ouroboros-review")]:
+        thread.join(10)
+    assert not _held_threads()
+
+
+@pytest.mark.parametrize("when", ["new", "rejoin", "after_claim"])
+def test_local_worker_start_refusal_preserves_the_external_invocation(tmp_path, monkeypatch, when):
+    from ouroboros.review_execution import ReviewRouteKind
+
+    sends, workers = [], []
+    entered = threading.Event()
+    invocation = "first-invocation"
+    start = threading.Thread.start
+    refuse_before = when == "new"
+
+    def starting(thread):
+        if thread.name != "ouroboros-review-plan_review-seat":
+            return start(thread)
+        if refuse_before:
+            raise RuntimeError("no local worker available")
+        start(thread)
+        workers.append(thread)
+        if when == "after_claim":
+            assert entered.wait(5)
+            raise RuntimeError("local start reported an error after the worker claimed the job")
+
+    def seat(self, request, slot, *, operation_id, retry_state, **_kwargs):
+        sends.append((operation_id, dict(retry_state)))
+        entered.set()
+        if when == "rejoin" and not retry_state:
+            return ReviewActorRecord(slot.slot_id, slot.model, "error", error="the external review is pending",
+                                     operation_id=operation_id, operation_state="in_flight",
+                                     usage={"pending_invocation_id": invocation, "delegated_run_started": True})
+        return ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text="[]\nNO_FINDINGS", operation_id=operation_id)
+
+    monkeypatch.setattr(threading.Thread, "start", starting)
+    monkeypatch.setattr(ReviewCoordinator, "_run_slot", seat)
+    ctx = SimpleNamespace()
+    request = ReviewRequest(surface="plan_review", task_id="read-refused", retry_key="read-refused", goal="g",
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "named/model", route=ReviewRouteKind.AGENT_SESSION, timeout_sec=30)
+    coordinator = ReviewCoordinator(llm=object(), drive_root=tmp_path, usage_ctx=ctx)
+
+    def run():
+        try:
+            return coordinator.run(request, [slot]).actors[0]
+        finally:
+            for worker in workers:
+                worker.join(10)
+                assert not worker.is_alive()
+
+    first = run()
+    if when == "new":
+        assert first["status"] == first["operation_state"] == "not_dispatched"
+        assert sends == [] and not review_custody._ACTIVE
+    elif when == "after_claim":
+        assert first["outcome"]["status"] == "responded" and sends == [(first["operation_id"], {})]
+    else:
+        operation = first["operation_id"]
+        assert first["usage"]["delegated_run_started"] and first["usage"]["pending_invocation_id"] == invocation
+        refuse_before = True
+        refused = run()
+        assert (refused["operation_id"], refused["operation_state"], refused["model"]) == (
+            operation, "in_flight", "named/model")
+        assert refused["late_result_pending"] and refused["usage"].get("cost") is None
+        assert refused["usage"]["pending_invocation_id"] == invocation and sends == [(operation, {})]
+        assert list(ctx._review_pending_invocations.values()) == [
+            {"operation_id": operation, "pending_invocation_id": invocation}]
+        refuse_before = False
+        assert run()["outcome"]["status"] == "responded"
+        assert sends == [(operation, {}), (operation, {"pending_invocation_id": invocation})]
+
+
+def test_an_interrupted_synchronous_caller_leaves_while_its_producer_lives(monkeypatch):
+    """The synchronous plan bridge leaves the producer when the caller's wait is interrupted."""
+    import asyncio
+    from ouroboros import review_wave
+    from ouroboros.tools.plan_ask import run_plan_coroutine
+
+    class Interrupted(BaseException):
+        pass
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def producer():
+        entered.set()
+        assert release.wait(10)
+        finished.set()
+        return "answer"
+    async def council():
+        return await asyncio.get_running_loop().run_in_executor(None, producer)
+    submit, observed = review_wave.start_observed, []
+    def interrupt(*_args):
+        assert entered.wait(10)
+        raise Interrupted()
+    def start(*args, **kwargs):
+        observed.append(submit(*args, **kwargs))
+        return SimpleNamespace(result=interrupt)
+    monkeypatch.setattr(review_wave, "start_observed", start)
+    try:
+        with pytest.raises(Interrupted):
+            run_plan_coroutine(council())
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        for future in observed:
+            assert future.result(timeout=10) == "answer"
