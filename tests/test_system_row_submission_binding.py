@@ -162,7 +162,7 @@ def test_review_rows_name_the_owner_submission(monkeypatch, reviewer):
     monkeypatch.setattr(queue, "load_state", lambda: {"owner_chat_id": 1})
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_k: None)
     queued = []
-    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task: queued.append(task) or {**task})
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task, **_kw: queued.append(task) or {**task})
     queue.queue_deep_self_review_task("owner:/review", force=True, chat_id=1, reviewer=reviewer,
                                       client_message_id="cm-review")
     (args, kwargs), = sent

@@ -20,6 +20,7 @@ from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJ
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
+from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
 
 def _pool():
@@ -55,10 +56,9 @@ def _direct_actor_still_registered(task_id: str) -> bool:
 
 
 def _tick_parked_work(queue: Any) -> None:
-    """Before this tick assigns: grant cold model sleeps whose own selected source
-    is ready (``supervisor/sleep_wake.py``; each grant persists its own snapshot,
-    a failure keeps them asleep), and re-check owner Pauses still waiting on sent
-    work (``owner_pause_control.settle_requested_owner_pauses``, observe-only)."""
+    """Before assigning: grant cold model sleeps whose own selected source is ready (``supervisor/sleep_wake.py``;
+    each grant persists its own snapshot, a failure keeps them asleep), re-check owner Pauses still waiting on sent work
+    (``owner_pause_control.settle_requested_owner_pauses``, observe-only) and read unread admission receipts again."""
     # Repair a lost consumption notification from durable authority. Until
     # consumed, the live exclusion continues through capacity/persistence waits.
     from supervisor.events_budget import _handle_budget_pause
@@ -75,6 +75,7 @@ def _tick_parked_work(queue: Any) -> None:
     from supervisor.worker_owner_wait import retry_pending_owner_waits
 
     retry_pending_owner_waits(_pool())
+    queue.release_read_receipts()  # a written receipt read back unknown: read again off Q, decided once under Q
     try:
         from supervisor.sleep_wake import wake_ready_sleepers
 
@@ -694,7 +695,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
     if (task_id in refused or task_id in selected or candidate.get("_owner_hold")
-            or candidate.get("_project_admission_restore_hold") or claim and claim.get("token") != own_claim):
+            or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
+            or claim and claim.get("token") != own_claim):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
@@ -859,8 +861,8 @@ def _assign_before_capacity():
                     continue  # (a fenced pool's own rows wait for Restart)
                 if isinstance(task.get("_budget_pause"), dict):
                     continue
-                if budget_hold_fact(task) is not None or continuation_refusal(task):
-                    continue  # Held, not paused: no second pause row over the hold.
+                if budget_hold_fact(task) is not None or continuation_refusal(task) or task.get(ADMISSION_RECEIPT_HOLD):
+                    continue  # Held, not paused: no second pause row over the hold (an admission's: no receipt).
                 if task.get("_owner_wait_resume"):
                     continue  # Restore the checkpoint; the loop still owns its budget stop.
                 if not needs_paid_admission(task):

@@ -413,7 +413,7 @@ def _prepare_owner_restart_returns(ctx: Any) -> tuple:
         transaction_id = _LAST_RETURN_TX["id"]
         owner_waits = prepare_owner_wait_handoffs(DATA_DIR, ctx.RUNNING, transaction_id, include_sleep=False)
         returning = prepare_restart_returns(DATA_DIR, dict(ctx.RUNNING or {}),
-                                            name_queue_returns(ctx.PENDING or [], "owner_restart"),
+                                            name_queue_returns(None, "owner_restart"),  # its own rows, under Q
                                             transaction_id=transaction_id, direct=direct_chat_turns(),
                                             owner_wait_ids=owner_waits)
         _LAST_RETURN_TX["id"] = transaction_id
