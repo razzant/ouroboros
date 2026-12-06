@@ -161,7 +161,7 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null, search = null,
+    historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
     const doc = page.ownerDocument;
@@ -302,7 +302,7 @@ export function createRoomWork({
     const expanded = new Set();  // keys whose details are open (cleared on close)
     const lookups = new Map();   // id -> what a press found for an unloaded row, and for which census facts (cleared on close)
     const history = historyPager && createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records,
-        present: () => !destroyed && !page.hidden && page.isConnected });
+        present: () => !destroyed && !page.hidden && page.isConnected, surface: surfaceRow });
     const views = new Map();     // key -> painted row
     const detailNames = new Map();
     const detailReads = new Set();

@@ -545,8 +545,11 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
                 if (!isPortal(record) && projectId) {
                     changed = bind(record, { id: projectId, name: key(row?.project_name) }) || changed;
                 } else changed = present(record) || changed;
-                if (record.turnProjectBtn && !isCardConvertible(record, projectedEpisodes?.get(record.groupId))) {
+                const work = projectedEpisodes?.get(record.groupId);
+                if (record.turnProjectBtn && !isCardConvertible(record, work)) {
                     changed = syncConvert(record, false) || changed;
+                } else if (!record.turnProjectBtn && work?.convertible_to_project === true && card.hasWork?.(record)) {
+                    changed = syncConvert(record, true) || changed;
                 } else {
                     changed = syncBackgroundFoldable(record, isMain) || changed;
                 }

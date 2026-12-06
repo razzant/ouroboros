@@ -718,15 +718,54 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         await settle();
         assert.equal(joined.dataset.deck, 'open', 'open Details keeps joined deck open instead of tucking under the reader');
 
-        // Mixed stack ending in a relay note preserves extraRooms across its relay notes.
+        // Mixed stack ending in a relay note preserves extraRooms across its relay notes AND protects
+        // the exposed relay front while actively read (more/raw, row menu, focus, or selection).
         f.row('break2');
-        bgCard('bg-mix', 'Mixed bg');
+        const bgMix = bgCard('bg-mix', 'Mixed bg');
         f.note('from room A', { sender: { name: 'Alpha', chat_id: 10 }, summary: 'Alpha note' });
         const frontNote = f.note('from room B', { sender: { name: 'Beta', chat_id: 20 }, summary: 'Beta note' });
         await settle();
         assert.equal(f.act(frontNote).textContent, '3 updates');
         assert.equal(frontNote.querySelector('.chat-relay-rooms')?.hidden, false);
         assert.equal(frontNote.querySelector('.chat-relay-rooms')?.textContent, 'and 1 more room');
+
+        // 1. Open full text (more) on exposed relay front -> arriving bg card opens deck instead of tucking it.
+        f.more(frontNote).click();
+        assert.equal(frontNote.dataset.raw, '1');
+        const join1 = bgCard('bg-mix-join-1', 'Arrival while relay raw is open');
+        await settle();
+        assert.equal(frontNote.dataset.deck, 'open');
+        assert.equal(frontNote.dataset.deckTucked, undefined);
+        assert.equal(join1.dataset.deck, 'open');
+        // Explicit Show less closes cleanly.
+        f.act(bgMix).click();
+        assert.equal(join1.dataset.deck, 'closed');
+
+        // 2. Open row menu on exposed relay front -> arriving bg card opens deck instead of tucking it.
+        f.row('break3');
+        bgCard('bg-mix-2', 'Mixed bg 2');
+        const menuNote = f.note('menu note', { sender: { name: 'Gamma', chat_id: 30 }, summary: 'Gamma note' });
+        await settle();
+        assert.equal(menuNote.dataset.deck, 'closed');
+        menuNote.dataset.rowMenuOpen = '1';
+        bgCard('bg-mix-2-join', 'Arrival while relay row menu is open');
+        await settle();
+        assert.equal(menuNote.dataset.deck, 'open');
+        assert.equal(menuNote.dataset.deckTucked, undefined);
+        delete menuNote.dataset.rowMenuOpen;
+        f.act(f.feed.querySelector('[data-task-id="bg-mix-2"]')).click();
+
+        // 3. Keyboard focus on exposed relay front's More button -> arriving bg card opens deck instead of tucking it.
+        f.row('break4');
+        bgCard('bg-mix-3', 'Mixed bg 3');
+        const focusNote = f.note('focus note', { sender: { name: 'Delta', chat_id: 40 }, summary: 'Delta note' });
+        await settle();
+        assert.equal(focusNote.dataset.deck, 'closed');
+        f.more(focusNote).focus();
+        bgCard('bg-mix-3-join', 'Arrival while relay More has focus');
+        await settle();
+        assert.equal(focusNote.dataset.deck, 'open');
+        assert.equal(focusNote.dataset.deckTucked, undefined);
     } finally { f.close(); }
 });
 

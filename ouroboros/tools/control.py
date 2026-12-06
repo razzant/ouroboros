@@ -141,14 +141,18 @@ _START_TASK_DESCRIPTION = (
 
 
 _MESSAGE_DESTINATION_DESCRIPTION = (
-    "'current' (default): this work's room (wakes/schedules already in Main reach the owner there). "
-    "'main': also Main while in an owner-visible Project — use only when waiting for the room final would cost the owner. "
-    "Correct a statement where made; if reliance reaches beyond that room, tell them in Main. "
-    "Shown in the Project too; if it is your latest live message and you finish cleanly with silent=true, "
-    "no duplicate Main status card follows. "
-    "A Presence root reports privately with host-bound attribution, even from Silent places: "
-    "Main and its Project (if any) see it, its place never does. "
-    "Unavailable to delegated or agent-to-agent work."
+    "'current' (default): this work's room; a wake or scheduled root already in Main omits destination or "
+    "uses 'current', which reaches the owner there. 'main': also the "
+    "owner's main chat while this work lives in an owner-visible Project "
+    "room. Correct a statement where you made it. If the owner relies on it beyond that room "
+    "and would miss the correction there, reach them promptly in Main. One "
+    "message: the Project shows it too, and it is read once; it is not "
+    "this task's answer (if it is your latest live message and you finish cleanly with "
+    "silent=true, no duplicate Main status card follows). A Presence root reports privately, with host-bound "
+    "source attribution, including from Silent places: Main keeps its "
+    "address, the Project its work lives in (if any) shows the same row, "
+    "and its place never sees it. "
+    "Delegated and agent-to-agent work cannot use it."
 )
 
 

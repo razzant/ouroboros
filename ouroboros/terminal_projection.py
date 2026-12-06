@@ -924,9 +924,9 @@ def rest_deferral(rest: Any, task_id: str, waits: dict) -> None:
         rest.wait(task_id, waits["on"], inputs=("terminal_deliveries",) if waits["on"] == "terminal_delivery" else ())
 
 
-def _main_mirror_already_delivered(stored: dict, done: dict) -> bool:
+def _main_mirror_already_delivered(stored: dict, done: dict, *, delivery: dict | None = None) -> bool:
     """True when a clean ``done`` root already sent its latest live message to Main and chose
-    ``finish_task(silent=true)`` with no host notice, salvage, or review/outcome caveats."""
+    ``finish_task(silent=true)`` with no host notice, salvage, delivery warning, or review/outcome caveats."""
     from ouroboros import project_dialogue as dialogue
     from ouroboros.review_overrides import WORK_KEY, card_line
     from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS, terminal_host_notice_text
@@ -936,6 +936,8 @@ def _main_mirror_already_delivered(stored: dict, done: dict) -> bool:
     if stored.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS or terminal_host_notice_text(stored):
         return False
     if stored.get("finalization_recovery") or stored.get("delegated_runs_unreconciled"):
+        return False
+    if isinstance(delivery, dict) and delivery.get("state") in {"exhausted", "unknown"}:
         return False
     if card_line(stored.get(WORK_KEY) or done.get(WORK_KEY)):
         return False
@@ -1008,7 +1010,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
             from ouroboros.task_finalization import quiet_finish
 
-            if quiet_finish(stored) or _main_mirror_already_delivered(stored, done):
+            source_delivery = current_answer_delivery(
+                drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,
+            )
+            if quiet_finish(stored) or _main_mirror_already_delivered(stored, done, delivery=source_delivery):
                 disposition = dialogue.MAIN_MIRROR_INELIGIBLE
             else:
                 disposition, _queued = dialogue.project_completion_delivery_outcome(

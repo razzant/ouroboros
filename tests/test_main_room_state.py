@@ -21,22 +21,23 @@ def _write_prefs(root, payload):
     return path
 
 
-def test_main_room_snapshot_provenance_filters_agent_notes_repair_and_place_chats(tmp_path):
+def test_main_room_snapshot_provenance_filters_many_agent_notes_repair_and_place_chats(tmp_path):
     # Real owner message in Web Main
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "hello web"})
-    # Newer non-owner rows in chat_id=1 must NOT overwrite last_human:
-    ds.append(
-        tmp_path,
-        "chat",
-        {
-            "ts": "2026-12-06T10:05:00Z",
-            "chat_id": 1,
-            "direction": "in",
-            "text": "Peer note from another Ouroboros",
-            "system_type": "agent_note_received",
-            "declared_author": {"kind": "agent", "name": "Peer"},
-        },
-    )
+    # 70 newer non-owner agent notes + skill_repair in chat_id=1 must NOT hide the earlier owner message!
+    for idx in range(70):
+        ds.append(
+            tmp_path,
+            "chat",
+            {
+                "ts": f"2026-12-06T10:05:{idx % 60:02d}Z",
+                "chat_id": 1,
+                "direction": "in",
+                "text": f"Peer note {idx}",
+                "system_type": "agent_note_received",
+                "declared_author": {"kind": "agent", "name": "Peer"},
+            },
+        )
     ds.append(
         tmp_path,
         "chat",
@@ -58,11 +59,11 @@ def test_main_room_snapshot_provenance_filters_agent_notes_repair_and_place_chat
     assert main_room_snapshot(tmp_path)["last_human"] == "2026-12-06T10:10:00Z"
 
 
-def test_main_room_snapshot_colliding_telegram_dm_and_project_chat_id(tmp_path):
+def test_main_room_snapshot_colliding_telegram_dm_past_35_outbound_rows_and_persisted_task(tmp_path):
     proj = create_project(tmp_path, "collide", name="Colliding Project", origin="owner_ui")
     shared_chat = proj["chat_id"]
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "old web"})
-    # Telegram DM sharing the Project's numeric chat_id counts as Main owner speech:
+    # Real Telegram DM sharing the Project's numeric chat_id (NO synthetic room:1 appearance on inbound!):
     ds.append(
         tmp_path,
         "chat",
@@ -74,8 +75,21 @@ def test_main_room_snapshot_colliding_telegram_dm_and_project_chat_id(tmp_path):
             "client_message_id": f"tg:{shared_chat}:1001",
             "text": "from telegram dm",
         },
-        appearances=("room:1",),
     )
+    # 35 newer outbound room:1 rows must NOT evict the colliding Telegram DM inbound row!
+    for idx in range(35):
+        ds.append(
+            tmp_path,
+            "chat",
+            {
+                "ts": f"2026-12-06T10:16:{idx:02d}Z",
+                "chat_id": shared_chat,
+                "direction": "out",
+                "logical_room_chat_id": 1,
+                "text": f"outbound {idx}",
+            },
+            appearances=("room:1",),
+        )
     # A newer Web message inside the Project room itself must NOT overwrite Main's last_human:
     ds.append(
         tmp_path,
@@ -91,57 +105,136 @@ def test_main_room_snapshot_colliding_telegram_dm_and_project_chat_id(tmp_path):
     )
     assert main_room_snapshot(tmp_path)["last_human"] == "2026-12-06T10:15:00Z"
 
-    # Direct Telegram DM turn on that colliding chat_id must NOT receive Project-only main_room facts:
-    tool_ctx = SimpleNamespace(
-        current_chat_id=shared_chat,
-        task_id="dm-turn",
-        task_metadata={"work_kind": "owner", "source": "skill:telegram", "client_message_id": f"tg:{shared_chat}:1001"},
-        task_contract={},
-        drive_root=tmp_path,
-        budget_drive_root=tmp_path,
+    # Persisted unbound running Telegram DM on the colliding chat_id:
+    # 1) counted in active_works, 2) excluded from main_room_part!
+    write_task_result(
+        tmp_path,
+        "persisted-dm-turn",
+        "running",
+        chat_id=shared_chat,
+        metadata={"work_kind": "owner", "source": "skill:telegram", "client_message_id": f"tg:{shared_chat}:1001"},
     )
-    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=tool_ctx), messages=[], drive_root=tmp_path)
-    assert main_room_part(ctx) == (None, "")
+    # Persisted Telegram Reply explicitly addressed to that Project:
+    # 1) excluded from active_works, 2) included in main_room_part!
+    write_task_result(
+        tmp_path,
+        "persisted-proj-reply",
+        "running",
+        chat_id=shared_chat,
+        metadata={
+            "work_kind": "owner",
+            "source": "skill:telegram",
+            "client_message_id": f"tg:{shared_chat}:1002",
+            "reply_to": {"telegram_room_chat_id": shared_chat},
+        },
+    )
+    assert main_room_snapshot(tmp_path)["active_works"] == "1"
+
+    dm_ctx = SimpleNamespace(
+        tools=SimpleNamespace(
+            _ctx=SimpleNamespace(
+                current_chat_id=shared_chat,
+                task_id="persisted-dm-turn",
+                task_metadata={"work_kind": "owner", "source": "skill:telegram", "client_message_id": f"tg:{shared_chat}:1001"},
+                task_contract={},
+                drive_root=tmp_path,
+                budget_drive_root=tmp_path,
+            )
+        ),
+        messages=[],
+        drive_root=tmp_path,
+    )
+    assert main_room_part(dm_ctx) == (None, "")
+
+    reply_ctx = SimpleNamespace(
+        tools=SimpleNamespace(
+            _ctx=SimpleNamespace(
+                current_chat_id=shared_chat,
+                task_id="persisted-proj-reply",
+                task_metadata={
+                    "work_kind": "owner",
+                    "source": "skill:telegram",
+                    "client_message_id": f"tg:{shared_chat}:1002",
+                    "reply_to": {"telegram_room_chat_id": shared_chat},
+                },
+                task_contract={},
+                drive_root=tmp_path,
+                budget_drive_root=tmp_path,
+            )
+        ),
+        messages=[],
+        drive_root=tmp_path,
+    )
+    part, _ = main_room_part(reply_ctx)
+    assert part is not None and "active_works=1" in part
 
 
-def test_main_room_snapshot_unread_corrupt_prefs_and_unrelated_pref_writes(tmp_path):
-    for i in range(5):
-        ds.append(
-            tmp_path,
-            "chat",
-            {"ts": f"2026-12-06T10:0{i}:00Z", "chat_id": 1, "direction": "out", "text": f"msg {i}"},
-            feed=True,
-        )
+def test_main_room_snapshot_unread_feed_false_rows_corrupt_prefs_and_cli_surface(tmp_path):
     # Corrupt ui_preferences.json must fail closed as "unknown", never "untracked"!
     prefs_path = tmp_path / "state" / "ui_preferences.json"
     prefs_path.parent.mkdir(parents=True, exist_ok=True)
     prefs_path.write_text("{corrupt json", encoding="utf-8")
     assert main_room_snapshot(tmp_path)["web_unread"] == "unknown"
 
-    # Valid cursor at 1 with read_ahead [3, 4] -> unread = 5 - 1 - 2 = 2
-    _write_prefs(tmp_path, {"main_seen_revision": 1, "read_ahead_revisions": {"1": [[3, 4]]}})
-    assert main_room_snapshot(tmp_path)["web_unread"] == "2"
+    # Negative case: Telegram DM landed BEFORE seen_revision=1, followed by feed=True rev 1 and rev 2 -> unread = "1"
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T09:50:00Z", "chat_id": 999888, "direction": "in", "text": "early tg"})
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:01:00Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True)
+    _write_prefs(tmp_path, {"main_seen_revision": 1})
+    assert main_room_snapshot(tmp_path)["web_unread"] == "1"
 
-    # Owner replies via Telegram DM after seen_revision=1, THEN an unrelated preference write
-    # (record_model_recent) updates ui_preferences.json's mtime: web_unread MUST STILL report stale_non_web_activity!
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 999888, "direction": "in", "text": "tg reply"})
+    # Turn 1 real Telegram DM after seen_revision=1, followed by feed=True reply AND feed=False task_summary rows
+    # (host_task_facts + terminal_root_projection) AND unrelated preference write (record_model_recent):
+    # web_unread MUST report stale_non_web_activity!
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 999888, "direction": "in", "text": "tg turn 1"})
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:06Z", "chat_id": 1, "direction": "system", "type": "task_summary", "text": "facts"}, feed=False)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:07Z", "chat_id": 1, "direction": "system", "type": "task_summary", "text": "terminal"}, feed=False)
     record_model_recent(tmp_path, "anthropic/claude-opus-4-6")
     snap_stale = main_room_snapshot(tmp_path)
     assert snap_stale["last_human"] == "2026-12-06T12:00:00Z"
     assert snap_stale["web_unread"] == "stale_non_web_activity"
 
+    # CLI owner message (`ouroboros chat send` -> client_surface.channel == "api_command") in chat_id=1
+    # after seen_revision=3 also marks web_unread as stale_non_web_activity!
+    _write_prefs(tmp_path, {"main_seen_revision": 3})
+    ds.append(
+        tmp_path,
+        "chat",
+        {
+            "ts": "2026-12-06T13:00:00Z",
+            "chat_id": 1,
+            "direction": "in",
+            "text": "from cli",
+            "client_surface": {"channel": "api_command"},
+        },
+        feed=False,
+    )
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T13:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True)
+    snap_cli = main_room_snapshot(tmp_path)
+    assert snap_cli["last_human"] == "2026-12-06T13:00:00Z"
+    assert snap_cli["web_unread"] == "stale_non_web_activity"
 
-def test_main_room_snapshot_nonzero_open_questions_and_active_works(tmp_path):
+
+def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(tmp_path):
     proj = create_project(tmp_path, "work-proj", name="Work Project", origin="owner_ui")
 
-    # Open questions:
-    # 1. Unanswered Main quiz (COUNTED)
+    # Open questions visible & answerable in Main (matching gateway/main_decisions.py):
+    # 1. Native unanswered Main quiz (COUNTED)
     write_task_result(
         tmp_path,
         "q-main-open",
         "waiting",
         chat_id=1,
-        owner_quiz={"q1": {"state": "open", "publication_chat_id": 1}},
+        owner_quiz={
+            "q1": {
+                "quiz_id": "q1",
+                "state": "open",
+                "question": "Proceed?",
+                "publication_chat_id": 1,
+                "publication_evidence": "pre_exposure",
+            }
+        },
     )
     record_obligation(tmp_path, "owner_questions", "q-main-open")
     # 2. Answered Main quiz awaiting delivery (NOT counted as an open question)
@@ -150,17 +243,34 @@ def test_main_room_snapshot_nonzero_open_questions_and_active_works(tmp_path):
         "q-main-answered",
         "waiting",
         chat_id=1,
-        owner_quiz={"q2": {"state": "answered", "publication_chat_id": 1, "delivery": {"kind": "answer", "state": "owed"}}},
+        owner_quiz={
+            "q2": {
+                "quiz_id": "q2",
+                "state": "answered",
+                "question": "Done?",
+                "publication_chat_id": 1,
+                "publication_evidence": "pre_exposure",
+                "delivery": {"kind": "answer", "state": "owed"},
+            }
+        },
     )
     record_obligation(tmp_path, "owner_questions", "q-main-answered")
-    # 3. Project-room open quiz (NOT counted in Main)
+    # 3. Published bound Project question mirrored in Main with answerable form (COUNTED in Main!)
     write_task_result(
         tmp_path,
         "q-proj-open",
         "waiting",
         chat_id=proj["chat_id"],
         project_id=proj["id"],
-        owner_quiz={"q3": {"state": "open", "publication_chat_id": proj["chat_id"]}},
+        owner_quiz={
+            "q3": {
+                "quiz_id": "q3",
+                "state": "open",
+                "question": "Approve deploy?",
+                "publication_chat_id": proj["chat_id"],
+                "publication_evidence": "pre_exposure",
+            }
+        },
     )
     bind_task_to_project(tmp_path, "q-proj-open", proj["id"], origin={"absent": "system"})
     record_obligation(tmp_path, "owner_questions", "q-proj-open")
@@ -171,7 +281,16 @@ def test_main_room_snapshot_nonzero_open_questions_and_active_works(tmp_path):
         "waiting",
         chat_id=1,
         project_id=proj["id"],
-        owner_quiz={"q4": {"state": "open", "publication_chat_id": 1, "presence_contact": {"task_id": "q-pres-private"}}},
+        owner_quiz={
+            "q4": {
+                "quiz_id": "q4",
+                "state": "open",
+                "question": "Reply to group?",
+                "publication_chat_id": 1,
+                "publication_evidence": "pre_exposure",
+                "presence_contact": {"task_id": "q-pres-private", "binding_id": "tg:group1", "source_event_id": "ev-4"},
+            }
+        },
     )
     bind_task_to_project(tmp_path, "q-pres-private", proj["id"], origin={"absent": "system"})
     record_obligation(tmp_path, "owner_questions", "q-pres-private")
@@ -189,8 +308,19 @@ def test_main_room_snapshot_nonzero_open_questions_and_active_works(tmp_path):
     write_task_result(tmp_path, "run-child", "running", chat_id=1, parent_task_id="run-main-web", delegation_role="subagent")
 
     snap = main_room_snapshot(tmp_path)
-    assert snap["open_questions"] == "2"
+    assert snap["open_questions"] == "3"
     assert snap["active_works"] == "2"
+
+    # Missing publication_evidence fails closed to "unknown" (matches main_decisions.py).
+    write_task_result(
+        tmp_path,
+        "q-unproven",
+        "waiting",
+        chat_id=1,
+        owner_quiz={"q5": {"state": "open", "question": "Unproven?"}},
+    )
+    record_obligation(tmp_path, "owner_questions", "q-unproven")
+    assert main_room_snapshot(tmp_path)["open_questions"] == "unknown"
 
 
 def test_main_room_part_scope_and_change_only_semantics(tmp_path):

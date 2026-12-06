@@ -123,6 +123,12 @@ _VALID_REF = {
             {},
             False,
         ),
+        # Legitimate first episode with an authored title starting with "Continue: " stays convertible!
+        (
+            {"chat_id": 1, "title": "Continue: archive migration", "metadata": {"work_kind": "consciousness", "own_declared": True}},
+            {},
+            True,
+        ),
         (
             {
                 "chat_id": 1,
@@ -312,6 +318,17 @@ def test_main_mirror_already_delivered_preserves_warnings_failures_and_review_ov
         },
     }
     assert _main_mirror_already_delivered(with_override, {"status": "completed"}) is False
+    # Unknown or exhausted source delivery warning must NEVER be suppressed!
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "unknown"}) is False
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "exhausted"}) is False
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "acknowledged"}) is True
+
+    # Tool description preserves base Project idea freedom (no "use only when" quota contradicting SYSTEM.md:23).
+    from ouroboros.tools.control import _MESSAGE_DESTINATION_DESCRIPTION
+
+    assert "use only when" not in _MESSAGE_DESTINATION_DESCRIPTION.lower()
+    assert "it is not this task's answer" in _MESSAGE_DESTINATION_DESCRIPTION
+    assert "reach them promptly in Main" in _MESSAGE_DESTINATION_DESCRIPTION
 
     warned = {
         **clean,

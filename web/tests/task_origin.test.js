@@ -489,12 +489,20 @@ test('isCardConvertible and syncBackgroundFoldable obey server truth and exclude
     };
 
     // Live work.convertible_to_project promotes an initially false card (e.g. mid-run coined name) and sticks.
+    const { summarizeChatLiveEvent } = await import('../modules/log_events.js');
     const coinedCard = makeRec({ convertibleToProject: false });
     assert.equal(isCardConvertible(coinedCard, { convertible_to_project: true }), true);
     assert.equal(coinedCard.convertibleToProject, true);
     assert.equal(isCardConvertible(coinedCard, null), true);
-    // A non-terminal progress frame carrying stale false does not overwrite promoted true.
-    noteOrigin(coinedCard, { convertible_to_project: false });
+    // A real non-terminal progress frame (which carries phase: 'working', terminal: false) with start-frozen false
+    // must NOT clobber promoted true.
+    const realProgress = summarizeChatLiveEvent({
+        type: 'send_message', is_progress: true, task_id: 'task-bg-1',
+        content: '💬 working', convertible_to_project: false,
+    });
+    assert.equal(realProgress.phase, 'working');
+    assert.equal(realProgress.terminal, false);
+    noteOrigin(coinedCard, realProgress);
     assert.equal(coinedCard.convertibleToProject, true);
     // Server boolean wins when no work snapshot overrides it.
     assert.equal(isCardConvertible(makeRec({ convertibleToProject: true, placeOrigin: { placeId: 'p' } })), true);

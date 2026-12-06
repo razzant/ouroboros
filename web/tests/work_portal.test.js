@@ -2295,3 +2295,35 @@ for (const [words, expected] of [
         assert.equal(activityEl.textContent, expected);
     } finally { restoreDom(prior); }
 });
+
+test('a works snapshot promoting convertible_to_project from false to true mounts Turn into project on a mounted card', () => {
+    const { prior, mount } = installDom();
+    try {
+        const root = document.createElement('div');
+        const actions = document.createElement('div');
+        root.appendChild(actions);
+        mount.appendChild(root);
+        const record = { root, groupId: 'w-promote', isSubagent: false, finished: false, convertibleToProject: false, turnProjectBtn: null };
+        const portals = createWorkPortals({
+            isMain: true,
+            feed: mount,
+            records: new Map([['w-promote', record]]),
+            onDomWrite: (write) => write(),
+            actionsOf: () => actions,
+            card: new Proxy({ hasWork: () => true }, { get: (target, prop) => (prop in target ? target[prop] : () => false) }),
+        });
+        // Initial card started convertibleToProject: false -> no button.
+        portals.syncConvert(record, true);
+        assert.equal(record.turnProjectBtn, null);
+        // Later /api/state.works promotes convertible_to_project: true -> button is mounted and stays true.
+        const work = { work_id: 'w-promote', episode: { task_id: 'w-promote', live: true }, room: 1, convertible_to_project: true, members: { ids: ['w-promote'] } };
+        portals.sync({
+            supervisor_ready: true,
+            active_chat_activities_complete: true,
+            active_chat_activities: [],
+            works: [work],
+        }, new Map([['w-promote', work]]));
+        assert.ok(record.turnProjectBtn, 'Turn into project must be mounted when /api/state promotes convertible_to_project to true');
+        assert.equal(record.convertibleToProject, true);
+    } finally { restoreDom(prior); }
+});

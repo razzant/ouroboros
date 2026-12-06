@@ -108,9 +108,10 @@ def convertible_to_project(record: Any, *, main_room: bool | None = None, bound:
     if (is_own_clock_wake(metadata) or is_focus_wake(metadata)
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
+    is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
     title = record.get("title")
     if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
-            and not title.lstrip().startswith(CONTINUE_TITLE_PREFIX)):
+            and not (is_continuation and title.lstrip().startswith(CONTINUE_TITLE_PREFIX))):
         return True
     coined = record.get("model_coined_name")
     if isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name"):

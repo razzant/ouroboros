@@ -111,7 +111,7 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     if (named) record.scheduleName = sched;
     const conv = detail?.convertible_to_project ?? detail?.convertibleToProject;
     const authoritativeConv = conv === true || record.convertibleToProject !== true
-        || Boolean(detail?.terminal || detail?.outcome_final || detail?.phase);
+        || detail?.terminal === true || detail?.outcome_final === true;
     const convChanged = typeof conv === 'boolean' && authoritativeConv && record.convertibleToProject !== conv;
     if (convChanged) record.convertibleToProject = conv;
     const mainSent = (detail?.main_message_sent ?? detail?.mainMessageSent) === true;

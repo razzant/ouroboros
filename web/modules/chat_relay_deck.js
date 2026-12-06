@@ -77,14 +77,16 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     const isMember = (el) => isNote(el) || isBgCard(el);
     const actOf = (el) => (isNote(el) ? el.__relayNote.head.act : el.__bgDeckCard?.act || null);
 
-    function cardBusy(el) {
-        if (!el || isNote(el)) return false;
-        if (el.dataset?.expanded === '1' || el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
-        if (el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]')) return true;
+    function memberBusy(el) {
+        if (!el) return false;
+        if (el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
         const active = globalThis.document?.activeElement;
-        if (active && el.contains?.(active) && active !== el.__bgDeckCard?.act) return true;
+        if (active && el.contains?.(active) && active !== actOf(el)) return true;
         const sel = globalThis.document?.getSelection?.();
-        return Boolean(sel && !sel.isCollapsed && el.contains?.(sel.anchorNode));
+        if (sel && !sel.isCollapsed && el.contains?.(sel.anchorNode)) return true;
+        if (isNote(el)) return el.dataset?.raw === '1' && !el.__relayFoldedRaw;
+        if (el.dataset?.expanded === '1') return true;
+        return Boolean(el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]'));
     }
 
     function dressCard(card) {
@@ -404,6 +406,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     function setRaw(bubble, on) {
         onDomWrite(() => {
             bubble.dataset.raw = on ? '1' : '0';
+            if (on) delete bubble.__relayFoldedRaw;
             const { note, more } = bubble.__relayNote;
             const held = document.activeElement === more;
             fitText(bubble.querySelector('.chat-relay-gist'), note.summary || note.words, on ? 0 : 3);
@@ -431,6 +434,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     // place behind it. Folding, no card travels: only the ledges settle under the front card.
     function setOpen(run, open, { instant = false } = {}) {
         if (run.length < 2) return;
+        if (!open) for (const el of run) if (isNote(el) && el.dataset.raw === '1') el.__relayFoldedRaw = true;
         const front = run[run.length - 1];
         const before = front.getBoundingClientRect();
         const scrolled = feed.scrollTop || 0;
@@ -543,13 +547,11 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             let changed = false;
             for (const el of stale) changed = undressCard(el) || changed;
             for (const run of active) {
-                // A deck stays open while any member was open, or while a visible member (singleton note with open
-                // text, or a singleton / exposed front background card being read) would be tucked; Show less keeps it shut.
+                // A deck stays open while any member was open, or while a visible member (singleton or exposed
+                // front card/note being actively read or interacted with) would be tucked; Show less keeps it shut.
                 const open = run.length > 1 && run.some((el, i) => el.__relayOpen
-                    || (isNote(el)
-                        ? (!el.dataset.deck && el.dataset.raw === '1')
-                        : ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
-                            && cardBusy(el))));
+                    || ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
+                        && memberBusy(el)));
                 changed = paint(run, open) || changed;
             }
             return changed;
