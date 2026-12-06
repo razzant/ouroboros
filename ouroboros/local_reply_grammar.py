@@ -97,11 +97,24 @@ def _joined(*parts: str) -> str:
     return "\n\n".join(part.strip() for part in parts if part.strip())
 
 
-def _code_line(text: str, at: int, start: int) -> bool:
-    """Whether the marker at ``at`` stands as a Markdown code line: four columns of spaces or a tab between it and the
-    start of its line, or of the visible text where that starts later (``start``, after a thought)."""
-    lead = text[max(text.rfind("\n", start, at) + 1, start):at]
+# The one line model of the call readers, the chat's own (Marked turns ``\r\n`` and a lone ``\r`` into ``\n`` before it
+# lexes: web/modules/chat_markdown.js ``protectLatexDelimiters``): these end a line and nothing else does.
+LINE_END = re.compile(r"\r\n?|\n")
+
+
+def code_indent(line: str) -> bool:
+    """Whether ``line`` starts indented as Markdown code: a tab or four spaces in its leading run of spaces and tabs.
+    Only U+0020 and the tab indent; any other blank character (U+00A0) is the line's text, as in Marked."""
+    lead = line[:len(line) - len(line.lstrip(" \t"))]
     return "\t" in lead or lead.count(" ") >= 4
+
+
+def _code_line(text: str, at: int, start: int) -> bool:
+    """Whether the marker at ``at`` stands as a Markdown code line (``code_indent``), its line starting after the last
+    line end (``LINE_END``) in ``text[start:at]``, the blank gap before it, or at ``start`` where the gap holds none
+    (the visible text's start, after a thought)."""
+    gap = text[start:at]
+    return code_indent(gap[max(gap.rfind("\n"), gap.rfind("\r")) + 1:])
 
 
 def _bare(key: str) -> bool:
@@ -193,11 +206,10 @@ def _gemma4_call_at(text: str, i: int) -> Tuple[str, Dict[str, Any], int]:
     return name.group(0), arguments, i + len(GEMMA4_CALL_END)
 
 
-def _whole_calls(text: str, i: int, end: int, declared: Optional[Set[str]],
-                 start: int) -> List[Tuple[str, Dict[str, Any]]]:
+def _whole_calls(text: str, i: int, end: int, declared: Optional[Set[str]]) -> List[Tuple[str, Dict[str, Any]]]:
     """The calls ``text[i:end]`` is made of: whole, of tools in ``declared`` (any where it is None), with only
-    whitespace between them, a call that starts a new line not indented there as Markdown code (``_code_line``, from
-    ``start``, where the visible text starts); raises on anything else. llama.cpp's Gemma 4 vectors end a batch with
+    whitespace between them, a call that starts a new line (``LINE_END``) not indented there as Markdown code
+    (``_code_line``); raises on anything else. llama.cpp's Gemma 4 vectors end a batch with
     its last ``<tool_call|>`` (test-chat.cpp 3156-3353)."""
     calls: List[Tuple[str, Dict[str, Any]]] = []
     while i < end:
@@ -206,7 +218,7 @@ def _whole_calls(text: str, i: int, end: int, declared: Optional[Set[str]],
             raise ValueError(f"a call of {name!r}, which this request did not declare")
         calls.append((name, arguments))
         i = _SPACE.match(text, after, end).end()
-        if i < end and "\n" in text[after:i] and _code_line(text, i, start):
+        if i < end and LINE_END.search(text, after, i) and _code_line(text, i, after):
             raise ValueError(f"a call at {i} indented as Markdown code")
     return calls
 
@@ -257,7 +269,7 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
         named, declared = named_tool_choice(tool_choice), declared - {""}
         try:
             calls = _whole_calls(reply, pos, end, {named} if named and declared else None
-                                 if allow_undeclared and declared else declared, start)
+                                 if allow_undeclared and declared else declared)
         except (ValueError, RecursionError) as exc:
             log.warning("A local Gemma 4 reply stays text: %s (%s)", reply[pos:pos + 200], exc)
     if not calls:  # the reply's own text after its thought, as written (``start`` is past ``opened``)

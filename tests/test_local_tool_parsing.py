@@ -2639,6 +2639,26 @@ THOUGHT_AND_CODE = {
     "a-reasoning-block-opened-with-a-long-s": (
         "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
     "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r18, Astra 6: lines end as the chat's do, at "\r\n", a lone "\r" and "\n" and nowhere else, and only
+    # spaces and tabs indent a line as code: U+00A0 is the line's text (Marked lexes a paragraph).
+    **{f"only-a-call-after-{name}-is-a-code-line": (gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
+        ("cr-four", "\r    "), ("cr-tab", "\r\t"), ("crlf-four", "\r\n    "), ("lf-four", "\n    "))},
+    **{f"only-a-call-after-{name}": (gap + QCALL, (None, "", [_Q]), None) for name, gap in (
+        ("cr-three", "\r   "), ("nbsp-tab", "\u00a0\t"), ("nbsp-then-four-spaces", "\u00a0    "),
+        ("a-line-separator-and-four-spaces", "\u2028    "), ("a-form-feed-and-four-spaces", "\x0c    "))},
+    **{f"a-closing-line-ending-with-{name}": ("Plan." + end + "</think>" + end + QCALL, (None, "Plan.", [_Q]), None)
+       for name, end in (("a-lone-cr", "\r"), ("crlf", "\r\n"))},
+    "a-closing-tag-before-a-line-separator-is-not-alone-on-its-line": (
+        "Plan.\n</think>\u2028" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-fence-closed-on-a-cr-line-then-a-real-closing-line": (
+        "Plan.\r~~~xml\r</think>\r~~~\r</think>\rI will check.\r" + QCALL,
+        ("I will check.", "Plan.\r~~~xml\r</think>\r~~~", [_Q]), None),
+    "a-closing-line-on-a-cr-code-line": (
+        "Example:\r\r    </think>\r" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\r\r    </think>\rA call looks like this:", "", [_Q])),
+    **{f"a-second-call-after-{name}-keeps-all-text": (QCALL + gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
+        ("cr-four", "\r    "), ("crlf-tab", "\r\n\t"))},
+    **{f"a-second-call-after-{name}": (QCALL + gap + QCALL, (None, "", [_Q, _Q]), None) for name, gap in (
+        ("cr-three", "\r   "), ("a-line-of-nbsp-then-four-spaces", "\n\u00a0    "))},
 }
 
 
@@ -2658,6 +2678,22 @@ def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(cas
         assert parsed is msg
     else:
         assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
+
+
+class _CountedLineEnds:
+    """The readers' line model (``local_reply_grammar.LINE_END``), counting the characters its searches cover."""
+
+    def __init__(self, pattern):
+        self.pattern, self.covered = pattern, 0
+
+    def search(self, text, start=0, end=sys.maxsize):
+        found = self.pattern.search(text, start, end)
+        self.covered += (found.end() if found else min(end, len(text))) - start
+        return found
+
+    def finditer(self, text):
+        self.covered += len(text)
+        return self.pattern.finditer(text)
 
 
 class _CountedText(str):
@@ -2681,16 +2717,22 @@ class _CountedText(str):
 
 
 @pytest.mark.parametrize("tag", ["</think>", "<tool_call>"])
-def test_a_line_of_many_tags_has_its_ends_found_once(tag):
+def test_a_line_of_many_tags_has_its_ends_found_once(monkeypatch, tag):
     """Review nv-r17, Astra 6 (the decision's O(n)): one line holding a tag a thousand times is searched for its ends
     once, not once per tag (it covered 15.7 million characters for 15 thousand), by the thought's reader and by the
-    call line's."""
+    call line's. The line model's own searches are the ones counted (review nv-r18, 6): one pass for the code, one for
+    the lines of the tags."""
+    from ouroboros import llm_local
     from ouroboros.llm import _first_call_line
     from ouroboros.llm_local import leading_thought
 
-    for read, miss in ((leading_thought, None), (_first_call_line, -1)):
+    for read, miss, own in ((leading_thought, None, "</think>"), (_first_call_line, -1, "<tool_call>")):
         line = _CountedText((f"quote {tag} " * 1024) + "\nmore")
-        assert read(line) == miss and line.covered <= 2 * len(line), (read.__name__, line.covered, len(line))
+        ends = _CountedLineEnds(llm_local.LINE_END)
+        monkeypatch.setattr(llm_local, "LINE_END", ends)
+        assert read(line) == miss
+        covered = line.covered + ends.covered  # a reader that meets its own tag does search: the count is live
+        assert (len(line) if tag == own else 0) <= covered <= 2 * len(line), (read.__name__, covered, len(line))
 
 
 def test_an_example_call_in_a_fence_the_thought_never_closed_reaches_no_registry(tmp_path, monkeypatch):
@@ -2884,7 +2926,8 @@ def test_gemma4_reads_a_named_choice_strictly_and_a_later_call_indented_as_code_
     new line not indented as code, still run. A request naming one function reads only that one (nv-r13 §1)."""
     second = f"<|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
     first = "<|tool_call>call:list_files{}<tool_call|>"
-    for gap, read in (("\n\n    ", None), ("\n\t", None), ("    ", 2), ("\n\n", 2), ("\n   ", 2)):
+    for gap, read in (("\n\n    ", None), ("\n\t", None), ("    ", 2), ("\n\n", 2), ("\n   ", 2),
+                      ("\r    ", None), ("\r\n\t", None), ("\r   ", 2)):  # a lone "\r" ends a line too (nv-r18, 6)
         reply = first + gap + second
         shown = _read(reply, declared=("list_files",), allow_undeclared=True)
         assert shown == ((reply, "", []) if read is None else ("", "", [("list_files", {}), ("start_task", {"objective": "x"})])), gap

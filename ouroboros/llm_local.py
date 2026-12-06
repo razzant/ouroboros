@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict, deque
+from itertools import chain
 from contextlib import nullcontext
 from threading import Lock
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -32,7 +33,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import named_tool_choice, read_gemma4_reply
+from ouroboros.local_reply_grammar import LINE_END, code_indent, named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -282,21 +283,23 @@ def code_ranges(text: str) -> List[Tuple[int, int]]:
     A fenced block runs from its marker line, three or more backticks (no backtick after them on that line) or tildes
     behind at most three spaces, to a closing line of at least as many of the same behind at most three spaces, or to
     the end of ``text`` where none closes it. Outside fences, a line indented four spaces or by a tab is a code line
-    (``local_reply_grammar._code_line``). The other lines up to a blank one form a paragraph, whose inline code runs
-    between matching backtick runs, across its lines (``_inline_code``). ``_code_spans`` stays the plain answer's."""
+    (``local_reply_grammar.code_indent``). The other lines up to a blank one form a paragraph, whose inline code runs
+    between matching backtick runs, across its lines (``_inline_code``). Lines end as the chat's do
+    (``local_reply_grammar.LINE_END``). ``_code_spans`` stays the plain answer's."""
     ranges: List[Tuple[int, int]] = []
     fence, fence_start, offset, paragraph = "", 0, 0, -1
-    for line in text.split("\n"):
-        end, marker = offset + len(line), _FENCE.match(line)
+    for line_end in chain(LINE_END.finditer(text), (None,)):
+        end = line_end.start() if line_end else len(text)
+        line = text[offset:end]
+        marker = _FENCE.match(line)
         if fence:
             if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) \
                     and not line[marker.end():].strip():
                 ranges.append((fence_start, end))
                 fence = ""
         else:
-            lead = line[:len(line) - len(line.lstrip(" \t"))]
             opens = marker is not None and not (marker.group(1)[0] == "`" and "`" in line[marker.end():])
-            code_line = bool(line.strip()) and ("\t" in lead or lead.count(" ") >= 4)
+            code_line = bool(line.strip()) and code_indent(line)
             if opens or code_line or not line.strip():
                 if paragraph >= 0:
                     _inline_code(text, paragraph, offset, ranges)
@@ -307,7 +310,7 @@ def code_ranges(text: str) -> List[Tuple[int, int]]:
                     ranges.append((offset, end))
             elif paragraph < 0:
                 paragraph = offset
-        offset = end + 1
+        offset = line_end.end() if line_end else end
     if paragraph >= 0:
         _inline_code(text, paragraph, len(text), ranges)
     if fence:
@@ -317,10 +320,11 @@ def code_ranges(text: str) -> List[Tuple[int, int]]:
 
 def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Match[str]", int, int]]:
     """``(match, first, last)`` for the matches of ``pattern`` in ``text`` that start outside its Markdown code
-    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on,
-    found once per line, so one pass serves any number of matches on a line."""
+    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on
+    (``local_reply_grammar.LINE_END`` ends a line), found once per line, so one pass serves any number of matches on a
+    line."""
     ranges: Optional[List[Tuple[int, int]]] = None
-    at, line_start, line_end, first, last = 0, 0, -1, 0, 0
+    at, line_start, line_end, following, first, last = 0, 0, -1, 0, 0, 0
     for match in pattern.finditer(text):
         if ranges is None:
             ranges = code_ranges(text)
@@ -330,9 +334,8 @@ def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Ma
             continue
         if line_end < match.start():
             while line_end < match.start():
-                line_start = line_end + 1
-                line_end = text.find("\n", line_start)
-                line_end = len(text) if line_end < 0 else line_end
+                line_start, ending = following, LINE_END.search(text, following)
+                line_end, following = (ending.start(), ending.end()) if ending else (len(text), len(text))
             line = text[line_start:line_end]
             first, last = line_start + len(line) - len(line.lstrip()), line_start + len(line.rstrip())
         yield match, first, last

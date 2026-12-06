@@ -78,7 +78,7 @@ from ouroboros.llm_local import (
 from ouroboros.llm_messages import (
     _MessageShapingMixin,  # noqa: F401
 )
-from ouroboros.local_reply_grammar import _code_line
+from ouroboros.local_reply_grammar import LINE_END, _code_line
 from ouroboros.llm_openai_compatible import (
 
     openrouter_web_search_server_tool as _openrouter_web_search_server_tool,
@@ -193,8 +193,9 @@ def _first_call_line(text: str) -> int:
 
 def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
     """The bodies of ``text[i:]`` when it is nothing but ``<tool_call>`` blocks, else None. A JSON body is read by the
-    JSON decoder, so a string argument may itself contain ``</tool_call>``. A block that starts a new line after the one
-    before must not be indented as Markdown code there (``local_reply_grammar._code_line``): then all of it is text."""
+    JSON decoder, so a string argument may itself contain ``</tool_call>``. A block that starts a new line
+    (``local_reply_grammar.LINE_END``) after the one before must not be indented as Markdown code there
+    (``local_reply_grammar._code_line``): then all of it is text."""
     decoder, bodies, n = json.JSONDecoder(), [], len(text)
     while True:
         gap = i
@@ -202,7 +203,7 @@ def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
             i += 1
         if i == n:
             return bodies or None
-        if not text.startswith("<tool_call>", i) or (bodies and "\n" in text[gap:i] and _code_line(text, i, gap)):
+        if not text.startswith("<tool_call>", i) or (bodies and LINE_END.search(text, gap, i) and _code_line(text, i, gap)):
             return None
         i += len("<tool_call>")
         while i < n and text[i].isspace():
