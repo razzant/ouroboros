@@ -839,6 +839,13 @@ def next_ask_id(record: Mapping[str, Any]) -> str:
     return f"a{n}"
 
 
+def same_dispatch(ask: Mapping[str, Any], retry_key: str) -> bool:
+    """Is a callback's request (its ``retry_key``) this ask row's own dispatch? After a lost record a later
+    ask reuses the number (``next_ask_id``); its key names its own ledger record. An empty side proves nothing."""
+    recorded = str(ask.get("retry_key") or "")
+    return not retry_key or not recorded or recorded == retry_key
+
+
 def append_attempt(root: Any, task_id: str, attempt: Mapping[str, Any]) -> Dict[str, Any]:
     """Record one ask that could reach nobody (typed, $0): the mind asked and every named
     route was unavailable, so no participant was called. Not an ask — it dispatches nobody,
@@ -891,10 +898,17 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
 
 
-def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False) -> Dict[str, Any]:
-    """Merge observations under the record lock; a checkpoint binds the start compare-and-set."""
+def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False,
+                       retry_key: str = "") -> Dict[str, Any]:
+    """Merge observations under the record lock; a checkpoint binds the start compare-and-set.
+    A write of a dispatch (``retry_key``) whose ask is gone or now another's writes nothing; its start is refused."""
     def _merge(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), {})
+        ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), None)
+        if retry_key and (ask is None or not same_dispatch(ask, retry_key)):
+            if checkpoint:
+                raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: ask {ask_id!r} no longer holds this dispatch; seat {seat_id!r} is not bound")
+            return None
+        ask = ask or {}
         participant = next((p for p in ask.get("participants") or [] if str(p.get("seat_id") or "") == str(seat_id)), None)
         if participant is None:
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: no participant {seat_id!r} in ask {ask_id!r}")
@@ -944,34 +958,40 @@ def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, su
     return _update_plan_record(root, task_id, _reopen)
 
 
-def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[str, str]) -> Optional[Dict[str, Any]]:
+def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[str, str],
+                         retry_key: str = "") -> Optional[Dict[str, Any]]:
     """Claim this ask's one completion frame under the record lock, using ask-time standing.
 
     An adviser-only consultation still announces its own completion. A council with
     counted participants announces when those finish, retaining every adviser's row.
+    Another dispatch's callback (``retry_key``) claims nothing and writes nothing; neither does a missing ask or
+    a claim not taken, so a lost record is never recreated under the lock.
     """
     claimed = False
-    def claim(record: Dict[str, Any]) -> Dict[str, Any]:
+    def claim(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         nonlocal claimed
         claimed = False
-        ask = next((a for a in record.get("asks", []) if a.get("ask_id") == ask_id), {})
+        ask = next((a for a in record.get("asks", []) if a.get("ask_id") == ask_id), None)
+        if ask is None or not same_dispatch(ask, retry_key):
+            return None
         participants = ask.get("participants") or []
         counted = [p for p in participants if p.get("owner_marked")] or participants
         if counted and not ask.get("completion_announced") and not any(
                 p.get("status") == "pending" and not custody.get(str(p.get("seat_id") or "")) for p in counted):
             ask["completion_announced"] = claimed = True
-        return record
+        return record if claimed else None
     record = _update_plan_record(root, task_id, claim)
     return record if claimed else None
 
 
-def release_ask_completion(root: Any, task_id: str, ask_id: str) -> None:
-    """Release an undelivered frame's claim under the record lock for the next callback."""
-    def release(record: Dict[str, Any]) -> Dict[str, Any]:
-        for ask in record.get("asks", []):
-            if ask.get("ask_id") == ask_id:
-                ask.pop("completion_announced", None)
-                break
+def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str = "") -> None:
+    """Release an undelivered frame's claim under the record lock for the next callback; never the claim of
+    another dispatch (``retry_key``) now holding the number. Nothing to release writes nothing."""
+    def release(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ask = next((a for a in record.get("asks", []) if a.get("ask_id") == ask_id), None)
+        if ask is None or not same_dispatch(ask, retry_key) or "completion_announced" not in ask:
+            return None
+        ask.pop("completion_announced")
         return record
     _update_plan_record(root, task_id, release)
 

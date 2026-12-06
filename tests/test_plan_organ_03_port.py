@@ -413,7 +413,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
     request.drain_deadline = time.monotonic()
     real_update, left = plan_record.update_participant, {"once": fail_s2 == "once"}
 
-    def interfered_update(root, task_id, *, ask_id, seat_id, facts):
+    def interfered_update(root, task_id, *, ask_id, seat_id, facts, **dispatch):
         if seat_id == "s2" and facts.get("status") == "answered":
             if delay_s2:
                 time.sleep(delay_s2)
@@ -421,7 +421,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
             if fail_s2 == "always" or (left["once"] and own_hook):
                 left["once"] = False
                 raise StoreError("store busy (fixture)")
-        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts)
+        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts, **dispatch)
 
     monkeypatch.setattr(plan_record, "update_participant", interfered_update)
     import ouroboros.review_custody as custody

@@ -484,11 +484,12 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     assert seat["continuations"][0]["thread_id"] == "thread-1" and seat["continuations"][0]["continues_run"] == "run-1"
     from ouroboros.owner_mailbox import drain_owner_entries
 
-    own = f"plan-complete:task-1:{ask['ask_id']}:{answered['operation_id']}"  # its own frame, never the first
+    first = f"plan-complete:task-1:{ask['ask_id']}:{ask['record_id']}"  # the ask's dispatch, captured at its send
+    own = f"{first}:{answered['operation_id']}"  # its own frame, never the first
     frames = _eventually(lambda: [str(entry.get("msg_id") or "") for entry in drain_owner_entries(
         h.drive, "task-1", set(), 1, include_acknowledged=True) if str(entry.get("msg_id") or "").startswith("plan-complete:")],
         lambda found: own in found, "the continued completion frame")
-    assert frames == [f"plan-complete:task-1:{ask['ask_id']}", own]
+    assert frames == [first, own]
 
     _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])  # rejoin: nothing sent
     assert len(h.engine.turns) == 2
@@ -743,6 +744,48 @@ def test_released_plan_continuation_does_not_claim_a_start_until_receipted(plan_
     text, result = _call(ctx, continue_seats=choice)
     assert result.meta["operation_outcome"] == "completed" and "Continued in ask" in text, text
     assert len(h.engine.turns) == 2
+
+
+def test_a_continuations_receipt_names_its_own_ask_when_a_later_ask_holds_its_number(plan_session, monkeypatch):
+    """#4928 at an explicit continuation's receipt: once the chosen turn is posted the plan record is lost and a later
+    council recorded as ``a1`` runs under its own receipt, before the call composes its receipt from the record it read
+    last. The receipt keeps the continued ask's number AND ledger record id with its outcome unknown, its notes name
+    none of the later council's seats, and the finish's plan-record proof gives that council no quota Continue (the
+    same-origin receipt: the test above)."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+    from ouroboros.tools import plan_ask
+    from tests.test_reviewer_panel_r3 import _replace_lost_a1
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    own, start, posted = _participant(h)[0]["record_id"], FakeGateway.start_thread_turn, threading.Event()
+    continue_participants = plan_ask.continue_participants
+
+    def post(self, thread, request, *, idempotency_key):  # the custody worker posts the chosen turn
+        started = start(self, thread, request, idempotency_key=idempotency_key)
+        posted.set()
+        return started
+
+    def replaced_after_the_post(*args, **kwargs):
+        outcome = continue_participants(*args, **kwargs)
+        assert posted.wait(30)
+        _replace_lost_a1(h.drive)
+        return {**outcome, "record": plan_record.load_plan_record(h.drive, "task-1")}
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", post)
+    monkeypatch.setattr(plan_ask, "continue_participants", replaced_after_the_post)
+    text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
+    _eventually(lambda: not _live_operations(), bool, "the continued seat's custody draining")
+    notes = text.split("\n\n", 1)[0]
+    assert len(h.engine.turns) == 2 and [a["record_id"] for a in plan_record.load_plan_record(h.drive, "task-1")["asks"]] == [
+        "rl-replacement"]
+    assert (result.meta["plan_ask_id"], result.meta["plan_ask_record"], result.meta["operation_outcome"]) == ("a1", own, "unknown"), text
+    assert "s9" not in notes and "m/replacement" not in notes, notes
+    row = {"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)}
+    assert not _prior_tools_allow_quota_continue([row], (h.drive, "task-1"))
 
 
 def test_queued_plan_continuation_without_a_run_id_is_lookup_only(plan_session, monkeypatch):
