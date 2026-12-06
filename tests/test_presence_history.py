@@ -7,6 +7,7 @@ read, the wake observation, reentry wording and memory facts. No provider, model
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import threading
@@ -634,6 +635,29 @@ def _metered(monkeypatch, read):
     return counts, result
 
 
+@contextlib.contextmanager
+def _unflushed(monkeypatch, path):
+    """Appends to the one store at ``path`` skip only the flush to disk, as ``tests/test_dialogue_store.py``'s
+    ``_room_fixture`` seeds: ``synchronous = OFF`` on the connections opened to that file inside, every other store
+    FULL. Its cached handles close on the way in and out, also when an append raises, so the next lease (``_metered``'s
+    among them) opens it FULL as the product does."""
+    from ouroboros import store
+    real, target = store.connect, os.path.abspath(path)
+
+    def connect(opened, *args, **kwargs):
+        conn = real(opened, *args, **kwargs)
+        if os.path.abspath(opened) == target:
+            conn.execute("PRAGMA synchronous = OFF")
+        return conn
+    store.close_connections(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "connect", connect)
+        try:
+            yield
+        finally:
+            store.close_connections(path)
+
+
 @pytest.mark.parametrize("shared", [False, True], ids=["distinct-times", "one-shared-time"])
 def test_a_time_ordered_page_costs_its_own_rows_newest_and_deep(tmp_path, monkeypatch, shared):
     """The keyset reader seeks ``dialogue_room_ts`` from a row key: a 20,000-row room's newest page, a page
@@ -1165,12 +1189,17 @@ def test_a_frozen_older_page_steps_over_rows_imported_after_it_froze(tmp_path, m
     replay_cost, replay = _metered(monkeypatch, lambda: _read(root, 100, page["page_cursor"]))
     lowest, highest = (int(page["messages"][index]["text"].split()[1]) for index in (0, -1))
     later = 2_000
-    for n in range(later):  # stored after the chain froze, timed between the older page's rows
-        ds.append(root, "chat", {"ts": (OLD + timedelta(minutes=lowest + n % (highest - lowest), seconds=30)).isoformat(),
-                                 "direction": "in", "chat_id": BULK_CHAT, "type": "place_arrival", "text": f"later {n}",
-                                 "source": "presence:chat", "client_message_id": f"later-{n}", "task_id": f"turn-later-{n}",
-                                 "place_id": "place", "sender_session_id": "person", "historical_import": {
-                                     "version": 1, "authorship": "participant", "received_at": "2026-10-26T10:00:00+00:00"}})
+    with _unflushed(monkeypatch, ds.path(root)):  # what the reads below cost is the subject, not 2,000 flushes
+        for n in range(later):  # stored after the chain froze, timed between the older page's rows
+            ds.append(root, "chat", {"ts": (OLD + timedelta(minutes=lowest + n % (highest - lowest), seconds=30)).isoformat(),
+                                     "direction": "in", "chat_id": BULK_CHAT, "type": "place_arrival", "text": f"later {n}",
+                                     "source": "presence:chat", "client_message_id": f"later-{n}", "task_id": f"turn-later-{n}",
+                                     "place_id": "place", "sender_session_id": "person", "historical_import": {
+                                         "version": 1, "authorship": "participant", "received_at": "2026-10-26T10:00:00+00:00"}})
+        with ds.transaction(root, write=False) as conn:  # the cached lease every append above wrote through
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 0  # OFF
+    with ds.transaction(root, write=False) as conn:  # a new lease past the scope, before _metered closes it
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL, as the product opens it
     after_cost, after = _metered(monkeypatch, lambda: _read(root, 100, cursor))
     replay_after_cost, replay_after = _metered(monkeypatch, lambda: _read(root, 100, page["page_cursor"]))
     assert (after["messages"], after["coverage"], after["next_cursor"]) == (page["messages"], page["coverage"], page["next_cursor"])
@@ -1179,7 +1208,9 @@ def test_a_frozen_older_page_steps_over_rows_imported_after_it_froze(tmp_path, m
     for name, (early, late) in {"older": (cost, after_cost), "replay": (replay_cost, replay_after_cost)}.items():
         assert late["statements"] == early["statements"], (name, early, late)
         slopes[name] = (late["steps"] - early["steps"]) / later
-        assert slopes[name] <= 16, (name, early, late)  # measured 7 here; linear in the later rows, never the room
+        assert slopes[name] <= 16, (name, early, late)  # 7 in PERSIST, up to 15 on WAL; linear in the later rows, never the room
+    assert [entry.row["client_message_id"] for entry in ds.iter_rows(root, "chat")
+            if entry.row.get("text", "").startswith("later ")] == [f"later-{n}" for n in range(later)]  # all, in order
     if target := os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT"):
         Path(target).mkdir(parents=True, exist_ok=True)
         (Path(target) / "frozen-page-after-later-imports.json").write_text(json.dumps(
