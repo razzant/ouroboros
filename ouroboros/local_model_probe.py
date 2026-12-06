@@ -133,15 +133,17 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
             from ouroboros.llm import LLMClient
-            from ouroboros.llm_local import counted_gemma4_tail
+            from ouroboros.llm_local import counted_gemma4_tail, counted_think_opened
             from ouroboros.local_reply_grammar import read_gemma4_reply
 
             # The lane's two readers (``llm_local._chat_local``), with what this very request's exact count says of how
             # its prompt ended; without such a count the reply's first marker alone decides, as in the lane.
-            tail = counted_gemma4_tail({"provider": "local", "local_input_measurement": counted}, payload)
+            target = {"provider": "local", "local_input_measurement": counted}
+            tail = counted_gemma4_tail(target, payload)
             reply = {"content": msg.content, "tool_calls": []}
             parsed = (read_gemma4_reply(reply, tools, tail=tail, tool_choice=payload["tool_choice"])
-                      or LLMClient._parse_tool_calls_from_content(reply, {"get_time"}))
+                      or LLMClient._parse_tool_calls_from_content(
+                          reply, {"get_time"}, think_opened=counted_think_opened(target, payload)))
             tool_calls = parsed.get("tool_calls") or []
         if tool_calls:
             result["tool_call_ok"] = True

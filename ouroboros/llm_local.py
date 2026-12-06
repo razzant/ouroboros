@@ -99,6 +99,14 @@ def counted_gemma4_tail(target: Dict[str, Any], payload: Dict[str, Any]) -> Opti
     return tail if isinstance(tail, str) else None
 
 
+def counted_think_opened(target: Dict[str, Any], payload: Dict[str, Any]) -> Optional[bool]:
+    """Whether the exact count of ``payload`` says its rendered prompt ended with ``<think>`` opened, so the reply starts
+    inside that thought (``local_model_server.measure_chat_input``), or None where no exact count of it says so (as for
+    ``counted_gemma4_tail``)."""
+    opened = _exact_local_measurement(target, payload).get("think_opened")
+    return opened if isinstance(opened, bool) else None
+
+
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
     """The port an OpenAI-compatible base URL names, or None when it spells none."""
     try:
@@ -553,7 +561,8 @@ class _LocalLaneMixin:
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
+            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas,
+                                                      think_opened=counted_think_opened(local_target, candidate))
         msg = stamp_display(dict(msg))
         if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty

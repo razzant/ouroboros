@@ -688,17 +688,23 @@ class LLMClient(
         msg: Dict[str, Any],
         allowed_tool_names: Optional[Set[str]] = None,
         tool_schemas: Optional[Dict[str, Any]] = None,
+        *,
+        think_opened: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Read a local reply's calls: the ``<tool_call>`` blocks it ends with, after any words of its own.
 
         The reply is read as written after its reasoning (``_strip_reasoning_wrappers``). Its calls start at the first
         ``<tool_call>`` that opens a line outside Markdown code (``_first_call_line``) and run to its end, nothing but
         whole blocks (``_tool_call_bodies``) of tools in ``allowed_tool_names``; anything else, or a thought opened
-        before them and never closed, keeps the whole reply text. The words before the calls stay the reply's content
+        before them and never closed, keeps the whole reply text. ``think_opened`` True (the request's exact count:
+        its template opened the reply's thought, ``llm_local.counted_think_opened``) leaves a reply that never closes
+        it on a line of its own outside code all thought: no call. The words before the calls stay the reply's content
         (None without words); its reasoning goes beside the calls.
 
         ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form."""
         content = str(msg.get("content", "") or "")
+        if think_opened is True and _split_leading_reasoning(content)[0] == content:
+            return msg
         visible, reasoning = LLMClient._strip_reasoning_wrappers(content)
         at = _first_call_line(visible)
         if at < 0 or _THOUGHT_OPENER.search(visible, 0, at):

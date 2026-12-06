@@ -949,7 +949,8 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
             prompt = render(None, **_as_the_vendor_reads(payload))
             return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 100,
                     "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
-                    "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt)}
+                    "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt),
+                    "think_opened": prompt.rstrip(" \t\r\n").endswith("<think>")}
 
         manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: dict(serving),
                                   measure_prepared_input=measure)
@@ -1597,10 +1598,13 @@ QWEN_CORPUS = [
     ("Gemma 4 ends a thought with `<channel|>`; that is all.",
      ("Gemma 4 ends a thought with `<channel|>`; that is all.", None, None, [])),
     ("Read it.\n</think>\n" + _READ_FILE_XML, (None, "Read it.", None, [("read_file", {"path": "/x"})])),
-    (_READ_FILE_JSON, (None, None, None, [("read_file", {"path": "/x", "limit": 3})])),
+    # A reply that never closes the thought its template opened (reasoning on: medium) is all thought (review nv-r15).
+    (_READ_FILE_JSON, {"none": (None, None, None, [("read_file", {"path": "/x", "limit": 3})]),
+                       "medium": (_READ_FILE_JSON, None, None, [])}),
     ("Both.\n</think>\n\n" + _READ_FILE_XML + "\n" + _READ_FILE_JSON,
      (None, "Both.", None, [("read_file", {"path": "/x"}), ("read_file", {"path": "/x", "limit": 3})])),
-    ("Let me check.\n" + _READ_FILE_XML, ("Let me check.", None, None, [("read_file", {"path": "/x"})])),
+    ("Let me check.\n" + _READ_FILE_XML, {"none": ("Let me check.", None, None, [("read_file", {"path": "/x"})]),
+                                          "medium": ("Let me check.\n" + _READ_FILE_XML, None, None, [])}),
     # Review gtc-r2, Opus N1 and Fable N1: a thought the template opened quotes a whole Gemma 4 call, then a real call.
     (_N1 + "\n</think>\n\n" + _READ_FILE_XML, (None, _N1, None, [("read_file", {"path": "/x"})])),
     ("The test expects `<|tool_call>call:get_time{}<tool_call|>` to be read as a call.\n</think>\n\n" + _READ_FILE_XML,
@@ -1610,7 +1614,8 @@ QWEN_CORPUS = [
      + _READ_FILE_XML, (None, "The failing vector is <|tool_call>call:get_time{}<tool_call|>; I should read the test.",
                         None, [("read_file", {"path": "/x"})])),
     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML,
-     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:", None, None, [("read_file", {"path": "/x"})])),
+     {"none": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:", None, None, [("read_file", {"path": "/x"})]),
+      "medium": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])}),
     ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
     # Review gtc-r2, Opus N2: reasoning the template opened that starts with Gemma 4's own opener; and replies that
     # start with a Gemma 4 marker. Behind these templates' exact count (no Gemma 4 tail) the Gemma 4 reader does not
@@ -1639,6 +1644,7 @@ def test_a_qwen_reply_is_read_as_the_target_reads_it_and_goes_back_with_its_argu
     from ouroboros.local_model_server import served_formatter_call
 
     render = _vendor_render(QWEN_TEMPLATES[name])
+    expected = expected[effort] if isinstance(expected, dict) else expected
     tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}}), _tool("get_time")]
     ask = _local_lane(tmp_path, monkeypatch, [reply, reply], template=QWEN_TEMPLATES[name])
     rows = [{"role": "user", "content": "Read /x."}]
@@ -2029,11 +2035,13 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     (GCALL, False),
     ("<|channel>thought is a literal Gemma marker.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
      "</tool_call>", True),
-], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker"])
+    ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
+], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
-    the exact count of the very request it sends and hands its fact to the reader call the lane makes, so a Gemma 4
-    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both."""
+    the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
+    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; and a call written
+    inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15)."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2048,10 +2056,11 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
 
     def measure(payload, expected_port=None):
         counted.append((copy.deepcopy(payload), expected_port))
+        prompt = render(None, **_as_the_vendor_reads(payload))
         return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 80000,
                 "process_id": 4242, "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
-                "reasoning_included_in_limit": True,
-                "gemma4_tail": gemma4_tail(render(None, **_as_the_vendor_reads(payload)))}
+                "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt),
+                "think_opened": prompt.rstrip(" \t\r\n").endswith("<think>")}
 
     monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(measure_prepared_input=measure))
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -2512,3 +2521,33 @@ def test_a_call_runs_only_where_the_raw_reply_opens_a_line_with_it_outside_code(
         assert parsed is msg
     else:
         assert (parsed["content"], _calls(parsed)) == read
+
+
+def test_the_count_says_whether_the_template_opened_the_replys_thought(monkeypatch):
+    """Review nv-r15 (Astra): the owned server's count reports whether the rendered prompt ends with ``<think>`` opened,
+    from the very render generation uses. The stand's Qwen3.5-9B template opens it unless told not to; the shipped
+    9B preset's opens it only when told to; Gemma 4's thought and another model's prompt are no ``<think>``."""
+    messages = [{"role": "user", "content": "What time is it?"}]
+    for template, by_switch in ((QWEN_TEMPLATES["stand-qwen3.5-9b"], {None: True, True: True, False: False}),
+                                (QWEN_TEMPLATES["qwen35-9b"], {None: False, True: True, False: False}),
+                                (GEMMA4_TEMPLATE, {None: False, True: False, False: False}),
+                                (FIXTURES / "llama-cpp-qwen2.5-7b-instruct-chat-template.jinja",
+                                 {None: False, True: False, False: False})):
+        for switch, opened in by_switch.items():
+            assert _counted(monkeypatch, template, messages, switch)["think_opened"] is opened, (template.name, switch)
+
+
+@pytest.mark.parametrize("template,read", [
+    ("stand-qwen3.5-9b", ("Let me check.\n" + _READ_FILE_XML, "", [])),
+    ("qwen35-9b", ("Let me check.", "", [("read_file", {"path": "/x"})])),
+], ids=["thought-left-open", "thought-closed-by-the-template"])
+def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path, monkeypatch, template, read):
+    """Review nv-r15 (Astra's blocker): the same reply, words and then a call with no ``</think>``, behind the two 9B
+    templates at their own defaults (a service call that sends no switch). Behind the stand's, which opened the
+    thought, all of it is still thought: text. Behind the preset's, which wrote the thought closed, the call runs and
+    the words stay its content."""
+    ask = _local_lane(tmp_path, monkeypatch, ["Let me check.\n" + _READ_FILE_XML], template=QWEN_TEMPLATES[template])
+    message, payload = ask([{"role": "user", "content": "Read /x."}], [_tool("read_file", {"path": {"type": "string"}})],
+                           model_role="")
+    assert "extra_body" not in payload and ask.counted[-1]["messages"] == payload["messages"]
+    assert _shown(message) == read
