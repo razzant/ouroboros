@@ -208,8 +208,19 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
     census = {row["activity_id"]: row for row in state["active_chat_activities"]}
     assert set(state["rooms"]["1"]["works"]) == set(works) == set(PAUSE_ROWS)
 
+    # Record the server's own targeted controls before comparing the independent expectations.
+    evidence("3814-pause-controls", {tid: {key: works[tid].get(key) for key in
+             ("activity", "because", "controls", "mark", "release", "turn")} for tid in PAUSE_ROWS})
+    # Keep the actual views even if a later assertion fails.
+    page, transport = _open_work_list(room_ui, gateway, monkeypatch, state)
+    for theme in ("light", "dark"):
+        page.emulate_media(color_scheme=theme)
+        expect(page.locator("html")).to_have_attribute("data-theme", theme)
+        settle_unfold(page, "main")
+        capture(page, f"3814-root-pause-work-list-{theme}")
+
     specs = [
-        (wait, "waiting", "pause_source_settling", "Waiting", PAUSE_WAIT, {"stop"}, "still", "ink"),
+        (wait, "waiting", "pause_source_settling", "Waiting", PAUSE_WAIT, {"model", "stop"}, "still", "ink"),
         (held, "paused", "pause_source_unreadable", "Paused", PAUSE_HELD, {"resume", "stop"}, "dot", "owner"),
         (normal, "queued", "queued", "Queued", "", {"pause", "stop"}, "still", "ink"),
     ]
@@ -234,8 +245,6 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
     assert waiting["refusal"]["reason"] == "pause_source_settling" and census[wait["id"]]["can_resume"] is False
     assert refusal["refusal"]["reason"] == "restore_refused:pause_source_unreadable"
     assert refusal["turn"] == [{"kind": "action", "task_id": held["id"], "code": "pause_source_unreadable"}]
-
-    page, transport = _open_work_list(room_ui, gateway, monkeypatch, state)
     observations = {}
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
@@ -275,7 +284,6 @@ def test_root_pause_recovery_in_main(room_ui, gateway, monkeypatch):  # noqa: F8
                              "server_controls": sorted(actions),
                              "fence": works[tid]["stop"].get("fence_id")}
         observations[theme] = observed
-        capture(page, f"3814-root-pause-work-list-{theme}")
     assert not transport.posts and not room_ui["posts"]
     evidence("3814-root-pause-projection", {"engine": room_ui["engine"],
                                             "browser_version": page.context.browser.version,

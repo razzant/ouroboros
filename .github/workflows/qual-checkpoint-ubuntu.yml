@@ -1,4 +1,4 @@
-name: Checkpoint Ubuntu qualification combined (one QA ref)
+name: Checkpoint Ubuntu qualification (remaining root-pause views)
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
         id: checkout
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify product commit, tree and exact QA overlay before setup
         shell: bash
@@ -35,7 +35,7 @@ jobs:
         timeout-minutes: 50
         shell: bash
         run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Run one serial selection in the disposable test profile
+      - name: Check just the two root-pause views in the disposable profile
         id: suite
         timeout-minutes: 50
         shell: bash
@@ -49,7 +49,7 @@ jobs:
           "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
             --evidence-dir "$RUNNER_TEMP/checkpoint-qa-raw" --timeout 2700 -- \
             "$py" qa-checkpoints/run.py test "$CHECKPOINT_QA_OUT"
-      - name: Reconcile exact cases, phases, B7 counters and both work lists' evidence
+      - name: Reconcile two browser cases, phases and four root-pause images
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
         env:

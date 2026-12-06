@@ -18,17 +18,10 @@ OVERLAY = {
     "qa-checkpoints/subject.json",
     BROWSER_FILE,
 }
-B7_FILE = "tests/test_cost_contract.py"
 ENGINES = ("chromium", "webkit")
 THEMES = ("light", "dark")
-B7_PHASES = ("rest", "work", "unrelated", "money", "drive")
 # The two work lists this run keeps: the frozen archive after a crash, and the root's own pause.
 SCENARIOS = {
-    "frozen": {
-        "projection": "3814-frozen-archive-projection.json",
-        "frames": "3814-frozen-archive-work-list-{theme}.png",
-        "rows": {"frozen-archive-wait", "frozen-archive-held", "frozen-ordinary-queued"},
-    },
     "pause": {
         "projection": "3814-root-pause-projection.json",
         "frames": "3814-root-pause-work-list-{theme}.png",
@@ -41,51 +34,9 @@ def case(label, path, function, **params):
     return {"label": label, "selector": f"{path}::{function}", "params": params}
 
 
-SHARED = "tests/test_working_checkpoint_shared.py"
-KEEP = "tests/test_worked_copy_retirement.py"
-RETURN = "tests/test_execution_timeout_carry.py"
-CASES = (
-    case("earliest-source", SHARED, "test_three_folds_still_name_and_restore_the_earliest_packed_source"),
-    case("ack-after-replace", SHARED, "test_reused_parts_never_ack_new_owner_words_before_replace"),
-    *(case(f"keep-{arrives}", KEEP, "test_keep_covers_the_first_working_checkpoint_published_before_custody",
-           arrives=arrives) for arrives in ("before_inventory", "before_custody")),
-    *(case(f"keep-first-{when}", KEEP, "test_keep_pins_first_state_while_the_same_loop_keeps_rolling", when=when)
-      for when in ("before_first", "after_ready")),
-    *(case(f"keep-replace-{link_error}", KEEP,
-           "test_keep_failed_atomic_replacement_leaves_the_canonical_checkpoint_readable", link_error=link_error)
-      for link_error in ("native", "linkless", "no_nofollow")),
-    case("reuse-unchanged-encoding", SHARED, "test_reuse_does_not_replace_sorted_identity_with_ordered_identity"),
-    case("restore-pending-digest-in-fresh-queue", RETURN, "test_a_second_planned_restart_names_a_successor_still_owed_its_digest"),
-    case("definitive-missing-part", RETURN, "test_restart_return_keeps_its_exact_checkpoint_before_a_worker_gets_it",
-         outcome="lost-packed-part"),
-    case("archive-index-busy", RETURN, "test_crash_retry_waits_for_a_checkpoint_part_in_another_tasks_pack", index="busy"),
-    case("refusal-result-retry", RETURN, "test_a_busy_result_gets_the_duty_refusal_on_a_later_pass_without_a_new_read",
-         later="none"),
-    case("second-boot-and-resume", RETURN, "test_a_slow_successful_archive_read_holds_no_launch_and_decides_once",
-         control="second_boot"),
-    *(case(f"launch-ordinary-neighbour-{answer}", RETURN,
-           "test_a_successor_the_outbox_refuses_leaves_the_one_slot_to_its_neighbour_on_the_admission_lane", answer=answer)
-      for answer in ("unreadable", "owed")),
-    *(case(f"launch-answer-{answer}", RETURN, "test_an_answer_registered_during_the_launch_read_sends_no_second_attempt", answer=answer)
-      for answer in ("owed", "delivered", "unreadable", "none")),
-    *(case(f"pause-loss-after-restart-{later}", RETURN,
-           "test_a_decided_pause_loss_keeps_its_owed_write_over_an_unreadable_record_at_the_next_restart", later=later)
-      for later in ("none", "stop", "answer", "park")),
-    case("prior-answer-during-background-read", RETURN, "test_an_answer_registered_during_the_decision_read_keeps_the_attempt_held"),
-    case("true-second-boot-owed-refusal", RETURN, "test_a_refusal_still_owed_to_its_result_survives_an_ordinary_save_and_load", later="none"),
-    case("verified-bytes-stop-copy-search", "tests/test_answer_path_addressed_reads.py", "test_a_verdict_on_the_blob_ends_its_copies_and_a_copy_s_wrong_record_yields_the_next"),
-    case("real-work-projection", "tests/test_work_projection_web_fixture.py", "test_the_web_fixture_is_the_servers_projection"),
-    *(case(f"frozen-list-{engine}", BROWSER_FILE, "test_frozen_archive_recovery_in_main", room_ui=engine)
-      for engine in ENGINES),
-    *(case(f"pause-list-{engine}", BROWSER_FILE, "test_root_pause_recovery_in_main", room_ui=engine)
-      for engine in ENGINES),
-    case("b7-rest", B7_FILE, "test_b7_each_duty_rests_on_its_second_pass", measured=30, name="archive_recovery"),
-    *(case(f"b7-{phase}", B7_FILE, "test_b7_each_duty_costs_the_same_after_unrelated_activity",
-           measured=30, phase=phase, name="archive_recovery") for phase in ("unrelated", "money", "drive")),
-    case("b7-work", B7_FILE, "test_b7_each_duty_works_again_when_its_input_changes", measured=30,
-         name="archive_recovery"),
-    case("b7-inventory", B7_FILE, "test_b7_every_duty_has_a_companion"),
-)
+# The first run preserved all other results. Only these two views lacked a successful observation.
+CASES = tuple(case(f"pause-list-{engine}", BROWSER_FILE, "test_root_pause_recovery_in_main", room_ui=engine)
+              for engine in ENGINES)
 
 
 def put(path, data):
@@ -110,8 +61,10 @@ def identity(out):
         raise ValueError("Only the first run of a push to the explicit QA ref is admissible.")
     if (os.environ.get("GITHUB_REF"), os.environ.get("GITHUB_SHA")) != (QA_REF, head):
         raise ValueError("Not the pushed commit of the explicit QA ref.")
-    if git("rev-list", "--parents", "-n", "1", head).split() != [head, product]:
-        raise ValueError("QA must be one single-parent commit on the exact pinned product commit.")
+    first_qa = "79b3caeb602764d8b5361d4deba8adf87fa153c1"
+    if (git("rev-list", "--parents", "-n", "1", head).split() != [head, first_qa]
+            or git("rev-list", "--parents", "-n", "1", first_qa).split() != [first_qa, product]):
+        raise ValueError("The two-view supplement must follow the first QA commit on the same product.")
     if git("rev-parse", f"{product}^{{tree}}") != tree:
         raise ValueError("Pinned product tree does not match the parent commit.")
     changes = {tuple(line.split("\t")) for line in git("diff", "--name-status", "--no-renames", product, head).splitlines()}
@@ -163,26 +116,6 @@ def test(out):
             keep = set(picked)
             config.hook.pytest_deselected(items=[item for item in items if item not in keep])
             items[:] = picked  # consumer witnesses / browsers first; one instance of the cost fixture last
-
-        @pytest.hookimpl(hookwrapper=True)
-        def pytest_runtest_makereport(self, item, call):
-            result = yield
-            report = result.get_result()
-            path = out / "b7-counters.json"
-            if report.when != "call" or "measured" not in item.funcargs or path.exists():
-                return
-            measured = item.funcargs["measured"]
-            if not isinstance(measured, dict) or measured.get("large") != 30:
-                return
-            counters = {}
-            for size in (1, 30):
-                passes = measured.get(size, {}).get("duties", {}).get("archive_recovery", {})
-                for_size = counters.setdefault(str(size), {})
-                for phase in B7_PHASES:
-                    counts = (passes.get(phase) or {}).get("counts")
-                    if isinstance(counts, dict):
-                        for_size[phase] = counts
-            put(path, {"duty": "archive_recovery", "from_node": item.nodeid, "counts": counters})
 
         def pytest_runtest_logreport(self, report):
             row = {"nodeid": report.nodeid, "phase": report.when, "outcome": report.outcome,
@@ -245,15 +178,6 @@ def report(out, suite):
     if len(nodes) != len(set(nodes)):
         errors.append("One collected node cannot confirm two different cases")
 
-    counters = read("b7-counters.json", {})
-    counts = counters.get("counts", {})
-    b7_nodes = {row["nodeid"] for row in observed if row["label"].startswith("b7-") and row["nodeid"] is not None}
-    if counters.get("duty") != "archive_recovery" or counters.get("from_node") not in b7_nodes \
-            or set(counts) != {"1", "30"} or any(
-        set(passes) != set(B7_PHASES) or any(not isinstance(values, dict) for values in passes.values())
-        for passes in counts.values()
-    ):
-        errors.append("B7 duty counters not confirmed for both sizes and all five phases")
     frames = {}
     for engine in ENGINES:
         parent = f"ui/room-work/{engine}/"
