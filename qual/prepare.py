@@ -87,6 +87,14 @@ def boot_seed(seed: pathlib.Path, instance: str, user_pub: str, host_priv: str, 
     })
 
 
+def alias_block(host: str, ssh_dir: pathlib.Path, extra: str = "") -> str:
+    """One ``Host`` entry to the guest with the run's key and exact known_hosts; ``extra`` adds option lines. Every
+    alias the harness writes (``qualpeer``, n2's ``qualfwd``) comes from here, so they differ only by ``extra``."""
+    return (f"Host {host}\n  HostName 127.0.0.1\n  Port 2222\n  User ouro\n"
+            f"  IdentityFile {(ssh_dir / 'qual_ed25519').as_posix()}\n  IdentitiesOnly yes\n"
+            f"  UserKnownHostsFile {(ssh_dir / 'known_hosts').as_posix()}\n  StrictHostKeyChecking yes\n{extra}")
+
+
 def keys_and_alias(ssh_dir: pathlib.Path, seed: pathlib.Path) -> tuple[str, str, str]:
     """The run's user key and the alias in ``ssh_dir``; the guest host key for the seed (exact known_hosts)."""
     ssh_dir.mkdir(parents=True, exist_ok=True)
@@ -95,10 +103,7 @@ def keys_and_alias(ssh_dir: pathlib.Path, seed: pathlib.Path) -> tuple[str, str,
     (seed / "hostkey").unlink()
     (seed / "hostkey.pub").unlink()
     (ssh_dir / "known_hosts").write_text(f"[127.0.0.1]:2222 {' '.join(host_pub.split()[:2])}\n", encoding="utf-8")
-    (ssh_dir / "config").write_text(
-        "Host qualpeer\n  HostName 127.0.0.1\n  Port 2222\n  User ouro\n"
-        f"  IdentityFile {(ssh_dir / 'qual_ed25519').as_posix()}\n  IdentitiesOnly yes\n"
-        f"  UserKnownHostsFile {(ssh_dir / 'known_hosts').as_posix()}\n  StrictHostKeyChecking yes\n", encoding="utf-8")
+    (ssh_dir / "config").write_text(alias_block("qualpeer", ssh_dir), encoding="utf-8")
     return user_pub, host_priv, host_pub
 
 

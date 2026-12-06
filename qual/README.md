@@ -70,7 +70,7 @@ branch first.
 | s5_pause_stop_reconnect | paused link refuses a new letter; Stop of the sender's task reads back cancelled on Linux; Reconnect while Paused brings the channel up and keeps Paused |
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
 | n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door port and gets no 2xx from the door with forged Host/Origin/XFF. A `-L` squatter gets 0 bytes while 5 letters (each carrying the channel key) are sent. The report says whether it could co-bind (`squat_bound`) or why not |
-| n2_config_forwards | an alias with `LocalForward 19999` is refused `ssh_config_forwards`; nothing listens on 19999 |
+| n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
 | n3_door_port_held | sampled every ~20 ms through the product's own Quit: no moment with an owned `ssh.exe` alive and the door port not listening. The same sampling of an abrupt server kill is reported only |
 | s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 

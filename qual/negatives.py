@@ -19,6 +19,7 @@ import sys
 import time
 from ctypes import wintypes
 
+SYSTEM_SSH = str(pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe")
 HELPER = r'''
 import json, os, socket, sys, time
 mode, out = sys.argv[1], sys.argv[2]
@@ -220,7 +221,7 @@ def door_port_held(run) -> dict:
     Sampled through the product's own Quit, where it must hold (no sample shows an owned ssh.exe alive while the
     door port is not listening), and through an abrupt kill of the server tree, which is only reported (a hard
     crash may free the port before the Job ends ssh.exe). Each stop is followed by a restart and a reopened link."""
-    from coordinator import until
+    until = run.until  # the running coordinator's, stretched by --slow (an import would get a fresh SLOW = 1.0)
 
     ev: dict = {}
     for case in ("graceful", "abrupt"):
@@ -304,20 +305,27 @@ def _sample_stop(action, door_port: int, watched: set) -> dict:
 
 
 def config_forwards(run) -> dict:
-    """An alias that carries LocalForward must be refused before any ssh.exe opens the forward port."""
+    """An alias that carries LocalForward must be refused before any ssh.exe opens the forward port. ``qualfwd`` is
+    ``qualpeer`` plus the forward (same guest, key and known_hosts, ``prepare.alias_block``): run 3 wrote it without
+    the run's key, so the product answered 401 auth_required at the remote invitation and never reached the tunnel."""
+    import prepare
+
     cfg = pathlib.Path(os.environ["USERPROFILE"]) / ".ssh" / "config"
     original = cfg.read_text(encoding="utf-8")
-    hostile = ("\nHost qualfwd\n  HostName 127.0.0.1\n  Port 2222\n  User ouro\n"
-               "  LocalForward 19999 127.0.0.1:8765\n")
+    hostile = "\n" + prepare.alias_block("qualfwd", cfg.parent, "  LocalForward 19999 127.0.0.1:8765\n")
     try:
         cfg.write_text(original + hostile, encoding="utf-8")
+        # The harness's own precondition: the alias signs in. Forwards are cleared, so this probe opens none.
+        probe = subprocess.run([SYSTEM_SSH, "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "qualfwd", "true"],
+                               capture_output=True, text=True, timeout=300)
+        assert probe.returncode == 0, f"harness: alias qualfwd does not sign in (rc {probe.returncode}): {probe.stderr[-400:]}"
         res = run.win.api_status("POST", "/api/peer-links/connect-ssh", {
             "ssh_alias": "qualfwd", "may_start": False, "remote_may_start": False, "label": "fwd", "own_label": "w"})
         listening = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
                                     "(Get-NetTCPConnection -LocalPort 19999 -State Listen -ErrorAction "
                                     "SilentlyContinue | Measure-Object).Count"], capture_output=True, text=True)
         ev = {"status": res.get("status"), "body": res.get("body") or res, "port_19999_listeners": listening.stdout.strip()}
-        assert "ssh_config_forwards" in json.dumps(ev["body"]), ev
+        assert ev["status"] == 400 and "ssh_config_forwards" in json.dumps(ev["body"]), ev
         assert ev["port_19999_listeners"] in ("0", ""), ev
         return ev
     finally:

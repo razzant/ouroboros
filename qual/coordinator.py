@@ -153,11 +153,18 @@ class Run:
         self.report: dict = {"schema": "windows-peer-qual/2", "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                              "slow": SLOW, "disclosures": DISCLOSURES, "scenarios": {}}
         self.link_id = ""
+        self.link_ok = False  # s1 passed: link_id alone may name a link whose introduction failed
         self.place_win = self.place_lin = ""
         self.foreign: dict[int, str] = {}  # harness-started ssh.exe PIDs that the product must leave alone
 
     def owned(self) -> list:
         return owned_ssh(self.link16, exclude=self.foreign)
+
+    @staticmethod
+    def until(pred, timeout: float, step: float = 0.5, label: str = "condition"):
+        """This module's ``until`` for negatives.py: run as ``__main__``, so ``import coordinator`` there would load a
+        second copy whose SLOW stays 1.0."""
+        return until(pred, timeout, step=step, label=label)
 
     def foreign_alive(self, procs: dict, after: str) -> None:
         dead = {self.foreign[pid]: proc.returncode for pid, proc in procs.items() if proc.poll() is not None}
@@ -172,7 +179,7 @@ class Run:
         rec: dict = {"status": "RUNNING", "evidence": {}}
         self.report["scenarios"][name] = rec
         started = time.monotonic()
-        if needs_link and not self.link_id:
+        if needs_link and not self.link_ok:
             rec.update(status="BLOCKED", reason="no confirmed link (s1 failed)")
         else:
             try:
@@ -194,14 +201,17 @@ class Run:
         return peer_channel.link_tag(self.link_id) if self.link_id else ""
 
     def peer_place(self, ctl: Ctl) -> dict:
-        return next(row for row in ctl.api("GET", "/api/places")["places"] if row.get("connector") == "ouroboros")
-
-    def link_view(self) -> dict:
-        return self.win.api("GET", f"/api/peer-links/{self.link_id}")
+        """This link's place on ``ctl``'s side (both sides share the link id; n2 may leave another linked place)."""
+        rows = [row for row in ctl.api("GET", "/api/places")["places"] if row.get("connector") == "ouroboros"
+                and (not self.link_id or (row.get("link") or {}).get("link_id") == self.link_id)]
+        if not rows:
+            raise LookupError(f"{ctl.name}: no linked-Ouroboros place for link {self.link_id or '(any)'}")
+        return rows[0]
 
     def channel_up(self) -> bool:
-        view = self.link_view()
-        return (view.get("channel") or {}).get("state") == "up" or view.get("channel_state") == "up"
+        """The channel as the Windows Circles card shows it (``place.link.channel``). ``GET /api/peer-links/{id}`` is
+        the pairing read and carries no channel (endpoint_index: "no place/channel materialization")."""
+        return ((self.peer_place(self.win).get("link") or {}).get("channel") or {}).get("state") == "up"
 
     # -- S1 introduction ---------------------------------------------------------------------
     def s1_intro(self, ev: dict) -> None:
@@ -212,12 +222,15 @@ class Run:
             "label": "Linux research", "own_label": "Windows laptop",
             "note": "Synthetic qualification pair; Windows and Linux may ask each other for work."})
         ev["connect"] = res
-        self.link_id = res["link_id"]
+        link = res.get("link") or {}  # PeerConnectSshResponse: {link, remote_code, ssh_alias, code_check, ...}
+        self.link_id = str(link.get("link_id") or "")
+        assert self.link_id, f"connect-ssh answered without a link: {res}"
         lin_place = until(lambda: self.peer_place(self.lin), 60, label="Linux place for the link")
-        ev["codes"] = {"windows": res.get("code"), "linux": lin_place["link"].get("code")}
-        assert res.get("code") and res.get("code") == lin_place["link"].get("code"), ev["codes"]
-        assert len(str(res["code"])) == 6
-        confirmed = self.win.api("POST", f"/api/peer-links/{self.link_id}/confirm", {})
+        ev["codes"] = {"windows": link.get("code"), "linux_read_over_ssh": res.get("remote_code"),
+                       "linux_place": lin_place["link"].get("code")}
+        assert len(str(link.get("code") or "")) == 6 and len(set(ev["codes"].values())) == 1, ev["codes"]
+        # The Circles code sheet shows both codes, so its match confirms both computers (peer_intro.js match()).
+        confirmed = self.win.api("POST", f"/api/peer-links/{self.link_id}/confirm", {"confirm_remote": True})
         ev["confirm"] = confirmed
         assert confirmed.get("code_check") == "confirmed" and confirmed.get("state") == "active", confirmed
         until(lambda: self.peer_place(self.lin)["link"].get("code_check") == "confirmed", 90, label="Linux confirmed")
@@ -234,6 +247,7 @@ class Run:
         assert "-L" in procs[0]["CommandLine"] and "-R" in procs[0]["CommandLine"]
         main_port = int(self.win.info()["base_url"].rsplit(":", 1)[1].split("/")[0])
         assert f":{main_port}" not in procs[0]["CommandLine"].split("-R", 1)[1], "the -R target is the main port"
+        self.link_ok = True  # only a fully introduced link carries the scenarios that need one
 
     # -- S2 work both ways -------------------------------------------------------------------
     def _work(self, sender: Ctl, receiver: Ctl, sender_place: str, tag: str, read_path: str) -> dict:
