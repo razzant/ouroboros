@@ -152,7 +152,8 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                       or LLMClient._parse_tool_calls_from_content(
                           reply, {"get_time"}, think_opened=counted_think_opened(target, payload)))
             tool_calls = parsed.get("tool_calls") or []
-        if any(_call_name(call) == "get_time" for call in tool_calls):  # the one tool it offered, read or returned
+        # A call, and every call of the one tool it offered, read or returned: another beside it is no proof.
+        if tool_calls and all(_call_name(call) == "get_time" for call in tool_calls):
             result["tool_call_ok"] = True
         else:
             result["details"] = "Model returned text instead of tool_call"

@@ -2787,10 +2787,13 @@ def test_gemma4_reads_a_named_choice_strictly_and_a_later_call_indented_as_code_
     ('<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>', None, False),
     (None, [("get_time", "{}")], True),
     (None, [("read_file", '{"path": "a"}')], False),
-], ids=["get_time-in-the-text", "another-tool-in-the-text", "the-servers-get_time", "the-servers-other-tool"])
+    (None, [("get_time", "{}"), ("read_file", '{"path": "a"}')], False),
+], ids=["get_time-in-the-text", "another-tool-in-the-text", "the-servers-get_time", "the-servers-other-tool",
+        "the-servers-get_time-and-another"])
 def test_setups_test_passes_only_on_a_call_of_the_tool_it_offered(monkeypatch, tmp_path, content, tool_calls, passed):
     """Setup's Test offers ``get_time`` alone and passes only on a call of it, read from the text or returned by the
-    server (review nv-r13 §2): another tool's call is no proof the model calls tools as asked."""
+    server (review nv-r13 §2): another tool's call, alone or beside it (review nv-r16, Astra), is no proof the model
+    calls tools as asked."""
     from ouroboros import config, llm_attempt, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
