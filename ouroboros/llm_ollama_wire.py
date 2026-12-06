@@ -173,6 +173,14 @@ def native_messages(messages, image_urls=None, *, notice=None, paired=False):
     return result
 
 
+def ollama_exposure(candidate):
+    """Native thinking is the canonical reasoning field after translation; never rewrite the send."""
+    from ouroboros.model_send_seal import counted_wire_exposure
+
+    rows = [{**row, "reasoning": row["thinking"]} if "thinking" in row else row for row in candidate["messages"]]
+    return counted_wire_exposure({"messages": rows})
+
+
 def image_context(payload, urls):
     """Put the exact source URLs back on the final image rows for sizing and refusal attribution."""
     if not urls:

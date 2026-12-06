@@ -412,14 +412,15 @@ def _system_block_digests(message: Mapping[str, Any]) -> List[str]:
     return [_short(_sha(_content_identity([block]))) for block in (content if isinstance(content, list) else [content])]
 
 
-def _system_block_name(message: Mapping[str, Any], index: int) -> str:
+def _system_block_name(message: Mapping[str, Any], index: int, view: Any) -> str:
     """The changed block by the name the round facts already use for it (``context_view_facts.block_label``)."""
     content = message.get("content")
     blocks = content if isinstance(content, list) else [content]
     if not 0 <= index < len(blocks):
         return "removed block"
-    from ouroboros.context_view_facts import block_label
-    return block_label(message, index, blocks[index], None)
+    from ouroboros.context_view_facts import block_label, system_block_origins
+    origins = system_block_origins(message, getattr(view, "context_fit_plan", None), getattr(view, "active_context_mode", ""))
+    return block_label(origins, index)
 
 
 def route_key(model: Any, use_local: Any) -> str:
@@ -529,7 +530,8 @@ def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], diges
 
 
 def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools: Any, route: str,
-                        now: Optional[float] = None, usage: Any = None, use_local: Optional[bool] = None) -> dict:
+                        now: Optional[float] = None, usage: Any = None, use_local: Optional[bool] = None,
+                        *, view: Any = None) -> dict:
     """What the candidate does to its route's cached start, read from the host's own answered sends on that route.
 
     ``departs`` names the first place it differs from the last answered request on the same route, in the wire
@@ -572,7 +574,7 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
         old = base.get("blocks") or []
         index = next((i for i, (a, b) in enumerate(zip(old, record["blocks"])) if a != b), min(len(old), len(record["blocks"])))
         fact.update(departs="system", index=index, of=len(record["blocks"]),
-                    block=_system_block_name(messages[0], index) if record["blocks"] else "removed block")
+                    block=_system_block_name(messages[0], index, view) if record["blocks"] else "removed block")
     else:
         old, new = base.get("messages") or [], record["messages"]
         index = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), None)
@@ -652,7 +654,7 @@ def remember_attempt_prefix(ctx: Any, messages: Any = None) -> None:
         route = route_key(getattr(ctx, "active_model", ""), local)
         usage[ATTEMPT_PREFIX_KEY] = attempt_prefix_fact(slot, ctx.messages if messages is None else messages,
                                                         getattr(ctx, "tool_schemas", None), route, usage=usage,
-                                                        use_local=local)
+                                                        use_local=local, view=ctx)
     except Exception:  # a record of the send, never a condition of it
         usage.pop(ATTEMPT_PREFIX_KEY, None)
         log.debug("attempt prefix fact unavailable", exc_info=True)

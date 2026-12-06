@@ -19,6 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._tool_result_delivery_shared import read_ceiling as _ceiling
+
 from ouroboros import artifacts, config
 from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls, process_tool_results
 from ouroboros.tool_result_delivery import FULL_SOURCE_MARKER, FULL_SOURCE_UNAVAILABLE, RESULT_VIEW_MARKER
@@ -696,21 +698,6 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
 
 
 # --- the offered call is this task's own dispatch: Presence bindings and grants, consulted once, never executed -----
-
-def _ceiling(read_file=True, bindings=(), roots=("artifact_store",)):
-    """A synthetic Presence ceiling: ``read_file`` granted (with ``bindings``) or not, and read grants over ``roots``."""
-    from ouroboros.presence_authority import (PresenceArgumentBinding, PresenceCapabilityCeiling, PresenceResourceGrant,
-                                              PresenceToolGrant, presence_ceiling_payload)
-
-    zero = "0" * 64
-    provisional = PresenceCapabilityCeiling(
-        skill_name="synthetic-presence", skill_content_hash=zero, profile_fingerprint=zero, state_fingerprint=zero,
-        selection_fingerprint=zero, model_slot="main", inline_max_rounds=1,
-        tool_grants=(PresenceToolGrant("read_file", tuple(PresenceArgumentBinding((key,), "static", static_value=value)
-                                                          for key, value in bindings)),) if read_file else (),
-        resource_grants=tuple(PresenceResourceGrant(root, ("read",), ".") for root in roots), digest=zero)
-    return presence_ceiling_payload(provisional)
-
 
 # (stdout, stderr) of a stubbed check; the final marker is the check's own stderr, joined after "\n" as verify does.
 THREE_LINES = ("a" * 12_000 + "\n" + "b" * 12_000, TAIL_LINE)  # the natural reader starts at line 2

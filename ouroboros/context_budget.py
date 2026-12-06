@@ -47,9 +47,14 @@ HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
 START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``start_lease.KeptStart``).
+# Left on an assistant row whose native receipt a route change discarded. True: its replay was unconsumed, so the
+# exchange stays whole. "partial": the reply showed more than the row holds, so the row alone proves nothing.
+NATIVE_TOOL_FOLD_HOLD_KEY = "_native_tool_fold_hold"
+NATIVE_VISIBLE_SOURCE_KEY = "_native_visible_source"
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY})
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
+                                NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
@@ -455,7 +460,7 @@ def cited_declared_limit(said: Any, reply_allowance: int, *declarations: Any) ->
 MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_input", "cold_estimate"]
 ReclaimStatus = Literal[
     "applied", "no_eligible", "checkpoint_failed", "no_measurable_shrink", "binding_mismatch",
-    "no_op", "fit_rejected", "source_unavailable", "authored_note_required",
+    "no_op", "fit_rejected", "source_unavailable", "selection_not_exposed", "authored_note_required",
 ]
 
 
@@ -475,6 +480,8 @@ class ContextReclaimRequest:
     schema_names: Optional[Tuple[str, ...]] = None
     # Earlier notes (capsule units) the mind names to fold into its new note; every other note stays.
     replace_note_ids: Tuple[str, ...] = ()
+    # Completed units explicitly selected by fold_last_n, unlike its optional surrounding prose.
+    required_exposed_unit_ids: Tuple[str, ...] = ()
 
 
 def authored_view_fields(pending: Mapping[str, Any]) -> Dict[str, Any]:
@@ -483,7 +490,7 @@ def authored_view_fields(pending: Mapping[str, Any]) -> Dict[str, Any]:
     ``replace_note_ids`` existed, such as one restored after a pause, names no note to replace."""
     return {**{key: pending[key] for key in ("working_note", "expected_view_revision", "keep_unit_ids",
                                              "restore_unit_refs", "schema_names")},
-            "replace_note_ids": tuple(pending.get("replace_note_ids") or ())}
+            **{key: tuple(pending.get(key) or ()) for key in ("replace_note_ids", "required_exposed_unit_ids")}}
 
 
 @dataclass(frozen=True)
@@ -506,6 +513,8 @@ class ContextReclaimReceipt:
     fit: Optional[Dict[str, Any]] = None
     # An applied fold's replaced notes: ``{"checkpoint_ref", "notes": [{unit_id, raw_sha256, first_line}]}``.
     replaced_notes: Optional[Dict[str, Any]] = None
+    # Folded shown units whose prior reasoning carrier was not plainly replayed: ``{unit_id: replay_field}``.
+    replay_fields: Optional[Dict[str, str]] = None
 
 
 class SummarizerContextOverflow(RuntimeError):

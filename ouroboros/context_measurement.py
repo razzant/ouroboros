@@ -320,29 +320,13 @@ def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
     return 0 < asked[1] <= usable  # the one rule, the first count's and its reuse alike (Opus r12, A2)
 
 
-def estimate_context_prompt_tokens(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    *,
-    provider: str = "",
-    reasoning_effort: str = "",
-    chars: bool = False,
-    base_url: str = "",
-    api_surface: str = "",
-    schema_reference=None,
-) -> int:
-    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
-
-    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
-    own predicate) is sent a declared leading system message as one system message and a notice opening the task,
-    that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
-    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
-    included, is priced as it is sent, without the notice."""
+def _bounded_prompt_rows(rows):
+    """Normalize estimator rows without consulting a provider or touching the source."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
     )
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, IMAGE_BLOCK_CHAR_EQUIVALENT
+    from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT
 
     def project(value: Any, *, part: bool = False, envelope: bool = False) -> Any:
         if isinstance(value, list):
@@ -373,6 +357,13 @@ def estimate_context_prompt_tokens(
                 row[key] = project(child, part=key in ("content", "parts"))
         return row
 
+    return project(rows, envelope=True)
+
+
+def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="", base_url="", api_surface="",
+                             schema_reference=None):
+    """The canonical row positions and the route's whole estimator candidates."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
@@ -391,20 +382,103 @@ def estimate_context_prompt_tokens(
             if isinstance(block, dict) else block for block in message["content"]]}
             if isinstance(message.get("content"), list) else message for message in rows]
 
-    def serialized(projected_messages: Any, projected_tools: Any) -> str:
-        text = _compact_json({"messages": project(projected_messages, envelope=True), "tools": projected_tools})
-        counted("request_serializations", key=hash(text))
-        return text
-
-    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort, api_surface=api_surface,
+    canonical = visible(messages)
+    shapes = _request_shapes(canonical, tools, provider, reasoning_effort, api_surface=api_surface,
                              schema_reference=schema_reference)
     if sends_local_copy(provider, base_url):  # from the declarations visible() drops
         from ouroboros.llm_openai_compatible import project_route_system
 
         local = project_route_system({"provider": provider, "base_url": base_url}, messages)
         shapes = ((visible(local), shapes[0][1]),) if local is not messages else shapes
+    return canonical, shapes
+
+
+def estimate_context_prompt_tokens(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    *,
+    provider: str = "",
+    reasoning_effort: str = "",
+    chars: bool = False,
+    base_url: str = "",
+    api_surface: str = "",
+    schema_reference=None,
+) -> int:
+    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
+
+    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
+    own predicate) is sent a declared leading system message as one system message and a notice opening the task,
+    that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
+    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
+    included, is priced as it is sent, without the notice."""
+    def serialized(projected_messages: Any, projected_tools: Any) -> str:
+        text = _compact_json({"messages": _bounded_prompt_rows(projected_messages), "tools": projected_tools})
+        counted("request_serializations", key=hash(text))
+        return text
+
+    _, shapes = _prompt_estimator_shapes(messages, tools, provider=provider, reasoning_effort=reasoning_effort,
+                                        base_url=base_url, api_surface=api_surface, schema_reference=schema_reference)
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
+
+
+def _prompt_row_chars(row):
+    """Canonical producer weights and the whole row's characters in the compact JSON."""
+    if row.get("role") == "system" and isinstance(row.get("content"), list) and row["content"]:
+        blocks = tuple(len(_compact_json(block)) for block in row["content"])
+        return blocks, len(_compact_json({**row, "content": []})) + sum(blocks) + len(blocks) - 1
+    chars = len(_compact_json(row))
+    return (chars,), chars
+
+
+def producer_prompt_chars(messages, tools, **route):
+    """Canonical row/block weights, message-body budget, declarations and total for one estimate.
+
+    Uses the same bounded representation and longest *whole* route shape as the fit estimate;
+    declarations come from that shape, not the maximum declarations of a different one. The
+    message-body budget excludes the outer array and its commas. Row/block framing, including
+    any route-added material without an attributable slot, is accounted for by the caller.
+    """
+    canonical, shapes = _prompt_estimator_shapes(messages, tools, **route)
+    canonical_sizes = [_prompt_row_chars(row) for row in _bounded_prompt_rows(canonical)]
+    canonical_body = sum(size for _weights, size in canonical_sizes)
+
+    def dimensions(shape):
+        rows, declarations = shape
+        punctuation = 2 + max(0, len(rows) - 1)  # the messages array's brackets and commas
+        body = canonical_body if rows is canonical else len(_compact_json(_bounded_prompt_rows(rows))) - punctuation
+        schemas = len(_compact_json(declarations))
+        return body + punctuation + schemas, body, schemas if declarations else 0
+
+    members, body, schemas = max(map(dimensions, shapes), key=lambda size: size[0])
+    framing = len(_compact_json({"messages": [], "tools": []})) - 4  # exclude both empty array values
+    return [weights for weights, _size in canonical_sizes], body, schemas, members + framing
+
+
+def reconcile_prompt_parts(parts, body, schemas, total, density):
+    """Attribute shares of one estimate, never charge a separate prompt envelope for a part."""
+    # Transformations can shrink canonical rows or add unmapped material. Bound the former
+    # proportionately; leave the latter and all common framing unassigned to transcript owners.
+    weight = sum(chars for _kind, _name, _rows, chars in parts)
+    apportioned = min(weight, body)
+    pieces = [("tool schemas", "tool schemas", (), schemas)]
+    before, through = 0, 0
+    for kind, name, rows, chars in parts:
+        through += chars
+        share = through * apportioned // weight if weight else 0
+        pieces.append((kind, name, rows, share - before))
+        before = share
+    frame = "request framing and unattributed projection"
+    pieces.append((frame, frame, (), total - schemas - apportioned))
+    # Apply the whole estimator's char→token rounding and density to cumulative positions;
+    # adjacent differences telescope even when many small parts carry fractions of a token.
+    previous, through, priced = 0, 0, []
+    for kind, name, rows, chars in pieces:
+        through += chars
+        tokens = math.ceil(((through + 3) // 4) * density)
+        priced.append((kind, name, rows, tokens - previous))
+        previous = tokens
+    return priced
 
 
 def sends_local_copy(provider: str, base_url: str) -> bool:

@@ -25,6 +25,7 @@ from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
 )
+from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -469,14 +470,7 @@ class _OpenAICompatibleLaneMixin:
             if not isinstance(message, dict):
                 continue
             message.pop("reasoning_content", None)
-            flat, details = message.get("reasoning"), message.get("reasoning_details")
-            # Drop only a complete exact text duplicate. All ordered entries must
-            # qualify; signed details and unknown metadata remain byte-identical.
-            if (message.get("role") == "assistant"
-                    and isinstance(flat, str) and flat and isinstance(details, list) and details
-                    and all(isinstance(entry, dict) and entry.get("type") == "reasoning.text"
-                            and isinstance(entry.get("text"), str) for entry in details)
-                    and "".join(entry["text"] for entry in details) == flat):
+            if redundant_reasoning_text(message):
                 message.pop("reasoning")
         effort = normalize_reasoning_effort(reasoning_effort)
         raw_return_reasoning = runtime_setting("OUROBOROS_RETURN_REASONING")

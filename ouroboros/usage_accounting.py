@@ -334,6 +334,7 @@ class PhysicalAttemptCapture:
     context_window_tokens_exact: Optional[int] = None
     provider_reported_cost_only: bool = False
     candidate_image_digests: Optional[tuple[str, ...]] = None
+    api_surface: str = ""  # the dispatched request's receipt binding, not the fit plan
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -1387,6 +1388,7 @@ def _record_attempt_capture(
         attempt_id=reservation.attempt_id,
         model=reservation.model,
         provider=reservation.provider,
+        api_surface=(request.provider_receipt_binding or {}).get("api_surface") or "",
         state=state,  # type: ignore[arg-type]
         candidate_measurement_kind=request.candidate_measurement_kind,
         max_completion_tokens=max(0, int(request.max_completion_tokens or 0)),

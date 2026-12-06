@@ -48,6 +48,9 @@ from ouroboros.transport_custody import legacy_transport_round, restore_transpor
 _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", "_result_review_refused",
                         "_result_review_revision_asked")
 
+_CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
+                             "_historical_author_inputs", "_pending_owner_dialogue", "_mark_changes_since",
+                             *_SEND_OBSERVER_KEYS, "_capability_breakage_told")  # Resume tells only new breakage.
 log = logging.getLogger(__name__)
 
 
@@ -246,11 +249,8 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                               else getattr(plan, "start", None) or ("", "")),
         # Exposure facts gate automatic compaction; a resumed task keeps them, and the journal boundary of its first
         # memory capture, from which mark changes are read again after a new capture (``mark_anchors``).
-        "context_observations": {key: getattr(ctx, key) for key in (
-            "_last_context_observation", "_inspected_context_view", "_pending_compaction",
-            "_historical_author_inputs", "_pending_owner_dialogue", "_mark_changes_since", *_SEND_OBSERVER_KEYS,
-            "_capability_breakage_told",  # what this work was told of broken capabilities: a resume tells the rest
-        ) if getattr(ctx, key, None) is not None},
+        "context_observations": {key: value for key in _CONTEXT_OBSERVATION_KEYS
+                                 if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
         **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
@@ -1243,16 +1243,17 @@ def park_for_left_review(tools: Any, limit_ctx: Any, content: Any, emit_progress
 
 
 def restore_continuation_state(tools: Any, state: dict, messages: list, trace: dict,
-                               usage: dict, seen: set) -> None:
-    """Rebind the saved cognition onto the live loop objects (shared by every
-    same-ID continuation). Python handles (browser, executors, services) are
-    NOT restored: they died with the previous process and stay invalidated."""
+                               usage: dict, seen: set, *, context_source_task_id: str | None = None) -> None:
+    """Restore saved cognition onto the live loop objects for every continuation.
+    Only frozen working recovery can bind another exposure source task, granting no other authority.
+    Python handles (browser, executors, services) are not restored and stay invalidated."""
     from ouroboros.continuation_tools import restore_schema_choices
     from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate
     from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY  # a round's refusal record: this process's only
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
     from ouroboros.model_wait import adopt_handoff_clock, budget_paused_seconds
     from ouroboros.settings_integrity import restore_cognition
+    from ouroboros.context_source_view import restore_context_exposure
 
     ctx = tools._ctx
     restore_cognition(state.get("cognition"))
@@ -1261,10 +1262,10 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     for key in ("_nanny_metered_progress", "_nanny_delegate_baseline"):
         setattr(ctx, key, (state.get("nanny_activity") or {}).get(key, {}))
     for key, value in (state.get("context_observations") or {}).items():
-        if key in {"_last_context_observation", "_inspected_context_view", "_pending_compaction", "_historical_author_inputs",
-                   "_pending_owner_dialogue", "_mark_changes_since", "_capability_breakage_told", *_SEND_OBSERVER_KEYS}:
+        if key in _CONTEXT_OBSERVATION_KEYS:
             setattr(ctx, key, value)
     messages[:] = state["messages"]
+    restore_context_exposure(ctx, messages, source_task_id=context_source_task_id)
     restore_schema_choices(ctx, state)
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})

@@ -466,11 +466,12 @@ PROCESSING_WORDS = {"standard": "Standard", "fast": "Fast", "economy": "Flex (ec
 def restore_current(ctx: Any, messages: list | None = None) -> bool:
     """Restore a newer durable primary; report whether it replaced the saved acting route."""
     if apply_current(ctx):
-        from ouroboros.llm import LLMClient
+        from ouroboros.loop_routes import working_messages_on_model_switch
 
         if messages is not None:
-            messages[:] = LLMClient.sanitize_reasoning_on_model_switch(
-                messages, ctx.active_model, ctx.active_model_override)
+            messages[:] = working_messages_on_model_switch(
+                messages, ctx.active_model, ctx.active_model_override,
+                source_target=(getattr(ctx, "drive_root", None), getattr(ctx, "task_id", "")))
         ctx.active_model, ctx.active_use_local = ctx.active_model_override, ctx.active_use_local_override
         return True
     return False
