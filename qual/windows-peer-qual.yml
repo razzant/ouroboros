@@ -1,0 +1,139 @@
+# Qualification of a real native-Windows <-> Linux Ouroboros pair (#4963, PLAN.md §5).
+# Lives only on the QA branch qa/windows-peer-qual (as .github/workflows/windows-peer-qual.yml) with qual/ next
+# to it; nothing here is part of the product. It tests the product branch named below at an exact commit.
+# Windows side: the runner itself, native Python, System32 OpenSSH. Linux side: Ubuntu 24.04 cloud image under
+# QEMU (TCG; real Linux kernel and sshd), reachable only through QEMU user-net forwards bound to 127.0.0.1.
+# Synthetic data only; no repository secret is read; the guest clones the public repository.
+name: windows-peer-qual
+
+on:
+  push:
+    branches: [qa/windows-peer-qual]
+  workflow_dispatch:
+    inputs:
+      product_ref:
+        description: Product branch or commit to qualify
+        default: windows-peer-4963
+      only:
+        description: Comma list of scenarios (empty = all)
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  qual:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: '1'
+      PRODUCT_REF: ${{ inputs.product_ref || 'windows-peer-4963' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@v4
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ env.PRODUCT_REF }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+
+      - name: Windows side dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        run: |
+          git checkout -B ouroboros
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+          "QUAL_SHA=$(git rev-parse HEAD)" | Out-File -Append $env:GITHUB_ENV
+
+      - name: QEMU and the Ubuntu cloud image
+        shell: pwsh
+        run: |
+          choco install qemu -y --no-progress | Out-Null
+          "C:\Program Files\qemu" | Out-File -Append $env:GITHUB_PATH
+          $img = "$env:RUNNER_TEMP\noble.img"
+          curl.exe -fsSL -o $img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+          & "C:\Program Files\qemu\qemu-img.exe" resize $img 16G
+
+      - name: Keys, alias and NoCloud seed
+        shell: pwsh
+        run: python harness/qual/prepare.py --seed "$env:RUNNER_TEMP\seed" --sha $env:QUAL_SHA
+
+      - name: Boot the Linux guest (provisions itself from the seed)
+        shell: pwsh
+        run: |
+          $seed = "$env:RUNNER_TEMP\seed"
+          Start-Process -FilePath python -ArgumentList '-m','http.server','8099','--bind','127.0.0.1','--directory',$seed -WindowStyle Hidden
+          $qargs = @('-machine','q35','-accel','tcg,thread=multi','-cpu','max','-smp','4','-m','6144',
+                    '-drive',"file=$env:RUNNER_TEMP\noble.img,if=virtio,format=qcow2",
+                    '-netdev','user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799',
+                    '-device','virtio-net-pci,netdev=n0',
+                    '-smbios','type=1,serial=ds=nocloud;s=http://10.0.2.2:8099/',
+                    '-display','none','-serial',"file:$env:RUNNER_TEMP\guest-serial.log")
+          Start-Process -FilePath qemu-system-x86_64 -ArgumentList $qargs -WindowStyle Hidden
+
+      - name: Start the Windows side
+        shell: pwsh
+        working-directory: ouroboros
+        run: |
+          Start-Process -FilePath .venv\Scripts\python.exe -ArgumentList @('..\harness\qual\side.py','--role','windows',
+            '--repo','.','--root',"$env:RUNNER_TEMP\wroot",'--ctl-port','8798') `
+            -RedirectStandardOutput "$env:RUNNER_TEMP\side-win.out" -RedirectStandardError "$env:RUNNER_TEMP\side-win.err" -WindowStyle Hidden
+
+      - name: Wait for both sides (guest under TCG is slow)
+        shell: pwsh
+        timeout-minutes: 75
+        run: |
+          foreach ($u in 'http://127.0.0.1:8798/info','http://127.0.0.1:2224/info') {
+            while ($true) { try { Invoke-RestMethod $u -TimeoutSec 10 | ConvertTo-Json -Depth 4; break } catch { Start-Sleep 15 } }
+          }
+
+      - name: Scenarios
+        id: scenarios
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 60
+        env:
+          QUAL_REPO: ${{ github.workspace }}\ouroboros
+          ONLY: ${{ inputs.only || '' }}
+        run: >-
+          ouroboros\.venv\Scripts\python.exe harness\qual\coordinator.py --win http://127.0.0.1:8798
+          --linux http://127.0.0.1:2224 --out qual-out --only "$env:ONLY"
+
+      - name: Collect guest facts
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force qual-out | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\guest-serial.log","$env:RUNNER_TEMP\side-win.out","$env:RUNNER_TEMP\side-win.err" qual-out -ErrorAction SilentlyContinue
+          & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes qualpeer "cat ~/side.log /var/log/qual-provision.log 2>/dev/null | tail -n 400" > qual-out\guest-side.log 2>&1
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: python harness/qual/summarize.py qual-out/report.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-peer-qual
+          path: qual-out
+          retention-days: 14
+
+      - name: Verdict
+        if: steps.scenarios.outcome != 'success'
+        shell: pwsh
+        run: exit 1
