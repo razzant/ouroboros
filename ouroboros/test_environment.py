@@ -247,6 +247,7 @@ RETENTION_MARKER = "OUROBOROS_RETAINED.txt"
 SCRATCH_MARKER = "OUROBOROS_TEST_SCRATCH.txt"
 # Logical ownership is outside the workspace handed to a session or a top-level gate.
 SCRATCH_CONTAINER_MARKER = ".ouroboros-scratch"
+PREFLIGHT_OWNER_MARKER = ".ouroboros-preflight-owner.json"
 SCRATCH_WORKSPACE = "w"
 
 
@@ -470,6 +471,10 @@ def gate_root(*, evidence=None) -> Path:
         container = Path(tempfile.mkdtemp(prefix="obs-preflight-", dir=default_temp_parent())).resolve()
         identity = new_scratch_identity(container)
         write_scratch_marker(container, identity["nonce"])
+        with (container / PREFLIGHT_OWNER_MARKER).open("xb") as stream:
+            stream.write((f'{{"pid": {os.getpid()}}}\n').encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
         root = container / SCRATCH_WORKSPACE
         root.mkdir()
         if evidence is not None:
@@ -529,8 +534,10 @@ def isolated_environment(root: Path, repo: Path, *, source=None, keep=(), create
     for opt_key, env_key in (("OUROBOROS_SHARED_UV_CACHE_DIR", "UV_CACHE_DIR"),
                              ("OUROBOROS_SHARED_PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_BROWSERS_PATH")):
         shared = str(src.get(opt_key) or "").strip()
-        if shared and Path(shared).is_dir():
-            env[env_key] = shared
+        if shared:
+            resolved = Path(shared).resolve()
+            if resolved.is_dir():
+                env[env_key] = str(resolved)
     env.update({
         "OUROBOROS_REPO_DIR": str(repo),
         "OUROBOROS_SETTINGS_PATH": str(root / "data" / "settings.json"),

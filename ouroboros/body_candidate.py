@@ -1106,16 +1106,15 @@ def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
         raw = checkout_work(path)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
-        files = [*raw["untracked"], *raw["ignored"]]
-        loose = [rel for rel in files
+        loose = [rel for rel in raw["untracked"]
                  if not _patch_exclude_reason(rel) or ("/" not in rel and not (path / rel).is_dir()
                                                        and _patch_exclude_reason(rel).startswith("top-level"))]
         serving = pathlib.Path(str(row["repo_dir"]))
         # Only the serving checkout establishes adoption. Another candidate or a
         # temporary child's branch can retain this tip without ever having adopted it.
         ahead = _git(serving, "rev-list", "--count", raw["tip"], "--not", "HEAD").stdout.strip()
-        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"],
-                "unadopted_commits": int(ahead or 0), "excluded": sorted(set(files) - set(loose))}
+        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"], "ignored": raw["ignored"],
+                "unadopted_commits": int(ahead or 0), "excluded": sorted((set(raw["untracked"]) - set(loose)) | set(raw["ignored"]))}
     except Exception as exc:
         return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1124,7 +1123,7 @@ def checkout_work(path: pathlib.Path) -> Dict[str, Any]:
     """A checkout's raw state beyond its HEAD, no path judged by its name: changed tracked paths,
     untracked and ignored files, and its tip. A failed read raises."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", env=env).stdout
+    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=env).stdout
     ignored = _wt._git_env(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env).stdout
     tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
                if chunk and not chunk.startswith(b"??")]
@@ -1310,12 +1309,9 @@ def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Opt
     if verdict.get("reason") == "preserved_on_pin":
         if not verdict.get("signature") or _work_signature(row, now) != verdict["signature"]:
             return False
-    if verdict.get("caches"):
-        from ouroboros.workspace_residual import capture_workspace_to_container
-        capture_workspace_to_container(_wt._data_dir(data_dir), str(row.get("task_id") or ""), pathlib.Path(str(row["path"])),
-                                       {"tip": now.get("tip"), "tracked": [], "untracked": []}, list(verdict["caches"]),
-                                       source_tag=f"body-{str(row.get('candidate_id') or 'cand')[:12]}")
-    return True
+    from ouroboros.workspace_residual import finalize_body_candidate_capture
+
+    return finalize_body_candidate_capture(_wt._data_dir(data_dir), row, verdict, now)
 
 
 def _retained_scratch(row: Dict[str, Any], *, classify: bool = False, data_dir=None, record_witness: bool = True) -> bool:

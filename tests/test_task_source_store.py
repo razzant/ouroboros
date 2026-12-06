@@ -112,9 +112,33 @@ def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tm
 
     out_root = core._code_search(ctx, needle, root="artifact_store")
     assert needle in out_root
+    assert "stat_error" not in out_root
     out_dir = core._code_search(ctx, needle, path="source_handles/context_checkpoints", root="artifact_store")
     assert needle in out_dir
     assert not (artifacts.task_artifacts_dir(data, tid, create=False) / ref["path"]).exists()
+
+    # Virtual listing/reading covers both workspace_residual and packed archives without materializing,
+    # emits truncation markers over max_entries, and ignores unrelated project sources.sqlite files.
+    from ouroboros.tools import core_file_tools
+    (repo / "sources.sqlite").write_bytes(b"SQLite format 3\0unrelated project db")
+    assert needle in core._code_search(ctx, needle, path=".", root="runtime_data")
+    tss.put_source(data, tid, "workspace_residual/copy-1/manifest.json",
+                   json.dumps({"token": "RESIDUAL_SEARCH_TOK"}).encode("utf-8"),
+                   category="workspace_residual", source_id="res-1")
+    art_root = artifacts.task_artifacts_dir(data, tid, create=False)
+    listed_root = core_file_tools._list_dir(art_root, ".")
+    assert "source_handles/" in listed_root and "workspace_residual/" in listed_root
+    res_bytes = core_file_tools._read_source_text(art_root / "workspace_residual/copy-1/manifest.json", {})
+    assert "RESIDUAL_SEARCH_TOK" in res_bytes
+    assert "RESIDUAL_SEARCH_TOK" in core._code_search(ctx, "RESIDUAL_SEARCH_TOK", root="artifact_store")
+    assert not (art_root / "workspace_residual").exists()
+
+    # Truncation marker over max_entries on virtual directory.
+    for idx in range(4):
+        tss.put_source(data, tid, f"source_handles/context_checkpoints/m-{idx}.json", b"{}",
+                       category="context_checkpoints", source_id=f"m-{idx}")
+    truncated_list = core_file_tools._list_dir(art_root, "source_handles/context_checkpoints", max_entries=2)
+    assert truncated_list[-1] == "...(truncated at 2)"
 
 
 def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):

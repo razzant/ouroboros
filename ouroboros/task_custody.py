@@ -101,8 +101,7 @@ _TRASH_DIR = pathlib.Path("state") / "custody_trash"
 UNREAD_MAIL_KINDS = frozenset({"owner_text", "task_message", "quiz_answer", "quiz_closed", "card_input", "relay_entry"})
 OWNER_MAIL_KINDS = frozenset({"owner_text", "quiz_answer", "quiz_closed", "card_input"})  # what the owner authored
 # A store's own bookkeeping and non-deliverable subtrees (inputs, media, sources).
-_STORE_BOOKKEEPING = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock",
-                                ".scratch_manifest.json", "verification_receipts.jsonl"})
+_STORE_BOOKKEEPING = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock", ".scratch_manifest.json", "verification_receipts.jsonl"})
 _STORE_INPUT_SUBTREES = frozenset({"attachments", "chat_media", "source_handles"})
 _SETTLED = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})
 _INPUT_FIELDS = ("task_contract", "attachment_manifest", "attachment_manifest_ref", "metadata")
@@ -807,7 +806,7 @@ def _obligations(source: pathlib.Path, current: Dict[str, Any], child: Dict[str,
 
 def _listed(source: pathlib.Path) -> Dict[str, pathlib.Path]:
     """The regular files SOURCE holds outside its bookkeeping and input subtrees."""
-    from ouroboros.artifacts import iter_artifact_tree
+    from ouroboros.artifacts import SOURCE_CONTAINER_FILES, iter_artifact_tree
     from ouroboros.store import is_wal_index  # a leftover WAL index: shared memory, never read nor copied
 
     if not (source.exists() or source.is_symlink()):
@@ -819,6 +818,7 @@ def _listed(source: pathlib.Path) -> Dict[str, pathlib.Path]:
         for path in iter_artifact_tree(source):
             rel = path.relative_to(source).as_posix()
             if path.is_symlink() or not path.is_file() or path.name in _STORE_BOOKKEEPING \
+                    or ("/" not in rel and path.name in SOURCE_CONTAINER_FILES) \
                     or rel.split("/", 1)[0] in _STORE_INPUT_SUBTREES or is_wal_index(path):
                 continue
             listed[rel] = path
@@ -1095,8 +1095,9 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
         from ouroboros.workspace_residual import try_adopt_unadopted_drive
 
-        if not try_adopt_unadopted_drive(canonical, drive, task_id, stop=stop, budget=adopt_budget):
-            raise _Retained("child_result_unadopted")
+        adopt_res = try_adopt_unadopted_drive(canonical, drive, task_id, stop=stop, budget=adopt_budget)
+        if adopt_res != "adopted":
+            raise _Retained("adoption_deferred" if adopt_res == "deferred" else "child_result_unadopted")
         current = load_task_result(canonical, task_id, strict=True) or {}
         cancelled = cancellation_blocks_child_result(current)
         if not cancelled and not _copied_back(drive, current):
@@ -1165,6 +1166,8 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     if carried is None:
         raise _Retained("raw_evidence_uncustodied")  # the gap is on the row, the retry owner's now
     fence()
+    from ouroboros.task_source_views import merge_child_container
+    carried += merge_child_container(canonical, drive, task_id, error_cls=lambda _e: _Retained("child_artifact_store_unreadable"))
     source = drive / _ARTIFACTS_DIR / task_id
     published = _publish(canonical, task_id, prepared["plan"])
 
@@ -1229,7 +1232,7 @@ def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
 TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy",
                                    "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use",
                                    "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed",
-                                   "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied"})
+                                   "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied", "adoption_deferred"})
 
 
 def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path, drive: pathlib.Path) -> list:
@@ -1376,7 +1379,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
         occupants = _occupants(drive, tid)
         prepared = [_prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
                                       admission_rollback=admission_rollback and occupant == tid, stop=closed,
-                                      adopt_budget=adopt_budget if occupant == tid else None)
+                                      adopt_budget=adopt_budget)
                     for occupant in occupants]
         if closed():
             raise _Retained("generation_closed")

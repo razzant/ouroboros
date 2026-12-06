@@ -1075,7 +1075,10 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 541 -> 542: pending answers to a particular child Resume, owned by the requesting task drive.
 # 542 -> 543: a skill review tool job's receipt ``state/review_ledger/skill_jobs/*`` (``skill_review_history``), its own row.
 # 543 -> 544: the already-written CR-faithful ``plan-evidence-exact-*.txt`` view now has its inventory row (#4606).
-EXPECTED_SCAN_PATHS = 544
+# 544 -> 548: PR 1 storage sources & custody writers (``state/storage_write_amp.json``,
+# ``state/child_ref_promotion_cursor.json``, ``task_results/artifacts/*/sources.sqlite``,
+# ``task_results/artifacts/residual-*/sources.sqlite``), all documented in PERSISTENCE.md.
+EXPECTED_SCAN_PATHS = 548
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

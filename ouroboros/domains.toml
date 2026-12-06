@@ -673,6 +673,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/evidence_pack_publication.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
 "ouroboros/task_source_store.py" = "D16"
+"ouroboros/task_source_views.py" = "D16"
 "ouroboros/evidence_part_cache.py" = "D16"
 "ouroboros/evidence_xz.py" = "D16"
 "ouroboros/evidence_packer.py" = "D16"

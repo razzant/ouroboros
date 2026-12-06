@@ -421,7 +421,7 @@ def _loose_task_ids(root: pathlib.Path, stop: Optional[Callable[[], bool]] = Non
             for entry in entries:
                 if stop is not None and stop():
                     return ids
-                if entry.name not in known and entry.is_dir(follow_symlinks=False) and (not checkpoints or _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints") or tss.has_source_container(entry.path)):
+                if entry.name not in known and entry.is_dir(follow_symlinks=False) and (not checkpoints or _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints") or tss.has_packable_container(entry.path)):
                     ids.add(entry.name)
     return ids
 
@@ -464,7 +464,7 @@ def _task_loose(root: pathlib.Path, task_id: str) -> bool:
 
     art = task_artifact_dir_path(root, task_id, create=False)
     try:
-        return _is_directory(root / "observability" / "calls" / task_id) or _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tss.has_source_container(art)
+        return _is_directory(root / "observability" / "calls" / task_id) or _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tss.has_packable_container(art)
     except OSError:
         return True  # candidate, not an absence: the pass lists the task, retaining a fault by name
 
@@ -846,14 +846,7 @@ def _legacy_keep_rows(txn) -> tuple[dict, bool]:
 
 
 class PackSweep:
-    """The keep-set of one pass: blobs the manifests of tasks whose row is live or under an open review/council
-    (``keep_rows``) reference, read once, outside the deletion locks and before the pass's first unlink
-    (``take_keep``: the first pack is written without it). A blob such a task shares with a packed one stays loose
-    until the sharer's own pass. The census is never refreshed: a blob a manifest names after it may leave with a
-    task this pass packs and is then read from that task's verified pack, as a terminal task resumed after the
-    census reads its packed blobs from the pack. Store-less folders are neither packed nor kept. A sharer whose
-    manifests cannot be read now has references no one knows (``unknown``): every loose blob stays for that pass,
-    while packs are still published and checkpoint handles, which no other task names, still leave."""
+    """Monotonic pass keep-set via ``take_keep`` and additive ``refresh_legacy_backfill``."""
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
         self.keep: set = set()
@@ -869,29 +862,36 @@ class PackSweep:
         self.newest_pack: Optional[float] = None
 
     def take_keep(self) -> None:
-        if self.rows is None:
-            self.taking = True
+        if self.rows is not None:
+            return
+        self.taking = True
+        try:
             self._manifest_unknown = False
             with store.open_store(self.root, write=False) as txn:
                 rows = keep_rows(self.root, txn=txn)
                 self.legacy_rows, self.legacy_backfill = _legacy_keep_rows(txn)
             self.unknown = self.legacy_backfill
             self.collect_keep({**rows, **self.legacy_rows})
+        finally:
             self.taking = False
 
     def refresh_legacy_backfill(self) -> None:
-        """Clear ``unknown`` across portions once ``legacy_backfill`` finishes."""
+        """Additively fold legacy keep-rows once backfill completes while keeping prior holds."""
         if self.rows is None or not self.legacy_backfill:
             return
         with store.open_store(self.root, write=False) as txn:
-            _, backfill = _legacy_keep_rows(txn)
-        if not backfill:
-            self.rows = None
-            self.take_keep()
+            legacy_rows, backfill = _legacy_keep_rows(txn)
+        if backfill:
+            return
+        self.legacy_backfill = False
+        self.legacy_rows = legacy_rows
+        if extra := {t: r for t, r in legacy_rows.items() if t not in self.rows}:
+            self.collect_keep(extra)
+        self.unknown = self._manifest_unknown
 
-    def collect_keep(self, rows: Dict[str, Optional[tuple]]) -> None:
-        keep = set()
-        for task, row in rows.items():
+    def collect_keep(self, new_rows: Dict[str, Optional[tuple]]) -> None:
+        keep, rows = set(self.keep), dict(self.rows or {})
+        for task, row in new_rows.items():
             if row is None or (_packable(row) and task not in self.legacy_rows):
                 continue
             try:
@@ -917,9 +917,9 @@ class PackSweep:
                 self.sharers.add(task)
                 if refs is None:
                     self._manifest_unknown = True
-                    self.unknown = True
                 keep.update(sha for _, sha, _ in refs or ())
         self.keep, self.rows = keep, rows
+        self.unknown = self._manifest_unknown or self.legacy_backfill
 
     def holds(self, task: str) -> bool:
         """Whether the keep-set holds TASK's own references: its blobs wait for the next pass's."""

@@ -18,13 +18,15 @@ from ouroboros.task_results import write_task_result
 
 
 def _packed(root, task="wanted"):
+    from ouroboros import task_source_store as tss
+
     raw = b"exact checkpoint bytes"
     ref = artifacts.store_actor_source_bytes(root, task, category="context_checkpoints", source_id="record",
                                              data=raw, extension="json")
     loose = artifacts.task_artifact_dir_path(root, task) / ref["path"]
     pack, sidecar = packs.write_pack(root, task, 1, [{"sha256": ref["sha256"], "size": len(raw),
-        "kind": packs.CHECKPOINT, "path": ref["path"], "source": loose}])
-    loose.unlink()
+        "kind": packs.CHECKPOINT, "path": ref["path"], "source": tss.container_path_for_task(root, task), "container": True}])
+    tss.delete_source(root, task, ref["path"])
     return ref, raw, loose, pack, sidecar
 
 
@@ -90,8 +92,10 @@ def test_confined_and_existing_source_fallback_outcomes(tmp_path, fault, metadat
             reader(root, "wanted", ref["path"], **kwargs)
             _finish_stream_lease(pack)
         if fault == "loose_good":
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(raw)
         if fault in {"loose_bad", "bad_loose_missing_pack"}:
+            loose.parent.mkdir(parents=True, exist_ok=True)
             loose.write_bytes(b"wrong")
         if fault == "pack_bad":
             pack.write_bytes(b"broken stream")
@@ -226,6 +230,25 @@ def test_trusted_placement_selection_cannot_reopen_swapped_pack_directory(tmp_pa
     with pytest.raises(OSError):
         packs.handle_bytes(root, "wanted", ref["path"], anchor=root)
     assert selected == [pack]
+
+
+def test_confined_container_refuses_symlink_directory(tmp_path):
+    from tests.test_task_download_confinement import _junction_or_link
+
+    root = tmp_path / "data"
+    raw = b"confined container payload"
+    ref = artifacts.store_actor_source_bytes(root, "wanted", category="context_checkpoints",
+                                             source_id="c1", data=raw, extension="json")
+    assert packs.handle_bytes(root, "wanted", ref["path"], anchor=root) == raw
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    task_art = artifacts.task_artifact_dir_path(root, "wanted", create=False)
+    (outside / "sources.sqlite").write_bytes((task_art / "sources.sqlite").read_bytes())
+    task_art.rename(tmp_path / "real_task")
+    _junction_or_link(task_art, outside)
+    with pytest.raises(OSError):
+        packs.handle_bytes(root, "wanted", ref["path"], anchor=root)
 
 
 @pytest.mark.parametrize("placement", ["headless", "legacy"])

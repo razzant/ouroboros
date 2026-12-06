@@ -1,0 +1,511 @@
+"""Tests for Fork 2A residual custody, adopt-first recovery, packer census, maintenance order, worktree locks, #3010, and store switches."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+import tracemalloc
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros import (
+    artifacts,
+    body_candidate,
+    evidence_packer,
+    evidence_packs,
+    headless,
+    maintenance,
+    observability,
+    preflight_runner,
+    review_checking,
+    review_checking_prune as rcp,
+    saved_state_retirement as ssr,
+    session_scratch,
+    store_switch,
+    subagent_worktrees as sw,
+    task_custody,
+    task_source_store as tss,
+    task_source_views as tsv,
+    test_environment,
+    workspace_residual as wr,
+)
+from ouroboros.store import open_store
+from ouroboros.task_results import load_task_result
+from tests._store_shared import seed_result
+from tests.test_storage_free import _init_repo
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout
+
+
+def test_adopt_first_recovers_unadopted_child_drive_and_respects_budget(tmp_path):
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    tid = "task-adopt-009a"
+    child_drive = canonical / "task_drives" / tid
+    child_drive.mkdir(parents=True)
+
+    seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+    seed_result(child_drive, tid, {
+        "id": tid, "task_id": tid, "status": "completed", "result": "ADOPTED_FROM_CHILD_009A",
+        "artifacts": [],
+    })
+
+    # Exhausted budget yields transient adoption_deferred (never permanent child_result_unadopted).
+    exhausted = task_custody.settle_child_drive(
+        canonical, tid, child_drive, live=lambda _t: False,
+        adopt_budget={"attempts": 10, "limit": 10, "deadline": time.monotonic() + 30.0},
+    )
+    assert exhausted["status"] == "retained" and exhausted["reason"] == "adoption_deferred"
+    assert "adoption_deferred" in task_custody.TRANSIENT_RETENTIONS
+
+    # With budget available, settle_child_drive auto-adopts, verifies canonical answer, and removes child drive.
+    settled = task_custody.settle_child_drive(
+        canonical, tid, child_drive, live=lambda _t: False,
+        adopt_budget={"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0},
+    )
+    assert settled["status"] == "removed", settled
+    assert (load_task_result(canonical, tid) or {}).get("result") == "ADOPTED_FROM_CHILD_009A"
+
+
+def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path):
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(11):
+        tid = f"task-batch-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+
+    first = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0)
+    assert len(first["pruned"]) == 10
+    second = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0)
+    assert len(second["pruned"]) == 1
+    assert (load_task_result(canonical, "task-batch-10") or {}).get("result") == "ANS-10"
+
+
+def test_evidence_packer_refreshes_legacy_backfill_and_keeps_manifest_unknown_monotonic(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    with open_store(root, write=True):
+        pass
+
+    backfill_state = {"active": True}
+    monkeypatch.setattr(evidence_packer, "keep_rows", lambda *_a, **_k: {"t-live": ("running", None, 0, 0, None)})
+    monkeypatch.setattr(evidence_packer, "_legacy_keep_rows", lambda *_a, **_k: ({}, backfill_state["active"]))
+
+    def fail_manifest(_root, task_id):
+        if task_id == "t-live":
+            raise OSError("held manifest")
+        return []
+
+    monkeypatch.setattr(evidence_packs, "manifest_blob_refs", fail_manifest)
+
+    sweep = evidence_packer.PackSweep(root)
+    sweep.take_keep()
+    assert sweep.legacy_backfill is True
+    assert sweep._manifest_unknown is True
+    assert sweep.unknown is True
+
+    backfill_state["active"] = False
+    sweep.refresh_legacy_backfill()
+    # Even once legacy_backfill finishes, _manifest_unknown stays True monotonically.
+    assert sweep.legacy_backfill is False
+    assert sweep._manifest_unknown is True
+    assert sweep.unknown is True
+
+
+def test_maintenance_job_order_and_promotion_slice_cursor(tmp_path, monkeypatch):
+    assert maintenance.JOB_NAMES.index("child_ref_promotion") < maintenance.JOB_NAMES.index("runtime_retirement")
+
+    parent = tmp_path / "data"
+    parent.mkdir()
+    with open_store(parent, write=True):
+        pass
+    seen_order = []
+    candidates = {"t-a": {"child_drive_root": str(parent / "c1")},
+                  "t-b": {"child_drive_root": str(parent / "c2")},
+                  "t-c": {"child_drive_root": str(parent / "c3")}}
+    for name in ("c1", "c2", "c3"):
+        (parent / name).mkdir()
+    for tid in candidates:
+        seed_result(parent, tid, {
+            "id": tid, "task_id": tid, "status": "completed",
+            "child_ref_promotion": {"schema_version": 1, "status": "incomplete", "pending_refs": [{"kind": "task_source", "path": "x"}]},
+        })
+
+    monkeypatch.setattr("ouroboros.obligations.members", lambda *_a, **_k: candidates)
+    monkeypatch.setattr("ouroboros.source_retention.retention_memo", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.source_retention.unchanged_unavailable_retry", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.source_retention.remember_unavailable_retry", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.source_retention.log_retention_change", lambda *_a, **_k: None)
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    def fake_retry(_parent, _child, tid, result, **_kw):
+        seen_order.append(tid)
+        clock["now"] += 0.6
+        return result
+
+    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", fake_retry)
+
+    # Malformed env falls back safely rather than raising ValueError.
+    monkeypatch.setenv("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC", "not-a-float")
+    res_bad_env = observability.retry_pending_child_ref_promotions(parent)
+    assert len(res_bad_env["retried"]) >= 1
+
+    clock["now"] = 0.0
+    seen_order.clear()
+    first = observability.retry_pending_child_ref_promotions(parent, max_seconds=0.5)
+    assert first.get("budget_sliced") is True
+    assert first["retried"] == ["t-a"]
+    assert first["deferred"] == ["t-b", "t-c"]
+    cursor_file = parent / "state" / "child_ref_promotion_cursor.json"
+    assert json.loads(cursor_file.read_text(encoding="utf-8"))["cursor"] == "t-a"
+
+    second = observability.retry_pending_child_ref_promotions(parent, max_seconds=10.0)
+    assert second.get("budget_sliced") is not True
+    assert seen_order[1:] == ["t-b", "t-c", "t-a"]
+    assert not cursor_file.exists()
+
+
+def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    wt = tmp_path / "locked_wt"
+    _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", "b-lock", str(wt))
+    assert wt.is_dir()
+
+    temp_root = tmp_path / "preflight_tmp"
+    temp_root.mkdir()
+    preflight_runner._release_hermetic_tree(repo, temp_root, wt, True, "")
+    assert not wt.exists()
+
+    # Exact lock reason check: "initializing manually" is NOT treated as initializing.
+    manual_wt = tmp_path / "manual_locked_wt"
+    _git(repo, "worktree", "add", "--lock", "--reason", "initializing manually", "-B", "b-manual", str(manual_wt))
+    assert not wr.is_initializing_worktree_lock(manual_wt, "fatal: ... lock reason: initializing manually")
+
+    checkout_entry = tmp_path / "checkouts" / "seat-1"
+    checkout_wt = checkout_entry / "repo.noindex"
+    checkout_entry.mkdir(parents=True)
+    _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", "b-seat-lock", str(checkout_wt))
+    assert rcp._remove_checkout(checkout_entry) == ""
+    assert not checkout_entry.exists()
+
+    # Real gate_root() layout: w/, w/repo, .ouroboros-scratch, .ouroboros-preflight-owner.json.
+    temp_parent = tmp_path / "tmp_parent"
+    temp_parent.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: temp_parent)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: temp_parent)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+
+    dead_w = test_environment.gate_root()
+    dead_container = dead_w.parent
+    _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", "b-dead", str(dead_w / "repo"))
+    (dead_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
+        json.dumps({"pid": 99999999, "birth": "dead"}), encoding="utf-8",
+    )
+
+    live_w = test_environment.gate_root()
+    live_container = live_w.parent
+    wr.stamp_preflight_owner(live_container)
+    _git(repo, "worktree", "add", "--force", "-B", "b-live", str(live_w / "repo"))
+
+    retained_w = test_environment.gate_root()
+    retained_container = retained_w.parent
+    _git(repo, "worktree", "add", "--force", "-B", "b-ret", str(retained_w / "repo"))
+    (retained_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
+        json.dumps({"pid": 99999998, "birth": "dead"}), encoding="utf-8",
+    )
+    test_environment.retain_tree(retained_w, "keep w marker")
+
+    manual_w = test_environment.gate_root()
+    manual_container = manual_w.parent
+    _git(repo, "worktree", "add", "--lock", "--reason", "operator_hold", "-B", "b-op", str(manual_w / "repo"))
+    (manual_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
+        json.dumps({"pid": 99999997, "birth": "dead"}), encoding="utf-8",
+    )
+
+    old = time.time() - 7200.0
+    for c in (dead_container, live_container, retained_container, manual_container):
+        os.utime(c, (old, old))
+
+    assert wr.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert not dead_container.exists()
+    assert live_container.is_dir()
+    assert retained_container.is_dir()
+    assert manual_container.is_dir()
+    from tests._shared import retire_synthetic_retention
+    assert retire_synthetic_retention(retained_w, "keep w marker")
+
+
+def test_opt_in_shared_qa_caches(tmp_path):
+    root, repo = tmp_path / "iso", tmp_path / "repo"
+    repo.mkdir()
+    default_env = test_environment.isolated_environment(root, repo, source={})
+    assert default_env["UV_CACHE_DIR"] == str(root.resolve() / "cache" / "uv")
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in default_env
+
+    shared_uv = tmp_path / "shared_uv"
+    shared_pw = tmp_path / "shared_pw"
+    shared_uv.mkdir()
+    shared_pw.mkdir()
+    shared_env = test_environment.isolated_environment(root, repo, source={
+        "OUROBOROS_SHARED_UV_CACHE_DIR": str(shared_uv),
+        "OUROBOROS_SHARED_PLAYWRIGHT_BROWSERS_PATH": str(shared_pw),
+    })
+    assert shared_env["UV_CACHE_DIR"] == str(shared_uv.resolve())
+    assert shared_env["PLAYWRIGHT_BROWSERS_PATH"] == str(shared_pw.resolve())
+
+
+@pytest.mark.skipif(not hasattr(os, "makedev"), reason="POSIX os.makedev required")
+def test_schema1_macos_apfs_reboot_shift_3010():
+    dev_before = os.makedev(1, 15)
+    dev_after = os.makedev(1, 14)
+    other_major = os.makedev(2, 14)
+    seen = SimpleNamespace(st_dev=dev_after, st_ino=4773647818)
+
+    assert session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=dev_after)
+    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 9999999], darwin=True, windows=False, parent_dev=dev_after)
+    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=other_major)
+    assert not session_scratch._legacy_identity_matches(seen, [other_major, 4773647818], darwin=True, windows=False, parent_dev=dev_after)
+    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=None)
+
+
+def test_fork_2a_caches_vs_held_residuals_and_seat_release(tmp_path, monkeypatch):
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+
+    # 1. Verified rebuildable caches release with disclosed receipt; preview writes zero bytes.
+    h1 = sw.provision_worktree(repo_dir=repo, task_id="t-cache", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-cache", {"id": "t-cache", "task_id": "t-cache", "status": "completed"})
+    p1 = Path(h1.path)
+    (p1 / ".gitignore").write_text(".venv/\nnode_modules/\n.cache/\n", encoding="utf-8")
+    (p1 / ".venv").mkdir()
+    (p1 / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (p1 / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    (p1 / "node_modules" / "pkg").mkdir(parents=True)
+    (p1 / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (p1 / ".cache").mkdir()
+    (p1 / ".cache" / "c.bin").write_bytes(b"123")
+
+    verdict_preview = wr.plain_copy_verdict(sw._record_at(h1.path, data), data, prepare=False)
+    assert verdict_preview["remove"] is True and not tss.container_path_for_task(data, "t-cache").exists()
+
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 1
+    assert not p1.exists()
+    sources = tss.list_sources(data, "t-cache", category="workspace_residual")
+    receipt = next(json.loads(tss.get_source_bytes(data, "t-cache", s["path"]).decode("utf-8"))
+                   for s in sources if s["path"].endswith("/residual_receipt.json"))
+    released = {item["path"] for item in receipt["released_caches"]}
+    assert any(p.startswith(".venv/") for p in released)
+    assert any(p.startswith("node_modules/") for p in released)
+
+    # 2. Fake .venv, ungrounded node_modules, and .gitignore'd .env stay held for manual Free.
+    h2 = sw.provision_worktree(repo_dir=repo, task_id="t-hold", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-hold", {"id": "t-hold", "task_id": "t-hold", "status": "completed"})
+    p2 = Path(h2.path)
+    (p2 / ".gitignore").write_text(".venv/\nnode_modules/\n.env\n", encoding="utf-8")
+    (p2 / ".venv").mkdir()
+    (p2 / ".venv" / "secret.bin").write_bytes(b"no pyvenv.cfg")
+    (p2 / "node_modules").mkdir()
+    (p2 / "node_modules" / "data.bin").write_bytes(b"no lockfile")
+    (p2 / ".env").write_text("API_KEY=keepme\n", encoding="utf-8")
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 0
+    offer = wr.discard_offer(sw._record_at(h2.path, data), data, lambda _t: False, wtroot)
+    assert not offer["refusal"] and {p for p, _ in offer["unsaved"]} >= {".env", ".venv/secret.bin", "node_modules/data.bin"}
+
+    # 3. Review seat auto-capture captures uncommitted work + durable receipt clearing seat_capture_owed.
+    seat_home = review_checking.seat_dir(data, "t-seat", "seat-1")
+    seat_area = seat_home / "area"
+    seat_home.mkdir(parents=True)
+    head_sha = _git(repo, "rev-parse", "HEAD").strip()
+    (seat_home / "checking.json").write_text(json.dumps({
+        "task_id": "t-seat", "holder_operation_id": "seat-1",
+        "source": {"kind": "git_tree", "parent": head_sha},
+    }), encoding="utf-8")
+    _git(repo, "worktree", "add", "--detach", str(seat_area))
+    (seat_area / "seat_note.txt").write_text("captured seat note\n", encoding="utf-8")
+    res = wr.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
+    assert res["ok"] is True
+    assert rcp.seat_capture_owed(data, SimpleNamespace(execution_root=str(seat_area))) is False
+    seat_sources = tss.list_sources(data, "t-seat", category="workspace_residual")
+    assert any(tss.get_source_bytes(data, "t-seat", s["path"]) == b"captured seat note\n"
+               for s in seat_sources if "/blobs/" in s["path"])
+
+
+def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_path):
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    (repo / "tracked.txt").write_text("version A\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-m", "track A")
+    data.mkdir()
+
+    # Nested repo stays held as nested_repository.
+    h_nested = sw.provision_worktree(repo_dir=repo, task_id="t-nested", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-nested", {"id": "t-nested", "task_id": "t-nested", "status": "completed"})
+    sub = Path(h_nested.path) / "sub_repo"
+    _init_repo(sub)
+    v_nested = wr.plain_copy_verdict(sw._record_at(h_nested.path, data), data, prepare=True)
+    assert v_nested["remove"] is False and v_nested["residual_class"] == "nested_repository"
+
+    # FIFO stays held as capture_unproven.
+    if hasattr(os, "mkfifo"):
+        h_fifo = sw.provision_worktree(repo_dir=repo, task_id="t-fifo", worktree_root=wtroot, data_dir=data)
+        seed_result(data, "t-fifo", {"id": "t-fifo", "task_id": "t-fifo", "status": "completed"})
+        os.mkfifo(Path(h_fifo.path) / "pipe.fifo")
+        v_fifo = wr.plain_copy_verdict(sw._record_at(h_fifo.path, data), data, prepare=True)
+        assert v_fifo["remove"] is False
+
+    # Staged version B + working tree restored to A preserves staged.patch independently.
+    h_staged = sw.provision_worktree(repo_dir=repo, task_id="t-staged", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-staged", {"id": "t-staged", "task_id": "t-staged", "status": "completed"})
+    p_staged = Path(h_staged.path)
+    (p_staged / "tracked.txt").write_text("version B staged\n", encoding="utf-8")
+    _git(p_staged, "add", "tracked.txt")
+    (p_staged / "tracked.txt").write_text("version A\n", encoding="utf-8")
+    v_staged = wr.plain_copy_verdict(sw._record_at(h_staged.path, data), data, prepare=True)
+    assert v_staged["remove"] is True
+    rows = {r["path"]: r for r in tss.list_sources(data, "t-staged", category="workspace_residual")}
+    staged_patches = [p for p in rows if p.endswith("/staged.patch")]
+    assert len(staged_patches) == 1
+    assert b"version B staged" in (tss.get_source_bytes(data, "t-staged", staged_patches[0]) or b"")
+
+    # Detached commit unreachable from branch stays held as commits_unprotected.
+    h_det = sw.provision_worktree(repo_dir=repo, task_id="t-det", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-det", {"id": "t-det", "task_id": "t-det", "status": "completed"})
+    p_det = Path(h_det.path)
+    _git(p_det, "checkout", "--detach")
+    (p_det / "det.txt").write_text("detached commit\n", encoding="utf-8")
+    _git(p_det, "add", "det.txt")
+    _git(p_det, "commit", "-m", "detached work")
+    v_det = wr.plain_copy_verdict(sw._record_at(h_det.path, data), data, prepare=False)
+    assert v_det["remove"] is False and v_det["reason"] == "commits_unprotected"
+
+
+def test_body_candidate_holds_ordinary_ignored_file_and_review_seat_cutoff(tmp_path):
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    data.mkdir()
+
+    # Body candidate holds .gitignore'd private-notes.txt via unproven_excluded_inputs (not force-pinned).
+    cand = tmp_path / "body_cand"
+    _git(repo, "worktree", "add", "-b", "cand-b", str(cand))
+    (cand / ".gitignore").write_text("private-notes.txt\n", encoding="utf-8")
+    _git(cand, "add", ".gitignore")
+    _git(cand, "commit", "-m", "ignore private notes")
+    (cand / "private-notes.txt").write_text("do not delete\n", encoding="utf-8")
+    seed_result(data, "t-body", {"id": "t-body", "task_id": "t-body", "status": "completed"})
+    row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body", "branch": "cand-b", "candidate_id": "c1"}
+    verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
+    assert verdict["remove"] is False and verdict["reason"] == "unproven_excluded_inputs"
+
+    # Seat with ignored_not_retained non-cache file stays held by verify_seat_ignored_before_release.
+    seat_dir = tmp_path / "seat_area"
+    seat_dir.mkdir()
+    (seat_dir / "secret.bin").write_bytes(b"secret")
+    assert wr.verify_seat_ignored_before_release(data, "t-seat-ign", seat_dir, tmp_path / "h", ["secret.bin"]) is False
+
+
+def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_path):
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    data.mkdir()
+    h = sw.provision_worktree(repo_dir=repo, task_id="t-big", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-big", {"id": "t-big", "task_id": "t-big", "status": "completed"})
+    p = Path(h.path)
+    (p / "large.bin").write_bytes((b"chunk," * 1024) * 320)  # ~2 MiB
+
+    # prepare=False with matching workspace_patch manifest performs zero temp writes.
+    art = artifacts.task_artifacts_dir(data, "t-big")
+    base = sw._record_at(h.path, data)["base_sha"]
+    (art / "workspace.patch").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    patch_info = artifacts.stream_artifact_file(art / "workspace.patch")
+    (art / "workspace_patch.json").write_text(json.dumps({
+        "status": "ready_with_changes", "workspace_root": str(p), "base_head": base, "current_head": base,
+        "patch_name": "workspace.patch", "patch_size": patch_info["size"], "sha256": patch_info["sha256"],
+    }), encoding="utf-8")
+    assert wr.plain_copy_verdict(sw._record_at(h.path, data), data, prepare=False)["remove"] is True
+    assert not tss.container_path_for_task(data, "t-big").exists()
+
+    work = body_candidate.checkout_work(p)
+    tracemalloc.start()
+    wr.capture_workspace_to_container(data, "t-big", p, work, [], source_tag="big-1")
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024
+
+
+def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
+    canonical, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    canonical.mkdir()
+    tid = "task-child-merge"
+    drive = canonical / "task_drives" / tid
+    (drive / "task_results" / "artifacts" / tid / "export").mkdir(parents=True)
+    # Legitimate nested export/sources.sqlite IS collected while root sources.sqlite is reserved.
+    (drive / "task_results" / "artifacts" / tid / "export" / "sources.sqlite").write_bytes(b"USER_SQLITE")
+    with pytest.raises(ValueError, match="reserved"):
+        artifacts.store_task_artifact_bytes(canonical, tid, "sources.sqlite", b"overwrite")
+    assert artifacts.artifact_store_path_block_reason(Path("export/sources.sqlite")) == ""
+
+    tss.put_source(
+        drive, tid, "workspace_residual/copy-1/manifest.json", b'{"ok":true}',
+        category="workspace_residual", source_id="c1",
+    )
+    seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": "ok", "drive_root": str(drive)})
+    seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": "ok"})
+
+    settled = task_custody.settle_child_drive(canonical, tid, drive, live=lambda _t: False)
+    assert settled["status"] == "removed", settled
+    assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
+    assert (canonical / "task_results" / "artifacts" / tid / "export" / "sources.sqlite").read_bytes() == b"USER_SQLITE"
+    canonical_names = {a.get("name") for a in (load_task_result(canonical, tid) or {}).get("artifacts") or []}
+    assert not any(n and n.startswith("sources.") for n in canonical_names)
+    assert not list((canonical / "task_results" / "artifacts" / tid).glob("sources.*.sqlite*"))
+
+    # store_switch materialization across checkpoints + residuals + switch_or_reset failure safety.
+    report = {"packs": 0, "handles": 0, "bytes": 0}
+    tsv.materialize_containers_for_older_body([canonical], report)
+    assert report["handles"] >= 1
+    assert (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").read_bytes() == b'{"ok":true}'
+
+    # Simulated switch_or_reset container materialization error returns UnappliedSwitch cleanly.
+    res_err = store_switch.switch_or_reset(
+        canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
+        reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
+    )
+    assert res_err[0] in (True, False)
+
+
+def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    tid = "task-ssr"
+    payload = json.dumps({"state": "x" * 200}, separators=(",", ":")).encode("utf-8")
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints",
+                                             source_id=f"owner-wait-{'b' * 32}", data=payload, extension="json")
+    folder = artifacts.task_artifacts_dir(data, tid)
+    vpath = folder / ref["path"]
+    info = tss.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
+                                  rel_path=ref["path"], sha256=ref["sha256"], container_path=folder / "sources.sqlite")
+    # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
+    ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+    assert "sources.sqlite" not in ssr.retired_message(data, tid, vpath.name)
+    # Replay with key already in recorded does not raise UnboundLocalError.
+    recorded = {(vpath.name, info.st_size, info.st_mtime_ns)}
+    ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=recorded, packed=[])

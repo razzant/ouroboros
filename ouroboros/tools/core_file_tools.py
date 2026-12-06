@@ -22,7 +22,7 @@ from ouroboros.contracts.task_constraint import normalize_task_constraint, resol
 from ouroboros.project_facts import filter_out_project_store as _filter_out_project_store
 from ouroboros.project_facts import project_store_access_block as _project_store_access_block
 from ouroboros.protected_artifacts import block_reason_for_path
-from ouroboros import store, work_domain
+from ouroboros import work_domain
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
     UserFilesPathBlockedError,
@@ -291,15 +291,14 @@ def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) ->
     try:  # a work file: the confined intake (a link on its path: the work domain's own read)
         raw = work_domain.read_bytes(target)
     except FileNotFoundError:
-        from ouroboros.evidence_packs import materialize_path
-        from ouroboros.task_source_store import read_virtual_handle_bytes
+        from ouroboros.evidence_packs import _explain_retired
+        from ouroboros.task_source_views import read_virtual_handle_bytes
         if work_domain.is_work(target):
             raise
         raw = read_virtual_handle_bytes(target)
         if raw is None:
-            if materialize_path(target, explain=True) is None:
-                raise
-            raw = store.read_file_bytes(target)
+            _explain_retired(target)
+            raise
     content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if extent is not None:
         extent.update(source_revision=hashlib.sha256(raw).hexdigest(), source_bytes=len(raw))
@@ -364,24 +363,30 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         target.relative_to(work_domain.settle(root))
     except ValueError:
         raise _ListingFailure(f"Path escapes root: {rel}") from None
-    from ouroboros.task_source_store import virtual_handle_names_at
+    from ouroboros.task_source_views import virtual_entries_at
     if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
-        virtual = () if work or work_domain.exists(target) else virtual_handle_names_at(target)
+        virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
         if virtual:
-            prefix = safe_relpath(rel).rstrip("/")
-            return [f"{prefix}/{name}" for name in virtual][:max_entries]
+            prefix = safe_relpath(rel).strip("/")
+            head = "" if prefix in ("", ".") else f"{prefix}/"
+            items = [f"{head}{name}{'/' if is_dir else ''}" for name, is_dir in virtual[:max_entries]]
+            if len(virtual) > max_entries:
+                items.append(f"...(truncated at {max_entries})")
+            return items
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {rel}")
     items = []
     kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
     entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed/container handles beside loose
     present = {entry.name for entry in entries}
-    entries += [target / name for name in (() if work else virtual_handle_names_at(target)) if name not in present]
+    v_entries = () if work else virtual_entries_at(target)
+    v_dirs = {name for name, is_dir in v_entries if is_dir and name not in present}
+    entries += [target / name for name, _is_dir in v_entries if name not in present]
     for entry in sorted(entries):
         if len(items) >= max_entries:
             items.append(f"...(truncated at {max_entries})")
             break
-        suffix = "/" if (kinds.get(entry.name) == "dir" if work else entry.is_dir()) else ""
-        items.append(entry.relative_to(root).as_posix() + suffix)
+        is_d = kinds.get(entry.name) == "dir" if work else (entry.name in v_dirs or entry.is_dir())
+        items.append(entry.relative_to(root).as_posix() + ("/" if is_d else ""))
     return items
 
 

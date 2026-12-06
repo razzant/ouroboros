@@ -19,6 +19,7 @@ import logging
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 from typing import Any
 
@@ -458,13 +459,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
     line of a pass that crashed before the removal is not written again: one generation is its name, size and
     modification time (the rolling file reuses its name)."""
     key = (path.name, info.st_size, info.st_mtime_ns)
+    sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
+    rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
     if key in recorded:  # a crashed pass's line: make it and its folder entry durable before the file goes
         with open(_ledger(root, task_id), "ab") as handle:
             os.fsync(handle.fileno())
         fsync_folder(_ledger(root, task_id).parent)
     else:
-        sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
-        rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
         _append_line(_ledger(root, task_id), {
             "name": path.name, "folder": path.parent.name, "kind": kind, "bytes": info.st_size,
             "sha256": sha.group(1) if sha else None,  # the digest the name carries; never re-hashed
@@ -617,7 +618,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                 continue
             from ouroboros.evidence_packs import packed_handle_packs
 
-            packed = packed_handle_packs(root, task_id, complete=True)  # a loose copy of packed bytes: its line names that generation
+            packed = packed_handle_packs(root, task_id, complete=True, include_container=False)  # .xz archives only
             if packed is None:  # a listing an unreadable sidecar left partial: "not kept" would be unproven
                 hold("packs_unknown", len(found))
                 continue
@@ -643,7 +644,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                                 days=days, sources=sources, recorded=recorded_lines, packed=in_pack)
                     except FileNotFoundError:
                         continue
-                    except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+                    except (OSError, sqlite3.Error, ValueError):  # sharing violation, refused unlink, or container error: retry next pass
                         report["errors"] += 1
                         hold("removal_failed", 1)
                         left += 1
@@ -652,7 +653,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                     report["removed_bytes"] += getattr(info, "st_blocks", 0) * 512 or info.st_size
             if not left:
                 done.append(task_id)
-        except OSError:
+        except (OSError, sqlite3.Error, ValueError):
             report["errors"] += 1
     if done or rewrite:
         with store.open_store(root, write=True) as txn:
@@ -725,7 +726,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
         hold("no_call_records", len(free))
     if not sources:
         return facts()
-    packed = packed_handle_packs(root, task_id, complete=True)
+    packed = packed_handle_packs(root, task_id, complete=True, include_container=False)
     if packed is None:  # a pack listing an unreadable sidecar left partial: "not kept" would be unproven
         hold("packs_unknown", len(free))
         return facts()
@@ -801,7 +802,7 @@ def _wait_attempt(path: pathlib.Path, task_id: str):
             folder = path.parents[2]
             raw = tss.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
         head = _WAIT_HEAD.match(raw)
-    except OSError:
+    except (OSError, sqlite3.Error, ValueError):
         return None
     return int(head.group(2)) if head and head.group(1).decode("ascii") == task_id else None
 

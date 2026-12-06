@@ -78,7 +78,7 @@ def matches_include(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name, pattern)
 
 
-def search_skip_reason(path: pathlib.Path) -> str:
+def search_skip_reason(path: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> str:
     """Typed reason a path is not searchable, or ``""`` (D3, capinv-447).
 
     Closed vocabulary (file-transport facts, not semantics): ``excluded_name``,
@@ -97,6 +97,8 @@ def search_skip_reason(path: pathlib.Path) -> str:
     for glob_pat in SEARCH_SKIP_GLOBS:
         if fnmatch.fnmatch(name, glob_pat):
             return "excluded_name"
+    if virtual:
+        return "oversized" if size is not None and size > MAX_FILE_SIZE_BYTES else ""
     from ouroboros import work_domain
 
     if work_domain.is_work(path):  # a work file's own metadata through the confined descent, never followed

@@ -240,9 +240,10 @@ def _legacy_identity_matches(
         return True
     if windows and [seen.st_dev & 0xFFFFFFFF, seen.st_ino] == [recorded[0] & 0xFFFFFFFF, recorded[1]]:
         return True
+    major = getattr(os, "major", lambda dev: (dev >> 24) & 0xFF)
     return bool(
         darwin and parent_dev is not None and seen.st_ino == recorded[1]
-        and seen.st_dev == parent_dev and os.major(seen.st_dev) == os.major(recorded[0])
+        and seen.st_dev == parent_dev and major(seen.st_dev) == major(recorded[0])
     )
 
 

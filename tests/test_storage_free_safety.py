@@ -430,6 +430,7 @@ def test_a_file_result_that_cannot_be_read_back_whole_keeps_the_copy(copies, dam
     # Damaged container readback holds fail-closed:
     with monkeypatch.context() as mp:
         mp.setattr(tss, "get_source_bytes", lambda *a, **k: b"corrupt")
+        mp.setattr(tss, "verify_source_sha256", lambda *a, **k: False)
         assert _prune(copies)["removed"] == 0 and (path / "blob.bin").is_file()
     # Uncorrupted auto-capture rescues & releases cleanly:
     assert _prune(copies)["removed"] == 1 and not path.exists()
@@ -704,11 +705,12 @@ def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(
     handle, sample = _captured_eol_sample(copies, "lf.txt", lf)
     row = sw._record_at(handle.path, copies[0])
     held = {"remove": True, "keep_branch": False, "reason": "capture_holds"}
-    assert proof.plain_copy_verdict(row, copies[0]) == held
+    assert proof.plain_copy_verdict(row, copies[0], prepare=True) == held
     sample.write_bytes(b"one\r\ntwo\r\n")
+    assert proof._unsaved_paths(sample.parent, row, ["lf.txt"], str(row.get("base_sha") or ""), copies[0]) == ["lf.txt"]
     assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
     sample.write_bytes(lf)
-    assert proof.plain_copy_verdict(row, copies[0]) == held
+    assert proof.plain_copy_verdict(row, copies[0], prepare=True) == held
     assert _prune(copies)["removed"] == 1
 
 

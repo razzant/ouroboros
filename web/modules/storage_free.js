@@ -139,7 +139,7 @@ export const OUTDATES_PLAN = new Set(['preview_outdated', 'unknown_group', 'unkn
 export const CAUSES = {
     task_live: 'the task has a live owner', liveness_unknown: 'whether the task is still in use could not be established',
     owner_paused: 'the task is paused', owner_processes_live: 'a process of this task is still running',
-    child_result_unadopted: 'the child result is not adopted yet', child_refs_pending: 'some result files are not copied yet',
+    child_result_unadopted: 'the child result is not adopted yet', adoption_deferred: 'child adoption is queued for the next pass', child_refs_pending: 'some result files are not copied yet',
     call_inventory_pending: 'model call records are not saved yet', call_inventory_changed: 'model call records changed during cleanup',
     inputs_uncustodied: 'input files are not saved yet', unread_mailbox_uncustodied: 'messages are not saved yet',
     verification_receipts_uncustodied: 'verification records are not saved yet', canonical_changed: 'the task record changed during cleanup',

@@ -319,7 +319,8 @@ def _remove_checkout(entry: pathlib.Path) -> str:
         else:
             rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
             err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
-            if rc and "lock reason: initializing" in err_text.lower():
+            from ouroboros.workspace_residual import is_initializing_worktree_lock
+            if rc and is_initializing_worktree_lock(repo, err_text):
                 rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
                 if rc:
                     _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
@@ -583,21 +584,49 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
-            if receipt.get("status") not in _RECEIPTED and over and receipt.get("status") != "capture_failed":
-                from ouroboros.workspace_residual import prepare_review_seat_release
-
-                auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home)
-                if auto.get("ok"):
-                    receipt = auto["receipt"]
-            if receipt.get("status") in _RECEIPTED or receipt.get("status") == "auto_captured_residual":
+            if receipt.get("status") in _RECEIPTED:
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
                     if held:
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
+                    ignored = list(receipt.get("ignored_not_retained") or ())
+                    if ignored:
+                        from ouroboros.workspace_residual import verify_seat_ignored_before_release
+
+                        if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored):
+                            report["kept"] += 1
+                            holds.note("capture_unproven", home.name)
+                            return True
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
+                if receipt.get("cleanup_error"):
+                    report["errors"].append(receipt["cleanup_error"])
+                    holds.note("removal_failed", home.name)
+                    return True
+                report["released"] += 1
+                return False
+            if over and receipt.get("status") != "capture_failed":
+                if _last_use(area) >= cutoff:
+                    report["kept"] += 1
+                    holds.note("younger_than_retention", home.name)
+                    return True
+                with gate(data_root, task_id, timeout_sec=0) as held:
+                    if held:
+                        report["kept"] += 1
+                        holds.note(held, home.name)
+                        return True
+                    from ouroboros.workspace_residual import prepare_review_seat_release
+
+                    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker)
+                    if not auto.get("ok"):
+                        report["kept"] += 1
+                        holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
+                        return True
+                    receipt = _release_area(area, auto["receipt"], marker.get("git"))
+                    if not receipt.get("cleanup_error"):
+                        scratch(home, task_id)
                 if receipt.get("cleanup_error"):
                     report["errors"].append(receipt["cleanup_error"])
                     holds.note("removal_failed", home.name)

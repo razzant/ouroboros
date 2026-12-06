@@ -171,7 +171,7 @@ def test_readers_resolve_loose_then_pack_and_blob_shared_with_active_task_stays_
     assert listed == [str(pathlib.PurePosixPath(CHECKPOINTS) / pathlib.PurePosixPath(handle_a['path']).name)]  # slashes on any OS
     extent = {}
     assert _read_source_text(store_dir / pathlib.PurePosixPath(handle_a["path"]).name, extent).startswith("# focus")
-    assert extent["source_revision"] == handle_a["sha256"] and _handle_path(root, "task-a", handle_a).exists()
+    assert extent["source_revision"] == handle_a["sha256"] and not _handle_path(root, "task-a", handle_a).exists()
 
 
 def test_a_read_a_pack_answers_counts_in_its_window_and_a_loose_read_does_not(root):

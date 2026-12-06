@@ -382,7 +382,7 @@ test('every reason the server can send has its own words; none falls through to 
 // retirers send (`storage_free._KEPT_REASONS`, the seat and checkout listers), and the hold classes the five server
 // retirers, the retirement job's closed recovery gate (`source_recovery_pending`) and the compression job's log plane
 // (`closed_set_unrecorded`, `prior_workers_unconfirmed`, `closed_set_changed`) report on a place's remover line.
-const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
+const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
     'inputs_uncustodied', 'unread_mailbox_uncustodied', 'verification_receipts_uncustodied', 'raw_evidence_uncustodied',
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',

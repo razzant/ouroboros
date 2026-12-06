@@ -888,7 +888,13 @@ def retry_pending_child_ref_promotions(
     from ouroboros.utils import atomic_write_json, read_json_dict
 
     parent = pathlib.Path(parent_drive_root)
-    budget = float(os.environ.get("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC") or 120.0) if max_seconds is None else float(max_seconds)
+    if max_seconds is not None:
+        budget = float(max_seconds)
+    else:
+        try:
+            budget = float(os.environ.get("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC") or 120.0)
+        except (TypeError, ValueError):
+            budget = 120.0
     started = _time.monotonic()
     cursor_path = parent / "state" / "child_ref_promotion_cursor.json"
     saved_cursor = str((read_json_dict(cursor_path) or {}).get("cursor") or "") if cursor_path.is_file() else ""

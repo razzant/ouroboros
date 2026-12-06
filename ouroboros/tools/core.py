@@ -1033,7 +1033,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         search_drops[reason] = search_drops.get(reason, 0) + 1
         return False
 
-    def _path_allowed_for_rg(fp: pathlib.Path) -> bool:
+    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool:
         # Resolve, then CONFINE to the resource root: a path whose resolved target
         # escapes it (e.g. an in-root symlink to outside) is rejected — no leak.
         try:
@@ -1050,7 +1050,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             return _drop("runtime_data_policy")
         if block_reason_for_path(ctx, fp, "read_bytes", binding):
             return _drop("protected_artifact")
-        skip = _search_skip_reason(fp)
+        skip = _search_skip_reason(fp, virtual=virtual, size=size)
         if skip:
             return _drop(skip)
         return True

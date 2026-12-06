@@ -21,6 +21,7 @@ from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SC
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
 from ouroboros.task_custody import fence_publication
 from ouroboros.task_results import validate_task_id
+from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
 
 log = logging.getLogger(__name__)
 
@@ -699,6 +700,8 @@ def artifact_store_path_block_reason(
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
            for part in parts):
         return "artifact_store task metadata paths are reserved"
+    if len(parts) == 1 and parts[0] in SOURCE_CONTAINER_FILES:
+        return "artifact_store source container paths are reserved"
     if parts == ("verification_receipts.jsonl",):
         return "artifact_store verification receipt authority path is reserved"
     return ""
@@ -774,8 +777,9 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
         if admit_target is not None:
             admit_target(target)
         if category == "context_checkpoints":
-            from ouroboros.task_source_store import store_checkpoint_if_absent
-            store_checkpoint_if_absent(drive_root, task_id, "/".join(parts), temporary.read_bytes(), source_id=source_id, fence=fence_publication)
+            from ouroboros.task_source_views import store_checkpoint_if_absent
+            store_checkpoint_if_absent(drive_root, task_id, "/".join(parts), source_id=source_id,
+                                       fence=fence_publication, file_path=temporary)
             return ref
         try:  # write-once by digest: an intact file of these bytes IS this handle; a damaged one is repaired
             present = target.is_file() and not target.is_symlink() and bool(stream_artifact_file(target, expected=measured))
@@ -1276,7 +1280,7 @@ def store_task_artifact_bytes(
     safe_name = pathlib.Path(str(name or "")).name
     if not safe_name or safe_name in {".", ".."} or safe_name != str(name):
         raise ValueError("task artifact name must be one plain filename")
-    if artifact_store_path_block_reason(pathlib.Path(safe_name)):
+    if safe_name in SOURCE_CONTAINER_FILES or artifact_store_path_block_reason(pathlib.Path(safe_name)):
         raise ValueError("task artifact name is reserved")
     artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
     path = artifact_dir / safe_name
@@ -1511,7 +1515,8 @@ def collect_task_artifact_records(
     def walk(directory, relative=()):
         for name, is_directory in sorted(directory.entries()):
             path = store.joinpath(*relative, name)
-            if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME, "sources.sqlite", "sources.sqlite-wal", "sources.sqlite-shm", "sources.sqlite-journal", "sources.sqlite.lock"}
+            if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME}
+                    or (not relative and name in SOURCE_CONTAINER_FILES)
                     or path in {receipts, store / (_ARTIFACT_MANIFEST + ".lock")}
                     or not relative and name in {_ATTACHMENTS_SUBDIR, _CHAT_MEDIA_SUBDIR, _SOURCE_HANDLES_SUBDIR}
                     or not is_directory and is_atomic_temp(name) and (relative or name not in manifest)):

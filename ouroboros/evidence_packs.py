@@ -907,15 +907,14 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
         if failure is not None:
             raise failure
         return None
+    from ouroboros import task_source_views as tsv
+    c_res = tsv.confined_container_handle(anchor, root, task_id, rel_path, info_only=info_only)
+    if c_res is not None:
+        return c_res
     from ouroboros.task_custody import recorded_execution_drive
     from ouroboros.task_store import read_document
 
     if root == anchor or recorded_execution_drive(read_document(anchor, task_id) or {}, root, spellings):
-        from ouroboros import task_source_store as tss
-
-        c_info = tss.container_handle_info(root, task_id, rel_path)
-        if c_info is not None:
-            return c_info if info_only else tss.container_handle_bytes(root, task_id, rel_path)
         located = _locate(root, task_id=task_id, rel_path=rel_path, seek=not info_only)
         if located is not None:
             return ({"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
@@ -1015,11 +1014,11 @@ def packed_handle_names(root: Any, task_id: str) -> List[str]:
     return sorted(packed_handle_packs(root, task_id))
 
 
-def packed_handle_packs(root: Any, task_id: str, *, complete: bool = False) -> Optional[Dict[str, str]]:
+def packed_handle_packs(root: Any, task_id: str, *, complete: bool = False, include_container: bool = True) -> Optional[Dict[str, str]]:
     """Each packed/container checkpoint handle's name with the archive holding it."""
     from ouroboros import task_source_store as tss
 
-    container = tss.container_packed_handle_packs(root, str(task_id))
+    container = tss.container_packed_handle_packs(root, str(task_id)) if include_container else {}
     if not packs_dir(root).is_dir():
         return container
     if not complete:

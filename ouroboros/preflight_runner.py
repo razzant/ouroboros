@@ -929,9 +929,10 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
         return
     if worktree_added and worktree not in kept:
+        from ouroboros.workspace_residual import is_initializing_worktree_lock
         removed = subprocess.run(["git", "worktree", "remove", "--force", str(worktree)],
                                  cwd=str(repo), capture_output=True, text=True, timeout=30)
-        if removed.returncode and "lock reason: initializing" in (removed.stderr or "").lower():
+        if removed.returncode and is_initializing_worktree_lock(worktree, removed.stderr):
             removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
                                      cwd=str(repo), capture_output=True, text=True, timeout=30)
             if removed.returncode:
@@ -1162,6 +1163,8 @@ def _run_hermetic_pytest(
             evidence["block_cause"] = "source_index"
         return source_index_error
     temp_root = gate_root(evidence=evidence)
+    from ouroboros.workspace_residual import stamp_preflight_owner
+    stamp_preflight_owner(temp_root.parent)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
