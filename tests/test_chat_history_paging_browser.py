@@ -641,7 +641,7 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                 trigger = page.locator("#project-panel .project-panel-bar .rw-trigger:visible")
                 trigger.click()
                 row = page.locator(f'#project-panel .rw-row[data-id="{tid}"]')
-                expect(page.locator("#project-panel .rw-group")).to_have_text("Latest task")
+                expect(row.locator("..").locator(":scope > .rw-group")).to_have_text("Latest task")
                 expect(row.locator(".rw-word")).to_have_text(phase)
                 expect(row.locator(".rw-focus")).to_be_visible()
                 expect(row.locator(".rw-focus")).to_contain_text(reason)
