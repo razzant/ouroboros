@@ -11,7 +11,7 @@ import logging
 import re
 import threading  # noqa: F401  (prior import surface)
 import time  # noqa: F401  (prior import surface)
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ouroboros.model_wait import dispatch_deadline_remaining_sec, model_waitable
 from ouroboros._usage_response import UnusableReplyError, usage_reply_unfinished, usage_reply_usability
@@ -77,6 +77,7 @@ from ouroboros.llm_local import (
 from ouroboros.llm_messages import (
     _MessageShapingMixin,  # noqa: F401
 )
+from ouroboros.local_reply_grammar import _code_line
 from ouroboros.llm_openai_compatible import (
 
     openrouter_web_search_server_tool as _openrouter_web_search_server_tool,
@@ -175,16 +176,48 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
     return parsed
 
 
-def _tool_call_bodies(text: str) -> Optional[List[str]]:
-    """The bodies of a reply that is nothing but ``<tool_call>`` blocks, else None. A JSON body is read by the JSON
-    decoder, so a string argument may itself contain ``</tool_call>``."""
-    decoder, bodies, i, n = json.JSONDecoder(), [], 0, len(text)
+_FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")  # a fence line as ``llm_local._code_spans`` reads one
+_THOUGHT_OPENER = re.compile(r"<(?:think|reasoning)>", re.IGNORECASE)  # the blocks ``_strip_reasoning_wrappers`` takes
+
+
+def _first_call_line(text: str) -> int:
+    """Where the first ``<tool_call>`` that opens a line of a reply's visible ``text`` stands, else -1. Up to three
+    spaces may stand before it on its line (the visible text's own start counts as a line's start), never a tab or four
+    spaces: that is a Markdown code line (``local_reply_grammar._code_line``). A marker inside a fenced block, closed or
+    still open at the end of the reply, is an example as well; a blockquote's ``>`` or any other text before it on its
+    line keeps it inside that line, and inline code opens and closes on one line. One pass over the lines."""
+    fence, at, n = "", 0, len(text)
+    while at <= n:
+        end = text.find("\n", at)
+        end = n if end < 0 else end
+        line = text[at:end]
+        opener = _FENCE.match(line)
+        if fence:
+            if (opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence)
+                    and not line[opener.end():].strip()):
+                fence = ""
+        elif opener:
+            fence = opener.group(1)
+        else:
+            lead = len(line) - len(line.lstrip())
+            if line.startswith("<tool_call>", lead) and not _code_line(text, at + lead, 0):
+                return at + lead
+        at = end + 1
+    return -1
+
+
+def _tool_call_bodies(text: str, i: int = 0) -> Optional[List[str]]:
+    """The bodies of ``text[i:]`` when it is nothing but ``<tool_call>`` blocks, else None. A JSON body is read by the
+    JSON decoder, so a string argument may itself contain ``</tool_call>``. A block that starts a new line after the one
+    before must not be indented as Markdown code there (``local_reply_grammar._code_line``): then all of it is text."""
+    decoder, bodies, n = json.JSONDecoder(), [], len(text)
     while True:
+        gap = i
         while i < n and text[i].isspace():
             i += 1
         if i == n:
             return bodies or None
-        if not text.startswith("<tool_call>", i):
+        if not text.startswith("<tool_call>", i) or (bodies and "\n" in text[gap:i] and _code_line(text, i, gap)):
             return None
         i += len("<tool_call>")
         while i < n and text[i].isspace():
@@ -208,9 +241,11 @@ def _tool_call_bodies(text: str) -> Optional[List[str]]:
         i = j + len("</tool_call>")
 
 
-def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]],
+                           schema_lookup: Optional[Callable[[str], Any]] = None) -> Tuple[str, Dict[str, Any]]:
     """``(name, arguments)`` of one ``<tool_call>`` body: a JSON object (Qwen3 and earlier) or a
-    ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later)."""
+    ``<function=NAME><parameter=KEY>VALUE</parameter>…</function>`` block (Qwen3.5 and later), whose values a tool's
+    parameters schema types: the request's own (``tool_schemas``), else ``schema_lookup``'s for a tool outside it."""
     if body.startswith("{"):
         try:
             obj = json.loads(body)
@@ -253,6 +288,8 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) ->
         params.append((om.group(1), val))
         pos = close_pos + len("</parameter>")
     schema = (tool_schemas or {}).get(name) if isinstance(tool_schemas, dict) else None
+    if schema is None and schema_lookup is not None:
+        schema = schema_lookup(name)
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
     return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
@@ -602,11 +639,18 @@ class LLMClient(
 
     @staticmethod
     def _strip_reasoning_wrappers(text: str):
-        """Strip leading think/reasoning wrappers before the first <tool_call> only."""
+        """``(visible, reasoning)``: the leading reasoning and the think/reasoning wrappers before the first <tool_call>
+        go to the reasoning; the rest is the reply as written, never trimmed or joined, so each line keeps its start."""
         reasoning_parts: list = []
         # The same leading split the plain-answer path uses (``llm_local``): reasoning the template opened in the
-        # prompt arrives only closed (Qwen3.5 and later), and may itself mention a <tool_call>.
-        text, leading = _split_leading_reasoning(text)
+        # prompt arrives only closed (Qwen3.5 and later), and may itself mention a <tool_call>. The visible text starts
+        # right after its closing tag, its first line's indentation kept (the split returns the answer trimmed).
+        answer, leading = _split_leading_reasoning(text)
+        if answer != text:
+            start = len(text.rstrip()) - len(answer)
+            while start and text[start - 1].isspace():
+                start -= 1
+            text = text[start:]
         if leading:
             reasoning_parts.append(leading)
         # Split at first <tool_call> so we never touch JSON inside tool payloads.
@@ -641,31 +685,37 @@ class LLMClient(
 
         cleaned_prefix = _extract("think", prefix)
         cleaned_prefix = _extract("reasoning", cleaned_prefix)
-
-        combined = (cleaned_prefix.strip() + ("\n" if cleaned_prefix.strip() and suffix else "") + suffix).strip()
-        return combined, "\n\n".join(reasoning_parts)
+        return cleaned_prefix + suffix, "\n\n".join(reasoning_parts)
 
     @staticmethod
     def _parse_tool_calls_from_content(
         msg: Dict[str, Any],
         allowed_tool_names: Optional[Set[str]] = None,
         tool_schemas: Optional[Dict[str, Any]] = None,
+        *,
+        schema_lookup: Optional[Callable[[str], Any]] = None,
+        think_opened: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Parse local <tool_call> output after a strict full-match guard.
+        """Read a local reply's calls: the ``<tool_call>`` blocks it ends with, after any words of its own.
 
-        ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form."""
+        The reply is read as written after its reasoning (``_strip_reasoning_wrappers``). Its calls start at the first
+        ``<tool_call>`` that opens a line outside Markdown code (``_first_call_line``) and run to its end, nothing but
+        whole blocks (``_tool_call_bodies``) of tools in ``allowed_tool_names``; anything else, or a thought opened
+        before them and never closed, keeps the whole reply text. ``think_opened`` True (the request's exact count:
+        its template opened the reply's thought, ``llm_local.counted_think_opened``) leaves a reply that never closes
+        it on a line of its own outside code all thought: no call. The words before the calls stay the reply's content
+        (None without words); its reasoning goes beside the calls.
+
+        ``tool_schemas`` (tool name -> its JSON parameters schema) types the values of the XML form, and
+        ``schema_lookup`` (``tool_discovery.local_catalog_schema_lookup``) those of a tool outside them."""
         content = str(msg.get("content", "") or "")
-        stripped_raw = content.strip()
-        if not stripped_raw:
+        if think_opened is True and _split_leading_reasoning(content)[0] == content:
             return msg
-
-        # Only explicit reasoning wrappers are removed; arbitrary prose is left.
-        stripped, reasoning = LLMClient._strip_reasoning_wrappers(stripped_raw)
-        if not stripped:
+        visible, reasoning = LLMClient._strip_reasoning_wrappers(content)
+        at = _first_call_line(visible)
+        if at < 0 or _THOUGHT_OPENER.search(visible, 0, at):
             return msg
-
-        # Upgrade only pure tool-call output; mixed prose stays plain text.
-        matches = _tool_call_bodies(stripped)
+        matches = _tool_call_bodies(visible, at)
         if not matches:
             return msg
 
@@ -673,7 +723,7 @@ class LLMClient(
         tool_calls = []
         for i, raw in enumerate(matches):
             try:
-                name, args = _parse_tool_call_block(raw, tool_schemas)
+                name, args = _parse_tool_call_block(raw, tool_schemas, schema_lookup)
                 if not name:
                     raise ValueError("tool_call missing function name")
                 if allowed and name not in allowed:
@@ -697,9 +747,9 @@ class LLMClient(
 
         msg = dict(msg)
         msg["tool_calls"] = tool_calls
-        # The calls are the reply; its reasoning is the model's, kept for progress in the portable ``reasoning`` that
-        # the outbound scrubber drops.
-        msg["content"] = None
+        # The calls and the words before them are the reply; its reasoning is the model's, kept for progress in the
+        # portable ``reasoning`` that the outbound scrubber drops.
+        msg["content"] = visible[:at].strip() or None
         if reasoning:
             msg["reasoning"] = reasoning
         log.info("Parsed %d local tool call(s) from text output", len(tool_calls))

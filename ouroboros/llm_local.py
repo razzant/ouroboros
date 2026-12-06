@@ -24,7 +24,7 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix,
+    project_local_system_prefix, strip_empty_sdk_fields,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -32,7 +32,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import read_gemma4_reply
+from ouroboros.local_reply_grammar import named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -97,6 +97,14 @@ def counted_gemma4_tail(target: Dict[str, Any], payload: Dict[str, Any]) -> Opti
     server, a server process started before this field, a count that failed or measured another input)."""
     tail = _exact_local_measurement(target, payload).get("gemma4_tail")
     return tail if isinstance(tail, str) else None
+
+
+def counted_think_opened(target: Dict[str, Any], payload: Dict[str, Any]) -> Optional[bool]:
+    """Whether the exact count of ``payload`` says its rendered prompt ended with ``<think>`` opened, so the reply starts
+    inside that thought (``local_model_server.measure_chat_input``), or None where no exact count of it says so (as for
+    ``counted_gemma4_tail``)."""
+    opened = _exact_local_measurement(target, payload).get("think_opened")
+    return opened if isinstance(opened, bool) else None
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -318,8 +326,10 @@ class _LocalLaneMixin:
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         for index, msg in enumerate(clean_messages):
             content = msg.get("content")
-            if content is None and msg.get("role") == "assistant":
-                msg["content"] = ""
+            if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
+                strip_empty_sdk_fields(msg)
+                if content is None:
+                    msg["content"] = ""
             if isinstance(content, list):
                 texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
                 if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
@@ -535,22 +545,31 @@ class _LocalLaneMixin:
         if reported is not None and reported != LOCAL_WIRE_MODEL:
             usage["reported_model"] = reported
         choices = resp_dict.get("choices") or [{}]
-        msg = (choices[0] if choices else {}).get("message") or {}
+        # The SDK's own nulls never reach history, whichever reader reads the reply (a copy: the dump stays as it came).
+        msg = strip_empty_sdk_fields(dict((choices[0] if choices else {}).get("message") or {}))
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
-        # first marker. Any other reply as before, except that a request which forbids tools (``tool_choice`` none, as
-        # llama.cpp's parsers take it) reads no call from the text.
+        # first marker. Any other reply by the Qwen reader. One name policy for both: a request with no tools, or one
+        # that forbids them (``tool_choice`` none, as llama.cpp's parsers take it), reads no call from the text; one
+        # naming a function reads only it; the text loop's own request (its marked schemas, read from ``tools`` as
+        # given: ``clean_tools`` are plain rows) reads a call of any tool, which its registry then admits, refuses or
+        # calls unknown, the catalog's schema typing its values; any other (a direct call, voice) only its own tools.
+        from ouroboros.tools.tool_discovery import local_catalog_schema_lookup
+
         tail = counted_gemma4_tail(local_target, candidate)
-        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
+        choice = candidate.get("tool_choice")
+        named = named_tool_choice(choice)
+        catalog = None if named else local_catalog_schema_lookup(tools)
+        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=choice, allow_undeclared=catalog is not None)
         if gemma4 is not None:
             msg = gemma4
-        elif (not msg.get("tool_calls") and msg.get("content") and clean_tools
-              and candidate.get("tool_choice") != "none"):
+        elif not msg.get("tool_calls") and msg.get("content") and clean_tools and choice != "none":
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
-            allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
+            msg = self._parse_tool_calls_from_content(
+                msg, {named} if named else None if catalog is not None else set(schemas), schemas,
+                schema_lookup=catalog, think_opened=counted_think_opened(local_target, candidate))
         msg = stamp_display(dict(msg))
         if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
