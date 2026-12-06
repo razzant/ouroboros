@@ -69,6 +69,12 @@ ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted 
                 "You may answer, act or stay silent.")
 TOOL_POINTER = ("[Host fact; not owner words] The requested tool batch returned; its results are in the fitted "
                 "history. You may continue from them, act or stay silent; completed effects stay done.")
+# A native resume after a write whose fate is unknown claims nothing about what this conversation holds (reask_lost).
+RESUMED_POINTER = ("[Host fact; not owner words] A write asking for your answer may not have reached this conversation "
+                   "before it resumed, so you may not hold what it asked. You may answer, act or stay silent; completed "
+                   "effects stay done.")
+# A page floors its rendered ms (9,800 ms whole read 9,799 after 24 -> 48 kHz, 27.10): heard allows it, proof never.
+PAGE_ROUNDING_MS = 20
 
 
 class _Owed:
@@ -81,8 +87,8 @@ class _Owed:
         self.at, self.delivered, self.answering = None, False, set()
 
     def asks(self, row):
-        if self.room:  # its own words, or the pointer to them in a fit
-            return row.get('content') == ROOM_POINTER or any(row == ask for ask in self.rows)
+        if self.room:  # its own words, or the pointer to them in a fit or after a resume
+            return row.get('content') in (ROOM_POINTER, RESUMED_POINTER) or any(row == ask for ask in self.rows)
         return row.get('tool_call_id') in self.ids or not set(self.ids).isdisjoint(row.get('_tool_answer') or ())
 
 
@@ -100,10 +106,12 @@ class _Call:
         host.state["take_languages"] = self.take_languages
         self.inputs = InputSources(host.hub)  # each recording's media evidence until its final caption takes it
         self.session = self.last_session = None
-        self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
-        self.interrupted, self.started_responses, self.active_responses = set(), set(), set()
-        self.receipts = {}
-        self.tool_responses = set()
+        # played: per item, the most any eligible peer reported played (scheduling: heard, quiet); played_by (ms) and
+        # played_samples: per item, the most of its audio each peer ((role, opaque id)) itself reported, never joined
+        self.played, self.played_by, self.played_samples, self.audio_ms, self.pending_spoken = {}, {}, {}, {}, {}
+        self.latest_spoken = {}  # each item's latest caption row: a stronger proof after it follows once (raises)
+        self.interrupted, self.started_responses, self.active_responses, self.tool_responses = set(), set(), set(), set()
+        self.receipts, self.ended_answers = {}, {}  # ended: a response's terminal receipt (no continues) -> its status
         self.response_open = self.tools_running = self.input_open = False
         self.playing_item = ""
         self.empty_since = time.monotonic()
@@ -307,6 +315,8 @@ class _Call:
             if self.host.model.vision:
                 self.attention.refit(getattr(self.host, "fitted_frame_rows", lambda: ())())
             self.refit_offers()
+        else:
+            self.reask_lost(previous)
         # Words drained around a cancelled worker, owed like any request. A fresh fit holds them. A native resume continues
         # a conversation that never saw them, so they take the worker's lane, ahead of their pointer.
         cancelled_mail = getattr(self.host, 'take_mail_rows', list)()
@@ -772,8 +782,14 @@ class _Call:
             if not await self.serving_fits(rows) and self.fit_on_its_way():
                 return
             await self.connected.wait()
-            await self.custody_write(self.session.send(ContextUpdate(rows, respond=False)))
-            self.sent_unrecorded(self.session, rows)
+            # The last wait before the write: my held notes' rows no connection took stand only under links heard now.
+            standing = getattr(self.host, 'standing_context_rows', None)
+            sent = tuple(await standing(rows)) if standing is not None else rows
+            if self.tool_refit.is_set() or not self.connected.is_set():
+                return
+            if sent:
+                await self.custody_write(self.session.send(ContextUpdate(sent, respond=False)))
+                self.sent_unrecorded(self.session, sent)
             self.pending_context_rows[:] = [row for row in self.pending_context_rows if all(row is not old for old in rows)]
 
     async def write_earlier_batch(self, batch, offers):
@@ -829,12 +845,50 @@ class _Call:
         return self.input_open or bool(getattr(self.session, 'input_pending', False))
 
     def audio_duration(self, item):
-        return int(self.audio_ms.get(item, 0))
+        return round(self.audio_ms.get(item, 0), 6)  # its PCM's exact length: a float sum's error stays below 1 ns
+
+    def confirmed_by(self, item):
+        """The peer ``(role, opaque id)`` whose own reports alone covered all of this item's audio, a meeting peer before
+        the owner, once its answer's terminal receipt says it completed whole (not continued, cut short or interrupted):
+        its rendered samples equal all the hub sent it (``offered_samples``), else its ms reach the exact PCM length.
+        ``heard`` (any peer's, less ``PAGE_ROUNDING_MS``) only schedules. Captions or partial audio confirm nothing."""
+        if item in self.interrupted or self.ended_answers.get(self.item_answer.get(item)) != "completed":
+            return None
+        reports, whole, samples = self.played_by.get(item, {}), self.audio_duration(item), self.played_samples.get(item, {})
+        fed = round(whole * self.output_rate / 1000)  # where a peer counted samples, they alone decide
+        return next((peer for peer in sorted(reports, key=lambda peer: peer[0] != cp.PEER_MEETING) if (0 < samples[peer]
+                     == self.hub.offered_samples(peer[1], item, fed) if peer in samples else 0 < reports[peer] >= whole)), None)
+
+    def awaits_receipt(self, item):
+        """A call a skill opened finishes a played answer's caption at that answer's terminal receipt, the earliest a
+        meeting peer's playback can confirm it (``confirmed_by``), in whatever order caption, reports and receipt came."""
+        answer = self.item_answer.get(item)
+        return (self.hub.spec.opened_by == cp.OPENED_BY_SKILL and item not in self.interrupted and bool(answer)
+                and answer not in self.ended_answers)
+
+    async def spoken_played(self, item):
+        if item in self.pending_spoken:  # heard closes its caption; only confirmed_by proves it (finish_spoken)
+            if (self.heard(item) or self.confirmed_by(item)) and not self.awaits_receipt(item):
+                await self.finish_spoken(item, completed=True)
+        elif (row := self.latest_spoken.get(item)) and self.raises(row, peer := self.confirmed_by(item)):
+            # A proof after its row (a reconnect's finalize, heard short of whole, the page before the meeting) follows
+            # once: the same words beside them, or on that row while it still waits for words to close.
+            if row.get("replace") or not any(row is waiting for _, waiting in self.spoken_rows):
+                row = {key: value for key, value in row.items() if key != "replace"}  # a proof never replaces words
+                self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), row))
+            self.latest_spoken[item] = row
+            row.update(completed=True, played_ms=self.played_by[item][peer], played_by=peer[0], played_peer=peer[1])
+            await self.write_spoken(self.words_closed)
+
+    @staticmethod
+    def raises(row, peer):
+        """Whether ``peer``'s playback proves more than ``row`` carries: any proof of words not yet played whole, a
+        meeting peer's where none or only the owner's page proved them. Interrupted words prove nothing more."""
+        return peer is not None and not row["interrupted"] and (
+            not row["completed"] or peer[0] == cp.PEER_MEETING != row.get("played_by"))
 
     def heard(self, item):
-        # Playback reports floor at the device rate: a fully played 9,800 ms item reads 9,799 after the
-        # 24 -> 48 kHz resample (27.10), so the caption rule's 20 ms tolerance decides here as well.
-        return self.played.get(item, 0) > 0 and self.played[item] >= self.audio_duration(item) - 20
+        return self.played.get(item, 0) > 0 and self.played[item] >= int(self.audio_duration(item)) - PAGE_ROUNDING_MS
 
     def unheard(self):
         return any(item not in self.interrupted and not self.heard(item) for item in self.audio_ms)
@@ -862,9 +916,16 @@ class _Call:
     async def finish_spoken(self, item, *, interrupted=False, completed=False):
         caption = self.pending_spoken.pop(item, None)
         if caption is not None:
-            self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), dict(
-                speaker="ouroboros", item_id=item, heard=False, played_ms=self.played.get(item, 0),
-                interrupted=interrupted, completed=completed, **caption)))
+            completed = (peer := self.confirmed_by(item) if completed else None) is not None  # never heard alone
+            row = dict(speaker="ouroboros", item_id=item, heard=False, interrupted=interrupted, completed=completed,
+                       played_ms=self.played_by[item][peer] if peer else self.played.get(item, 0), **caption,
+                       **(dict(played_by=peer[0], played_peer=peer[1]) if peer else {}))
+            self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), row))
+            if (held := self.latest_spoken.get(item)) is None:
+                self.latest_spoken[item] = row  # its first row carries its own proof
+            else:  # a later final keeps the proof already written; a replacement brings only its words
+                self.latest_spoken[item] = dict(held, text=row["text"], replace=True) if caption.get("replace") else held
+                await self.spoken_played(item)  # a proof already due follows it
             await self.write_spoken(self.words_closed)
 
     async def write_spoken(self, closed):
@@ -893,8 +954,10 @@ class _Call:
         if data["final"]:
             if speaker == "ouroboros":
                 self.pending_spoken[item] = dict(text=text, **({"replace": True} if data.get("replace") else {}))
-                if item in self.interrupted or self.heard(item):
-                    await self.finish_spoken(item, interrupted=item in self.interrupted, completed=item not in self.interrupted)
+                if item in self.interrupted:
+                    await self.finish_spoken(item, interrupted=True)
+                else:
+                    await self.spoken_played(item)
             else:
                 untracked = item not in self.word_items
                 words = self.word_items.get(item)
@@ -909,7 +972,8 @@ class _Call:
                     audio_ms=data.get("audio_ms"))
                 if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
                     await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
-                        **({"speaker_label": label} if label else {})))
+                        **({"speaker_label": label} if label else {}),
+                        **({"replace": True} if data.get("replace") else {})))  # a later recognition of these words
                 if words > self.words_closed:
                     self.words_shut.add(words)
                 await self.write_spoken(self.words_closed)
@@ -1185,6 +1249,8 @@ class _Call:
                     self.hub.send_turn(cp.TURN_ANSWERING)
                 elif event.kind == "response_done":
                     response = data["response_id"]
+                    if not data.get('continues'):
+                        self.ended_answers[response] = data['status']
                     if data['status'] in {'completed', 'interrupted'}:
                         self.unproven_resumes = 0
                         if not data.get('continues'):
@@ -1199,6 +1265,8 @@ class _Call:
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
+                    for item in [item for item, answer in self.item_answer.items() if answer == response]:
+                        await self.spoken_played(item)  # played before its receipt, captioned or written
                 elif event.kind == "tool_call":
                     self.tool_responses.update(self.active_responses)
                     call = {"id": data["call_id"], "type": "function", "function": {
@@ -1247,11 +1315,11 @@ class _Call:
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
 
-    def delivered(self, due):
-        """What asks for this answer reached the provider: its adapter holds those rows, or the pointer asking for their
-        answer, only after a successful native write."""
+    def delivered(self, due, session=None):
+        """What asks for this answer reached the provider: its adapter (``session``, else the serving one) holds those
+        rows, or the pointer asking for their answer, only after a successful native write."""
         if due is not None and not due.delivered:
-            held = getattr(self.session, 'held_context_rows', None) or ()
+            held = getattr(session if session is not None else self.session, 'held_context_rows', None) or ()
             due.at = next((index for index in range(due.mark, len(held)) if due.asks(held[index])), None)
             due.delivered = due.at is not None
         return due is not None and due.delivered
@@ -1318,6 +1386,24 @@ class _Call:
                 self.pending_offers.append(pointer := {"role": "user", "content": ROOM_POINTER})
         pointers = [*pending, *([pointer] if pointer is not None else [])]
         self.room_due = _Owed(self.session or self.last_session, rows=rows, pointers=pointers, room=True)
+
+    def reask_lost(self, previous):
+        """A native resume continues a conversation that a failed write (``offer_pending``) may or may not have reached;
+        that write is never repeated. An answer still owed whose ask the ``previous`` connection never held and that no
+        waiting row or output carries gets one ``RESUMED_POINTER`` on this one, claiming nothing about what it holds."""
+        waiting = [*self.pending_offers, *self.pending_context_rows, *(
+            row for output, _ in self.deferred_tool_outputs if output is not None for row in output.messages)]
+        lost = [due for due in (self.answer_due, self.room_due) if due is not None
+                and not self.delivered(due, previous) and not any(due.asks(row) for row in waiting)]
+        if not lost:
+            return
+        pointer = {"role": "user", "content": RESUMED_POINTER}
+        self.pending_offers.append(pointer)
+        if self.answer_due in lost:
+            pointer["_tool_answer"] = list(self.answer_due.ids)
+            self.arm_answer(self.answer_due.ids, self.session)
+        if self.room_due in lost:
+            self.owe_room_answer(pointer=pointer)
 
     async def peers(self):
         # The host's independent control watcher owns Stop/Panic/budget reads.
@@ -1411,9 +1497,13 @@ class _Call:
                         item = message["item_id"]
                         if (event.role == cp.PEER_OWNER or
                                 (self.hub.spec.opened_by == cp.OPENED_BY_SKILL and event.role == cp.PEER_MEETING)):
-                            self.played[item] = min(message["played_ms"], self.audio_duration(item))
-                            if self.heard(item):
-                                await self.finish_spoken(item, completed=True)
+                            played = min(message["played_ms"], -int(-self.audio_duration(item) // 1))  # rounded up
+                            reports, peer = self.played_by.setdefault(item, {}), (event.role, event.peer_id)
+                            reports[peer] = max(reports.get(peer, 0), played)
+                            if type(count := message.get("played_samples")) is int:  # its page's exact count
+                                self.played_samples.setdefault(item, {})[peer] = max(self.played_samples.get(item, {}).get(peer, 0), count)
+                            self.played[item] = max(self.played.get(item, 0), played)  # one peer's less never undoes it
+                            await self.spoken_played(item)
                     elif message["type"] == "participant" and event.role == cp.PEER_MEETING:
                         self.inputs.report(event.peer_id, message)
                     elif message["type"] == "share":
@@ -1477,18 +1567,29 @@ class _Call:
         self.pending_offers = [*frames, *self.pending_offers]
         if self.host.renewal_due() and self.request_renewal() is not False:
             return
-        # Persistence or image ACKs may yield to new speech. Keep the facts until
-        # quiet is observed again; the frame is already accounted for exactly once.
-        if not self.quiet():
+        # Image ACKs and the held-note read can yield to speech or other pending deliveries.
+        if not self.quiet() or self.deferred_tool_outputs or self.pending_context_rows:
             return
-        rows, self.pending_offers = self.pending_offers, []
-        try:
-            await self.session.send(ContextUpdate(tuple(rows)))
-        except BaseException:
-            self.pending_offers = [*rows, *self.pending_offers]
-            raise
-        self.sent_unrecorded(self.session, rows)
+        session, rows = self.session, tuple(self.pending_offers)
+        before = getattr(self.host, 'offer_context_rows', None)
+        held = await before(session, rows, lambda: self.session is session and self.quiet() and not (
+            self.deferred_tool_outputs or self.pending_context_rows) and tuple(self.pending_offers[:len(rows)]) == rows) if before else ()
+        if held is None:
+            return
+        del self.pending_offers[:len(rows)]
         self.response_open = True
+        try:
+            await session.send(ContextUpdate((*held, *rows)))
+        except BaseException:
+            # Raised or cancelled, this write may have reached the engine and asked its answer: it is neither offered
+            # again nor credited. The facts it carried are in the call's history for the next fitted opening; an
+            # answer the call owes keeps its own rule (``answer_due``, ``room_due``).
+            self.response_open = bool(self.active_responses)
+            unsent = getattr(self.host, 'unsent_context_rows', None)
+            if held and unsent is not None:
+                unsent(held)  # not proved delivered: owed again under the link that stands then, never this write
+            raise
+        self.sent_unrecorded(session, rows)
 
     async def mailbox(self):
         while True:

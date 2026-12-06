@@ -768,6 +768,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
             "source_ref": None, "started_at": getattr(ctx, "task_started_at", None),
             "pausing_since": time.time(), "exact_continuation": True,
             "replay_safe": False, "auto_resume": False, **envelope}
+    seed_write = {**seed, "park_task": park_task}  # the one row every contended retry of the seed offers again
     hold: Dict[str, Any] = {}
     prepared: Optional[Dict[str, Any]] = None
     published, opened, interrupted = "", False, None
@@ -803,7 +804,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
 
                 # Close durable cold-tree admission before quiescence, releasing the lock before observation or wait.
                 with launch_lock(root, root_task_id), observe_pause_save(fault, "pause_row_write"):
-                    set_budget_pause(root, task_id, {**seed, "park_task": park_task})
+                    set_budget_pause(root, task_id, seed_write)
                 opened = True
             except Exception as exc:
                 save_error = exc

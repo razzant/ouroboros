@@ -956,7 +956,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")))
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
-                  recovering: bool = False) -> Dict[str, Any]:
+                  recovering: bool = False, before_post=None) -> Dict[str, Any]:
         """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
         from ouroboros import remote_deadline
         from ouroboros.remote_workspace import remove_unstarted_folder
@@ -972,6 +972,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             staged = self._prepare_start(request, idempotency_key)
             if staged.get("access") == "full":
                 super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
+            if before_post is not None:
+                before_post()  # staging can outlive the replay's first authority check
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
             entering_post = True  # ``_``-prefixed facts belong to the host, never the engine

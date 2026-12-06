@@ -21,21 +21,15 @@ from ouroboros.llm_stream import (
 )
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
-from tests._usage_store_testing import ledger_rows
+from tests._openrouter_wire import (
+    MESSAGES, Rejected, WireResponse, chunk, completion, payload, rows, run_driver, sse, target,
+)
 
 WIRE_CORPUS = pathlib.Path(__file__).parent / "fixtures" / "llm_wire"
 
-
-MESSAGES = [{"role": "user", "content": "preserve the complete answer"}]
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {
     "type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"],
     "additionalProperties": False}}}]
-
-
-def target(provider="openrouter"):
-    return {"provider": provider, "resolved_model": "vendor/test-stream", "usage_model": "vendor/test-stream",
-            "base_url": "https://provider.invalid/v1", "supports_openrouter_extensions": provider == "openrouter",
-            "supports_generation_cost": False, "api_key": "fixture"}
 
 
 def public_openrouter_target():
@@ -43,74 +37,6 @@ def public_openrouter_target():
     from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     return {**target(), "base_url": OPENROUTER_BASE_URL}
-
-
-def payload(**extra):
-    return {"model": "vendor/test-stream", "messages": copy.deepcopy(MESSAGES), "max_tokens": 1024,
-            "reasoning_effort": "high", **extra}
-
-
-def completion(**extra):
-    return {"id": "gen-test", "object": "chat.completion", "model": "vendor/test-stream",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}, **extra}
-
-
-def chunk(delta=None, finish=None, *, index=0, **extra):
-    return {"id": "gen-test", "object": "chat.completion.chunk", "model": "vendor/test-stream",
-            "choices": [{"index": index, "delta": delta or {}, "finish_reason": finish}], **extra}
-
-
-def sse(*events, done=True):
-    wire = b""
-    for event in events:
-        if isinstance(event, tuple):
-            kind, body = event
-            wire += f"event: {kind}\r\n".encode()
-        else:
-            body = event
-        wire += ("data: " + json.dumps(body, ensure_ascii=False) + "\r\n\r\n").encode()
-    return wire + (b"data: [DONE]\r\n\r\n" if done else b"")
-
-
-class WireResponse:
-    status_code = 200
-    reason = "OK"
-    url = "https://provider.invalid/v1/messages"
-
-    def __init__(self, wire, *, failure=None, step=None, chunk_size=13):
-        self.wire, self.failure, self.step, self.chunk_size = wire, failure, step, chunk_size
-        self.headers = {"x-generation-id": "header-generation"}
-        self.closed = False
-
-    def iter_bytes(self):
-        # Fragment through UTF-8, CRLF and JSON boundaries (13 bytes by default).
-        for offset in range(0, len(self.wire), self.chunk_size):
-            if self.step:
-                self.step()
-            yield self.wire[offset:offset + self.chunk_size]
-        if self.failure:
-            raise self.failure
-
-    def iter_content(self, **kwargs):
-        return self.iter_bytes()
-
-    async def aiter_bytes(self):
-        for item in self.iter_bytes():
-            yield item
-
-    def close(self):
-        self.closed = True
-
-    async def aclose(self):
-        self.close()
-
-
-class Rejected(RuntimeError):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status_code = status
-        self.body = {"error": {"type": "invalid_request_error", "message": message}}
 
 
 @pytest.fixture
@@ -125,19 +51,6 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="stream-task", root_task_id="stream-task")):
         yield tmp_path
-
-
-def rows(root):
-    return ledger_rows(root)
-
-
-def run_driver(create, kwargs, route, *, asynchronous=False):
-    client = LLMClient()
-    if asynchronous:
-        async def send(**values):
-            return create(**values)
-        return asyncio.run(client._create_chat_completion_with_retries_async(send, kwargs, route))
-    return client._create_chat_completion_with_retries(create, kwargs, route)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

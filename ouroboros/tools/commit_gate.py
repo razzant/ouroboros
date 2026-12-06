@@ -884,7 +884,7 @@ def deterministic_preflight(ctx: ToolContext, commit_message: str, paths: Option
             pass
     return (release_metadata_preflight(repo_dir, commit_message, paths, source="index",
                                        neutral_allowed=review_only or _neutral_commit_allowed(ctx))
-            or syntax_preflight_staged_py_files(repo_dir, list(paths or [])) or "")
+            or syntax_preflight_staged_py_files(repo_dir, list(paths or []), source="index") or "")
 
 
 def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str, goal: str, scope: str,
@@ -1016,8 +1016,8 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                      getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message reached you")
             note = (event + " while the reviewers ran: this call returned and their paid work continues separately; "
                     + left_wave_terms(commit=True) + " " + note)
-    if not pending:
-        git_mod._unstage_candidate(ctx)
+    if not pending:  # what was not undone rides the returned outcome (``_reporting_unsettled_staging``)
+        ctx._staging_left = git_mod._settle_own_staging(ctx, retain=False, collected_wave=True)
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
     if offers.get("continuable_seats"):

@@ -377,6 +377,8 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
 # local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
 # hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone.
 _SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
+# A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
+_ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")
 
 
 def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
@@ -710,7 +712,9 @@ def _attempt_request(
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
         sealed_layout={**{name: copy.deepcopy(layout[key]) for key, name in _SEALED_LAYOUT.items() if layout.get(key)},
-                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {})},
+                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {}),
+                       **({"route_drop": drop} if (drop := {key[1:]: value for key, value in (
+                           target.get("_routing_provenance") or {}).items() if key in _ROUTE_DROP}) else {})},
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -816,7 +820,7 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     any send, carrying this candidate's facts; an estimate never refuses.
     """
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
-    from ouroboros.llm_helper_window import main_wire_ceiling, window_reply_candidate
+    from ouroboros.llm_helper_window import window_reply_candidate, wire_reply_ceiling
     from ouroboros.response_limits import response_limit_for_target
     from ouroboros.transport_custody import sealed_provider_routing
 
@@ -827,7 +831,7 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     if field is None:
         return payload
     limit = response_limit_for_target(target)
-    payload = {**payload, field: limit.route_ceiling(payload[field], target, sealed_provider_routing(payload) or {}) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
+    payload = {**payload, field: wire_reply_ceiling(payload[field], limit, target, sealed_provider_routing(payload) or {}, context)}
     context = context or _helper_attempt_context(target, payload)
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound

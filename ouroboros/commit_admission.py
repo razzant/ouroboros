@@ -411,27 +411,77 @@ def release_metadata_preflight(
         repo_dir, paths, source=source, neutral_allowed=neutral_allowed))
 
 
+def _index_rows(repo_dir: pathlib.Path, rel: str) -> List[List[bytes]]:
+    """Every index entry named exactly REL, each ``[mode, object, stage]``, through the work domain's own Git: an
+    entry below it, as ``rel/child``, is not REL (#2417). Raises when Git cannot read the index: unknown is no absence."""
+    from ouroboros import work_domain
+
+    rows = work_domain.run(
+        ["git", "-c", "core.precomposeunicode=false", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-s",
+         "-z", "--", rel], cwd=str(repo_dir), capture_output=True, timeout=10, check=True).stdout
+    name = rel.encode("utf-8", "surrogateescape")
+    return [meta.split() for meta, _tab, path in (row.partition(b"\t") for row in rows.split(b"\0")) if path == name]
+
+
+def _python_bytes(repo_dir: pathlib.Path, rel: str, source: str) -> Optional[bytes]:
+    """REL's exact bytes as SOURCE holds them: the index's stage-0 blob (the version a commit takes) or the file on
+    disk. None when that projection holds no such file: a deletion, a directory now at that name, or in the index a
+    symlink or gitlink. Raises when the read fails or the entry is unmerged: neither is absence."""
+    from ouroboros import work_domain
+
+    if source != "index":
+        try:
+            return work_domain.read_bytes(repo_dir / rel)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return None
+    own = _index_rows(repo_dir, rel)
+    if not own:
+        return None
+    mode, sha = next(((m, sha) for m, sha, stage in own if stage == b"0"), (b"", b""))
+    if not sha:
+        raise RuntimeError("the entry is unmerged")
+    if mode in (b"120000", b"160000"):
+        return None
+    return work_domain.run(["git", "--no-optional-locks", "cat-file", "blob", sha.decode("ascii")],
+                           cwd=str(repo_dir), capture_output=True, timeout=10, check=True).stdout
+
+
 def syntax_preflight_staged_py_files(
     repo_dir: pathlib.Path,
     resolved_paths: List[str],
+    *,
+    source: str = "worktree",
 ) -> Optional[str]:
-    """Compile staged repo Python files before any paid review spend."""
-    if not (repo_dir / "ouroboros" / "__init__.py").exists():
+    """Compile staged repo Python files before any paid review spend, as the interpreter reads their bytes (a BOM,
+    a PEP 263 declaration, bytes it rejects): the file on disk, or with ``source="index"`` the staged version a
+    commit takes. The ``ouroboros/__init__.py`` marker that names an agent repo is looked up in that same
+    projection; a read that fails blocks, unchecked."""
+    python = [rel for rel in resolved_paths if rel.endswith(".py")]
+    if not python:
+        return None
+    marker = "ouroboros/__init__.py"
+    errors: List[str] = []
+    try:  # present by entry or path, whatever its bytes: an empty marker is still one
+        from ouroboros import work_domain
+
+        agent = bool(_index_rows(repo_dir, marker)) if source == "index" else work_domain.exists(repo_dir / marker)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        agent, python = True, []
+        errors.append(f"{marker}:?: its {source} presence could not be read ({exc}); the syntax is unchecked")
+    if not agent:
         return None
 
-    errors: List[str] = []
-    for rel in resolved_paths:
-        if not rel.endswith(".py"):
-            continue
-        file_path = repo_dir / rel
+    for rel in python:
         try:
-            source = file_path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
+            data = _python_bytes(repo_dir, rel, source)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:  # a missing Git is no absence
+            version = "staged version" if source == "index" else "file on disk"
+            errors.append(f"{rel}:?: its {version} could not be read ({exc}); its syntax is unchecked")
             continue
-        except OSError:
+        if data is None:
             continue
         try:
-            compile(source, rel, "exec", dont_inherit=True)
+            compile(data, rel, "exec", dont_inherit=True)
         except SyntaxError as exc:
             line = getattr(exc, "lineno", None) or "?"
             msg = getattr(exc, "msg", None) or str(exc)

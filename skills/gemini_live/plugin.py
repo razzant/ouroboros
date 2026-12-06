@@ -233,6 +233,8 @@ class GeminiSession(JsonSession):
     # in-place change, and no document says a resumed session accepts a changed setup (read 2026-11-28). A newly
     # recorded list waits for the next fresh connection or call; the driver asks for no renewal for it.
     languages_take_effect = 'next_connection'
+    # ``LiveSession``: every write here that carries a host-marked row goes through ``_write_opening`` or ``_write_rows``.
+    checks_rows_at_write = True
     def __init__(self, selected, options, *, connect, observe):
         super().__init__(selected, options, connect=connect, observe=observe)
         self.events = layout(selected, options)
@@ -267,6 +269,7 @@ class GeminiSession(JsonSession):
         self.interrupted = False
         self.turn_busy = False
         self.held_context = []
+        self.context_lock = asyncio.Lock()
         self.read_task = None
         self.pending_event = asyncio.Event()
         self.resume_handle = options.resume_handle
@@ -315,11 +318,12 @@ class GeminiSession(JsonSession):
 
     async def open(self):
         await self.connect_wire()
-        self._claim_resumption()
         # The largest message of the opening is the first thing this socket shows about its line: the setup with
         # the whole fitted context, or the pictures a fresh fit carries after it.
         largest = max(self.events, key=lambda event: len(canonical_json(event).encode()))  # bytes: the wire's unit
-        await (self.write_opening if self.events[0] is largest else self.write)(self.events[0])
+        # The setup restates every selected row, a native resume's too; one the host finds stale at this write is
+        # not written and leaves the handle unclaimed.
+        await self._write_opening(self.events[0], measured=self.events[0] is largest)
         handshake = []
         while True:
             event = await self.read()
@@ -330,6 +334,33 @@ class GeminiSession(JsonSession):
             await (self.write_opening if event is largest else self.write)(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
+
+    async def _write_opening(self, setup, *, measured):
+        """The setup, which carries every selected row. Where the host guards one of them, its check runs inside this
+        write, as the last await before it (``JsonSession.write_opening_rows``), and the resumption is claimed only by
+        a setup that goes; a host without that method checked the opening before this connection opened."""
+        checked = getattr(self, 'write_opening_rows', None)
+        if checked is not None:
+            return await checked(setup, measured=measured, ready=self._claim_resumption)
+        self._claim_resumption()
+        return await (self.write_opening if measured else self.write)(setup)
+
+    async def _write_rows(self, rows, build, *, picture=False, sent=None):
+        """One write of host ``rows`` from a queued update, built by ``build(kept)`` from the rows that go (None:
+        nothing is written); returns the rows written. The rows the host marked are read again inside the write, as
+        the last await before it, and ``sent(kept)`` records them once the socket took the message, also when a
+        measured write's second ping then fails (``JsonSession.write_rows``). A host without that method marked none
+        it had not read when it handed them over, and records when its write returns."""
+        checked = getattr(self, 'write_rows', None)
+        if checked is not None:
+            return await checked(rows, build, picture=picture, sent=sent)
+        payload = build(rows)
+        if payload is None:
+            return ()
+        await (self.write_picture if picture else self.write)(payload)
+        if sent is not None and rows:
+            sent(rows)
+        return rows
 
     async def receive(self):
         if self.pending:
@@ -609,9 +640,7 @@ class GeminiSession(JsonSession):
             if self.response_complete and not self.turn_busy and (native_response or self.native_response):
                 self.completed_responses.add(native_response or self.native_response)
             if not self.turn_busy and self.held_context:
-                held, self.held_context = self.held_context, []
-                for command in held:
-                    await self.send(command)
+                await self.flush_context()
         if 'sessionResumptionUpdate' in event:
             update = event['sessionResumptionUpdate']
             self.resume_revision += 1
@@ -703,57 +732,86 @@ class GeminiSession(JsonSession):
                     self.renewal_announced = True
                     self.queue_events(LiveEvent('renew', {'within_s': 30, 'reason': 'tools', 'resume': False}))
         elif isinstance(command, (ContextUpdate, Respond)):
-            if self.turn_busy:
-                self.held_context.append(command)
-            else:
-                respond = not isinstance(command, ContextUpdate) or command.respond
-                self.turn_busy = respond
-                images, turns, records, shown = [], [], [], 0
-
-                def user_turn():  # the rows since the last model turn, in today's labelled user-role text
-                    if records:
-                        text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
-                        turns.append({'role': 'user', 'parts': [{'text': text}, *images]})
-                    records[:], images[:] = [], []
-                if isinstance(command, Respond):
-                    turns.append({'role': 'user', 'parts': [{'text': '[Host fact; not owner words]\n' + command.fact}]})
-                else:
-                    # An image in a live update (a screenshot's result, a picture typed into the room) goes as an
-                    # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
-                    for message in command.messages:
-                        from ouroboros.live_conversation import GENERATED_SPEECH
-                        from ouroboros.llm_messages import project_wire_messages
-                        record = project_wire_messages([message])[0]
-                        text = record.get('content') if record.get('role') == 'assistant' and not record.get('tool_calls') else None
-                        if isinstance(text, str) and not text.startswith(GENERATED_SPEECH):
-                            # The model's own completed answer goes as its own turn (the paid A/B: accepted 9 of 9). One the
-                            # host labelled as not completed stays a labelled record: that label is the host's, not its words.
-                            user_turn()
-                            turns.append({'role': 'model', 'parts': [{'text': record['content']}]})
-                            continue
-                        if isinstance(record.get('content'), list):
-                            shaped = []
-                            for part in record['content']:
-                                if isinstance(part, dict) and part.get('type') == 'image_url':
-                                    images.append(image_part(part))
-                                    shown += 1
-                                    shaped.append({'type': 'text', 'text': f'[Attached image {shown} follows]'})
-                                    self.input_modalities.add('image')
-                                else:
-                                    shaped.append(part)
-                            record['content'] = shaped
-                        records.append(record)
-                    user_turn()
-                try:  # a message that carries a picture holds the line like any other picture: measured and repaid
-                    await (self.write_picture if shown else self.write)(
-                        {'clientContent': {'turns': turns, 'turnComplete': respond}})
-                except BaseException:
-                    self.turn_busy = False  # no turn was asked for: a resumed session must not wait for one to end
-                    raise
-                if isinstance(command, ContextUpdate):
-                    self.hold_context(command.messages)
+            self.held_context.append(command)
+            if not self.turn_busy:
+                await self.flush_context()
         else:
             raise RealtimeSetupError('command', 'unsupported Gemini live command')
+
+    async def flush_context(self):
+        # The same FIFO owns new and resumed commands while a write's host check awaits. Audio uses its own lane.
+        async with self.context_lock:
+            while self.held_context and not self.turn_busy:
+                await self.write_context(self.held_context[0])
+
+    async def write_context(self, command):
+        """The queue's first command as its one ``clientContent``. Its payload is decided inside the write
+        (``_write_rows``), after the host read the marked rows again: a turn that began meanwhile leaves the command
+        queued for that turn's end, a command whose every row was withdrawn leaves unwritten, and only the rows that
+        went are recorded (``hold_context``), as soon as the socket took their message: a picture's measurement that
+        fails after that ends the connection and keeps the record."""
+        update = isinstance(command, ContextUpdate)
+        respond, rows = not update or command.respond, command.messages if update else ()
+        shown = any(isinstance(part, dict) and part.get('type') == 'image_url'
+                    for row in rows if isinstance(row.get('content'), list) for part in row['content'])
+        asked = False
+
+        def build(kept):
+            nonlocal asked
+            if self.turn_busy:
+                return None
+            self.held_context.pop(0)
+            if rows and not kept:
+                return None
+            turns = self.context_turns(command, kept)
+            asked, self.turn_busy = True, respond
+            return {'clientContent': {'turns': turns, 'turnComplete': respond}}
+        try:  # a message that carries a picture holds the line like any other picture: measured and repaid
+            await self._write_rows(rows, build, picture=shown, sent=self.hold_context if update else None)
+        except BaseException:
+            if asked:
+                self.turn_busy = False  # no turn was asked for: a resumed session must not wait for one to end
+            raise
+
+    def context_turns(self, command, rows):
+        """``command`` as ``clientContent`` turns that carry ``rows``."""
+        images, turns, records, shown = [], [], [], 0
+
+        def user_turn():  # the rows since the last model turn, in today's labelled user-role text
+            if records:
+                text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
+                turns.append({'role': 'user', 'parts': [{'text': text}, *images]})
+            records[:], images[:] = [], []
+        if isinstance(command, Respond):
+            turns.append({'role': 'user', 'parts': [{'text': '[Host fact; not owner words]\n' + command.fact}]})
+        else:
+            # An image in a live update (a screenshot's result, a picture typed into the room) goes as an
+            # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
+            for message in rows:
+                from ouroboros.live_conversation import GENERATED_SPEECH
+                from ouroboros.llm_messages import project_wire_messages
+                record = project_wire_messages([message])[0]
+                text = record.get('content') if record.get('role') == 'assistant' and not record.get('tool_calls') else None
+                if isinstance(text, str) and not text.startswith(GENERATED_SPEECH):
+                    # The model's own completed answer goes as its own turn (the paid A/B: accepted 9 of 9). One the
+                    # host labelled as not completed stays a labelled record: that label is the host's, not its words.
+                    user_turn()
+                    turns.append({'role': 'model', 'parts': [{'text': record['content']}]})
+                    continue
+                if isinstance(record.get('content'), list):
+                    shaped = []
+                    for part in record['content']:
+                        if isinstance(part, dict) and part.get('type') == 'image_url':
+                            images.append(image_part(part))
+                            shown += 1
+                            shaped.append({'type': 'text', 'text': f'[Attached image {shown} follows]'})
+                            self.input_modalities.add('image')
+                        else:
+                            shaped.append(part)
+                    record['content'] = shaped
+                records.append(record)
+            user_turn()
+        return turns
 
     async def close(self):
         if self.read_task is not None:

@@ -737,19 +737,26 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # sha256 of every map form of ``tests._memory_scale_fixture.mcp_registry``'s default shape (twelve servers with long,
 # multi-line, quoted instructions), recorded from the code of origin/ouroboros 4fe3767cf: (Low/Max, Nano) per actor.
 # Nano and Low/Max carry every server's instructions; only a reviewed change of the map renews them.
+# Renewed for #4951 from d6fdb731 (whose code still gave the earlier hashes) to c678579e: every form names
+# inspect_route where it named inspect_subagent, now its hidden alias (#4941); Main's Low/Max also carry the
+# reviewed manage_schedules (7fd2f00d) and resume_child_task (5074cd22) lines. Main's three Low/Max forms then
+# take #4722's skill_owner_action line (f8089c66: "Attestation covers any skill origin and requires deterministic
+# preflight."); no other line and no server's instructions changed. #4951's seventh round renews Main's three
+# Low/Max forms again from 91e2cca5: the inspect_route line names what the observer now carries ("cache-base
+# provenance (previous answer's upstream)", "accepted/failed/unresolved calls" for "upstream switches", "errors").
 BASE_MAPS = {
-    "main": ("8d5676ca437b70551a047749e6ee7b8a9984a9c3b25a16d2ce76c7b18d25df6d",
-             "dacdfb2a34ffd4d8e29717c25a331382c8fa0c94d3319025bf4a1fb02064367f"),
-    "helper": ("86ba1dfdd35cd315b4211953772201ff9b05167fc12a3dda9aaf446965d38c56",
-               "dacdfb2a34ffd4d8e29717c25a331382c8fa0c94d3319025bf4a1fb02064367f"),
-    "main without list_available_tools": ("b0d90f553118aea10fff2279807145291768783d8b72cde4cd4d53a9ef69236f",
-                                          "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
-    "helper without list_available_tools": ("fcff18815931bd24895be8d9ea8c127b00978971cefb534085ce34a6aad20e3e",
-                                            "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
-    "main without enable_tools": ("b17bdf646b24c35c5da43fb342374068df243e23243a1efb1491e6987081c669",
-                                  "732e66624fd7f8c05ecfbf4f8b3098f90ba9bb70491ebba71f4753f81c411776"),
-    "helper without enable_tools": ("35f2952d3df441e3e8751135afa34c1742db7031b02d3fc5c66524df52193750",
-                                    "732e66624fd7f8c05ecfbf4f8b3098f90ba9bb70491ebba71f4753f81c411776"),
+    "main": ("22f64e1789b382c95e39e2329a0e91f3b1ab607a909b7a4b72796ee3d5402c5c",
+             "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
+    "helper": ("b33acd3e82c6aac8ec255e304cd49e97ec267b47ce4f930629032d0b1afad207",
+               "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
+    "main without list_available_tools": ("34afc3aa377786429f5721c0a068f2674199206d156725d2cc950e64d45cde3a",
+                                          "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
+    "helper without list_available_tools": ("6d65fb59bbc86a32ba6ec5065483b46ea49475d8ea419178fb87aa98d100e3cf",
+                                            "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
+    "main without enable_tools": ("06f1cbfdd838fd81f81ddc2e33985278cc5e408c43b8d7012b188eb2168a6ece",
+                                  "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
+    "helper without enable_tools": ("48eb793fa573d8e42483f227e0d335243cc58ed96922cf053b645b47d2d7b67a",
+                                    "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
 }
 
 

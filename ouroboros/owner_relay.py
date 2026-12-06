@@ -78,6 +78,8 @@ def source_words(row) -> str | None:
     """The words an owner row's identity checksum covers (``project_dialogue``): an inbound row's stored text, a host
     placeholder included; an answered card's recorded answer (``owner_text``) or file-only placeholder, never its frame;
     ``None`` for any other row. A source reference and its text copy are built from these words."""
+    if row.get("source") == "live_call" and row.get("version_of"):
+        return None  # a later ASR reading has a chat address, not a second owner-input identity
     if str(row.get("direction") or "") == "in":
         return str(row.get("text") or "")
     return (owner_text(row) or source_placeholder_text(row) or None) if row.get("type") == "quiz_answer" and quotable_owner_row(row) else None
