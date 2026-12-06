@@ -2801,6 +2801,7 @@ def test_gemma4_reads_a_named_choice_strictly_and_a_later_call_indented_as_code_
     named = {"type": "function", "function": {"name": "list_files"}}
     assert _read(first, declared=("list_files", "get_time"), tool_choice=named) == ("", "", [("list_files", {})])
     assert _read(GCALL, declared=("list_files", "get_time"), tool_choice=named) == (GCALL, "", [])
+    assert _read(first, declared=(), tool_choice=named) == (first, "", [])  # no tools declared: nothing to name
 
 
 @pytest.mark.parametrize("content,tool_calls,passed", [

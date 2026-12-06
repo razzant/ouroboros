@@ -225,8 +225,8 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
     content is not text, its prompt's exact count says another template's prompt (``tail``: ``gemma4_tail``, None where
     no exact count exists), or, with no exact count, its text does not start with a Gemma 4 marker outside a Markdown
     code line. Behind a Gemma 4 tail the reply is this reader's alone: what it admits no call in is text, as written.
-    ``tools`` are the request's declared tools; ``tool_choice`` ``none`` forbids every call and one naming a function
-    (``named_tool_choice``) every other; ``allow_undeclared`` (the text loop's own request, whose registry admits or
+    ``tools`` are the request's declared tools (with none declared no call is read); ``tool_choice`` ``none`` forbids
+    every call and one naming a function (``named_tool_choice``) every other; ``allow_undeclared`` (the text loop's own request, whose registry admits or
     refuses each name: ``llm_local._chat_local``) lets a request that declares tools read a call of any other."""
     content = msg.get("content")
     if msg.get("tool_calls") or not isinstance(content, str) or (tail is not None and tail not in GEMMA4_TAILS):
@@ -256,8 +256,8 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
         declared = {str(function.get("name") or "").strip() for function in functions if isinstance(function, dict)}
         named, declared = named_tool_choice(tool_choice), declared - {""}
         try:
-            calls = _whole_calls(reply, pos, end, {named} if named else None if allow_undeclared and declared
-                                 else declared, start)
+            calls = _whole_calls(reply, pos, end, {named} if named and declared else None
+                                 if allow_undeclared and declared else declared, start)
         except (ValueError, RecursionError) as exc:
             log.warning("A local Gemma 4 reply stays text: %s (%s)", reply[pos:pos + 200], exc)
     if not calls:  # the reply's own text after its thought, as written (``start`` is past ``opened``)
