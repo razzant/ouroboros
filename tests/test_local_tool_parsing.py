@@ -1310,12 +1310,21 @@ def test_the_4806_reply_is_a_call_when_tools_are_allowed_and_an_answer_when_they
     """#4806's own reply: at ``none`` it is read as the same reply is read in a request with no tools at all, an
     answer whose leading reasoning goes beside it, and the call stays its text; at ``auto`` too now, since its call line
     is indented four spaces after the thought's closing line, a Markdown code example (review nv-r13; it ran as a call
-    before). A real ``tool_calls`` field the server returns is the server's and stays, whatever the choice."""
-    reply = _INDENTED_EXAMPLES[0]
+    before). The same reply without the indentation, behind a Qwen preset's own count (with none its first marker
+    would be Gemma 4's), is a call where tools are allowed, and the same answer as with no tools where they are
+    forbidden (review nv-r16, Neon). A real ``tool_calls`` field the server returns is the server's and stays,
+    whatever the choice."""
+    reply, plain = _INDENTED_EXAMPLES[0], "<|channel> Gemma\n</think>\n" + QCALL
     native = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "call_server_0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]}
-    ask = _local_lane(tmp_path, monkeypatch, [reply, reply, reply, native, native])
     rows, tools = [{"role": "user", "content": "Show the notation."}], [_tool("get_time")]
+    ask = _local_lane(tmp_path, monkeypatch, [plain, plain, plain], template=QWEN_TEMPLATES["qwen35-9b"])
+    called, _payload = ask(rows, tools)
+    kept, payload = ask(rows, tools, tool_choice="none")
+    answer, _payload = ask(rows)
+    assert _shown(called) == ("", "<|channel> Gemma", [("get_time", {})])
+    assert payload["tool_choice"] == "none" and _shown(kept) == (QCALL, "<|channel> Gemma", []) == _shown(answer)
+    ask = _local_lane(tmp_path, monkeypatch, [reply, reply, reply, native, native])
     allowed, _payload = ask(rows, tools)
     forbidden, payload = ask(rows, tools, tool_choice="none")
     answer, _payload = ask(rows)
