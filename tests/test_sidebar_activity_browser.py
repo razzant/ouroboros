@@ -448,8 +448,8 @@ RAIL = """() => {
     });
 }"""
 # Where each drawn shape's dots start in the 18px column: three 4px dots and two 3px gaps fill it, two 2px bars
-# and one 7px dot or ring sit in its middle.
-OFFSETS = {'moving': [0, 7, 14], 'still': [0, 7, 14], 'pause': [5.5, 10.5], 'ring': [5.5], 'dot': [5.5]}
+# and one 7px dot or ring end on its end (R2), where the row's time ends.
+OFFSETS = {'moving': [0, 7, 14], 'still': [0, 7, 14], 'pause': [11, 16], 'ring': [11], 'dot': [11]}
 # The quieter steps of the ink: still work 40 %, an unconfirmed ring 55 %, a pause 70 %; with new messages the
 # crimson needs more.
 OPACITY = {('still', 'ink'): '0.4', ('still', 'unread'): '0.6', ('ring', 'ink'): '0.55', ('ring', 'unread'): '0.6',
@@ -484,17 +484,18 @@ def assert_rail(page, rows, states):
             assert row['slot'][key] == pytest.approx(marker[key], abs=0.01), (row['id'], key, row['slot'], marker)
         assert row['slot']['width'] == pytest.approx(18, abs=0.01)
         assert row['slot']['top'] >= row['line1']['top'], row
-        assert row['slot']['top'] >= row['time']['bottom'] - 0.5, row  # on the second line, clear of the time above it
+        if row['shape'] != 'none':  # a drawn mark stands on the second line, clear of the time above it; an empty
+            assert row['slot']['top'] >= row['time']['bottom'] - 0.5, row  # slot draws nothing (R3 may centre the name)
         assert row['slot']['bottom'] <= row['row']['bottom'] - 6 + 0.5, row
         if not row['solo']:
             assert row['line2']['top'] >= row['line1']['bottom'], row
         if row['shape'] == 'none':
             continue
+        # Every shape ends on the slot's end, the line where the row's time ends (R2): a dot where a bar's end stands.
         width = 18 if row['shape'] in ('moving', 'still') else 7
-        inset = (18 - width) / 2
         assert row['marker']['width'] == pytest.approx(width, abs=0.01), row
-        assert row['marker']['left'] == pytest.approx(row['slot']['left'] + inset, abs=0.01), row
-        assert row['marker']['right'] == pytest.approx(row['slot']['right'] - inset, abs=0.01), row
+        assert row['marker']['right'] == pytest.approx(row['slot']['right'], abs=0.01), row
+        assert row['marker']['left'] == pytest.approx(row['slot']['right'] - width, abs=0.01), row
         assert row['dots'] == pytest.approx(OFFSETS[row['shape']], abs=0.01), (row['id'], row['dots'])
         assert abs((row['marker']['top'] + row['marker']['bottom']) - (row['slot']['top'] + row['slot']['bottom'])) <= 1
         assert row['opacity'] == OPACITY.get((row['shape'], row['hue']), '1'), row['id']

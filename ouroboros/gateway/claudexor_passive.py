@@ -5,9 +5,15 @@ Envelope types are owned by ``claudexor_contracts.py`` and re-exported from
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
+import os
+import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable
 
 from ouroboros.claudexor_observations import passive_read_error as _read_error
@@ -27,6 +33,31 @@ ACCOUNT_MODEL_UNSUPPORTED = "account_model_unsupported"
 # server.log (INFO) does not keep.
 _SAMPLE_SEC = 60.0
 _last_sample: tuple[float, str] | None = None
+_PASSIVE_LOCK = threading.Lock()
+_PASSIVE_IN_FLIGHT: dict[tuple[str, str | None, str, int], Future] = {}
+
+
+def _after_fork_in_child() -> None:
+    """Only the forking thread survives a fork (``OUROBOROS_WORKER_START_METHOD=fork``): a lock or Future
+    from the parent has no producer here, so the child starts with a fresh lock and empty registry."""
+    global _PASSIVE_LOCK, _PASSIVE_IN_FLIGHT
+    _PASSIVE_LOCK, _PASSIVE_IN_FLIGHT = threading.Lock(), {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _account_revision() -> int:
+    # A worker reader (inspect_subagent) never loads the Starlette accounts module; in the server,
+    # claudexor_accounts is loaded before any account write can move _ACCOUNTS_REVISION from 0.
+    accounts = sys.modules.get("ouroboros.gateway.claudexor_accounts")
+    return accounts.account_read_revision() if accounts is not None else 0
+
+
+def _fence_accounts(payload: dict[str, Any], revision: int) -> dict[str, Any]:
+    accounts = sys.modules.get("ouroboros.gateway.claudexor_accounts")
+    return accounts.coherent_accounts(payload, revision) if accounts is not None else payload
 
 
 def _elapsed_ms(start: float) -> int:
@@ -89,14 +120,10 @@ def _quota_read(gateway: Any, *, model: str | None = None, request_kind: str = "
     return read_quota(gateway, model=model, request_kind=request_kind)
 
 
-def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> dict[str, Any]:
-    """Owned-only authenticated GETs; no handshake, diagnosis, refresh or wake.
-
-    The existing transport still sends the protocol-major header and enforces
-    loopback discovery. This projection does not negotiate execution features
-    or claim engine/runtime health. Only its two required reads share a barrier.
-    """
-    from ouroboros.claudexor_daemon import owned_config_dir
+def _read_quota_payload(
+    *, home: Path, model: str | None = None, request_kind: str = "text",
+) -> dict[str, Any]:
+    """Execute one uncached passive two-facet read against ``home`` and log once."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
 
     global _last_sample
@@ -113,7 +140,7 @@ def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> d
     }
     discovery_start = time.monotonic()
     try:
-        gateway = ClaudexorGateway(discover_daemon_at(owned_config_dir()))
+        gateway = ClaudexorGateway(discover_daemon_at(home))
     except Exception as exc:
         payload["read_errors"]["discovery"] = _read_error(exc)
     else:
@@ -152,3 +179,107 @@ def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> d
             "claudexor_passive_quota_read reads=%s read_errors=%s timings_ms=%s",
             payload["reads"], payload["read_errors"], payload["timings_ms"])
     return payload
+
+
+def _acquire_in_flight(
+    key: tuple[str, str | None, str, int], *, join: bool = True,
+) -> tuple[Future, bool]:
+    with _PASSIVE_LOCK:
+        current = _PASSIVE_IN_FLIGHT.get(key)
+        if join and current is not None and not current.done():
+            return current, False
+        shared = Future()
+        shared.set_running_or_notify_cancel()
+        if current is None or current.done():
+            _PASSIVE_IN_FLIGHT[key] = shared
+        return shared, True
+
+
+def _run_in_flight(
+    key: tuple[str, str | None, str, int],
+    shared: Future,
+    *,
+    home: Path,
+    model: str | None,
+    request_kind: str,
+) -> None:
+    try:
+        result = _read_quota_payload(home=home, model=model, request_kind=request_kind)
+    except BaseException as exc:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+        if not shared.done():
+            shared.set_exception(exc)
+    else:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+        if not shared.done():
+            shared.set_result(result)
+    finally:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+
+
+def _quota_payload(
+    *, model: str | None = None, request_kind: str = "text", join: bool = True,
+) -> dict[str, Any]:
+    """Owned-only authenticated GETs; no handshake, diagnosis, refresh or wake.
+
+    Concurrent callers in this process for the same ``(owned_config_dir, model,
+    request_kind, account_read_revision)`` join one in-flight two-facet read
+    (``join=False`` starts a fresh read without reusing a pre-request flight),
+    receive independent deep copies fenced against concurrent account writes,
+    and never cache a completed answer.
+    """
+    from ouroboros.claudexor_daemon import owned_config_dir
+
+    home = Path(owned_config_dir())
+    revision = _account_revision()
+    key = (str(home), model, request_kind, revision)
+    shared, owner = _acquire_in_flight(key, join=join)
+    if owner:
+        _run_in_flight(key, shared, home=home, model=model, request_kind=request_kind)
+    return _fence_accounts(copy.deepcopy(shared.result()), revision)
+
+
+async def await_quota_payload(
+    *,
+    revision: int | None = None,
+    model: str | None = None,
+    request_kind: str = "text",
+    to_thread: Callable[..., Any] = asyncio.to_thread,
+) -> dict[str, Any]:
+    """Acquire or join the in-flight Future on the loop before dispatching worker I/O."""
+    from ouroboros.claudexor_daemon import owned_config_dir
+
+    rev = _account_revision() if revision is None else revision
+    home = Path(owned_config_dir())
+    key = (str(home), model, request_kind, rev)
+    shared, owner = _acquire_in_flight(key, join=True)
+    if owner:
+        async def _drive() -> None:
+            try:
+                stub = await to_thread(
+                    lambda: _run_in_flight(key, shared, home=home, model=model, request_kind=request_kind)
+                )
+            except BaseException as exc:
+                with _PASSIVE_LOCK:
+                    if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                        del _PASSIVE_IN_FLIGHT[key]
+                if not shared.done():
+                    shared.set_exception(exc)
+            else:
+                if not shared.done():
+                    with _PASSIVE_LOCK:
+                        if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                            del _PASSIVE_IN_FLIGHT[key]
+                    shared.set_result(stub)
+
+        driver = asyncio.ensure_future(_drive())
+        driver.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    inner = asyncio.wrap_future(shared)
+    inner.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    return _fence_accounts(copy.deepcopy(await asyncio.shield(inner)), rev)

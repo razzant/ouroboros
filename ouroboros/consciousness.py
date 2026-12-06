@@ -480,9 +480,10 @@ class BackgroundConsciousness:
             log.debug("Own wake %s is unreadable; its terminal stays unknown", task_id, exc_info=True)
             self._note_continuity(task_id, None)
             return False
+        from ouroboros.consciousness_hold import is_budget_stopped_wake
         ok = pooled_terminal_ok(row)
-        if ok is None or row.get("status") == "cancelled":
-            self._note_continuity(task_id, row)  # the next start replaces it
+        if ok is None or (row.get("status") == "cancelled" and not is_budget_stopped_wake(row)):
+            self._note_continuity(task_id, row)
             return False
         if task_settlement_liveness(task_id) is not False:
             return True
@@ -593,6 +594,13 @@ class BackgroundConsciousness:
                 self._set_state(OWN_WAKE_STATE_KEY, self._own_wake)
                 self._last_wake_task_id, self._last_wake_outcome, self._last_error = str(task["id"]), "running", ""
                 stopped_before_binding = self._stopped  # a Stop that found no wake to address yet
+            try:
+                from ouroboros.remote_recipients import STARTED_KEY, started_recipient
+                from ouroboros.route_choice import following_route
+                if stamped := started_recipient(*following_route("consciousness"), scope="consciousness", task_id=str(task["id"])):
+                    task.setdefault("metadata", {})[STARTED_KEY] = stamped
+            except Exception:
+                log.warning("Remote start stamp unreadable for consciousness wake %s", task.get("id"), exc_info=True)
             task["_wake_prepare"] = dict(preparation)
             from supervisor.panic_choice import worker_view
             if chosen_view := worker_view():
@@ -662,27 +670,27 @@ class BackgroundConsciousness:
             if (task_id != self._own_wake.get("task_id") or self._own_wake.get("finished")
                     or not is_own_clock_wake(self._own_wake)):
                 return
-        outcome = "unknown"
-        row = None
+        outcome, row, budget_stopped = "unknown", None, False
         try:
+            from ouroboros.consciousness_hold import is_budget_stopped_wake
             from ouroboros.task_results import load_task_result
             row = load_task_result(self._drive_root, task_id, strict=True)
             owner = (row or {}).get("execution_owner") or {}
             if not pooled and owner.get("kind") == "pooled":
                 return  # durable handoff can precede queue restoration / follow the pool's terminal
-            # The carrier bound the observation this wake accepted (``prepare_wake``): the
-            # next wake starts after it. Nothing bound (a binder failure) keeps the window.
+            budget_stopped = is_budget_stopped_wake(row)
+            # The carrier bound the observation this wake accepted (``prepare_wake``): the next wake starts after it,
+            # except on a spending-limit stop, where the unseen window stays open for the next wake (Q3=A).
             bound = ((row or {}).get("metadata") or {}).get(WAKE_OBSERVATION_KEY)
             accepted = bound.get("accepted_boundary") if isinstance(bound, dict) else None
-            if isinstance(accepted, dict) and accepted.get("task_id") == task_id:
+            if not budget_stopped and isinstance(accepted, dict) and accepted.get("task_id") == task_id:
                 self._set_state(OBSERVATION_STATE_KEY, accepted)
-                # Every time bootstrap starts at this capture, never at the installation's first start: a body that cannot
-                # read the boundary's transition chain, and a chat window re-read by time after a chat position that no
-                # longer matches (docs/PERSISTENCE.md). Persisted with the settlement below.
                 captured = parse_deadline_ts(accepted.get("captured_at"))
                 if captured is not None:
                     self._observation_bootstrap_since = captured.timestamp()
-            if ok:
+            if budget_stopped:
+                outcome = "stopped:budget"
+            elif ok:
                 pause = (row or {}).get("budget_pause") or {}
                 owner_pause = (row or {}).get("owner_pause") or {}
                 if owner_pause.get("state") == "requested" or pause.get("state") == "pausing":
@@ -704,7 +712,7 @@ class BackgroundConsciousness:
             self._own_wake = {**self._own_wake, "finished": True}
             # Like the predecessor id, retain this computation when the state write fails.
             self._continuity = wake_continuity_after(row, task_id, self._continuity)
-            if ok:
+            if ok or budget_stopped:
                 self._backoff, self._last_wake_outcome, self._last_error = 1, outcome, ""
             else:
                 self._backoff, self._last_wake_outcome = min(self._backoff * 2, 1024), "failed"
@@ -756,7 +764,7 @@ class BackgroundConsciousness:
             refusal, note = _persist_start(source, shown, stopped_here=self._stopped)  # a stop taken here, saved or not
             if refusal:
                 return refusal
-            from ouroboros.consciousness_view import on_sentence, panic_start_sentence
+            from ouroboros.consciousness_view import clock_at, on_sentence, panic_start_sentence
             self._seed_owed = own_time_seed.settle(self._drive_root)  # a fresh install's seed, before any wake can start
             if self._enabled:
                 return ("Consciousness is on." + note + panic_start_sentence(shown)
@@ -773,10 +781,10 @@ class BackgroundConsciousness:
                 last = max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0)
                 due = min(due, max(named, last + self.floor))
             self._set_next_wake(due, appointment=True)
-            at = time.strftime('%H:%M', time.localtime(self._next_wake_at))
-        if after_panic:  # the replies my linked Ouroboroses are still owed go now, as at a start (never after an Off)
-            from ouroboros.peer_replies import resume_returned
-            resume_returned(self._drive_root)
+            at = clock_at(self._next_wake_at)
+        if after_panic:  # resume owed replies and SSH holders only on a return from Panic
+            from ouroboros.peer_ssh_manager import resume_peers_after_consciousness_return
+            resume_peers_after_consciousness_return(self._drive_root)
         try:  # where it may speak now: one read that never holds the start (the words 15.11, 5A)
             from ouroboros.places import load_places
             places = load_places(self._drive_root)

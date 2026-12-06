@@ -52,14 +52,16 @@ test('retained origin does not replace a non-cancelled child frame', () => {
     }
 });
 
-test('a saved end row says when the task ended when its line was added later', () => {
-    const at = value => new Date(value).toLocaleString(undefined, {
-        year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+test('a saved end row says when the task ended when its line was added later', t => {
+    const zone = process.env.TZ;
+    t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+    process.env.TZ = 'UTC';
     const row = (terminal_time, ts = '2026-09-26T19:21:43+00:00') => ({ task_id: 'late', system_type: 'task_summary',
         status: 'failed', ts, text: '', ...(terminal_time === undefined ? {} : { terminal_time }) });
     const known = { v: 1, source: 'executor_terminal', occurred_at: '2026-09-24T18:18:27+00:00', attempt: {} };
+    // Both named moments in the interface's words (utils.js absoluteTime): the day with its year, the 24-hour clock.
     assert.match(taskTerminalSummary(row(known)).body,
-        new RegExp(`Task ended ${at(known.occurred_at)} · Notification added ${at('2026-09-26T19:21:43+00:00')}`));
+        /Task ended Sep 24, 2026, 18:18 · Notification added Sep 26, 2026, 19:21/);
     assert.match(taskTerminalSummary(row({ ...known, source: 'unknown', occurred_at: null })).body,
         /Task end time not recorded · Notification added /);
     for (const prompt of [row(known, '2026-09-24T18:18:40+00:00'), row(undefined), row(null)]) {
@@ -74,15 +76,12 @@ test('an end row published an hour later across a DST fallback still says when t
     const zone = process.env.TZ;
     t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
     process.env.TZ = 'America/New_York';
-    const at = (value, timeZoneName) => new Date(value).toLocaleString(undefined, {
-        year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName });
     const [ended, added] = ['2026-11-01T05:30:10Z', '2026-11-01T06:30:40Z'];
-    assert.equal(at(ended), at(added), 'both instants read 01:30 on the local clock');
     const row = ts => ({ task_id: 'late', system_type: 'task_summary', status: 'failed', ts, text: '',
         terminal_time: { v: 1, source: 'executor_terminal', occurred_at: ended, attempt: {} } });
     const body = taskTerminalSummary(row(added)).body;
-    assert.ok(body.includes(`Task ended ${at(ended, 'short')} · Notification added ${at(added, 'short')}`), body);
-    assert.notEqual(at(ended, 'short'), at(added, 'short'), 'their zone names tell them apart');
+    // Both instants read 01:30 on the local clock; their zone names tell them apart.
+    assert.ok(body.includes('Task ended Nov 1, 2026, 01:30 EDT · Notification added Nov 1, 2026, 01:30 EST'), body);
     assert.doesNotMatch(taskTerminalSummary(row('2026-11-01T05:30:55Z')).body, /Task end|Notification added/,
         'the same minute still keeps the ordinary line');
 });

@@ -132,13 +132,16 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     assert composer["own"] == "none" and composer["background"] == "rgba(0, 0, 0, 0)", composer
     assert all(piece["shown"] for piece in two_steps_under_a_tint(composer).values()), composer
     assert composer["pieces"]["tint"]["height"] == pytest.approx(composer["bar"] - 24, abs=1), ('from the capsule row down', composer)
-    # With the keyboard up the top edge ends with the bar and the composer draws no edge at all (style.css).
-    page.evaluate("document.body.classList.add('keyboard-open')")
-    keyboard = header.evaluate(edge)
-    composer_gone = area.evaluate(edge)
-    page.evaluate("document.body.classList.remove('keyboard-open')")
-    assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
-    assert not any(piece["shown"] for piece in composer_gone["pieces"].values()), composer_gone
+    # With the keyboard up the room keeps both edges (owner 27.11, the keyboard's variant A): the top one still ends with
+    # the bar, and the composer's stays drawn over the feed that passes under it. Only a phone has a keyboard room (a desk
+    # window never takes one, keyboard_viewport.js), so the desk keeps its resting edges alone.
+    if width == 390:
+        page.evaluate("document.body.classList.add('keyboard-open')")
+        keyboard = header.evaluate(edge)
+        composer_typing = area.evaluate(edge)
+        page.evaluate("document.body.classList.remove('keyboard-open')")
+        assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
+        assert all(piece["shown"] for piece in two_steps_under_a_tint(composer_typing).values()), composer_typing
     backing = header.locator('.app-page-title-row').evaluate("""el => {
         const s = getComputedStyle(el), channels = s.backgroundColor.match(/[0-9.]+/g).map(Number);
         return {alpha: channels[3] ?? 1, blur: s.backdropFilter, shadow: s.boxShadow};
@@ -1472,8 +1475,9 @@ def test_settings_page_keeps_its_fade_when_a_click_then_page_down_scroll_it(fade
     page.set_viewport_size({"width": 1100, "height": 420})
     level = open_settings(page, "permissions")
     page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=level.element_handle())
-    lead = level.locator(".settings-page-lead").first
-    lead.click()
+    # The page starts with its first card (owner 27.11.2026): a click on that card's heading, plain text, lands in the page.
+    heading = level.locator(".settings-card-title").first
+    heading.click()
     page.keyboard.press("PageDown")
     page.wait_for_function("el => el.scrollTop > 0 && el.hasAttribute('data-scroll-above')", arg=level.element_handle())
     seen = level.evaluate(_LANDING)

@@ -75,7 +75,10 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                     card.scroll_into_view_if_needed()
                     facts = card.evaluate('''card => {
                         const rect = card.getBoundingClientRect();
-                        const title = card.querySelector('.skills-card-title').getBoundingClientRect();
+                        const title = card.querySelector('.skills-head-title').getBoundingClientRect();
+                        const row = card.querySelector('.skills-card-head-row').getBoundingClientRect();
+                        const ends = [...card.querySelectorAll('.skills-card-head-row .ui-switch, .skills-card-head-row .skills-card-menu-trigger')]
+                            .map(control => control.getBoundingClientRect()).map(box => ({middle: box.top + box.height / 2, right: box.right}));
                         const actions = [...card.querySelectorAll('.ui-switch, .skills-card-menu-trigger, .skills-tray-actions button')]
                             .map(control => ({text:control.textContent.trim(), x:control.getBoundingClientRect().x,
                                 right:control.getBoundingClientRect().right}));
@@ -89,7 +92,7 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                         const railExtra = rail ? Math.max(0, rail.getBoundingClientRect().width + start - end) : 0;
                         const sidebarBox = side.getBoundingClientRect().width;
                         return {card:rect.width, title:title.width, x:rect.x, right:rect.right, actions,
-                            direction:getComputedStyle(card.querySelector('.skills-card-head')).flexDirection,
+                            line:{top:title.top, bottom:title.bottom}, ends, rowRight:row.right,
                             sidebar:sidebarBox - railExtra, sidebarBox, railExtra};
                     }''')
                     assert abs(facts['sidebar'] - sidebar) <= 2, facts
@@ -97,7 +100,11 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                     assert facts['actions'] and all(action['x'] >= facts['x'] and action['right'] <= facts['right']
                                                     for action in facts['actions']), facts
                     assert name != names[1] or 'Grant access' in [action['text'] for action in facts['actions']], facts
-                    assert facts['direction'] == ('column' if viewport != 1440 else 'row'), facts
+                    # The switch and ⋮ close the name's line at every width (owner decision of 27.11.2026), never a row of
+                    # their own under the text: their middles within the name's box, ⋮ at the head's end.
+                    assert len(facts['ends']) == 2 and all(facts['line']['top'] - 1 <= end['middle'] <= facts['line']['bottom'] + 1
+                                                         for end in facts['ends']), facts
+                    assert abs(facts['ends'][-1]['right'] - facts['rowRight']) <= 1, facts
                     measurements.append({'viewport': viewport, 'name': name, **facts})
                 grant = page.locator(f'.skills-card[data-skill="{names[1]}"]')
                 grant.scroll_into_view_if_needed()

@@ -100,7 +100,7 @@ def test_costs_names_the_known_spend_with_what_is_still_open_before_anything_els
         ui, width, theme, ledger, status, figure, meta, open_line, facts):
     page = _open(ui, width=width, theme=theme, place="dashboard", tab="costs",
                  routes=[("**/api/cost-breakdown", _json(ledger, status))])
-    page.wait_for_function("document.querySelector('#cost-known-limit').textContent !== 'Loading…'")
+    page.wait_for_function("document.querySelector('#cost-known-limit').textContent !== 'Reading…'")  # both sums wait in one word
     seen = page.evaluate("""() => {
         const el = (sel) => document.querySelector(sel);
         const top = (sel) => el(sel).getBoundingClientRect().top;

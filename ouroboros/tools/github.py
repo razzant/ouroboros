@@ -6,10 +6,11 @@ module owns the transport, the repository binding and the registration.
 ``_gh_run`` is the structured transport read; ``_gh_cmd`` projects it onto the string ABI.
 ``GH_TARGET_INVALID`` / ``GH_TARGET_REQUIRED`` refusals enter the tool-result sidecar. A target
 (including an unbindable directory) or missing-CLI refusal raised before the invocation's first
-``gh`` launch is published ``completed_no_effect``. A ``github_read`` call naming a valid repo needs
+``gh`` launch is published ``completed_no_effect``. A call naming a valid repo needs
 no checkout: every leg, including the subcalls that take no repo (PR counts, annotations, artifacts,
 whoami), runs in the task's own ``task_drive``, save a route whose ``{branch}`` gh fills from the
-selected folder.
+selected folder. This holds for reads and writes alike (#3613, #2984): a named repository is the
+target, and a checkout is needed only for the branch a route names.
 ``gh api`` takes a repository from the directory but its host from gh's default, so a ``repo=""``
 REST or GraphQL leg never leaves the host to gh: ``_selected_target`` resolves one (host, owner, name)
 per public invocation, and an unresolved target refuses instead of reaching the default host.
@@ -45,8 +46,8 @@ _GENERIC_TRANSPORT = object()
 _SUBMITTED: ContextVar[Optional[List[bool]]] = ContextVar("github_invocation_submitted", default=None)
 # The repository one public tool invocation resolved; empty until a leg needs it.
 _PINNED: ContextVar[Optional[List["GhTarget"]]] = ContextVar("github_invocation_target", default=None)
-# One public github_read invocation whose caller named a valid [HOST/]OWNER/REPO: it reads GitHub, not a checkout.
-_REMOTE_READ: ContextVar[bool] = ContextVar("github_invocation_remote_read", default=False)
+# One public invocation whose caller named a valid [HOST/]OWNER/REPO: it addresses GitHub, not a checkout.
+_EXPLICIT_TARGET: ContextVar[bool] = ContextVar("github_invocation_explicit_target", default=False)
 
 
 def _canonical_github_args(args: dict) -> dict:
@@ -57,17 +58,21 @@ def _canonical_github_args(args: dict) -> dict:
     return args
 
 
-def _one_invocation(handler, *, remote_read: bool = False):
-    """Scope ``_gh_run``'s first-submission fact, the resolved repository and, for ``remote_read`` (``github_read``),
-    whether the caller named a valid ``[HOST/]OWNER/REPO`` to one public tool invocation."""
+def _one_invocation(handler):
+    """Scope ``_gh_run``'s first-submission fact, the resolved repository and whether the caller named a valid
+    ``[HOST/]OWNER/REPO`` to one public tool invocation.
+
+    A named repository addresses GitHub, not a checkout: every leg of that invocation runs in the task's own
+    ``task_drive`` unless the leg needs a branch only a checkout can supply (#3613 for reads, #2984 for writes)."""
     @wraps(handler)
     def invoke(ctx, *args, **kwargs):
-        remote = remote_read and isinstance(kwargs.get("repo"), str) and _split_repo(kwargs["repo"]) is not None
-        token, pinned, remote_token = _SUBMITTED.set([False]), _PINNED.set([]), _REMOTE_READ.set(remote)
+        repo = kwargs.get("repo")
+        explicit = isinstance(repo, str) and _split_repo(repo) is not None
+        token, pinned, explicit_token = _SUBMITTED.set([False]), _PINNED.set([]), _EXPLICIT_TARGET.set(explicit)
         try:
             return handler(ctx, *args, **kwargs)
         finally:
-            _REMOTE_READ.reset(remote_token)
+            _EXPLICIT_TARGET.reset(explicit_token)
             _PINNED.reset(pinned)
             _SUBMITTED.reset(token)
     return invoke
@@ -365,12 +370,12 @@ def _gh_run(args: List[str], ctx: ToolContext, timeout: int = 30, input_data: Op
             env.pop("DEBUG", None)  # The deprecated spelling still works in older gh.
         cmd = ["gh", *args]
         unbound = "⚠️ GH_TARGET_UNAVAILABLE: no directory could be bound for gh: {}"
-        # A github_read call that named its repository reads GitHub, not a checkout (#3613): each leg, the ones that
-        # take no repo included, runs in the task's own task_drive, save a route whose {branch} gh fills from the
-        # selected folder. The choice never depends on which folder exists: a fallback could read another repository.
-        remote = _REMOTE_READ.get() and repo != ""
-        branch = remote and args[:1] == ["api"] and any(_BRANCH_SLOT.search(arg) for arg in args[1:])
-        if remote and not branch:
+        # A public invocation that named its repository addresses GitHub, not a checkout (#3613 for reads,
+        # #2984 for writes): each leg, the ones that take no repo included, runs in the task's own task_drive.
+        # The choice never depends on which folder exists: a fallback could write into another repository.
+        explicit = _EXPLICIT_TARGET.get()
+        branch = explicit and args[:1] == ["api"] and any(_BRANCH_SLOT.search(arg) for arg in args[1:])
+        if explicit and not branch:
             try:
                 cwd = build_resolved_resource_binding(ctx, operation="read", process_cwd="task_drive").target_path
             except ValueError as exc:
@@ -381,7 +386,7 @@ def _gh_run(args: List[str], ctx: ToolContext, timeout: int = 30, input_data: Op
             workspace = getattr(ctx, "workspace_root", None)
             room_dir = str(metadata.get("_project_room_dir") or "")
             project = str(getattr(ctx, "project_id", "") or "")
-            if not repo:
+            if not repo and not explicit:
                 note = str(metadata.get("_project_room_note") or "")
                 selected = workspace or room_dir
                 if note or (selected and not pathlib.Path(selected).is_dir()):
@@ -395,7 +400,7 @@ def _gh_run(args: List[str], ctx: ToolContext, timeout: int = 30, input_data: Op
                     ))
             # gh's directory is READ: each operation's own admission (registry, Observe, Presence, network,
             # credentials, disabled methods) already decided this call, and read-only children hold github_read.
-            if not remote or branch:
+            if not explicit or branch:
                 try:
                     binding = build_resolved_resource_binding(ctx, operation="read", process_cwd="")
                 except ValueError as exc:  # Never another directory, e.g. the system repository.
@@ -535,8 +540,9 @@ def _project_is_bound(ctx: ToolContext) -> bool:
                 or metadata.get("_project_room_dir") or metadata.get("_project_room_note"))
 
 
-def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
-    """The repository of a ``repo=""`` call as GitHub names it, resolved once per public invocation.
+def _selected_target(ctx: ToolContext, *, refuse: bool = True, repo: str = "",
+                     timeout: int = 30) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
+    """The selected repository or a named hostless repo as GitHub names it, once per public invocation.
 
     ``gh repo view`` chooses it as ``gh pr`` and ``gh issue`` do, and its URL is the one answer that carries the
     host. An unresolved target is a typed refusal, never gh's default host; ``refuse=False`` leaves that refusal
@@ -546,9 +552,16 @@ def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional
     if pinned:
         return pinned[0], None
     launched = bool(submitted and submitted[0])
-    res = _gh_run(["repo", "view", "--json", "nameWithOwner,url"], ctx, repo=_ambient_repo(ctx))
-    if submitted is not None:
-        submitted[0] = launched
+    if timeout < 1:
+        res = GhResult(False, "⚠️ GH_TIMEOUT: the deadline of this call was reached before the request.",
+                       None, None, "deadline")
+    else:
+        try:
+            res = _gh_run(["repo", "view", "--json", "nameWithOwner,url"], ctx,
+                          repo=repo or _ambient_repo(ctx), timeout=timeout)
+        finally:
+            if submitted is not None:
+                submitted[0] = launched
     if res.failure in ("target", "cli_missing"):  # The transport already refused.
         return None, res
     try:
@@ -562,22 +575,27 @@ def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional
             pinned.append(target)
         return target, None
     detail = res.text.removeprefix("⚠️ ") if not res.ok else f"gh named no repository URL: {res.text[:300]}"
-    text = (f"⚠️ GH_TARGET_UNAVAILABLE: the selected repository's GitHub host could not be resolved ({detail}), so "
-            "nothing else was sent; pass repo='[HOST/]OWNER/REPO' to name it.")
+    subject, form = (f"the host of {repo}", "HOST/OWNER/REPO") if repo else (
+        "the selected repository's GitHub host", "[HOST/]OWNER/REPO")
+    text = (f"⚠️ GH_TARGET_UNAVAILABLE: {subject} could not be resolved ({detail}), so "
+            f"nothing else was sent; pass repo='{form}' to name it.")
     return None, _refused(ctx, text, "target") if refuse else GhResult(False, text, None, None, "target")
 
 
-def _leg_target(ctx: ToolContext, repo: str, *, require_target: bool = False) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
+def _leg_target(ctx: ToolContext, repo: str, *, require_target: bool = False,
+                host_lookup_timeout: Optional[int] = None) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
     """The destination of one REST or GraphQL leg: an explicit repo as written, else the selected repository."""
     if not repo:
         if not (_project_is_bound(ctx) or _ambient_repo(ctx) or require_target):
             # Routes such as ``user`` and viewer-only GraphQL have no repository to resolve. Preserve the
             # generic transport; a bound Project or explicit ambient GH_REPO is handled by _selected_target below.
             return GhTarget("", "", ""), None
-        return _selected_target(ctx)
+        return _selected_target(ctx) if host_lookup_timeout is None else _selected_target(ctx, timeout=host_lookup_timeout)
     parts = _split_repo(repo)
     if parts is None:
         return None, _target_refusal(ctx, "⚠️ GH_TARGET_INVALID: repo must be [HOST/]OWNER/REPO; omit it to use the selected Project.")
+    if not parts[0] and host_lookup_timeout is not None:
+        return _selected_target(ctx, repo=repo, timeout=host_lookup_timeout)
     return GhTarget(*parts), None
 
 
@@ -690,9 +708,12 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
             "letters, digits, spaces, '_' or '-' (e.g. PASS, PASS_WITH_ADVISORIES). The "
             f"{len(review_verdict)}-character value was refused, not shortened; nothing was merged."), no_effect=True)
     record_id = str(review_record_id or "").strip()
+    # Any stated review fact is the caller's declaration, a bound record's narrower scope included: a record supplies
+    # the reviewed subject, never the scope the merging agent states it reviewed.
     declared = ({"reviewed_head_sha": _sha(reviewed_head_sha), "reviewed_base_sha": _sha(reviewed_base_sha),
                  "scope": review_scope, "verdict": review_verdict}
-                if (reviewed_head_sha or review_verdict or (review_task_ids and not record_id)) else None)
+                if (reviewed_head_sha or reviewed_base_sha or review_verdict or review_scope != "full"
+                    or (review_task_ids and not record_id)) else None)
     receipt = run_pr_merge(
         ctx, lambda args, **kw: _gh_run(args, ctx, repo=repo, diagnostic_only=True, **kw),
         lambda args, **kw: _gh_run(args, ctx, diagnostic_only=True, **kw),
@@ -874,8 +895,7 @@ def get_tools() -> List[ToolEntry]:
         }, _pr_merge),
     ]
     # Wrapped here, not at definition: nested handler calls share one invocation.
-    tools = [replace(entry, handler=_one_invocation(entry.handler, remote_read=entry.name == "github_read"))
-             for entry in tools]
+    tools = [replace(entry, handler=_one_invocation(entry.handler)) for entry in tools]
     for entry in tools:
         entry.schema["parameters"]["properties"]["repo"] = {
             "type": "string", "default": "",

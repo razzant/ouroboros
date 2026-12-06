@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import pathlib
 
+SSH_CONTROL_HOME_NAME = ".ouroboros-ssh"
+
 # Conservative directory shapes for capture/ingest, not root authorization.
 CREDENTIAL_COMPONENT_NAMES = frozenset({
     ".aws",
@@ -23,6 +25,7 @@ CREDENTIAL_COMPONENT_NAMES = frozenset({
     ".hg",
     ".kube",
     ".netrc",
+    SSH_CONTROL_HOME_NAME,
     ".ssh",
     ".svn",
 })
@@ -80,7 +83,7 @@ def owner_credential_locations(home: pathlib.Path) -> tuple[list[pathlib.Path], 
     judged by its destination and cannot turn a key into an ordinary config.
     """
     protected = [home / rel for rel in (
-        ".ssh", ".aws", ".gnupg", ".netrc", ".pgpass", ".config/gcloud",
+        ".ssh", SSH_CONTROL_HOME_NAME, ".aws", ".gnupg", ".netrc", ".pgpass", ".config/gcloud",
         ".docker/config.json", ".kube/config", ".npmrc",
     )]
     config = home / ".ssh" / "config"

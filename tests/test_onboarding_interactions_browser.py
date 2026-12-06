@@ -26,8 +26,20 @@ def _open_wizard(ui):
     return page
 
 
+def _click_pinned_footer(page, selector):
+    # Playwright's selector click can scroll WebKit even when a sticky button is
+    # already visible. Hit its visible center like a pointer, without that reveal.
+    point = page.locator(selector).evaluate("""button => {
+        const {left, top, width, height} = button.getBoundingClientRect();
+        const x = left + width / 2, y = top + height / 2;
+        return button.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+    }""")
+    assert point is not None, f"{selector} must be reachable without moving the page"
+    page.mouse.click(*point)
+
+
 @pytest.mark.parametrize("viewport", [(390, 600), (1360, 900)])
-def test_wizard_navigation_restores_draft_and_back_position(subscription_ui, viewport):
+def test_wizard_navigation_restores_draft_and_back_position(subscription_ui, viewport, request):
     ui, page = subscription_ui, subscription_ui["page"]
     page.set_viewport_size(dict(zip(("width", "height"), viewport)))
     _open_wizard(ui)
@@ -41,10 +53,19 @@ def test_wizard_navigation_restores_draft_and_back_position(subscription_ui, vie
     main.fill("owner-kept-model")
     page.locator('[data-collapse="subagents"] > summary').click()
     page.wait_for_selector("#onboarding-available-subagents .available-subagent-row")
-    page.locator("#next-btn").scroll_into_view_if_needed()
-    previous_position = page.evaluate("window.scrollY")
-    page.click("#next-btn")
+    # #3870, owner's choice of 29.11: the page is read before the press, at the press and on return, so a press that
+    # moves the page and a Back that restores another place fail apart. The window's capture phase reads the press
+    # before the wizard's own handler stores the position.
+    previous_position = page.evaluate("""() => {
+        const doc = document.scrollingElement;
+        window.scrollTo({top: (doc.scrollHeight - doc.clientHeight) / 2, behavior: 'instant'});
+        window.addEventListener('click', () => { window.departurePosition = window.scrollY; }, {capture: true, once: true});
+        return window.scrollY;
+    }""")
+    assert previous_position > 0
+    _click_pinned_footer(page, "#next-btn")
     page.wait_for_selector("[data-reviewers-note]", state="attached")
+    departure = page.evaluate("window.departurePosition")
     assert page.evaluate("document.activeElement.matches('.step-title')")
     assert page.evaluate("window.scrollY") == 0
 
@@ -63,13 +84,25 @@ def test_wizard_navigation_restores_draft_and_back_position(subscription_ui, vie
     assert page.locator('[data-runtime-mode][aria-pressed="true"]').count() == 1
     assert page.evaluate("mode => document.activeElement.getAttribute('data-runtime-mode') === mode", chosen)
 
-    page.click("#back-btn")
+    # The return is read in the Back press's own bubble phase, right after the wizard restored the page; the settled
+    # reading follows the remounted roster's rows and two frames, with no fixed sleep.
+    page.evaluate("window.addEventListener('click', () => { window.returnPosition = window.scrollY; }, {once: true})")
+    _click_pinned_footer(page, "#back-btn")
     page.wait_for_selector('[data-model-role="main"]')
+    page.wait_for_selector("#onboarding-available-subagents .available-subagent-row")
     assert main.input_value() == "owner-kept-model"
     assert page.locator('[data-collapse="subagents"]').evaluate("el => el.open")
-    assert abs(page.evaluate("window.scrollY") - previous_position) <= 1
-    assert page.evaluate("document.activeElement.matches('.step-title')")
+    settled = page.evaluate("""() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.scrollY))))""")
+    readings = {"before": previous_position, "departure": departure,
+                "return": page.evaluate("window.returnPosition"), "settled": settled}
+    request.node.user_properties.append((
+        "wizard_back_position", json.dumps({"viewport": page.viewport_size, **readings})))
     capture(page, f"wizard-models-back-{viewport[0]}")
+    assert None not in readings.values(), readings
+    assert abs(departure - previous_position) <= 1, ("the Next press itself moved the page", readings)
+    assert all(abs(readings[key] - departure) <= 1 for key in ("return", "settled")), ("Back left the departure position", readings)
+    assert page.evaluate("document.activeElement.matches('.step-title')")
     assert not any(path == "/api/onboarding/complete" for path, _ in ui["posts"])
 
 

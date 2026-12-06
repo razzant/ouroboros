@@ -32,8 +32,8 @@ def test_acceptance_label_survives_room_switch_and_duplicate_echo(monkeypatch, p
     save_owner(values)
     settings_reader = config.load_settings
     if availability == "unsaved":
-        # Isolate the undecided loader result from this install's factory proposals.
-        monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+        # Isolate the undecided loader result from this install's factory proposals (a new room reads it strictly).
+        monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))
     assert subagents_availability(config.load_settings()) == availability
     room = projects.create_project(config.DATA_DIR, "alpha") if project else {"chat_id": 1, "id": ""}
     bridge, echoes = _web_bridge(config.DATA_DIR, monkeypatch)
@@ -79,6 +79,8 @@ def test_unannotated_legacy_history_is_readable_and_has_no_inferred_label():
 def test_room_annotations_survive_unavailable_project(room_state, surface, monkeypatch, tmp_path):
     from ouroboros.loop_messages import append_context_facts
     from ouroboros.settings_integrity import live_subagents_mode, task_settings_scope
+    from ouroboros.store import StoreError
+    from tests._bindings import break_bindings
     from tests.test_project_cognition_runtime import snapshot
     from tests.test_round_facts_line import _facts_ctx
 
@@ -88,9 +90,10 @@ def test_room_annotations_survive_unavailable_project(room_state, surface, monke
     ctx = _facts_ctx(tmp_path, monkeypatch)
     if room_state == "deleting":
         projects.begin_project_deletion(config.DATA_DIR, "alpha")
-    elif room_state in {"registry", "bindings"}:
-        path = projects._registry_path if room_state == "registry" else projects._bindings_path
-        path(config.DATA_DIR).write_text("{unreadable", encoding="utf-8")
+    elif room_state == "registry":
+        projects._registry_path(config.DATA_DIR).write_text("{unreadable", encoding="utf-8")
+    elif room_state == "bindings":
+        break_bindings(config.DATA_DIR)  # the store cannot read the bindings now (as after a failed import)
     elif room_state == "settings":
         def unreadable():
             raise OSError("settings unavailable")
@@ -98,7 +101,7 @@ def test_room_annotations_survive_unavailable_project(room_state, surface, monke
 
     with task_settings_scope(actor):
         if room_state != "readable":
-            with pytest.raises((ValueError, OSError)):
+            with pytest.raises(StoreError if room_state == "bindings" else (ValueError, OSError)):
                 live_subagents_mode()  # only annotations degrade; admission reads remain strict
         if surface == "round":
             assert append_context_facts(ctx, money={})

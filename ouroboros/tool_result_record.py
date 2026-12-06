@@ -49,6 +49,7 @@ def make_tool_result_record(
     """
     from ouroboros.tool_call_log import invocation_fields
 
+    executed_tool = str(exec_result.get("fn_name") or "").strip()
     return {
         "version": 1,
         "content_sha256": hashlib.sha256(delivered_text.encode("utf-8")).hexdigest(),
@@ -56,6 +57,7 @@ def make_tool_result_record(
         "facts": _facts(facts),
         "trace_ref": copy.deepcopy(exec_result.get("trace_ref") or {}),
         "source_ref": copy.deepcopy(dict(source_ref or {})),
+        **({"tool": executed_tool} if executed_tool else {}),
     }
 
 

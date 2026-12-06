@@ -198,17 +198,17 @@ def test_t7_cli_typed_refusals_when_door_stopped_or_on_windows(tmp_path, monkeyp
         assert payload2["ok"] is False and payload2["refusal_code"] == "peer_door_unsupported", payload2
 
 
-def test_t7_cli_link_show_secondary_places_failure_returns_single_error_json(monkeypatch, capsys):
-    """C13: When /api/places fails after /api/peer-links/{id} succeeds, link show <id> --json
-    emits exactly one valid JSON error object and returns a non-zero exit code."""
+def test_cli_link_show_keeps_the_pairing_read_when_places_cannot_be_read(monkeypatch, capsys):
+    """A failed place read must not discard an already-observed pairing code or print two JSON objects."""
     from ouroboros.cli import CLIError
 
     link_id = "a" * 32
+    pairing = {"link_id": link_id, "place_id": "place-1", "code": "123456", "code_check": "pending"}
 
     class _FakeClient:
         def request(self, method: str, path: str, body=None):
             if path == f"/api/peer-links/{link_id}":
-                return {"link": {"link_id": link_id, "place_id": "place-1", "code": "123456", "code_check": "pending"}}
+                return {"link": pairing}
             if path == "/api/places":
                 err = CLIError("places unavailable")
                 err.status_code = 503
@@ -218,9 +218,28 @@ def test_t7_cli_link_show_secondary_places_failure_returns_single_error_json(mon
 
     monkeypatch.setattr(cli, "_client", lambda _args: _FakeClient())
     rc, out, _ = _run_cli(capsys, ["--url", "http://127.0.0.1:9", "link", "show", link_id, "--json"])
-    assert rc != 0, (rc, out)
-    payload = json.loads(out)  # fails with JSONDecodeError if two JSON documents were emitted
-    assert payload["ok"] is False and payload["refusal_code"] == "places_unreadable", payload
+    assert rc == 0, (rc, out)
+    assert json.loads(out) == {"link": pairing, "place": None, "place_error": "places_unreadable"}
+
+
+def test_cli_link_show_does_not_replace_pairing_code_with_place_projection(monkeypatch, capsys):
+    link_id = "b" * 32
+    pairing = {"link_id": link_id, "place_id": "place-1", "code": "", "code_check": "pending"}
+
+    class _FakeClient:
+        def request(self, method: str, path: str, body=None):
+            if path == f"/api/peer-links/{link_id}":
+                return {"link": pairing}
+            if path == "/api/places":
+                return {"places": [{"connector": "ouroboros", "place_id": "place-1", "state": "active",
+                                    "link": {"link_id": link_id, "code": "654321", "code_check": "confirmed"}}]}
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+    monkeypatch.setattr(cli, "_client", lambda _args: _FakeClient())
+    rc, out, _ = _run_cli(capsys, ["--url", "http://127.0.0.1:9", "link", "show", link_id, "--json"])
+    assert rc == 0, (rc, out)
+    link = json.loads(out)["link"]
+    assert (link["code"], link["code_check"], link["state"]) == ("", "pending", "active")
 
 
 def test_t7_cli_has_no_accept_or_channel_subcommands():

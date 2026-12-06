@@ -219,11 +219,14 @@ def collect_change(ctx, reference, continue_seats=None):
     recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave. A code
     result carries the work's allowance as a new wave's answer does (read free, for the wave's own checkout)."""
     from ouroboros.review_cycles import allowance_field
+    from ouroboros.review_ledger import ledger_root
+    from ouroboros.review_state import replay_look_head
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     root, attempt, record = resolve_reference(ctx, reference)
     result = collect_wave(ctx, root, attempt, record, continue_seats,
                           reissue="review_change(review_reference=the original reference)")
+    replay_look_head(ledger_root(ctx), record)  # a settled replay writes no record that would place its head
     return {**_with_run_answers(ctx, attempt, record, result)[1],
             **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
 

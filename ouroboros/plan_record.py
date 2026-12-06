@@ -40,6 +40,7 @@ import re
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
+from ouroboros.review_execution_projection import plan_reply_model, plan_request_model
 from ouroboros.store import StoreError
 from ouroboros.task_result_schema import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document, read_document
@@ -329,7 +330,7 @@ def open_objections(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any
 
 
 def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Per seat: the revision it last saw (the newest ask that dispatched it), the ask
+    """Per seat: its last offered revision (the newest ask marked dispatched), the ask
     it last answered, and its latest prose."""
     views: Dict[str, Dict[str, Any]] = {}
     for ask in record.get("asks") or []:
@@ -340,12 +341,14 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
                                            "last_seen_revision": None, "last_seen_ask": "", "last_answered_ask": "",
                                            "latest_prose": "", "status": ""})
             view["model"] = str(participant.get("model") or view["model"])
+            view["request_model"] = plan_request_model(participant)
             view["status"] = str(participant.get("status") or "")
             if participant.get("dispatched"):
                 view["last_seen_revision"], view["last_seen_ask"] = ask.get("revision"), str(ask.get("ask_id") or "")
             if participant.get("status") == "answered" and isinstance(participant.get("reply"), dict):
                 view["last_answered_ask"] = str(ask.get("ask_id") or "")
                 view["latest_prose"] = str(participant["reply"].get("prose") or "")
+                view["reply_model"] = plan_reply_model(participant.get("route"), participant)
     return views
 
 
@@ -584,10 +587,12 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
         "revision": copy.deepcopy(latest) if latest else None,
         "revisions": len(record.get("revisions") or []),
         "asks": [{"ask_id": a.get("ask_id"), "ts": a.get("ts"), "revision": a.get("revision"), "message": a.get("message"),
-                  "participants": [{**{k: p.get(k) for k in ("seat_id", "model", "owner_marked", "status", "dispatched",
+                  "participants": [{**{k: p.get(k) for k in ("seat_id", "model", "route", "resolved_model", "reported_model",
+                                                               "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
                                                                "room_delivery", "room_read_coverage")},
+                                    "request_model": plan_request_model(p),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
                                     "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
                                    for p in a.get("participants") or []],
@@ -675,8 +680,10 @@ def record_history(drive_root: Any, task_id: str, record: Mapping[str, Any]) -> 
         reviewers = []
         for participant in ask.get("participants") or []:
             seat = {key: copy.deepcopy(participant[key]) for key in (
-                "seat_id", "model", "owner_marked", "host_added", "status", "error", "parse_error",
+                "seat_id", "model", "route", "resolved_model", "reported_model", "executions", "owner_marked", "host_added", "status", "error", "parse_error",
                 "not_dispatched_reason") if participant.get(key) not in (None, "")}
+            if requested := plan_request_model(participant):
+                seat["request_model"] = requested
             source = participant.get("reply_ref")
             if isinstance(source, dict) and source.get("status") == "retained":
                 seat["response"] = _source_text(drive_root, task_id, source, seen, gaps)
@@ -733,15 +740,15 @@ def read_reply_source(root: Any, task_id: str, ask_id: str, seat_id: str, *,
     from ouroboros.review_ledger import ReviewSourceChanged, read_source
 
     record = load_plan_record(root, task_id)
-    sources = [p.get("reply_ref") for ask in record["asks"] if ask["ask_id"] == ask_id
-               for p in ask["participants"] if p["seat_id"] == seat_id]
-    if role != "response" or part or len(sources) != 1 or not isinstance(sources[0], dict):
-        raise ReviewSourceChanged("The selected saved plan reply is unavailable.")
-    source = sources[0]
-    ref = source.get("ref", source)
-    if not isinstance(ref, dict) or ref.get("sha256") != sha256 or source.get("status", "retained") != "retained":
-        raise ReviewSourceChanged("The selected saved plan reply changed or is unavailable.")
-    return read_source(root, task_id, source)
+    if role == "response" and not part:
+        for ask in record["asks"]:
+            for seat in (p for p in ask["participants"] if ask["ask_id"] == ask_id and p["seat_id"] == seat_id):
+                for operation in [seat, *(seat.get("prior_operations") or [])]:
+                    source = operation.get("reply_ref") if isinstance(operation, dict) else None
+                    ref = source.get("ref", source) if isinstance(source, dict) else None
+                    if isinstance(ref, dict) and ref.get("sha256") == sha256 and source.get("status", "retained") == "retained":
+                        return read_source(root, task_id, source)
+    raise ReviewSourceChanged("The selected saved plan reply changed or is unavailable.")
 
 
 def _size(record: Mapping[str, Any]) -> int:
@@ -898,7 +905,10 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
 
 _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at", "http_status", "transport_status",
                       "reported_cause", "failure_details", "answered_at", "reply_ref", "delegated_run_id", "response_ref",
-                      "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost")
+                      "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost",
+                      "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
+                      "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
+                      "host_file_read_attestation", "capability_delta")
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -918,7 +928,7 @@ def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, su
         prior = {key: participant.pop(key) for key in _STOPPED_FACT_KEYS if key in participant}
         participant["prior_operations"] = [*(participant.get("prior_operations") or []), {
             "operation_id": current, "status": participant.get("status"), **prior}]
-        participant.update(copy.deepcopy(dict(facts)), status=str(facts.get("status") or "pending"))
+        participant.update(copy.deepcopy(dict(facts)), status=str(facts.get("status") or "pending"), model=plan_request_model(participant))
         if participant["status"] == "pending":
             ask.pop("completion_announced", None)
         _ask_panel_outcomes(ask)

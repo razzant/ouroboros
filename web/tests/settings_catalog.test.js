@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
 
 const first = {
@@ -50,6 +50,37 @@ test('a client on an older core uses only previously requested evidence for unsu
     assert.deepEqual(calls, []);
     await catalog.read('source_id=opaque&credential_profile_id=personal');
     assert.deepEqual(calls, ['/api/model-catalog?source_id=opaque&credential_profile_id=personal']);
+    catalog.dispose();
+});
+
+test('a read of what is unanswered keeps a scope\'s own answered or pending read and draws a view of the general list anew', async () => {
+    // The general list of a core that lists all models together came back: what it backs is drawn from it again, while an
+    // account's own list that answered stays, one already out is joined, and one that came short is read again.
+    const OWN = 'source_id=codex&credential_profile_id=work', SHORT = 'source_id=codex&credential_profile_id=home';
+    const calls = [], held = [], down = new Set([SHORT]);
+    let general = { items: [{ provider_id: 'openai', id: 'one', value: 'openai::one' }], model_sources: [] };
+    const catalog = createScopedModelCatalog({ supportsScopes: () => false, legacyCatalog: () => general,
+        fetchCatalog: (url) => { calls.push(url); return down.has(url.split('?')[1]) ? Promise.reject(new Error('quota reached'))
+            : held.length ? held.shift() : Promise.resolve({ items: [{ value: 'claudexor::codex=gpt-a' }] }); } });
+    await catalog.read(SHORT);
+    await catalog.read(OWN);
+    await catalog.read('provider_id=openai');
+    calls.length = 0;
+    down.clear();
+    general = { items: [{ provider_id: 'openai', id: 'two', value: 'openai::two' }], model_sources: [] };
+    assert.deepEqual((await catalog.read('provider_id=openai', { force: 'unanswered' })).items.map((item) => item.value), ['openai::two'],
+        'a view of the general list is drawn anew');
+    assert.equal((await catalog.read(OWN, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [], 'an own list that answered is not asked again');
+    assert.equal((await catalog.read(SHORT, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [`/api/model-catalog?${SHORT}`], 'one that came short is read again');
+    let answer;
+    held.push(new Promise((resolve) => { answer = resolve; }));
+    const out = catalog.read(OWN, { force: true });
+    assert.equal(catalog.read(OWN, { force: 'unanswered' }), out, 'one already out is joined');
+    answer({ items: [] });
+    await out;
+    assert.equal(calls.length, 2, 'a forced read still asks again');
     catalog.dispose();
 });
 
@@ -284,15 +315,30 @@ test('read errors drop the httpx documentation pointer and rows get the compact 
     assert.equal(catalogReadNote({ items: [] }, { compact: true }), '');
 });
 
+test('a note beside its own Read again keeps its cause and sends nobody to Models; a read that answered offers none', () => {
+    const failed = { items: [], errors: [{ error: 'engine offline' }] };
+    assert.equal(catalogReadNote(failed, { retryHere: true }),
+        'Model catalog could not be read: engine offline. Existing suggestions and your selection are kept.');
+    assert.match(catalogReadNote(failed), /To retry, press Read again in Models\.$/, 'elsewhere the note still names the button that exists');
+    assert.equal(catalogReadNote(failed, { compact: true, retryHere: true }),
+        'Model catalog could not be read. Existing suggestions and your selection are kept.');
+    // What Read again may answer anew: a failure, a part, a last-known list; never an answer or a read still out.
+    for (const data of [failed, { read_state: 'transport' }, { items: [{ value: 'openai::x' }], errors: [{ error: 'one source down' }] },
+        { items: [], stale: true }]) assert.equal(catalogReadRetryable(data), true, JSON.stringify(data));
+    for (const data of [{ items: [] }, { items: [{ value: 'openai::x' }] }, {}, { read_state: 'not_read' }]) {
+        assert.equal(catalogReadRetryable(data), false, JSON.stringify(data));
+    }
+});
+
 const QUOTA_LIMIT = 'The account has an active quota limit';
-const quotaProfiles = ['polina', 'chatgptpro1_anton', 'proton3', 'proton2', 'gptpro1',
-    'gptpro2', 'gptpro3', 'gptpro4', 'gptpro6'];
+const quotaProfiles = ['personal', 'family_shared', 'pool-3', 'pool-2', 'lab-1',
+    'lab-2', 'lab-3', 'lab-4', 'lab-6'];
 const liveAccountErrors = [
     ...quotaProfiles.map((credential_profile_id) => ({ provider_id: 'claudexor', source_id: 'codex',
         credential_profile_id, code: 'quota_exhausted', error: QUOTA_LIMIT })),
-    { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'proton4',
+    { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'pool-4',
         code: 'sign_in_required', error: 'The selected managed Codex account requires sign-in.' },
-    { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'gptopro6',
+    { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'guest',
         code: 'no_credential', error: 'The account has no verified current catalog credential' },
 ];
 
@@ -302,9 +348,9 @@ test('accounts sharing one cause are one clause with the profiles named, not one
             { value: 'claudexor::codex=owner-model' }],
         errors: liveAccountErrors,
     });
-    assert.equal(note, 'Some model sources could not be read: polina, chatgptpro1_anton, proton3 and 6 more:'
-        + ' The account has an active quota limit; proton4: The selected managed Codex account requires'
-        + ' sign-in; gptopro6: The account has no verified current catalog credential.'
+    assert.equal(note, 'Some model sources could not be read: personal, family_shared, pool-3 and 6 more:'
+        + ' The account has an active quota limit; pool-4: The selected managed Codex account requires'
+        + ' sign-in; guest: The account has no verified current catalog credential.'
         + ' 2 API models loaded. Existing suggestions and your selection are kept.'
         + ' To retry, press Read again in Models.');
     // Every cause is still named: only the repeated subjects are counted.
@@ -318,12 +364,12 @@ test('an account cause and an API-provider cause each get their own clause', () 
     const note = catalogReadNote({
         items: [{ value: 'openai::gpt-x' }],
         errors: [
-            { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'polina',
+            { provider_id: 'claudexor', source_id: 'codex', credential_profile_id: 'personal',
                 code: 'quota_exhausted', error: QUOTA_LIMIT },
             { provider_id: 'openai', error: "Client error '401 Unauthorized' for url 'https://api.openai.com/v1/models'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/401" },
         ],
     });
-    assert.match(note, /^Some model sources could not be read: polina: The account has an active quota limit; Client error '401 Unauthorized' for url 'https:\/\/api\.openai\.com\/v1\/models'\. 1 API model loaded\./);
+    assert.match(note, /^Some model sources could not be read: personal: The account has an active quota limit; Client error '401 Unauthorized' for url 'https:\/\/api\.openai\.com\/v1\/models'\. 1 API model loaded\./);
     assert.doesNotMatch(note, /For more information/);
     assert.doesNotMatch(note, /openai: Client error/, 'a source without a profile is not named');
 });
@@ -331,18 +377,18 @@ test('an account cause and an API-provider cause each get their own clause', () 
 test('repeated causes collapse and shared causes name every distinct profile', () => {
     assert.equal(summarizeReadErrors([]), '');
     assert.equal(summarizeReadErrors([
-        { credential_profile_id: 'polina', error: QUOTA_LIMIT },
-        { credential_profile_id: 'polina', error: QUOTA_LIMIT },
-    ]), `polina: ${QUOTA_LIMIT}`);
+        { credential_profile_id: 'personal', error: QUOTA_LIMIT },
+        { credential_profile_id: 'personal', error: QUOTA_LIMIT },
+    ]), `personal: ${QUOTA_LIMIT}`);
     assert.equal(summarizeReadErrors([
-        { credential_profile_id: 'polina', error: QUOTA_LIMIT },
-        { credential_profile_id: 'proton3', error: QUOTA_LIMIT },
-    ]), `polina, proton3: ${QUOTA_LIMIT}`);
+        { credential_profile_id: 'personal', error: QUOTA_LIMIT },
+        { credential_profile_id: 'pool-3', error: QUOTA_LIMIT },
+    ]), `personal, pool-3: ${QUOTA_LIMIT}`);
     // A source without a profile is folded into the named clause for the same cause; it adds no name.
     assert.equal(summarizeReadErrors([
         { provider_id: 'claudexor', error: QUOTA_LIMIT },
-        { credential_profile_id: 'polina', error: QUOTA_LIMIT },
-    ]), `polina: ${QUOTA_LIMIT}`);
+        { credential_profile_id: 'personal', error: QUOTA_LIMIT },
+    ]), `personal: ${QUOTA_LIMIT}`);
     assert.equal(summarizeReadErrors([{ provider_id: 'claudexor', code: 'daemon_unreachable' }]), 'daemon_unreachable');
     // A profile with no stated cause is still named, never rendered as "x: ".
     assert.equal(summarizeReadErrors([{ credential_profile_id: 'x' }, {}]), 'x');
@@ -362,9 +408,9 @@ test('the vendor does not own the banner length: one cause is clamped', () => {
 test('a vendor message that ends in a period does not produce a double stop', () => {
     const note = catalogReadNote({
         items: [{ value: 'openai::gpt-x' }],
-        errors: [{ credential_profile_id: 'proton4', error: 'The selected managed Codex account requires sign-in.' }],
+        errors: [{ credential_profile_id: 'pool-4', error: 'The selected managed Codex account requires sign-in.' }],
     });
-    assert.match(note, /proton4: The selected managed Codex account requires sign-in\. 1 API model loaded\./);
+    assert.match(note, /pool-4: The selected managed Codex account requires sign-in\. 1 API model loaded\./);
     assert.doesNotMatch(note, /sign-in(\.\.|\.;|;)/);
 });
 

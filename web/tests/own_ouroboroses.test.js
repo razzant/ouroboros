@@ -8,9 +8,9 @@ import test from 'node:test';
 
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
 import { FACES, faceOf, faceSvg } from '../modules/ouroboros_face.js';
-import { peerPlaceFacts } from '../modules/peer_links_api.js';
-import { circlePlaces, codeWords, createOwnOuroboroses, directionWords, linkStateOf, ownBlockHtml, ownOrder, ownRowHtml, rowLine, ruleNote, workRowHtml, wroteRoom } from '../modules/own_ouroboroses.js';
-import { consequenceWords, introFailure, introView, inviteParts, ruleSuggestion } from '../modules/peer_intro.js';
+import { normalizeLink, peerPlaceFacts } from '../modules/peer_links_api.js';
+import { channelRowHtml, channelStatusWords, circlePlaces, codeWords, createOwnOuroboroses, directionWords, linkStateOf, ownBlockHtml, ownOrder, ownRowHtml, rowLine, ruleNote, workRowHtml, wroteRoom } from '../modules/own_ouroboroses.js';
+import { consequenceWords, introFailure, introFailureDetail, introView, inviteParts, openCodeCheck, ruleSuggestion } from '../modules/peer_intro.js';
 import { endLetters, heldWords, letterCardView, letterHeadHtml, letterRow, letterStatusHtml, refusalWords, usd } from '../modules/peer_letter_card.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
@@ -206,7 +206,7 @@ test('the sheet\'s steps: the rule and Create invitation, Connect only after the
         assert.match(chosen.actions, /data-intro-go>Create invitation/);
     }
     // Ouroboros's suggestion is not the owner's words until they edit it: the field's own ink, a help that says whose.
-    assert.match(invite.body, /<textarea class="ui-control peer-rule-field" rows="4" data-intro-rule/);
+    assert.match(invite.body, /<textarea class="ui-control peer-rule-field" rows="4" maxlength="2000" data-intro-rule/);
     assert.match(strip(invite.body), /Suggested by Ouroboros\. Edit it freely\./);
     const edited = introView({ step: 'compose', form: { ...form, ruleEdited: true } });
     assert.match(edited.body, /class="ui-control peer-rule-field consciousness-owner-words"/);
@@ -562,4 +562,194 @@ test('a question whose words the receiver holds back says so, without words, unt
     letterRow(row({ state: 'done', reply: 'held', held: 'peer_silent', spent_usd: 0.2, spent_final: true }), room.feed, room.add);
     assert.deepEqual(room.nodes.map((node) => node.dataset.letterPart), ['letter', 'question:q1'], 'a held reply mounts no answer');
     assert.match(strip(room.nodes[0].host.innerHTML), /^Finished spent \$0\.20 of \$1\.00 from Velm's budget Velm has not released its reply yet\.$/);
+});
+
+test('SSH channel link fields, intro SSH name, dual codes, refusal messages, and Channel row with Reconnect', async () => {
+    const channelLink = {
+        ...peerRaw().link,
+        transport: 'channel',
+        channel_role: 'opener',
+        ssh_alias: 'box-dev',
+        channel: { state: 'waiting_owner', since: today(14, 0), reason: 'auth_required', subreason: 'publickey', detail: 'Permission denied (publickey).', next_retry_at: null },
+    };
+    const remote = place({ label: 'Velm', link: channelLink });
+    assert.equal(remote.link.transport, 'channel');
+    assert.equal(remote.link.channelRole, 'opener');
+    assert.equal(remote.link.sshAlias, 'box-dev');
+    assert.equal(remote.link.channel.state, 'waiting_owner');
+    const norm = normalizeLink(channelLink);
+    assert.equal(norm.sshAlias, 'box-dev');
+    assert.equal(norm.channel.reason, 'auth_required');
+
+    // Same-computer rows render no Channel row.
+    assert.equal(channelRowHtml(place(), UI), '');
+    assert.equal(channelStatusWords(place()), null);
+
+    // Closed remote row shows non-up SSH channel status truthfully instead of green Connected.
+    const closedWaiting = ownRowHtml(remote, UI);
+    assert.match(closedWaiting, /data-tone="warn">SSH to box-dev needs sign-in</);
+    assert.doesNotMatch(closedWaiting, />Connected</);
+
+    // Open remote row puts Channel directly above Link with Details disclosure and Reconnect button.
+    const openWaiting = ownRowHtml(remote, { ...UI, open: 'p-tarel' });
+    assert.ok(openWaiting.indexOf('>Channel<') > 0 && openWaiting.indexOf('>Channel<') < openWaiting.indexOf('>Link<'));
+    assert.match(openWaiting, /<details class="ui-disclosure"><summary>Details<\/summary><pre class="ui-result-details" data-i18n-skip>Permission denied \(publickey\)\.<\/pre><\/details>/);
+    assert.match(openWaiting, /data-own-act="reconnect" data-place="p-tarel">Reconnect</);
+
+    // Connected channel shows Connected on closed row and Connected via alias on Channel row without redundant Reconnect (A3).
+    const remoteUp = place({ label: 'Velm', link: { ...channelLink, channel: { state: 'up', reason: '', subreason: 'return_check_verified', detail: '',
+        remote_code_check: 'confirmed', next_retry_at: null } } });
+    assert.match(ownRowHtml(remoteUp, UI), /data-tone="ok">Connected</);
+    assert.match(strip(channelRowHtml(remoteUp, UI)), /^Channel Connected via box-dev$/);
+    assert.doesNotMatch(channelRowHtml(remoteUp, UI), /data-own-act="reconnect"/);
+
+    // Awaiting remote confirm keeps Reconnect available.
+    const remoteAwait = place({ label: 'Velm', link: { ...channelLink, channel: { state: 'up', reason: '', subreason: 'awaiting_remote_confirm', detail: '', next_retry_at: null } } });
+    assert.match(channelRowHtml(remoteAwait, UI), /data-own-act="reconnect"/);
+
+    // Receiver shows listening / door-down without Reconnect button; broken receiver never reads green Connected (C3).
+    const recv = place({ label: 'Mac', link: { ...channelLink, channel_role: 'receiver', ssh_alias: '', channel: { state: 'listening' } } });
+    assert.match(strip(channelRowHtml(recv, UI)), /^Channel Letters door listening$/);
+    assert.doesNotMatch(channelRowHtml(recv, UI), /data-own-act="reconnect"/);
+    const recvDown = place({ label: 'Mac', link: { ...channelLink, channel_role: 'receiver', ssh_alias: '', channel: { state: 'stopped', reason: 'peer_door_not_running' } } });
+    assert.match(ownRowHtml(recvDown, UI), /data-tone="error">Letters door not running</);
+    assert.doesNotMatch(ownRowHtml(recvDown, UI), />Connected</);
+
+    // C3: dead SSH channel is NOT hidden behind quiet/consciousness-off or Silent, and missing channel never reads green Connected.
+    const deadQuiet = place({ label: 'Velm', quiet: { cause: 'off', word: 'Hears only · consciousness off', note: '' }, link: channelLink });
+    assert.match(ownRowHtml(deadQuiet, UI), /data-tone="warn">SSH to box-dev needs sign-in</);
+    assert.doesNotMatch(ownRowHtml(deadQuiet, UI), /Hears only/);
+    const deadSilent = place({ label: 'Velm', state: 'silent', link: { ...channelLink, channel: { state: 'failed', reason: 'remote_door_unreachable', subreason: 'probe_failed', detail: 'EOF' } } });
+    assert.match(ownRowHtml(deadSilent, UI), /data-tone="warn">Letters door on box-dev unreachable</);
+    assert.doesNotMatch(ownRowHtml(deadSilent, UI), />Silent</);
+    const missingChan = place({ label: 'Velm', link: { ...channelLink, channel: null } });
+    assert.match(ownRowHtml(missingChan, UI), /Channel stopped/);
+    assert.doesNotMatch(ownRowHtml(missingChan, UI), />Connected</);
+
+    // C6: after Panic, Channel row says Stopped by Panic and keeps Reconnect available.
+    const afterPanic = place({ label: 'Velm', quiet: { cause: 'panic', word: 'Stopped by Panic', note: '' }, link: { ...channelLink, channel: { state: 'stopped', reason: 'panic' } } });
+    assert.match(strip(channelRowHtml(afterPanic, UI)), /Channel Stopped by Panic Reconnect/);
+    assert.match(channelRowHtml(afterPanic, UI), /data-own-act="reconnect"/);
+
+    // C4: Introduce sheet adds exact one SSH name field and NO extra "Ask for work there" toggle.
+    const baseForm = { mode: 'invite', name: 'Velm', sshAlias: '', rule: ruleSuggestion({ name: 'Velm' }), ruleEdited: false, mayStart: null, invite: '', preview: null, previewError: '' };
+    const localInvite = introView({ step: 'compose', form: baseForm });
+    assert.match(localInvite.actions, /data-intro-go disabled>Create invitation/);
+    assert.match(strip(localInvite.body), /The other side decides whether you can ask for work there\./);
+
+    const sshForm = { ...baseForm, sshAlias: 'box-dev' };
+    const sshUnchosen = introView({ step: 'compose', form: sshForm });
+    assert.match(sshUnchosen.actions, /data-intro-go disabled>Connect/, 'reverse direction stays unselected until chosen');
+    assert.doesNotMatch(sshUnchosen.body, /data-intro-remote-may-start/, 'no extra Ask-for-work-there switch');
+    const sshReady = introView({ step: 'compose', form: { ...sshForm, mayStart: true } });
+    assert.match(sshReady.actions, /data-intro-go>Connect/);
+
+    // C4: raw SSH stderr stays behind collapsed Details disclosure, never in main alert text.
+    const errWithRaw = { body: { refusal_code: 'host_unreachable', error: 'host_unreachable', detail: 'Cannot reach box-dev over SSH.', ssh_detail: 'ssh: connect to host box-dev port 22: No route to host' } };
+    assert.equal(introFailure(errWithRaw), 'Cannot reach box-dev over SSH.');
+    assert.equal(introFailureDetail(errWithRaw), 'ssh: connect to host box-dev port 22: No route to host');
+    const errView = introView({ step: 'compose', form: sshReady ? { ...sshForm, mayStart: true } : sshForm, error: introFailure(errWithRaw), errorDetail: introFailureDetail(errWithRaw) });
+    assert.match(errView.body, /role="alert"[^>]*>Cannot reach box-dev over SSH\.<\/p>/);
+    assert.match(errView.body, /<details[^>]*data-intro-error-detail><summary>Details<\/summary><pre class="ui-result-details" data-i18n-skip>ssh: connect to host box-dev port 22: No route to host<\/pre><\/details>/);
+
+    // Manual v2 preview shows Another computer and requires SSH name.
+    const v2Preview = { linkId: 'lnk-v2', peerLabel: 'Velm', peerUrl: '', peerInstallId: 'inst-v', remoteMayStart: true, remote: true, transport: 'channel', doorDir: '/srv/peer' };
+    const manualNoSsh = introView({ step: 'compose', form: { ...baseForm, mode: 'accept', mayStart: false, preview: v2Preview, sshAlias: '' } });
+    assert.match(strip(manualNoSsh.body), /Another computer/);
+    assert.match(manualNoSsh.actions, /data-intro-go disabled>Connect/);
+    const manualWithSsh = introView({ step: 'compose', form: { ...baseForm, mode: 'accept', mayStart: false, preview: v2Preview, sshAlias: 'box-dev' } });
+    assert.match(manualWithSsh.actions, /data-intro-go>Connect/);
+
+    // Automatic code check: equality is actionable only with a reported pending check.
+    const pair = { linkId: 'l1', name: 'Velm', code: '418207', remoteCode: '418207', sshAlias: 'box-dev', autoSsh: true, seed: 'inst-v' };
+    const pairOk = introView({ step: 'code', link: { ...pair, remoteCodeCheck: 'pending' }, form: sshForm });
+    assert.match(strip(pairOk.body), /Code here 418 207 Code on box-dev 418 207/);
+    assert.match(pairOk.actions, /data-intro-match>They match/);
+    const pairUnknown = introView({ step: 'code', link: pair, form: sshForm });
+    assert.match(pairUnknown.body, /did not report its code check\./);
+    assert.match(pairUnknown.actions, /data-intro-match disabled>They match/);
+    const pairBad = introView({ step: 'code', link: { ...pair, remoteCode: '999000', remoteCodeCheck: 'pending' }, form: sshForm });
+    assert.match(pairBad.body, /role="alert"[^>]*>The codes differ\./);
+    assert.match(pairBad.actions, /data-intro-match disabled>They match/);
+
+    // Reopening the check of a row this Mac made with an SSH name (`ssh_auto`) reads the code there again: They match
+    // confirms both, They differ removes both. An opener's alias alone never makes it automatic (peer_intro_ssh.test.js).
+    const savedDoc = globalThis.document;
+    try {
+        const clicks = {};
+        const makeNode = () => ({
+            className: '', innerHTML: '', textContent: '', dataset: {}, hidden: false, isConnected: true, tabIndex: 0,
+            style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+            inert: false, scrollHeight: 40, clientHeight: 40, scrollTop: 0, ownerDocument: null,
+            setAttribute() {}, removeAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; },
+            matches() { return false; }, closest() { return null; }, getClientRects() { return [{}]; },
+            contains() { return true; }, remove() {}, focus() {},
+            addEventListener(type, fn) { clicks[type] = fn; }, removeEventListener() {},
+            querySelector() { const n = makeNode(); n.ownerDocument = globalThis.document; return n; }, querySelectorAll() { return []; },
+        });
+        globalThis.document = {
+            activeElement: null, hidden: false, defaultView: { getComputedStyle: () => ({ visibility: 'visible' }) },
+            body: { appendChild() {}, classList: { add() {}, remove() {} } },
+            createElement() { const n = makeNode(); n.ownerDocument = globalThis.document; return n; },
+            addEventListener() {}, removeEventListener() {},
+        };
+        const pendingSsh = place({ label: 'Velm', state: 'paused', link: { ...channelLink, code_check: 'pending', ssh_auto: true } });
+        const confirmCalls = [], revokeCalls = [];
+        // The check reads this link's record here first: waiting, no confirmation in flight.
+        const hereNow = async (id) => ({ linkId: id, placeId: 'p-tarel', code: '418207', peerInstallId: 'install-tarel',
+            codeCheck: 'pending', revokedAt: '', sshPendingStep: '' });
+        const sheet1 = openCodeCheck(pendingSsh, {
+            api: {
+                readLink: hereNow,
+                readRemoteCode: async () => ({ remoteCode: '418207', remoteCodeCheck: 'pending' }),
+                confirmLink: async (id, opts) => { confirmCalls.push([id, opts]); return {}; },
+                revokeLink: async (id, opts) => { revokeCalls.push([id, opts]); return { revokedAt: '2026-11-27T08:00:00Z' }; },
+            },
+            askConfirm: async () => true,
+        });
+        for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+        const matchBtn = { disabled: false, dataset: {}, closest(s) { return s === 'button' ? matchBtn : null; }, matches(s) { return s === '[data-intro-match]'; } };
+        clicks.click({ target: matchBtn });
+        for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+        assert.deepEqual(confirmCalls, [['link-1', { confirmRemote: true }]]);
+        sheet1.close();
+
+        const sheet2 = openCodeCheck(pendingSsh, {
+            api: {
+                readLink: hereNow,
+                readRemoteCode: async () => ({ remoteCode: '418207', remoteCodeCheck: 'pending' }),
+                confirmLink: async () => ({}),
+                revokeLink: async (id, opts) => { revokeCalls.push([id, opts]); return { revokedAt: '2026-11-27T08:00:00Z' }; },
+            },
+            askConfirm: async () => true,
+        });
+        for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+        const differBtn = { disabled: false, dataset: {}, closest(s) { return s === 'button' ? differBtn : null; }, matches(s) { return s === '[data-intro-differ]'; } };
+        clicks.click({ target: differBtn });
+        for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+        assert.deepEqual(revokeCalls, [['link-1', { revokeRemote: true, expectPending: true }]]);
+        sheet2.close();
+    } finally { globalThis.document = savedDoc; }
+
+    // SSH refusal wording.
+    assert.match(introFailure({ body: { refusal_code: 'auth_required', detail: 'SSH to box-dev needs your sign-in.' } }), /box-dev/);
+    assert.match(introFailure({ body: { refusal_code: 'remote_cli_not_found' } }), /Ouroboros CLI/);
+    assert.match(introFailure({ body: { refusal_code: 'remote_door_unreachable' } }), /not running/);
+    assert.match(introFailure({ body: { refusal_code: 'response_interrupted' } }), /interrupted/);
+
+    // Reconnect button invokes writes.reconnectLink.
+    const calls = [];
+    const listeners = {};
+    const body = { addEventListener: (type, fn) => { listeners[type] = fn; }, removeEventListener: () => {}, contains: () => true, querySelector: () => null };
+    globalThis.CSS = globalThis.CSS || { escape: String };
+    const own = createOwnOuroboroses(body, {
+        places: () => [remote], paint: () => {}, refresh: async () => {},
+        openIntro: () => {}, openCodeCheck: () => {}, openConversation: () => {},
+        writes: { updatePlace: async () => {}, revokeLink: async () => {}, reconnectLink: async (id) => { calls.push(id); return { ok: true, link: remoteUp.link }; } },
+    });
+    const btn = { dataset: { ownAct: 'reconnect', place: 'p-tarel' }, disabled: false, closest: (sel) => (sel === '[data-own-act]' ? btn : null) };
+    listeners.click({ target: { closest: (sel) => (sel === '[data-own-act]' ? btn : null) } });
+    for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, ['link-1']);
+    own.dispose();
 });

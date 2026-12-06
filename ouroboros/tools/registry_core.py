@@ -141,13 +141,8 @@ _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS = frozenset({
 
 
 def _alias_hidden(ctx: Any, entry: ToolEntry) -> bool:
-    """Hide exact duplicate spellings only outside sealed name-bound grants.
-
-    A Presence ceiling may select the old name alone, or bind the two names
-    differently. Keep its exact schema and dispatch identity, not a renamed grant.
-    Older aliases retain their existing presentation contract.
-    """
-    if entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for:
+    """Hide exact duplicate spellings and legacy MCP-only door outside sealed ceilings."""
+    if entry.name == "call_mcp_tool" or (entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for):
         from ouroboros.presence_authority import presence_ceiling_from_context
 
         return presence_ceiling_from_context(ctx) is None
@@ -1274,7 +1269,7 @@ class ToolRegistry:
                 "Ouroboros repo, runtime data, or control plane."
             ))
         if entry is not None:
-            public_arg_error = tool_resolution._prepare_public_builtin_args(entry, args, ctx=self._ctx)
+            public_arg_error = tool_resolution._prepare_public_builtin_args(entry, args, ctx=self._ctx, registry=self)
             if public_arg_error:
                 return public_arg_error
             # Normalize the public target first. Candidate binding must observe the
@@ -1539,10 +1534,12 @@ class ToolRegistry:
         if before is not None and after is not None and after == before:
             return
         try:
+            from ouroboros.review_ledger import ledger_root
             from ouroboros.review_state import invalidate_advisory_after_mutation
 
             invalidate_advisory_after_mutation(
                 pathlib.Path(self._ctx.drive_root),
+                ledger_root=ledger_root(self._ctx),
                 mutation_root=pathlib.Path(self._ctx.repo_dir),
                 source_tool=tool_name,
                 mutating_task_id=str(getattr(self._ctx, "task_id", "") or ""),

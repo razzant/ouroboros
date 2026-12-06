@@ -23,7 +23,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
 from ouroboros.model_concurrency import ModelSlotTimeout
 from ouroboros.loop import run_llm_loop
-from ouroboros.loop_llm_call import (RETRY_WALL_EXHAUSTED_KEY, TRANSPORT_DEATHS_KEY, TRANSPORT_WAIT_REDIAL_KEY,
+from ouroboros.loop_llm_call import (RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_ROUND_KEY, TRANSPORT_WAIT_REDIAL_KEY,
                                      call_llm_with_retry, classify_llm_exception)
 from ouroboros.tools.registry import ToolRegistry
 from tests.test_loop_transport_wait import _counting_chain, _loop_kwargs, _read_network_wait_events, _typed_transport_exc
@@ -164,7 +164,7 @@ def test_an_open_wait_or_a_held_repeat_keeps_one_attempt(tmp_path, slept, held, 
     if held == "episode_redial":
         usage[TRANSPORT_WAIT_REDIAL_KEY] = True
     else:
-        usage[TRANSPORT_DEATHS_KEY] = {"round_id": "ex:round:1", "count": 1, "backoff_sec": 4.0}
+        usage[RESTORED_UNKNOWN_ROUND_KEY] = {"round_id": "ex:round:1"}
     llm = _ScriptedLLM(fail_times=99, failure=failure)
     _call(llm, tmp_path, usage)
     assert llm.calls == 1 and slept == []

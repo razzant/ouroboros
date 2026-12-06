@@ -44,7 +44,7 @@ const PLUS_ICONS = {
  * text row with "+", the words, the mic slot and Send. */
 export function composerMarkup() {
     return `
-                <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y"></div>
+                <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
                 <div class="chat-toolbar-row">
                     ${renderMobileNavToggle({ inComposer: true })}
                     <div class="chat-model-mode" id="chat-model-mode"></div>
@@ -55,7 +55,7 @@ export function composerMarkup() {
                 <div class="chat-field">
                     <div class="chat-text-row">
                         <button class="chat-plus-btn ui-hit-area" id="chat-plus" type="button" data-composer-plus aria-label="More actions" aria-haspopup="menu" aria-expanded="false" title="More actions">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                            ${fluentIcon('add', 18, 'regular')}
                         </button>
                         <input type="file" id="chat-file-input" class="chat-file-input-hidden" accept="*/*" multiple>
                         <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
@@ -235,10 +235,11 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     // Staged files, their thumbnails and object URLs, and the upload on Send ("+" waits while it runs).
     const attachments = createComposerAttachments({ preview: byId('attachment-preview'), attachBtn: plusBtn, fileInput,
         input, showToast, onChange: changeComposition, onLayout: () => requestAnimationFrame(() => onLayout()) });
-    // Staged badges scroll inside their own bounded strip when many files wait; the cue follows them.
+    // Staged badges scroll inside their own bounded strip when many files wait, in rows or, in a short keyboard room,
+    // one sideways row (style.css); the cue follows them on either axis.
     const attachmentPreview = byId('attachment-preview');
     let disposePreviewFade = () => {};
-    if (attachmentPreview) disposePreviewFade = bindScrollFade(attachmentPreview);
+    if (attachmentPreview) disposePreviewFade = bindScrollFade(attachmentPreview, { axis: 'both' });
 
     // Search this chat is the pointer's way to the room's search (Ctrl+F or Cmd+F on a keyboard; chat_search.js).
     const plusMenu = createPlusMenu({ button: plusBtn, hostItems: [

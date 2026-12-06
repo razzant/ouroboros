@@ -17,8 +17,10 @@ from ouroboros import cancel_intents, claudexor_daemon as owned, claudexor_runti
 from ouroboros import delegate_custody as custody, server_restart
 from ouroboros.post_task_checkpoint import POST_TASK_SYNTHESIS_INFLIGHT, POST_TASK_SYNTHESIS_LOCK
 from supervisor import active_activity
+from tests._work_stop_helpers import owner_restart_generation  # noqa: F401 - fixture reuse
 from tests.test_claudexor_startup_lifetime import startup  # noqa: F401 - fixture reuse (real fake engine)
 
+pytestmark = pytest.mark.usefixtures("owner_restart_generation")
 STOP_NOTICE = "Stopping active task. New settings apply to the next message."
 
 
@@ -41,12 +43,6 @@ def _bridge():
                      "message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "/restart"}}]
 
     return Bridge()
-
-
-@pytest.fixture(autouse=True)
-def _fresh_owner_stop_fact(monkeypatch):
-    """Each Restart here begins its own stop; that process-local fact never reaches another test."""
-    monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())
 
 
 @pytest.fixture
@@ -73,8 +69,9 @@ def owners(restart_root, monkeypatch):
     monkeypatch.setattr(cancel_intents, "request_cancel",
                         lambda root, task_id, **kw: calls.append(("cancel", task_id, kw)) or {})
     monkeypatch.setattr(custody, "reconcile_orphaned_runs",
-                        lambda root, running_task_ids=None, gateway_factory=None, recoverable_task_ids=None:
-                        calls.append(("reconcile", running_task_ids, gateway_factory, recoverable_task_ids)) or [])
+                        lambda root, running_task_ids=None, gateway_factory=None, recoverable_task_ids=None,
+                        attach_remote=True: calls.append(("reconcile", running_task_ids, gateway_factory,
+                                                          recoverable_task_ids, attach_remote)) or [])
     real_outcome = manager.stop_outcome
     monkeypatch.setattr(manager, "stop_outcome", lambda: calls.append(("daemon_stop",)) or real_outcome())
     return SimpleNamespace(calls=calls, manager=manager)
@@ -136,7 +133,8 @@ def test_restart_checks_out_first_then_stops_owned_work_in_order(owners, restart
     assert kill[1]["force"] is True and kill[1]["terminal_status"] == "cancelled"
     assert kill[1]["reconcile_delegate_custody"] is False, "kill-path reconcile would ensure (start) the daemon"
     assert kill[2] is True, "the durable no-resume intent precedes the stop"
-    assert reconcile == ("reconcile", set(), owned.read_owned_gateway, None)
+    # Attach-only here and on a remote engine: a Restart opens no new connection.
+    assert reconcile == ("reconcile", set(), owned.read_owned_gateway, None, False)
     from ouroboros.delegate_recovery import active_restart_transaction
     assert active_restart_transaction(restart_root)["door"] == "owner_restart"
     assert not (restart_root / "state" / "panic_stop.flag").exists()
@@ -170,9 +168,15 @@ def test_a_restart_whose_flag_cannot_be_written_reopens_admission(owners, restar
     events = []
     monkeypatch.setattr(workspace_preparation, "pause_admission", lambda timeout=None: events.append("pause") or True)
     monkeypatch.setattr(workspace_preparation, "resume_admission", lambda: events.append("resume"))
-    monkeypatch.setattr("supervisor.queue_schedules.schedule_transaction",
-                        lambda _root: (_ for _ in ()).throw(OSError("read-only state")))
+    faults = []
+
+    def read_only(root, **kwargs):
+        faults.append((root, kwargs["timeout_sec"]))
+        raise OSError("read-only state")
+
+    monkeypatch.setattr("supervisor.queue_schedules.schedule_transaction", read_only)
     assert _restart(_ctx(owners.calls), monkeypatch) == []
+    assert faults == [(restart_root, 0.0)]
     assert events == ["pause", "resume"] and "kill" not in [c[0] for c in owners.calls]
 
 

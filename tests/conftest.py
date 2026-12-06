@@ -462,6 +462,9 @@ _SERIAL_RESOURCES = {
     # under -n the replace-family no-side-effect pins (replace_env["calls"] == []) intermittently
     # observe git calls leaked by co-located modules: it needs no live sibling.
     "test_update_apply_routing.py": "exclusive",
+    # Wall-clock assertions over a real-time, rate-limited socket (the microphone's largest gap, its lateness
+    # returning to baseline between pictures): a loaded sibling stretches every gap: it needs no live sibling.
+    "test_live_upload_weak_line.py": "exclusive",
 }
 EXCLUSIVE = "exclusive"
 
@@ -890,11 +893,19 @@ def _isolate_restart_generation(monkeypatch):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
     looks' memory and a launcher's Quit."""
-    from ouroboros import delegate_recovery, launcher_bootstrap, launcher_server_reaper, server_control, store_checkpoint
+    from ouroboros import (
+        delegate_recovery,
+        launcher_bootstrap,
+        launcher_server_reaper,
+        peer_ssh,
+        server_control,
+        store_checkpoint,
+    )
     from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
@@ -945,6 +956,15 @@ def _reset_display_projection_memory_between_tests(monkeypatch):
         monkeypatch.setattr(projections, "_CLOSED", threading.Event())
     if (facts := sys.modules.get("ouroboros.update_generation_facts")) is not None:
         monkeypatch.setattr(facts, "_pending", False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_role_order_records_between_tests(monkeypatch):
+    """A strict route's record (``local_role_order._records``) belongs to the test whose sends wrote it: left
+    behind, it makes another test's first copy on the same route the alternating one. Read from ``sys.modules``,
+    as above: a test that never imported it has nothing to reset."""
+    if (order := sys.modules.get("ouroboros.local_role_order")) is not None:
+        monkeypatch.setattr(order, "_records", {})
 
 
 @pytest.fixture(autouse=True)
@@ -1395,7 +1415,7 @@ def _starter_skills_stay_off(request, monkeypatch):
         return
     from ouroboros import skill_starter
 
-    def schedule_starter(drive_root, ids, *, origin, repo_dir=None):
+    def schedule_starter(drive_root, ids, *, origin, repo_dir=None, expected_reset_id=""):
         thread = threading.Thread(target=lambda: None, name="starter-skills-off", daemon=True)
         thread.start()
         return thread

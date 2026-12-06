@@ -19,7 +19,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
-from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 from tests._native_model_testing import MODEL, REF, ROUTE, Gateway as Gateway, result, setup as setup
 from tests._usage_store_testing import ledger_rows
 
@@ -168,6 +168,61 @@ def test_sync_preserves_system_images_tool_cycle_and_native_custody(setup, monke
     assert gateway.uploads[-1][0]["account"] == {"mode": "auto", "preferredProfileId": "account-a"}
     assert [row["state"] for row in ledger(root)] == ["settled"] * 2
     assert len(usage["ledger_attempt_ids"]) == 1
+
+
+def test_two_registration_orders_send_one_wire_and_the_named_call_reaches_its_own_handler(setup, monkeypatch):
+    """#3898: the sender uploads the registry's very schemas in name order, every nested field whole, as copies made
+    before serialization (the real ``_request`` observed: no nested object of the passed list is shared), with the
+    named ``tool_choice`` as passed, and leaves the caller's list and objects as they were; the call the model names,
+    decoded from the answer, is dispatched by the real registry to its own handler, whatever the registration order."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolEntry, ToolRegistry
+
+    root, gateway, client = setup
+    write_task_result(root, "task-one", "running", root_task_id="task-one")
+    ran = []
+    entries = {name: ToolEntry(name, {"name": name, "description": f"Fixture {name}.", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string", "enum": ["a", "b"]}, "depth": {"type": "integer"}},
+        "required": ["path"], "additionalProperties": False}},
+        lambda ctx, path, depth=0, name=name: ran.append((name, path, depth)) or f"{name} read {path} at {depth}",
+        safety_policy="skip") for name in ("zeta_read", "alpha_count", "mid_echo")}
+    call = {"id": "call-1", "type": "function",
+            "function": {"name": "zeta_read", "arguments": '{"path": "b", "depth": 2}'}}
+    gateway.results = [{**result(), "message": {**result()["message"], "tool_calls": [call]}}] * 2
+    gateway.dispatch = ["response_received"] * 2
+    choice, seen, real_request = {"type": "function", "function": {"name": "zeta_read"}}, [], transport._request
+
+    def observed(target, messages, tools, parameters):  # the real request, its input and output kept for the check
+        payload = real_request(target, messages, tools, parameters)
+        seen.append((tools, payload["tools"]))
+        return payload
+
+    monkeypatch.setattr(transport, "_request", observed)
+    answers = []
+    for order in (("zeta_read", "alpha_count", "mid_echo"), ("mid_echo", "alpha_count", "zeta_read")):
+        registry = ToolRegistry(repo_dir=root, drive_root=root)
+        registry._ctx.task_id = registry._ctx.root_task_id = "task-one"
+        for name in order:
+            registry.register(entries[name], origin="tests.fixture")
+        tools = [registry._schema_for_entry(entries[name]) for name in order]  # one list, as the caller passes it
+        originals = deepcopy(tools)
+        seen.clear()
+        answer, _usage = client.chat([{"role": "user", "content": "hi"}], MODEL, tools, tool_choice=choice)
+        assert tools == originals and [tool["function"]["name"] for tool in tools] == list(order)
+        [(passed, sent)] = seen
+        assert passed is tools, "the real _request did not receive this call's list"
+        mine = {tool["function"]["name"]: tool["function"] for tool in passed}
+        for wire in (tool["function"] for tool in sent):
+            own = mine[wire["name"]]
+            assert wire == own and wire is not own and wire["parameters"] is not own["parameters"]
+            assert wire["parameters"]["properties"] is not own["parameters"]["properties"], wire["name"]
+        uploaded = gateway.uploads[-1][0]
+        assert uploaded["tools"] == sorted(originals, key=lambda tool: tool["function"]["name"])
+        assert uploaded["toolChoice"] == choice
+        [named] = answer["tool_calls"]
+        answers.append(registry.execute_result(named["function"]["name"], json.loads(named["function"]["arguments"])))
+    assert ran == [("zeta_read", "b", 2)] * 2 and [answer.text for answer in answers] == ["zeta_read read b at 2"] * 2
+    assert gateway.uploads[0][0]["tools"] == gateway.uploads[1][0]["tools"]
 
 
 @pytest.mark.parametrize("cash,knowledge,expected,final", [(0, "exact", 0, True), (0.25, "exact", 0.25, True),
@@ -346,7 +401,7 @@ def test_control_connect_failure_after_acceptance_stays_unknown(setup):
         client.chat([{"role": "user", "content": "hi"}], MODEL, timeout=0.01)
     error = raised.value
     assert error.code == "model_outcome_unknown" and error.operation_id == "op-0"
-    assert not is_pre_dispatch_transport_failure(error) and not is_retryable_transport_death(error)
+    assert not is_pre_dispatch_transport_failure(error)
     assert ledger(root)[-1]["state"] == "unresolved" and len(gateway.accepted_operations) == 1
     assert not gateway.acks
 
@@ -1316,7 +1371,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
         sends.append(request.headers["Idempotency-Key"])
         raise httpx.ReadTimeout("Lost daemon reply", request=request)
 
-    def connect(**_kwargs):
+    def connect():
         gateway = object.__new__(ClaudexorGateway)
         gateway._client = httpx.Client(base_url="http://daemon.test", transport=httpx.MockTransport(fail))
         gateway.operations = lambda **_kwargs: []
@@ -1324,8 +1379,12 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
             gateway.upload_model_request = lambda *_args, **_kwargs: REF
         return gateway
 
-    monkeypatch.setattr(transport, "ensure_owned_gateway", connect)
-    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.01)
+    # Built before the call, and a send window of 50 ms below: the window is checked right after the gateway is
+    # obtained, and on Windows before Python 3.13 the monotonic clock moves in ticks of 15.6 ms, so a 10 ms window
+    # could end, unsent, on one tick. Such an attempt is not the lost upload reply under test.
+    ready = [connect() for _ in range(4)]
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: ready.pop() if ready else connect())
+    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.05)
     monkeypatch.setattr(transport.time, "sleep", slept.append)
     usage = {}
     answer, _ = call_llm_with_retry(client, [{"role": "user", "content": "hello"}], MODEL, None, "high", 3,
@@ -1554,6 +1613,32 @@ def test_only_a_completed_reply_no_native_continuation_carries_is_stated_statele
     assert facts["finish_reason_present"] is (case == "incomplete")
     _replace_response_meta(facts, {**usage, "provider": "openrouter"}, answer)
     assert "stateless_completed" not in facts
+
+
+@pytest.mark.parametrize(("context", "admission", "round_fact"), [
+    ({}, "incomplete", {}),
+    ({"reason": None}, "incomplete", {"finish_reason": None}),
+    ({"reason": "max_output_tokens"}, "length", {"finish_reason": "max_output_tokens"}),
+    ({"reason": "engine_specific_cut"}, "incomplete", {"finish_reason_unrecognized": True}),
+    ({"reason": "error"}, "incomplete", {"finish_reason": "error"}),
+])
+def test_an_incomplete_reply_keeps_the_engine_own_finish_fact(setup, turn_engine, context, admission, round_fact):
+    """The engine's own typed reason for a cut reply is this round's finish fact, with its presence: a synthesized
+    Chat label ("length", "incomplete") would lose both the exact reason and whether one was stated at all."""
+    from ouroboros._usage_response import finish_reason_field
+    from ouroboros.loop_llm_call import _replace_response_meta
+
+    _, gateway, client = setup
+    value = result(outcome="incomplete", problem={"code": "provider_incomplete", "context": dict(context)})
+    value["message"].pop("nativeContinuation")
+    gateway.results = [value]
+    answer, usage = client.chat([{"role": "user", "content": "hi"}], MODEL,
+                               model_turn_state=transport.ModelTurnState())
+    assert usage["response_finish_reason"] == admission
+    assert finish_reason_field(usage, answer) == round_fact
+    facts = {}
+    _replace_response_meta(facts, usage, answer)
+    assert facts["finish_reason_present"] and facts["finish_reason"] == admission
 
 
 def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(setup, turn_engine):

@@ -269,7 +269,8 @@ def test_a_refit_obligation_keeps_what_it_withheld_from_the_retiring_connection(
 @pytest.mark.parametrize('item', ['output', 'mail'])
 def test_a_resumed_conversation_is_delivered_to_even_with_a_fit_on_its_way(item):
     """A refit request outlives the resume, and that is no reason to keep the conversation waiting for what it is owed:
-    the result reaches it natively at once. Pointers still wait for the fit."""
+    the result reaches it natively at once. Pointers still wait for the fit. Mail that fits goes to the serving
+    connection while the fit is still being made (#4555, owner steering in time), so the resumed one owes none."""
     is_output = item == 'output'
 
     async def scenario():
@@ -292,16 +293,15 @@ def test_a_resumed_conversation_is_delivered_to_even_with_a_fit_on_its_way(item)
             else:
                 await waiting_mail(world)
             await asyncio.wait_for(asked.wait(), 2)
-            await until(lambda: call.deferred_tool_outputs or call.pending_context_rows)
+            await until(lambda: call.deferred_tool_outputs or mail_updates(first))
             host.due = False
             world.make = lambda during: Speculative(during)
             second = await successor(world, first, resumes=True)
             if is_output:
                 await until(lambda: second.finished == 1)
-            else:
-                await until(lambda: mail_updates(second))
             assert call.renewing and not call.resume, 'the fresh fit is still on its way'
-            assert len(outputs(second)) == int(is_output) and len(mail_updates(second)) == int(not is_output)
+            assert len(outputs(second)) == int(is_output) and not mail_updates(second)
+            assert len(mail_updates(first)) == int(not is_output)
             assert not pointers(second) and not room_pointers(second)
     asyncio.run(scenario())
 
@@ -420,19 +420,15 @@ def test_mail_arriving_before_ready_reaches_that_connection_before_its_pointer(n
 
 @pytest.mark.parametrize('fits', [True, False])
 def test_failed_fit_mail_goes_through_the_serving_measure(fits):
-    """Words precede their pointer on the serving connection; words that do not fit it end the call by their typed reason."""
+    """Words precede their pointer on the serving connection, whether or not the host's estimate says they fit."""
     async def scenario():
         async with opened(holds=never) as world:
             world.verdict = fits
             await waiting_mail(world)
-            if fits:
-                await until(lambda: room_pointers(world.first) == 1)
-                assert len(mail_updates(world.first)) == 1
-                assert position(world.first, MAIL) < position(world.first, ROOM_POINTER)
-            else:
-                with pytest.raises(RealtimeSetupError, match='window'):
-                    await asyncio.wait_for(world.task, 2)
-                assert not mail_updates(world.first) and world.call.pending_context_rows
+            await until(lambda: room_pointers(world.first) == 1)
+            assert len(mail_updates(world.first)) == 1 and not world.task.done()
+            assert position(world.first, MAIL) < position(world.first, ROOM_POINTER)
+            assert not world.call.pending_context_rows
     asyncio.run(scenario())
 
 
@@ -549,7 +545,8 @@ def test_an_admitted_output_is_not_measured_again_on_its_resume():
 
 @pytest.mark.parametrize('item', ['output', 'mail'])
 def test_a_refusal_while_a_fresh_fit_is_on_its_way_waits_for_that_fit(item):
-    """The fit holds what the old connection refused. Only if the fit itself fails does the refusal stand, typed as ever."""
+    """The fit holds what the old connection's estimate refused. If the fit itself fails, the serving connection takes
+    it once: an estimate never ends a call."""
     is_output = item == 'output'
 
     async def scenario():
@@ -583,10 +580,9 @@ def test_a_refusal_while_a_fresh_fit_is_on_its_way_waits_for_that_fit(item):
             assert not world.task.done() and (call.deferred_tool_outputs or call.pending_context_rows)
             assert not outputs(first) and not mail_updates(first)
             prepared.set()
-            with pytest.raises(RealtimeSetupError, match='window'):
-                await asyncio.wait_for(world.task, 2)
-            assert not outputs(first) and not mail_updates(first)
-            assert call.deferred_tool_outputs or call.pending_context_rows, 'custody is retained through a typed end'
+            await until(lambda: outputs(first) if is_output else mail_updates(first))
+            assert len(outputs(first) if is_output else mail_updates(first)) == 1 and not world.task.done()
+            assert not (call.deferred_tool_outputs or call.pending_context_rows), 'custody ends with the write'
     asyncio.run(scenario())
 
 

@@ -9,7 +9,7 @@ import test from 'node:test';
 import { markIngressSaved } from '../modules/chat_activity.js';
 import { createUnconfirmedSends, placeIngressNote } from '../modules/chat_attachments.js';
 import { createChatInstance } from '../modules/chat.js';
-import { ordinaryUnavailability, previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY } from '../modules/chat_preview.js';
+import { ordinaryUnavailability, previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
 
 const ME = 'session-me';
@@ -688,8 +688,8 @@ for (const [status, leaves, takes] of [[401, false, true], [403, false, true], [
             const first = tab.open();
             await first.send('maybe');
             first.instance.destroy();
-            localStorage.setItem(PREVIEW_KEY, '{"v":3}');
-            localStorage.setItem(previewEntryKey(PREVIEW_SCOPE, [7, '']), JSON.stringify({ read: 1, rows: [
+            localStorage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+            localStorage.setItem(previewEntryKey(PREVIEW_SCOPE, [7, '']), JSON.stringify({ read: 1, ...JSON.parse(PREVIEW_RECORD), rows: [
                 { id: 'chat:1', role: 'assistant', text: 'Saved words', speaker: 'Ouroboros' }] }));
             Object.assign(tab.host, { fails: true, previews: true });
             const room = tab.open();
@@ -721,8 +721,8 @@ for (const after of ['return', 'socket']) {
             const first = tab.open();
             await first.send('maybe');
             first.instance.destroy();
-            localStorage.setItem(PREVIEW_KEY, '{"v":3}');
-            localStorage.setItem(previewEntryKey(PREVIEW_SCOPE, [7, '']), JSON.stringify({ read: 1, rows: [
+            localStorage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+            localStorage.setItem(previewEntryKey(PREVIEW_SCOPE, [7, '']), JSON.stringify({ read: 1, ...JSON.parse(PREVIEW_RECORD), rows: [
                 { id: 'chat:1', role: 'assistant', text: 'Saved words', speaker: 'Ouroboros' }] }));
             Object.assign(tab.host, { fails: true, previews: true });
             const room = tab.open();

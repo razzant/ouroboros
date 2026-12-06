@@ -18,7 +18,7 @@ import pytest
 from ouroboros import claudexor_daemon, llm_probe, pricing
 from ouroboros import usage_accounting as ua
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.primary_route_observation import _SPARE_CLOSING
+from ouroboros.primary_route_observation import _SPARE_CLOSING, _payment_basis
 from tests import test_unknown_fallback_first as fallback_fixtures
 from tests.test_completion_selection import finish
 from tests.test_llm_claudexor import setup as gateway_fixture
@@ -74,7 +74,15 @@ class _Routes:
         ua.execute_physical_attempt(request, send, extractor=lambda reply: (
             {key: reply[1].get(key) for key in ("prompt_tokens", "completion_tokens")},
             reply[1].get("cost"), reply[1].get("cost_final") is True))
-        return dict(step[0]), dict(step[1])
+        usage = dict(step[1])
+        if model == PRIMARY:  # mirror the request's account selection; this fixture substitutes for the engine
+            from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+            pin = kwargs.get("model_account_override")
+            if pin is None:
+                pin = str(model_role_option(MODEL_ACCOUNTS_KEY, kwargs.get("model_role") or "main", model=model) or "")
+            usage["model_role_route"] = {"credential_profile_id": pin}
+        return dict(step[0]), usage
 
 
 @pytest.fixture
@@ -101,6 +109,11 @@ def _facts(messages, *, ids: bool = False) -> list:
     return rows if ids else [re.sub(rf"(?: |, ){CALL_ID}", "", row) for row in rows]
 
 
+def _trial_rows(messages) -> list:
+    """The selected alternate's own row for its request (``tell_fallback_trial``), found by its header."""
+    return [text for row in messages if isinstance(text := row.get("content"), str) and "[Fallback route]" in text]
+
+
 def _switch(tmp_path, root, *, answering=SOL, prior=CODEX, after=None):
     """Round 1 on the primary (unless ``prior`` is None), the primary dies, the fallback answers with a tool call."""
     primary = ([(_tools(), prior)] if prior is not None else []) + [_death]
@@ -115,6 +128,14 @@ def test_the_next_real_input_names_both_bindings_the_failure_and_the_answering_c
     llm, text, usage, _trace, _registry = _switch(tmp_path, data_root)
     assert text == "done" and [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, FALLBACK, FALLBACK]
     assert _facts(llm.sent[2][1]) == []  # the answering candidate itself is never told
+    # The dated selection describes the first alternate request (#3169); adoption preserves its exact bytes.
+    assert all(not _trial_rows(rows) for _, rows in llm.sent[:2])
+    [trial] = _trial_rows(llm.sent[2][1])
+    assert _trial_rows(llm.sent[3][1]) == [trial]
+    assert f"{FALLBACK} as the fallback (role fallback:0)" in trial and f"primary then was {PRIMARY}" in trial
+    assert f"The primary's payment: {_payment_basis(PRIMARY, False)}." in trial
+    assert f"The selected route's payment: {_payment_basis(FALLBACK, False)}." in trial
+    assert "answered this round" not in trial and "$2.5685" not in trial
     [facts] = _facts(llm.sent[3][1])
     # Exact provenance: the named calls are the fallback's accepted round-2 answer and the primary's round-1 one.
     accepted = {(ref["model"], ref["round"]): ref["llm_call_id"] for ref in usage["llm_call_refs"]
@@ -291,7 +312,7 @@ def test_the_answer_after_an_owner_wait_gets_the_same_facts_from_its_own_recorde
                  "ts": "2026-10-21T01:00:00Z", "failure_code": "bad_request", "status_code": 400, "provider_code": None,
                  "resource_refusal": "", "error": "HTTP 400: the primary refused this request"}],
              PRIMARY_CALL_KEY: {"round": 3, "model": ctx.active_model, "provider": "claudexor", "billing": "unknown",
-                                "cost": None, "cost_final": False, "binding": [ctx.active_model, False, ""]}}
+                                "cost": None, "cost_final": False, "request_binding": [ctx.active_model, False, ""]}}
     usage["_last_llm_failure"] = usage["llm_call_refs"][-1]  # the producer retains the row by identity
     notes = []
     message, model, *_ = loop._run_cross_model_fallback_chain(
@@ -433,7 +454,7 @@ def test_a_wait_card_choice_never_lends_an_earlier_binding_its_primary_call(main
     assert facts.startswith(f"[ROUTE FACTS] This task's primary route is {now}; {API_FALLBACK} (role fallback:0) via "
                             "openai answered this round after ")
     assert "cost $0.0042 reported, billing basis not reported" in facts  # the fallback's own call
-    assert ctx.accumulated_usage[PRIMARY_CALL_KEY]["binding"] == [MODEL, False, "account-a"]  # round 1's, as recorded
+    assert ctx.accumulated_usage[PRIMARY_CALL_KEY]["request_binding"] == [MODEL, False, "account-a"]  # round 1's, as recorded
 
 
 @pytest.mark.parametrize("sent,served", [("account-a", "account-a"), ("", "account-c")], ids=["pinned", "auto"])
@@ -523,7 +544,7 @@ def test_returning_to_binding_a_does_not_deny_its_earlier_accepted_call(main_cal
     owner.overrides["main"]["model_account_override"] = "account-a"
     ctx.round_idx = 3
     assert loop._call_round_model(ctx)[0] is None
-    assert first["binding"] == [MODEL, False, "account-a"] and last["binding"] == [MODEL, False, "account-b"]
+    assert first["request_binding"] == [MODEL, False, "account-a"] and last["request_binding"] == [MODEL, False, "account-b"]
     assert ctx.accumulated_usage[PRIMARY_CALL_KEY] == last
     text = route_facts_text(ctx.tools._ctx, model=API_FALLBACK, use_local=False, role="fallback:0", failed_model=MODEL,
                             failure={"failure_code": "model_unavailable"}, waiter=owner, usage=ctx.accumulated_usage,
@@ -720,6 +741,8 @@ def _refused_ask(model: str) -> str:
 
 
 FACTS_ONLY = "Facts, not an instruction."
+# Each ask names the binding its own request carried (``call_account``): the primary's requests carry Auto (#4786).
+PRIMARY_ASK = f"{PRIMARY} (account: Auto)"
 OPENS = "[ROUTE FACTS] This round's asks from its first provider content refusal on: "
 
 
@@ -736,7 +759,7 @@ def test_a_spares_row_carries_its_rounds_content_refusal_once(data_root, tmp_pat
     [switch, refused] = _facts(llm.sent[2][1])
     assert _facts(llm.sent[3][1]) == [switch, refused]  # one row per round: the next request adds none
     assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING)
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY)}\. {FALLBACK}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
     assert (switch + refused).count(REFUSED) == 1 and "$0.0000" not in refused
@@ -754,7 +777,7 @@ def test_the_primary_reads_its_rounds_refusal_in_a_short_row_never_told_to_retur
     before = _facts(llm.sent[4][1])  # the walk's primary ask: only the earlier switch's row, from the transcript
     assert len(before) == 1 and CONTENT_FILTER not in before[0]
     [short] = _facts(llm.sent[5][1])[len(before):]
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY)}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY_ASK)}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", short), short
     assert "switch_model" not in short and "stay on this route" not in short
@@ -791,7 +814,7 @@ def test_an_owner_row_written_over_the_spares_switch_row_keeps_the_refusal_facts
     assert written and text == "done" and [model for model, _ in llm.sent] == [PRIMARY] + [FALLBACK] * 3
     assert _facts(llm.sent[2][1]) == _facts(llm.sent[3][1]) == [mine, _facts(llm.sent[2][1])[1]]
     refused = _facts(llm.sent[2][1])[1]
-    assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
+    assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
     assert refused.endswith(_SPARE_CLOSING) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
 
 
@@ -811,7 +834,7 @@ def test_a_settings_row_pending_after_an_answered_refused_round_keeps_both(data_
     before = _facts(llm.sent[4][1])
     settings, refused = _facts(llm.sent[5][1])[len(before):]
     assert settings.startswith(f"[ROUTE FACTS] Main changed in Settings: earlier/main → {PRIMARY}.")
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY)}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY_ASK)}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
     assert "_round_refusals" not in usage

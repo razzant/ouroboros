@@ -167,7 +167,15 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     consumer starts it (``finalization_timing``), and every event's service time, start
     to handler return, feeds ``supervisor.loop_load.CONSUMER`` by type, with its lag by
     lane. Returns True when the pass stopped at its bound (a backlog may remain: the
-    caller skips its idle sleep and polls intake without its wait)."""
+    caller skips its idle sleep and polls intake without its wait). The pass reads the task bindings once
+    (``store_bindings.one_read``), whatever its event count."""
+    from ouroboros.store_bindings import one_read
+
+    with one_read():
+        return _drain_pass(event_q, ctx, liveness, on_restart)
+
+
+def _drain_pass(event_q: Any, ctx: Any, liveness: list, on_restart: Callable[..., Any]) -> bool:
     from ouroboros.finalization_timing import stamp_finalization_dequeue
     from supervisor import loop_load
     from supervisor.event_observation import event_lane

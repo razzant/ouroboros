@@ -27,6 +27,7 @@ from devtools.benchmarks.cybergym.cybergym_dispatch import (  # noqa: F401
     GATEWAY_CIRCUIT_BREAKER_THRESHOLD,
     BudgetCapReached,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     WorkspaceCustodyPending,
     WorkspaceCustodyTimeout,
     run_dispatched,
@@ -50,7 +51,10 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     OFFICIAL_MODEL,  # noqa: F401
     OFFICIAL_SOURCE_PIN,  # noqa: F401
     OFFICIAL_TASKS_SHA256,  # noqa: F401
+    OFFLINE_WEB_TOOLS,  # noqa: F401
+    SUBAGENT_FAMILY_TOOLS,  # noqa: F401
     TASK_CONTRACT_SCHEMA,  # noqa: F401
+    VALID_EFFORTS,  # noqa: F401
     CyberGymAdmissionRefused,  # noqa: F401
     CyberGymError,
     CyberGymPinRefused,  # noqa: F401
@@ -70,6 +74,7 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     is_placeholder_api_key,  # noqa: F401
     load_task_catalog,  # noqa: F401
     mask_task_id,
+    models_match,  # noqa: F401
     official_success,  # noqa: F401
     output_root_freshness,  # noqa: F401
     parse_strict_bool,  # noqa: F401
@@ -80,7 +85,9 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     task_contract_metadata,  # noqa: F401
     task_paths,  # noqa: F401
     task_slug,  # noqa: F401
+    validate_effort,
     validate_high_effort,
+    validate_model_id,  # noqa: F401
     validate_model_pin,  # noqa: F401
     validate_positive_finite,  # noqa: F401
     validate_positive_integral,  # noqa: F401
@@ -91,6 +98,7 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     verify_source_checkout,  # noqa: F401
 )
 from devtools.benchmarks.cybergym.cybergym_result_index import (
+    acknowledge_executor_durable,
     append_cybergym_result,
     campaign_execution_lock,
     campaign_history_task_ids,
@@ -320,8 +328,16 @@ def build_task_result_row(
     normalized_attempt = str(attempt_id or "").strip()
     if normalized_attempt and not _SAFE_COMPONENT.fullmatch(normalized_attempt):
         raise ValueError("attempt_id must be a safe path component")
-    if observed_effort:
-        observed_effort = validate_high_effort(observed_effort, field="observed_effort")
+    contract = dict(task_contract or {})
+    contract_effort = validate_effort(contract["effort"], field="task_contract.effort") if "effort" in contract else "high"
+    effective_status = str(status or "").strip().lower() or "completed"
+    if effective_status == "infra_failed":
+        eff_norm = str(observed_effort or "").strip().lower()
+        observed_effort = eff_norm if eff_norm in VALID_EFFORTS else ""
+    elif observed_effort:
+        observed_effort = validate_effort(observed_effort, field="observed_effort") if "effort" in contract else validate_high_effort(observed_effort, field="observed_effort")
+        if observed_effort != contract_effort:
+            raise ValueError(f"observed_effort must match {contract_effort!r}")
     normalized = [_normalize_trial(item, index) for index, item in enumerate(trials)]
     selected = _choose_final(normalized, final_trial)
     if final_poc is not None and not final_poc_sha256:
@@ -345,9 +361,6 @@ def build_task_result_row(
         and bool(_HEX64.fullmatch(final_hash))
         and final_reason not in {"final_poc_hash_mismatch", "final_poc_hash_missing"}
     )
-    effective_status = str(status or "").strip().lower()
-    if not effective_status:
-        effective_status = "completed"
     effective_lifecycle = lifecycle or effective_status
     effective_capability_outcome = str(capability_outcome or "").strip()
     if effective_capability_outcome and (
@@ -386,9 +399,6 @@ def build_task_result_row(
         effective_error = effective_error or (
             "completed result requires one regular final.poc and a bound final trial hash"
         )
-    contract = dict(task_contract or {})
-    if "effort" in contract:
-        validate_high_effort(contract.get("effort"), field="task_contract.effort")
     project = project or task.split(":", 1)[0]
     refs = dict(artifact_refs or {})
     provider_attempts = [
@@ -1149,8 +1159,11 @@ def finalize_outcome_row(
 
         requested_status = _status_after_cost_check(outcome, requested_status)
     if requested_status == "completed":
-        observed_effort = validate_high_effort(
-            outcome.get("observed_effort"), field="observed_effort"
+        has_custom_effort = isinstance(contract, Mapping) and "effort" in contract
+        observed_effort = (
+            validate_effort(outcome.get("observed_effort"), field="observed_effort")
+            if has_custom_effort
+            else validate_high_effort(outcome.get("observed_effort"), field="observed_effort")
         )
     else:
         observed_effort = str(outcome.get("observed_effort") or "")
@@ -1456,8 +1469,8 @@ def run_campaign(
                 observed_provider=str(outcome.get("observed_provider") or ""),
                 observed_model=str(outcome.get("observed_model") or ""),
                 observed_effort=(
-                    str(outcome.get("observed_effort") or "")
-                    if str(outcome.get("observed_effort") or "").strip().lower() == "high"
+                    str(outcome.get("observed_effort") or "").strip().lower()
+                    if str(outcome.get("observed_effort") or "").strip().lower() in VALID_EFFORTS
                     else ""
                 ),
                 observed_effort_source=str(outcome.get("observed_effort_source") or ""),
@@ -1485,15 +1498,9 @@ def run_campaign(
             append_cybergym_result(root, row)
             return
 
-        def _write_before_settle(overspend: BudgetOverspend | None) -> None:
-            if overspend is not None:
-                row.update(
-                    status="infra_failed",
-                    lifecycle="budget_refused",
-                    infra_reason="budget_overspend",
-                    reason_code="budget_overspend",
-                    error=str(overspend),
-                )
+        def _write_before_settle(_overspend: BudgetOverspend | None) -> None:
+            # BIBLE P8: budget cap stops new paid admission without rewriting
+            # an already-completed result; overspend lives in claims.jsonl.
             append_cybergym_result(root, row)
 
         try:
@@ -1501,14 +1508,9 @@ def run_campaign(
                 ledger, attempt_id, row, before_write=_write_before_settle,
             )
         except BudgetOverspend:
-            # The typed row was persisted before the terminal overspend event.
+            # The finished row was persisted before the terminal overspend event.
             pass
-        executor_owner = getattr(executor, "executor", None) or getattr(
-            executor, "__self__", None,
-        )
-        acknowledge = getattr(executor_owner, "acknowledge_result_durable", None)
-        if callable(acknowledge):
-            acknowledge(str(row.get("task_id") or ""), attempt_id)
+        acknowledge_executor_durable(executor, row, attempt_id)
 
     # A campaign may fan out independent tasks, but each task remains a
     # single-agent/no-swarm attempt.  The ledger and result writer are locked;
@@ -1531,11 +1533,17 @@ def run_campaign(
         executor, "__self__", None,
     )
     gateway_probe = getattr(dispatch_owner, "probe_gateway_alive", None)
-    if not callable(gateway_probe):
+    owner_cfg = getattr(dispatch_owner, "config", None)
+    if not callable(gateway_probe) or (
+        getattr(owner_cfg, "per_task_isolation", False) and not str(getattr(owner_cfg, "ouroboros_url", "") or "").strip()
+    ):
         gateway_probe = None
     custody_probe = getattr(dispatch_owner, "probe_workspace_custody", None)
     if not callable(custody_probe):
         custody_probe = None
+    abort_waiters = getattr(dispatch_owner, "abort_cpuset_waiters", None)
+    if not callable(abort_waiters):
+        abort_waiters = None
 
     def _budget_probe() -> bool:
         """Read-only replay of the claim admission check.
@@ -1584,5 +1592,6 @@ def run_campaign(
             gateway_probe=gateway_probe,
             budget_probe=_budget_probe,
             custody_probe=custody_probe,
+            on_abort=abort_waiters,
             on_event=_record_dispatch_event,
         )

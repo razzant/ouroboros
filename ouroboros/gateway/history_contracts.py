@@ -331,6 +331,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     addressing_only: str
     outcome_phase: str
     outcome_final: bool
+    outcome_attempt: Optional[int]  # a child's words saved without an end: its result's attempt, whose ending they show
     checkpoint_kind: str
     episode_id: str
     phase: str

@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES
+from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
 from ouroboros.provider_models import (
     DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
@@ -269,14 +270,15 @@ _BUDGET_FIELDS_BY_KEY = {field["settingKey"]: field for field in _BUDGET_FIELDS}
 BUDGET_SETTING_KEYS = tuple(_BUDGET_FIELDS_BY_KEY)
 
 # Local presets (12.11.2026): the current Qwen generation, trained to 262,144 tokens with full attention in one
-# layer of four, so a long window costs little memory. A fresh install's first turn needs about 34K tokens of input
-# beside the reply's room (measured on Qwen3.8-27B), so each opens at 65,536. Measured memory: Qwen3.8-27B held
-# 19.45 GB resident at 65,536 (macOS footprint showed 37 GB right after a first turn); the 9B and the 35B-A3B are not
-# measured. Their GGUF files need a llama-cpp-python runtime from mid-2026 or later (0.3.36 loads the 27B).
+# layer of four, so a long window costs little memory. Each opens at 80,000 (owner, 29.11.2026): a fresh install's
+# first turn needs about 34K tokens of input beside the reply's room, and the memory guard keeps 20,000 for memory.
+# Measured memory: a Qwen3.5-9B server held 12.7 GB at 80,000 against 12.3 GB at 65,536 (29.11.2026); Qwen3.8-27B
+# held 19.45 GB resident at 65,536; the 35B-A3B is not measured. Their GGUF files need a llama-cpp-python runtime
+# from mid-2026 or later (0.3.36 loads the 27B).
 _LOCAL_PRESETS: Dict[str, Dict[str, Any]] = {
-    "qwen35-9b": {"label": "Qwen3.5-9B Q4_K_M (5.7 GB file)", "source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf", "contextLength": 65536, "chatFormat": ""},
-    "qwen38-27b": {"label": "Qwen3.8-27B Q4_K_M (16.6 GB file)", "source": "unsloth/Qwen3.8-27B-GGUF", "filename": "Qwen3.8-27B-UD-Q4_K_M.gguf", "contextLength": 65536, "chatFormat": ""},
-    "qwen36-35b-a3b": {"label": "Qwen3.6-35B-A3B Q4_K_M (22 GB file)", "source": "unsloth/Qwen3.6-35B-A3B-GGUF", "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "contextLength": 65536, "chatFormat": ""},
+    "qwen35-9b": {"label": "Qwen3.5-9B Q4_K_M (5.7 GB file)", "source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
+    "qwen38-27b": {"label": "Qwen3.8-27B Q4_K_M (16.6 GB file)", "source": "unsloth/Qwen3.8-27B-GGUF", "filename": "Qwen3.8-27B-UD-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
+    "qwen36-35b-a3b": {"label": "Qwen3.6-35B-A3B Q4_K_M (22 GB file)", "source": "unsloth/Qwen3.6-35B-A3B-GGUF", "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
 }
 
 # Agent SUBSCRIPTION intent (install-time presets, D-3/D-4). These two
@@ -493,11 +495,7 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         local_context_length = int(raw_context_length if raw_context_length not in (None, "") else SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
     except (TypeError, ValueError):
         local_context_length = int(SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-    try:
-        raw_gpu_layers = settings.get("LOCAL_MODEL_N_GPU_LAYERS", -1)
-        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "") else -1)
-    except (TypeError, ValueError):
-        local_gpu_layers = -1
+    launch = local_model_settings(settings)
     budget_state: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
         value, error = parse_budget_setting(field["settingKey"], settings.get(field["settingKey"]), use_default_for_blank=True)
@@ -514,7 +512,8 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         "localSource": local_source,
         "localFilename": local_filename,
         "localContextLength": local_context_length,
-        "localGpuLayers": local_gpu_layers,
+        "localGpuLayers": launch["LOCAL_MODEL_N_GPU_LAYERS"],
+        "localPort": launch["LOCAL_MODEL_PORT"],
         "localChatFormat": _string(settings.get("LOCAL_MODEL_CHAT_FORMAT")),
         "localRoutingMode": derive_local_routing_mode(settings),
     }
@@ -560,6 +559,11 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     chosen = set(settings if document is None else document) | set(
         operator_variables(skill_environ(), [slot["settingKey"] for slot in _MODEL_SLOTS]))
     state["automaticModels"] = [slot["stateKey"] for slot in _MODEL_SLOTS if slot["settingKey"] not in chosen]
+    # The Fallback shown is Main's local label that the local-only choice reads as, no saved chain: the wizard names it
+    # untouched in ``propose_models`` until the owner edits that role's route (``gateway/onboarding._prepared_settings``).
+    from ouroboros.server_runtime import local_fallback_only
+
+    state["localFallbackOnly"] = bool(local_fallback_only(settings if document is None else document, settings))
     return state
 
 
@@ -691,7 +695,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     pending_subscription = subscriptions_connected and not skip_presets
     if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
         return {}, "consciousness must be true or false."
-    selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL"))) == "claudexor"
+    selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL")), use_local=False) == "claudexor"
     if selected_subscription:
         try:
             parse_claudexor_model(_string(data.get("OUROBOROS_MODEL")))
@@ -745,7 +749,9 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     if surface_error := choice_error("openai", "api_surface", keys.get("OPENAI_API_SURFACE")):
         return {}, f"OpenAI API {surface_error}."
     keys["OPENAI_API_SURFACE"] = keys.get("OPENAI_API_SURFACE", "").lower()
-    if has_local and "/" in local_source and not local_source.startswith(("/", "~")) and not local_filename:
+    from ouroboros.local_model_launch import names_a_local_file  # a path on this computer, as Start reads it
+
+    if has_local and "/" in local_source and not names_a_local_file(local_source) and not local_filename:
         return {}, "Local HuggingFace sources need a GGUF filename."
     if runtime_mode not in VALID_RUNTIME_MODES:
         return {}, f"Choose a runtime mode from {sorted(VALID_RUNTIME_MODES)}."
@@ -757,6 +763,14 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     # onboarding-wizard validateModelsStep.
     if not models.get("OUROBOROS_MODEL") and not pending_subscription:
         return {}, "Confirm the Main model before starting Ouroboros."
+    from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
+
+    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_routing_flags(local_routing_mode, has_local)))
+    judged = {**models, **use_local}
+    if data.get("OUROBOROS_SUBAGENTS"):
+        judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
+    if route_error := save_route_error(judged, current_settings):
+        return {}, route_error
 
     parsed_budget: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
@@ -766,14 +780,19 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
             return {}, error
         parsed_budget[key] = float(value)
 
+    def _in_force(key: str) -> Any:  # an omitted number keeps the saved one; only an install without one: the default
+        saved = current_settings.get(key)  # (owner, 29.11.2026, «Только новое умолчание»; Astra r6 A1)
+        return saved if saved not in (None, "") else SETTINGS_DEFAULTS[key]
+
     try:
-        local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-        local_gpu_layers = int(data.get("LOCAL_MODEL_N_GPU_LAYERS") if data.get("LOCAL_MODEL_N_GPU_LAYERS") is not None else -1)
+        local_context_length = int(data.get("LOCAL_MODEL_CONTEXT_LENGTH") or _in_force("LOCAL_MODEL_CONTEXT_LENGTH"))
+        raw_gpu_layers = data.get("LOCAL_MODEL_N_GPU_LAYERS")  # a blank field keeps the saved number, a typo an error
+        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "")
+                               else _in_force("LOCAL_MODEL_N_GPU_LAYERS"))
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."
 
-    use_local = local_routing_flags(local_routing_mode, has_local)
-    if has_local and not has_remote and not any(use_local):
+    if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
     prepared = dict(current_settings)
@@ -803,12 +822,9 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
         "OUROBOROS_SKILLS_REPO_PATH": _string(data.get("OUROBOROS_SKILLS_REPO_PATH")),
         "LOCAL_MODEL_SOURCE": local_source if has_local else "",
         "LOCAL_MODEL_FILENAME": local_filename if has_local else "",
-        "LOCAL_MODEL_CONTEXT_LENGTH": local_context_length,
-        "LOCAL_MODEL_N_GPU_LAYERS": local_gpu_layers,
         "LOCAL_MODEL_CHAT_FORMAT": local_chat_format if has_local else "",
-        "USE_LOCAL_MAIN": use_local[0],
-        "USE_LOCAL_LIGHT": use_local[1],
-        "USE_LOCAL_CONSCIOUSNESS": use_local[2],
-        "USE_LOCAL_FALLBACK": use_local[3],
+        **use_local,
     })
+    if has_local:  # without a local model its saved window and GPU layers stay as they are (owner, 29.11.2026)
+        prepared.update(LOCAL_MODEL_CONTEXT_LENGTH=local_context_length, LOCAL_MODEL_N_GPU_LAYERS=local_gpu_layers)
     return prepared, None

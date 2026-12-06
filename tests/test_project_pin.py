@@ -12,6 +12,7 @@ from ouroboros.gateway.client_contracts import ProjectUpdateRequest
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros import projects_registry as registry
+from tests._bindings import load_bindings
 
 WEB_MODULES = pathlib.Path(__file__).resolve().parents[1] / "web" / "modules"
 
@@ -72,6 +73,50 @@ def test_pin_missing_deleting_and_racing_delete_are_not_success(pin_client, monk
     assert client.post("/api/projects/alpha/update", json={"pinned": True}).status_code == 409
     assert registry.get_reserved_project(root, "alpha")["pinned"] is False
     assert client.post("/api/projects/alpha/update", json={"pinned": True}).status_code == 404
+
+
+def test_an_owner_edit_waits_off_the_event_loop_through_a_long_writer_hold(pin_client, monkeypatch):
+    """A busy registry writer delays the owner's edit past the background wait instead of failing it, and the
+    wait runs in a worker thread, so the server's event loop keeps serving every other request."""
+    import asyncio
+    import inspect
+    import threading
+
+    from ouroboros import project_registry_recovery as recovery
+    from ouroboros.gateway import projects as projects_gateway
+
+    client, root = pin_client
+    registry.create_project(root, "alpha")
+    original, waits = registry.update_project, []
+    background_wait = inspect.signature(original).parameters["lock_wait_sec"].default
+
+    def observed(*args, **kwargs):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()  # no loop in this thread: the edit is not on the server's event loop
+        waits.append(kwargs["lock_wait_sec"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "update_project", observed)
+    held, release = threading.Event(), threading.Event()
+
+    def hold_writer():
+        with recovery.writer_lock(registry._registry_path(root)):
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_writer)
+    holder.start()
+    try:
+        assert held.wait(10)
+        with pytest.raises(TimeoutError):
+            original(root, "alpha", pinned=True, lock_wait_sec=0.2)  # a short wait meets the busy writer
+        threading.Timer(0.5, release.set).start()
+        assert client.post("/api/projects/alpha/update", json={"pinned": True}).status_code == 200
+    finally:
+        release.set()
+        holder.join(10)
+    assert waits == [projects_gateway.OWNER_EDIT_LOCK_WAIT_SEC] and waits[0] > background_wait
+    assert registry.get_project(root, "alpha")["pinned"] is True
 
 
 def test_empty_or_invalid_updates_preserve_pin(pin_client):
@@ -368,7 +413,7 @@ def test_a_missing_registry_proves_no_project_absent_unless_the_root_never_had_o
     path.write_text(intact, encoding="utf-8")
     for name in ("projects.json", "projects.json.committed", "projects.json.lock"):  # lost with its witness
         (root / "state" / name).unlink(missing_ok=True)
-    assert (root / "state/project_task_bindings.json").is_file(), "the bindings outlive the registry"
+    assert load_bindings(root)["bindings"]["task-alpha"]["project_id"] == "alpha", "the bindings outlive the registry"
     with patch.object(project_admission, "_registry_snapshot", wraps=project_admission._registry_snapshot) as read:
         lost = client.get("/api/projects?all=1")
     read.assert_called_once()

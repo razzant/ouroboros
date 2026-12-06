@@ -1232,7 +1232,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch, refuse
+    from ouroboros.tools.control_models import cited_switch, refuse, tactical_switch_refusal
 
     if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
         return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
@@ -1252,9 +1252,12 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
 
     from ouroboros import route_choice
     if requested_primary:
-        from ouroboros.owner_model import primary_action
-
+        from ouroboros.owner_model import primary_action, primary_target
+        t_model, t_local, t_role = primary_target(ctx)
+        if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
+            return refuse(ctx, refusal)
         changes.append(primary_action(ctx, requested_primary))
+        ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label
 
@@ -1279,12 +1282,19 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             if model in get_fallback_models() and runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1"):
                 use_local = True
 
+        if refusal := tactical_switch_refusal(ctx, model, use_local):
+            return refuse(ctx, refusal)
         ctx.active_model_override = model
         ctx.active_use_local_override = use_local
         ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
         ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
-        changes.append(f"model={model}{' (local)' if use_local else ''}")
+        # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
+        # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
+        from ouroboros.provider_models import claudexor_engine
+        judged = str(route.get("role") or "") if isinstance(route, dict) else ""
+        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        changes.append(f"model={local_lane_label(model, use_local)}")
 
     effort_note = ""
     if requested_effort:
@@ -1471,7 +1481,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
         "about_work_task_id": work or None,
-    }, allow_empty=bool(silent))
+    }, allow_empty=bool(silent), had_summary=bool(summary))
 
 
 def staged_request_identity(ctx: ToolContext | None, tool: object, arguments: object) -> tuple:
@@ -1493,7 +1503,7 @@ def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "
 
 
 def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_empty: bool = False,
-                               reply_later: bool = False) -> tuple[dict | None, str]:
+                               reply_later: bool = False, had_summary: bool = False) -> tuple[dict | None, str]:
     """The pure half of staging: the normalized request (``None`` fields dropped, ``allow_empty`` set)
     or the argument error; nothing is written."""
     import copy
@@ -1517,7 +1527,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
     elif action == "stop" and not str(request.get("rationale") or "").strip():
         error = "stop requires a rationale naming unfinished work"
     elif not reply_later and ((answer is None) == (selector is None)):
-        error = "select exactly one of answer and answer_sha256"
+        hint = (
+            " (pass the complete final response in answer; summary is only a short card/gist, not the answer)"
+            if answer is None and selector is None and (had_summary or request.get("wake_summary")) else ""
+        )
+        error = "select exactly one of answer and answer_sha256" + hint
     elif not reply_later and answer is not None and (not isinstance(answer, str) or (not allow_empty and not answer.strip())):
         error = "answer must be complete nonempty text"
     elif selector is not None and (not isinstance(selector, str) or not selector.strip()):

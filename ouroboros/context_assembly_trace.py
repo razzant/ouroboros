@@ -118,17 +118,18 @@ class RoomWitness:
         return {'family': 'other_conversations', 'form': 'framing'}
 
 
-def source_rows(block, index, groups, *, changing=False):
+def source_rows(block, index, groups, *, changing=False, role=None):
     """Address groups from the renderer's actual strings; no reread or body in the receipt.
 
     The carrier digest binds its placement. Child spans refer to the same text,
     not a reconstruction from the current memory or a redacted JSON document.
+    ``role``: the block's role as its assembler made it (``llm_messages.BLOCK_ROLE_KEY``).
     """
     if not block or not groups:
         return None
     return {'source_kind': 'system_block', 'block': index, 'carrier_chars': len(block),
             'carrier_sha256': digest(block), 'groups': groups[:_MAX_GROUPS_PER_BLOCK], 'changing': changing,
-            'groups_omitted': max(0, len(groups) - _MAX_GROUPS_PER_BLOCK)}
+            'role': role, 'groups_omitted': max(0, len(groups) - _MAX_GROUPS_PER_BLOCK)}
 
 
 def span_groups(parts):
@@ -216,10 +217,13 @@ def layout_witnesses(core, governance, addressed, receipts, live, *, story_whole
                                 'start': len(changing), 'chars': len(appendix)})
         changing += appendix
 
+    from ouroboros.section_floor import stable_roles
+
     groups = [common_groups, *([list(span_groups([(handbook_group(), handbook[0])]))] if handbook else ()), shared_groups]
-    selected = [(block, parts) for block, parts in zip(stable, groups) if block.strip()]
-    return tuple(row for i, (block, parts) in enumerate([*selected, (changing, changing_groups)])
-                 if (row := source_rows(block, i, parts, changing=i == len(selected))) is not None)
+    selected = [(block, parts, role) for block, parts, role in zip(stable, groups, stable_roles(handbook))
+                if block.strip()]
+    return tuple(row for i, (block, parts, role) in enumerate([*selected, (changing, changing_groups, 'C')])
+                 if (row := source_rows(block, i, parts, changing=i == len(selected), role=role)) is not None)
 
 
 def _text_block(content, index, path):
@@ -231,30 +235,75 @@ def _text_block(content, index, path):
             yield f'{path}[{index}].text', item['text']
 
 
-def _layout_carriers(candidate, row):
-    """Only route-owned coordinates: a source repeated later in chat is not a witness."""
+def _span(spans, index, text):
+    """Block ``index``'s ``(start, end)`` in ``text``, the one string its sender joined (``spans``: ``[start, end]``,
+    then the block's role where it had one), or None where the record names none: a span whose edges are not two whole
+    numbers inside ``text`` locates nothing and never wipes the map."""
+    span = spans[index] if isinstance(spans, (list, tuple)) and 0 <= index < len(spans) else None
+    if (isinstance(span, (list, tuple)) and len(span) in (2, 3) and all(type(edge) is int for edge in span[:2])
+            and 0 <= span[0] <= span[1] <= len(text)):
+        return span[0], span[1]
+    return None
+
+
+def _in_own_role(row, notice, spans, index):
+    """Whether ``row``'s block may lie at range ``index`` of a system string its sender joined: the role that sender
+    recorded beside that range (``spans``, ``llm_messages.BLOCK_ROLE_KEY``) is the witness's own, and a notice C moved
+    into (``notice``) counts the stable blocks before C's head. So a block of an earlier view is located nowhere whose
+    bytes, even identical, another role now holds there; with no recorded role nothing is."""
+    span = spans[index] if isinstance(spans, (list, tuple)) and type(index) is int and 0 <= index < len(spans) else None
+    if isinstance(notice, dict) and type(notice.get('stable_blocks')) is not int:
+        return False
+    return isinstance(span, (list, tuple)) and len(span) == 3 and span[2] is not None and span[2] == row.get('role')
+
+
+def _sent_blocks(content, index, path, parts):
+    """System block ``index`` in a list of blocks: at its own index, or only where the send says it put it (``parts``,
+    ``wire_layout["system_parts"]``): one block, or its head and its rest, cut with nothing between them."""
+    places = (index,) if parts is None else parts[index] if isinstance(parts, (list, tuple)) and index < len(parts) else ()
+    places = places if isinstance(places, (list, tuple)) and all(type(place) is int for place in places) else ()
+    found = [held for place in places for held in _text_block(content, place, path)]
+    if len(found) == len(places) and len(found) in (1, 2):
+        (at, text), rest = found[0], None if len(found) == 1 else (*found[1], 0, len(found[1][1]), '')
+        yield at, text, 0, len(text), rest
+
+
+def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
+    """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
+    ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end, join)``) when a
+    block's head and rest were sent apart. ``spans``: each block's ``[start, end]`` and role in a leading system
+    message its sender sent as one string (``wire_layout["system_spans"]``), the only place a block of that string is
+    looked for, the first block too (an earlier view's first block can hash the whole string), and only in its own
+    role. ``parts``: the blocks a send that cuts or moves some put each one in (``_sent_blocks``)."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
     for key in ('system', 'instructions'):
-        for path, text in _text_block(candidate.get(key), index, f'$.{key}'):
-            yield path, text, 0
+        yield from _sent_blocks(candidate.get(key), index, f'$.{key}', parts)
     for key in ('messages', 'input'):
         messages = candidate.get(key)
         if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
             continue
         role = ('system', 'developer') if key == 'input' else ('system',)
         if messages[0].get('role') in role:
-            for path, text in _text_block(messages[0].get('content'), index, f'$.{key}[0].content'):
-                yield path, text, 0
-        if not index or index >= len(messages):
+            content = messages[0].get('content')
+            if isinstance(content, str) and spans is not None:
+                # whole at its own index, in its own role; a C moved into a notice is placed by head and rest below
+                if (not (row['changing'] and isinstance(notice, dict)) and _in_own_role(row, notice, spans, index)
+                        and (span := _span(spans, index, content)) is not None):
+                    yield (f'$.{key}[0].content', content, *span, None)
+            else:
+                yield from _sent_blocks(content, index, f'$.{key}[0].content', parts)
+            yield from _local_carriers(messages, key, row, notice, spans)
+        # A recorded layout's blocks lie where it and the notice its fact declares say, never in a later item
+        if spans is not None or parts is not None or not index or index >= len(messages):
             continue
         current = messages[index]
         if not all(isinstance(m, dict) and m.get('role') in role for m in messages[:index]):
             continue
         if isinstance(current, dict) and current.get('role') in role:
             for path, text in _text_block(current.get('content'), 0, f'$.{key}[{index}].content'):
-                yield path, text, 0
+                yield path, text, 0, len(text), None
         if row['changing']:
             for pos, notice_role, prefix in ((index, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
                                              (index + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
@@ -263,31 +312,80 @@ def _layout_carriers(candidate, row):
                 marker = '[SYSTEM NOTICE]\n' + prefix + '\n\n'
                 for path, text in _text_block(notice.get('content'), 0, f'$.{key}[{pos}].content'):
                     if text.startswith(marker):
-                        yield path, text, len(marker)
+                        yield path, text, len(marker), len(text), None
 
 
-def verified_layout(candidate, witnesses):
-    """Report every selected logical block, including an ambiguous/changed layout."""
-    blocks, bound_paths, measured = [], set(), {}
+_HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_blocks``); a local send keeps neither copy
+
+
+def _local_carriers(messages, key, row, notice, spans=None):
+    """C in a local server's send, where its insertion fact ``notice`` (``llm_messages.project_local_system_prefix``)
+    put the notice: whole inside that notice, or its head ending the system item's last text (a block, or a lane's
+    fold of them) and its rest inside that notice. Where the sender recorded the blocks of the one string it joined
+    (``spans``) and how many stable blocks precede C there (the notice's ``stable_blocks``), C's head is the range
+    after them, recorded in C's role and ending the string, whatever index an earlier view gave C; only with no range
+    after them did C move whole, so only then does the notice hold all of it. Without the fact no item holds a
+    notice: one in text is quoted."""
+    from ouroboros.llm_messages import local_notice_body
+
+    index = notice.get('message') if isinstance(notice, dict) else None
+    opened = messages[index] if type(index) is int and 0 < index < len(messages) else None
+    if not row['changing'] or not isinstance(opened, dict) or opened.get('role') != 'user':
+        return
+    content, stable = messages[0].get('content'), notice.get('stable_blocks')
+    joined = isinstance(content, str) and spans is not None
+    # In a joined string's send the notice holds C whole only where C left no head: no range after its stable blocks
+    whole = not joined or type(stable) is not int or isinstance(spans, (list, tuple)) and stable == len(spans)
+    for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[{index}].content'):
+        if (bounds := local_notice_body(rest, notice)) is None:
+            continue
+        start, end = bounds
+        if whole and end - start == row['carrier_chars']:
+            yield rest_path, rest, start, end, None
+        head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
+        if joined:
+            head = _span(spans, stable, content) if _in_own_role(row, notice, spans, stable) else None
+            if head is not None and head[1] == len(content) and 0 < head_chars == head[1] - head[0]:
+                yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end, _HEAD_JOIN)
+            continue
+        last = len(content) - 1 if isinstance(content, list) else 0
+        for path, text in _text_block(content, last, f'$.{key}[0].content'):
+            if 0 < head_chars <= len(text):
+                yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end, _HEAD_JOIN)
+
+
+def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None):
+    """Report every selected logical block, including an ambiguous/changed layout. ``notice``: the send's local
+    insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in.
+    ``spans``: where a sender that sent the leading system message as one string put each block, and in what role
+    (``llm_openai_compatible.project_route_system``); a range without a recorded role locates nothing. ``parts``: the
+    sent blocks holding each one, where a send cached by breakpoints cut or moved some
+    (``llm_messages._cache_declared_system_context``). A located block
+    binds its range of a carrier, so the blocks of that one string each bind their own; no two blocks share a
+    character."""
+    blocks, bound, measured = [], set(), {}
     for row in witnesses:
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, offset in _layout_carriers(candidate, row):
-            if len(text) - offset != row['carrier_chars']:
+        for path, text, start, end, rest in _layout_carriers(candidate, row, notice, spans, parts):
+            tail = '' if rest is None else rest[4] + rest[1][rest[2]:rest[3]]
+            if end - start + len(tail) != row['carrier_chars']:
                 continue
-            key = id(text), offset
+            key = id(text), start, end, None if rest is None else (id(rest[1]), rest[2], rest[3])
             if key not in measured:
-                measured[key] = digest(text[offset:])
+                measured[key] = digest(text[start:end] + tail)
             if measured[key] == row['carrier_sha256']:
-                matches.add((path, offset))
-        path, offset = next(iter(matches)) if len(matches) == 1 else (None, 0)
+                matches.add((path, start, end, None if rest is None else (rest[0], rest[2], rest[3])))
+        path, start, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
         block = {key: row[key] for key in ('block', 'groups', 'groups_omitted')}
         block['chars'] = row['carrier_chars']
-        if path is not None and path not in bound_paths:
-            bound_paths.add(path)
-            block.update(status='located', prepared_text={'path': path, 'start_char': offset,
-                                                          'end_char': offset + row['carrier_chars']})
+        ranges = () if path is None else ((path, start, end), *(() if rest is None else (rest,)))
+        if ranges and not any(p == q and a < f and e < b for p, a, b in ranges for q, e, f in bound):
+            bound.update(ranges)
+            block.update(status='located', prepared_text={'path': path, 'start_char': start, 'end_char': end})
+            if rest is not None:  # C's rest inside the local notice, or a cut block's second part
+                block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
         else:
             block['status'] = 'position_unverified'
         blocks.append(block)
@@ -303,6 +401,7 @@ def prepared_inventory(candidate, layout, contributions=(), *, verified_ranges=(
     fields = ('messages', 'input', 'system', 'instructions', 'tools', 'functions')
     roles = ('system', 'developer', 'user', 'assistant', 'tool', 'function')
     paths = [block['prepared_text']['path'] for block in layout if block['status'] == 'located']
+    paths.extend(block['continued_text']['path'] for block in layout if 'continued_text' in block)
     paths.extend(row['prepared_text']['path'] for row in verified_ranges if 'prepared_text' in row)
     paths.extend(row['path'] for row in contributions if row.get('status') == 'located')
     result = {'other_fields': sum(key not in fields for key in candidate), 'fields': []}
@@ -535,27 +634,66 @@ def _carry(row):
     return (role, *parts)
 
 
-def _indexed_contributions(candidate):
+def _opening_text(row):
+    """The text an item opens with: its string, or its first part's text when that part is text."""
+    content = row.get('content')
+    first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else None
+    return content if isinstance(content, str) else first.get('text') if first and first.get('type') == 'text' else None
+
+
+def _holds_local_notice(row, notice):
+    """Whether the user item ``row`` opens with the local notice its insertion fact ``notice`` describes."""
+    from ouroboros.llm_messages import local_notice_body
+
+    return row.get('role') == 'user' and local_notice_body(_opening_text(row), notice) is not None
+
+
+def _after_local_notice(row, notice):
+    """The user item the host opened with a local notice (``notice``, its insertion fact), as the task's own content
+    after the notice and its blank line: the row a producer noted. The fact says how the notice entered: leading the
+    first text part, which keeps the rest of its text, even none (``"lead"``), or as a part of its own, dropped
+    (``"own"``; a lane that folded or split the item leaves no such row). None for a notice of its own."""
+    content, part = row.get('content'), notice.get('part')
+    if part not in {'lead', 'own'} or not _holds_local_notice(row, notice):
+        return None
+    after = _opening_text(row)[notice['chars']:]
+    if not after.startswith('\n\n') or isinstance(content, str) and part != 'lead':
+        return None
+    if isinstance(content, str):
+        return {**row, 'content': after[2:]}
+    return {**row, 'content': [*([{**content[0], 'text': after[2:]}] if part == 'lead' else []), *content[1:]]}
+
+
+def _indexed_contributions(candidate, notice=None, joined=()):
+    """Each physical item's carriers by key, and ``opened``: where the item a local notice's insertion fact ``notice``
+    names holds that notice, ``(index, key, path)`` of the task's own part after it. That item is host text: its bytes
+    locate no row, and its rest only the row the host opened (``verified_contributions``), never one reading alike.
+    An item at a place a strict template's copy made (``joined``: a joined turn, a bridge, its clock line's) carries
+    no row whole, whatever its bytes read like."""
     from collections import defaultdict
 
     field = 'messages' if 'messages' in candidate else 'input'
     rows = candidate.get(field)
-    index = defaultdict(list)
+    index, opened = defaultdict(list), None
     if not isinstance(rows, list) or len(rows) > _CONTRIBUTION_ROWS + 8:
-        return index, False, len(rows) if isinstance(rows, list) else None
+        return index, False, len(rows) if isinstance(rows, list) else None, opened
     omitted_parts = 0
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
-        if key := _carry(row):
+        if isinstance(notice, dict) and i == notice.get('message') and _holds_local_notice(row, notice):
+            if i not in joined and (after := _after_local_notice(row, notice)) is not None and (key := _carry(after)):
+                opened = (i, key, f'$.{field}[{i}]')
+        elif i not in joined and (key := _carry(row)):
             index[key].append(f'$.{field}[{i}]')
         content = row.get('content')
-        if isinstance(content, list):
-            omitted_parts += max(0, len(content) - _CONTRIBUTION_PARTS)
-            for j, part in enumerate(content[:_CONTRIBUTION_PARTS]):
+        if isinstance(content, list):  # the host's own notice part takes none of the task's parts (Astra r7)
+            own = int(opened is not None and opened[0] == i and notice.get('part') == 'own')
+            omitted_parts += max(0, len(content) - own - _CONTRIBUTION_PARTS)
+            for j, part in enumerate(content[own:own + _CONTRIBUTION_PARTS], start=own):
                 if isinstance(part, dict) and part.get('type') == 'tool_result' and (key := _carry(part)):
                     index[key].append(f'$.{field}[{i}].content[{j}]')
-    return index, omitted_parts == 0, omitted_parts
+    return index, omitted_parts == 0, omitted_parts, opened
 
 
 def _row_contributions(row, image_forms):
@@ -604,12 +742,15 @@ def _schema_occurrences(tools):
     return rows
 
 
-def verified_contributions(candidate, captured):
-    """A logical producer observation and a verified prepared location are independent."""
+def verified_contributions(candidate, captured, *, notice=None, joined=None):
+    """A logical producer observation and a verified prepared location are independent. ``notice``: as
+    ``verified_layout`` takes it; the task's own part after the notice in the item it names locates only the row the
+    host opened, the one at that index, and only when no other item carries it. ``joined``: the places a strict
+    template's copy made (``AttemptRequest.sealed_layout["joined_turns"]``), where no row is located even when the bytes match."""
     from collections import Counter
 
     rows, tools, total, notes, origins, image_forms = captured
-    physical, inspected, omitted = _indexed_contributions(candidate)
+    physical, inspected, omitted, opened = _indexed_contributions(candidate, notice, frozenset(joined or ()))
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)
     entries = []
@@ -626,6 +767,8 @@ def verified_contributions(candidate, captured):
                 superseded.add('protected_input')
             facts = [*row_notes, *(fact for fact in facts if fact['family'] not in superseded)]
         matches = physical.get(key, ()) if key and inspected and len(rows) == total else ()
+        if opened and inspected and len(rows) == total and (i, key) == opened[:2]:
+            matches = (opened[2], *matches)  # the opened item carries its row too: another carrier leaves both unverified
         path = matches[0] if len(matches) == 1 and counts[key] == 1 else None
         entries.extend({**fact, **({'path': path} if path else {}), 'status': 'carrier_located' if path else 'position_unverified'}
                        for fact in facts)

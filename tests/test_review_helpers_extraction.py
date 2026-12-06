@@ -106,7 +106,8 @@ _PARENT_OWNED = (
     "load_governance_doc",
     "resolve_intent",
     "review_drive_root",
-    "review_history_brief",
+    # only change: review_history_brief left with the reader-less facade (664790170); seats render through
+    # review_history_brief.render_review_history with their own reader
     "review_wave_budget_gate",
 )
 

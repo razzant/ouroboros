@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, inline_execution
+from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -846,7 +846,6 @@ class OuroborosAgent:
         startup_wake = subagent_bootstrap.bootstrap_before_context(ctx, task, dispatch)
         self._emit_typing_start()
         canonical_drive = pathlib.Path(task.get("budget_drive_root") or self.env.budget_drive_root or self.env.drive_root)
-        review_env = self.env if canonical_drive.resolve(strict=False) == self.env.drive_root.resolve(strict=False) else replace(self.env, drive_root=canonical_drive)
         from ouroboros.config import get_context_mode
         from ouroboros.tool_policy import initial_tool_schemas  # the schemas count in the memory view's floor
         from ouroboros.context_timing import collector_rests, measured_sections
@@ -866,7 +865,7 @@ class OuroborosAgent:
                 env=self.env,
                 memory=self.memory,
                 task=task,
-                review_context_builder=lambda: build_review_context(review_env),
+                review_context_builder=lambda: build_review_context(self.env, canonical_root=canonical_drive),
                 ctx=ctx,
                 tool_schemas=initial_tool_schemas(self.tools, context_mode=get_context_mode(),
                                                   standing=nano_base is None, schema_names=nano_base),
@@ -1278,9 +1277,9 @@ class OuroborosAgent:
             return events
 
         except (MinimumViewUnfit, OllamaUpgradeRequired) as refusal:
-            if inline_execution(task):
-                raise  # a direct turn or a call reports its own refusal (``worker_chat_lane``)
-            # A pooled start's known incompatibility is its outcome, never a worker crash. No model ran this
+            if inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):
+                raise  # an inline call or Presence body reports its own refusal (``inline_carrier``, ``presence_runner``)
+            # Any other start's known incompatibility is its outcome (#3206), never a crash. No model ran this
             # attempt, so nothing to synthesize; what earlier attempts saved or started keeps its own owners.
             task["_skip_post_task_synthesis"] = True
             return finished(*_start_refusal_terminal(refusal), self.tools._ctx)
@@ -1314,9 +1313,10 @@ class OuroborosAgent:
                     direct_chat=conversation_origin(task),
                 ),
             }
-            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task):
-                # One root admission latch is enough. Existing siblings finish
-                # any sent request and meet the same ledger rail before another.
+            from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED
+            from ouroboros.consciousness_hold import own_clock_spending_stop
+            own_stop = own_clock_spending_stop(self.tools._ctx, RAIL_DISPATCH_REFUSED, resource_limit["scope"])
+            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task) and not own_stop:
                 self._pending_events.append({
                     "type": "budget_root_fence",
                     "task_id": task_id,
@@ -1327,10 +1327,7 @@ class OuroborosAgent:
                     "resource_limit": resource_limit,
                     "ts": utc_now_iso(),
                 })
-            if replay_safe:
-                # Supervisor owns the queue transition.  No task_done/result is
-                # emitted: the same task stays pending with a durable pause
-                # marker until an explicit owner resume or cancel.
+            if replay_safe and not own_stop:
                 self._pending_events.append({
                     "type": "budget_pause",
                     "task_id": task_id,
@@ -1345,7 +1342,7 @@ class OuroborosAgent:
             message_fn = _budget_exhausted_message if conversation_origin(task) else _queued_budget_exhausted_message
             text = message_fn()
             usage = {
-                "execution_status": "failed",
+                "execution_status": "cancelled" if own_stop else "failed",
                 "reason_code": "budget_exhausted",
                 "terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE,
                 "resource_limit": resource_limit,
@@ -1494,10 +1491,10 @@ class OuroborosAgent:
         records nothing — no fact, no chip. A BLOCKED harness pin (#363) records
         the route the pin named and the resolution refused, from the cap_info
         projection `_fill_executor_blocked_caps` wrote, so the child's card can
-        say `{harness} · blocked` beside its typed `subagent_executor_unavailable`
-        terminal; a pin blocked at dispatch keeps an empty durable route, a refused
-        start keeps its route with ``blocked`` (only ``harness`` is audited). A blocked
-        API-model actor names no route and stays chip-less.
+        say `{harness} · blocked` beside its typed unstarted terminal (a refused route,
+        an unprepared folder or input files, hidden or uncheckable tools); a pin blocked at
+        dispatch keeps an empty durable route, a refused start keeps its route with
+        ``blocked`` (only ``harness`` is audited). A blocked API-model actor names no route and stays chip-less.
         """
         if not isinstance(self._current_task_metadata, dict):
             return

@@ -1,16 +1,16 @@
 """The read-only archive of saved rooms while Main's history refuses for the Project registry (#3294).
 
-Two-sided over one synthetic world staged as an older body left it (``tests._room_archive_world``: the old
-zero-byte commit witness, rows through the store's own append, bindings and any registry as bytes, so no modern
-registry, lock or backup ever exists to restore from). With a readable registry Main reads and the archive is not
-needed; lost (or one row's identity unreadable), Main refuses with the typed field that offers the archive, and
-the archive shows only plain rows and fixed notices positive evidence places: the owner's words typed in the room,
-fixed notices written there, and in a recognized Project room the plain words of work its own binding places and
-the owner message that binding names. Everything else stays unshown: Ouroboros's replies no binding places, typed
-rows (questions, answers, deliveries, cards), a room no record names or records contradict, private contact,
-place, hidden and A2A rows, rows without an exact stored room. Reads write nothing, never create or plan the
-dialogue store, and pages continue honestly, also across a stretch with nothing to show; a continuation whose room's
-selecting evidence changed answers 409 ``archive_cursor_changed``. Every word below is fictional.
+Two-sided over one synthetic world staged as an older body left it (``tests._room_archive_world``: the old zero-byte
+commit witness, rows through the store's own append, bindings as rows of the current store and any registry as
+bytes, so no modern registry, lock or backup ever exists to restore from). With a readable registry Main reads and
+the archive is not needed; lost (or one row's identity unreadable), Main refuses with the typed field that offers
+the archive, and the archive shows only plain rows and fixed notices positive evidence places: the owner's words
+typed in the room, fixed notices written there, and in a recognized Project room the plain words of work its own
+binding places and the owner message that binding names. Everything else stays unshown: Ouroboros's replies no
+binding places, typed rows (questions, answers, deliveries, cards), a room no record names or records contradict,
+private contact, place, hidden and A2A rows, rows without an exact stored room. Reads write nothing, never create or
+plan the dialogue store, and pages continue honestly, also across a stretch with nothing to show; a continuation
+whose room's selecting evidence changed answers 409 ``archive_cursor_changed``. Every word below is fictional.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from ouroboros.gateway.chat_archive import make_chat_archive_endpoint
 from ouroboros.gateway.history_contracts import ChatArchiveResponse
 from ouroboros.gateway.schema import validate_ingress
 from tests import _dialogue as dialogue_test
+from tests._bindings import break_bindings, heal_bindings, load_bindings
 from tests._room_archive_world import TS, binding, lost_registry, project_row, write_bindings, write_registry
 from tests._task_settings_helpers import isolated_runtime  # noqa: F401 -- the sealed install every case runs in
 
@@ -223,18 +224,27 @@ def test_a_room_no_record_names_cannot_be_read_by_its_chat_id(root):
     assert _archive(root, room="")[1]["room"] == "main", "no room named reads Main"
 
 
-def test_without_a_readable_bindings_file_no_work_is_placed_but_the_owners_words_stay(root):
+def test_without_readable_bindings_no_work_is_placed_but_the_owners_words_stay(root):
+    """Bindings the current store cannot answer now place no work and say so (``bindings_unavailable``); a readable
+    table places what it holds, and a readable empty one places nothing without being any unavailable source."""
     rooms = _world(root)
-    (root / "state" / "project_task_bindings.json").write_text("{broken", encoding="utf-8")
+    break_bindings(root)
+    assert room_archive._bindings(root) is None
     status, main = _archive(root)
     assert status == 200 and _texts(main) == MAIN_ROWS and main["limits"] == ["placement_unproven", "bindings_unavailable"]
     assert str(rooms["beta"]) in {room["room"] for room in main["rooms"]}, "Main's handoff row still names it"
     own = ["beta notice: steer not delivered"]  # a fixed notice written in the room needs no binding
     status, beta = _archive(root, room=str(rooms["beta"]))
     assert status == 200 and _texts(beta) == own, "a binding that cannot be read places no work"
-    (root / "state" / "project_task_bindings.json").unlink()
+    assert "bindings_unavailable" in beta["limits"]
+    heal_bindings(root)
     status, beta = _archive(root, room=str(rooms["beta"]))
-    assert status == 200 and _texts(beta) == own and "bindings_unavailable" in beta["limits"]
+    assert status == 200 and _texts(beta) == BETA_ROWS and "bindings_unavailable" not in beta["limits"]
+    write_bindings(root, [])
+    assert room_archive._bindings(root) == {}
+    status, beta = _archive(root, room=str(rooms["beta"]))
+    assert status == 200 and _texts(beta) == own, "an empty table places no work either"
+    assert "bindings_unavailable" not in beta["limits"], "and is a readable answer, never an unavailable one"
 
 
 def test_pages_continue_honestly_across_empty_stretches_and_reach_every_shown_row(root, monkeypatch):
@@ -333,15 +343,20 @@ def test_a_cursor_is_this_rooms_own_and_never_reaches_below_the_import_frontier(
 
 
 def test_an_archive_read_writes_and_acknowledges_nothing(root):
+    from ouroboros import store_bindings
+
     rooms = _world(root)
     state = root / "state"
     before = {path.name: path.read_bytes() for path in state.iterdir() if path.is_file() and path.suffix == ".json"}
+    bindings_before = (store_bindings.revision(root), load_bindings(root))
+    assert bindings_before[1]["bindings"], "the world's binding is there to be left alone"
     rooms_before, counts_before = ds.rooms(root), ds.counts(root)
     meta_before = ds.meta(root, "room_messages_bindings")
     for room in ("main", str(rooms["beta"]), str(rooms["alpha"])):
         assert _archive(root, room=room)[0] == 200
     after = {path.name: path.read_bytes() for path in state.iterdir() if path.is_file() and path.suffix == ".json"}
-    assert after == before, "no registry, binding or preference write"
+    assert after == before, "no registry or preference write"
+    assert (store_bindings.revision(root), load_bindings(root)) == bindings_before, "no binding write"
     assert not (state / "projects.json").exists() and not (state / "projects.json.lock").exists()
     assert (state / "projects.json.committed").read_bytes() == b"", "the old witness stays as it was"
     assert ds.rooms(root) == rooms_before and ds.counts(root) == counts_before, "no read credit, no row"

@@ -474,15 +474,19 @@ def choose(queue: Any, remaining: float, invalid_ids: Any = (), *, limit: int = 
     """Up to ``limit`` queued rows of ``lane`` every gate admits now, in queue order, claiming nothing (selections it
     passes are decided and repaired as in a pass); None when the pass must stop (a malformed depth whose terminal could
     not be written). The caller holds no lock."""
-    collected = _collect(queue, remaining, set(invalid_ids), limit, set(excluded), set(), lane=lane)
-    if collected is None:
-        return None
-    rows, undecided, plans = collected
-    if not rows and not undecided:
-        return []
-    screened = _screen(queue, rows, undecided, plans)
-    with queue._queue_lock:
-        return _decide(queue, rows, undecided, screened, remaining, set(invalid_ids))
+    from supervisor.queue import bindings_before_q
+
+    with bindings_before_q(_pool().DRIVE_ROOT):  # the choice's one read of the task bindings, before Q (its walk's
+        # placement reads under Q and the revalidation are served from it)
+        collected = _collect(queue, remaining, set(invalid_ids), limit, set(excluded), set(), lane=lane)
+        if collected is None:
+            return None
+        rows, undecided, plans = collected
+        if not rows and not undecided:
+            return []
+        screened = _screen(queue, rows, undecided, plans)
+        with queue._queue_lock:
+            return _decide(queue, rows, undecided, screened, remaining, set(invalid_ids))
 
 
 def _capacity(queue: Any, reading: Any) -> Tuple[list, int, int]:
@@ -518,60 +522,64 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
         if not _pool().PENDING or not idle and not growth_room:
             return (lambda: 0), None  # nothing to reuse and nothing to start: no choice is made and nothing is read
         _forget(_pool().PENDING)
-    wanted: List[Dict[str, Any]] = []
-    excluded: set = set()
-    deferred: set = set()
-    decided: set = set()
-    for _round in range(_ROUNDS):
-        with queue._queue_lock:
-            idle = _capacity(queue, reading)[0]
-        limit = len(idle) + max(0, growth_room - len(wanted))
-        collected = _collect(queue, remaining, invalid_ids, limit, excluded | {_tid(row) for row in wanted}, decided,
-                             wanted)
-        if collected is None:
-            return None
-        rows, undecided, plans = collected
-        if not rows and not undecided:
-            break
-        screened = _screen(queue, rows, undecided, plans)
-        with queue._queue_lock:
-            admitted = _decide(queue, rows, undecided, screened, remaining, invalid_ids, wanted)
-            refused = [row for row in rows if not any(row is item for item in admitted)]
-            excluded |= {_tid(row) for row in refused if screened["refused"].get(id(row)) != "deferred"}
-            wanted += [row for row in refused if screened["refused"].get(id(row)) == "deferred"]
-            idle = _capacity(queue, reading)[0]
-            for row in admitted:
-                if not idle:
-                    if len(wanted) < growth_room:
-                        wanted.append(row)
-                    continue
-                outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred)
-                if outcome is False:
-                    refused.append(row)
-                    if _tid(row) in deferred:
-                        wanted.append(row)  # contention deferred it: the same work retries, still demand
-                    else:
-                        excluded.add(_tid(row))
-                    continue
-                if outcome is True:  # the inline path put it; bind it here under the same Q hold
-                    wa._bind_running(queue, row, idle[0])
-                idle.pop(0)
-        grew = False
-        if reading is None and not idle and len(wanted) > booting:  # chosen work needs a new process: read, once
-            reading = pool_admission.read()
+    from supervisor.queue import bindings_before_q
+
+    with bindings_before_q(_pool().DRIVE_ROOT):  # the pass's one read of the task bindings, before Q, once it has
+        # capacity: the walk's placement reads under Q, the decisions and the launches are served from it
+        wanted: List[Dict[str, Any]] = []
+        excluded: set = set()
+        deferred: set = set()
+        decided: set = set()
+        for _round in range(_ROUNDS):
             with queue._queue_lock:
-                idle, booting, room = _capacity(queue, reading)
-            grew, growth_room = room > growth_room, room
-        if not grew and (not refused or not idle and len(wanted) >= growth_room):
-            break
+                idle = _capacity(queue, reading)[0]
+            limit = len(idle) + max(0, growth_room - len(wanted))
+            collected = _collect(queue, remaining, invalid_ids, limit, excluded | {_tid(row) for row in wanted}, decided,
+                                 wanted)
+            if collected is None:
+                return None
+            rows, undecided, plans = collected
+            if not rows and not undecided:
+                break
+            screened = _screen(queue, rows, undecided, plans)
+            with queue._queue_lock:
+                admitted = _decide(queue, rows, undecided, screened, remaining, invalid_ids, wanted)
+                refused = [row for row in rows if not any(row is item for item in admitted)]
+                excluded |= {_tid(row) for row in refused if screened["refused"].get(id(row)) != "deferred"}
+                wanted += [row for row in refused if screened["refused"].get(id(row)) == "deferred"]
+                idle = _capacity(queue, reading)[0]
+                for row in admitted:
+                    if not idle:
+                        if len(wanted) < growth_room:
+                            wanted.append(row)
+                        continue
+                    outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred)
+                    if outcome is False:
+                        refused.append(row)
+                        if _tid(row) in deferred:
+                            wanted.append(row)  # contention deferred it: the same work retries, still demand
+                        else:
+                            excluded.add(_tid(row))
+                        continue
+                    if outcome is True:  # the inline path put it; bind it here under the same Q hold
+                        wa._bind_running(queue, row, idle[0])
+                    idle.pop(0)
+            grew = False
+            if reading is None and not idle and len(wanted) > booting:  # chosen work needs a new process: read, once
+                reading = pool_admission.read()
+                with queue._queue_lock:
+                    idle, booting, room = _capacity(queue, reading)
+                grew, growth_room = room > growth_room, room
+            if not grew and (not refused or not idle and len(wanted) >= growth_room):
+                break
 
-    def residual() -> int:
-        """Under Q: the chosen rows no idle worker took that are still queued and unclaimed (growth's demand)."""
-        live = {id(item) for item in _pool().PENDING}
-        return sum(1 for row in wanted if id(row) in live and not row.get(wa._LAUNCH_CLAIM)
-                   and _pool().repo_writer_task_allowed(row))
+        def residual() -> int:
+            """Under Q: the chosen rows no idle worker took that are still queued and unclaimed (growth's demand)."""
+            live = {id(item) for item in _pool().PENDING}
+            return sum(1 for row in wanted if id(row) in live and not row.get(wa._LAUNCH_CLAIM)
+                       and _pool().repo_writer_task_allowed(row))
 
-    return residual, reading
+        return residual, reading
 
 
 def resume_read(queue: Any, row: Dict[str, Any]) -> Optional[Tuple[str, Dict[Any, Any]]]:

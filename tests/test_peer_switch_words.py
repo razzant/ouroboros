@@ -143,4 +143,5 @@ def test_owner_invitation_read_uses_registry_and_returns_only_the_check_state(mo
     assert peer_links.introduction_view(None, "unused") is None
     assert peer_links.introduction_view(None, "link1") == {
         "link_id": "link1", "place_id": "place1", "peer_label": "Tarel", "peer_install_id": "test-install",
-        "code": "123456", "code_check": "confirmed", "revoked_at": ""}
+        "own_install_id": "", "code": "123456", "code_check": "confirmed", "revoked_at": "", "ssh_pending_step": "",
+        "ssh_auto": False, "ssh_alias": "", "transport": "", "remote_may_start": None}

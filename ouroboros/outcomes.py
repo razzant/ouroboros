@@ -20,16 +20,11 @@ from hashlib import sha256
 from typing import Any, Dict, List, Optional
 
 from ouroboros import _outcome_receipts
-# The receipt projections below parameterize the reconciliation core and live
-# with it; these historical names stay resolvable through this module.
-from ouroboros._outcome_receipts import (  # explicit re-exports, one statement
-    latest_unreconciled_failed_receipt as latest_unreconciled_failed_receipt,
-    latest_unreconciled_masked_pass as latest_unreconciled_masked_pass,
-)
 # Tool-call trace vocabulary + execution-axis classifier (leaf module). Re-exported
 # here so `from ouroboros.outcomes import _classify_tool_errors/_POLICY_DENIAL_STATUSES/...`
 # keeps resolving for every historical import site.
 from ouroboros._outcome_tool_errors import (  # explicit re-exports, one statement
+    HOST_INTERRUPTED as HOST_INTERRUPTED,
     _BLOCKING_TOOL_STATUSES as _BLOCKING_TOOL_STATUSES,
     _classify_tool_errors as _classify_tool_errors,
     _COSMETIC_TOOL_NAMES as _COSMETIC_TOOL_NAMES,
@@ -60,7 +55,6 @@ from ouroboros.outcome_receipt_store import (  # noqa: F401 - public compatibili
     read_verification_receipts_from_roots,
     verification_receipts_path,
 )
-from ouroboros.shell_parse import verify_run_kind
 from ouroboros.task_results import (
     STATUS_CANCEL_REQUESTED,
     STATUS_REJECTED_DUPLICATE,
@@ -286,27 +280,26 @@ def _merge_objective_warning(objective: Dict[str, Any], code: str) -> None:
 
 
 def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
-    """Whether nothing examined this result since it last changed: the turn has reviewable effects
-    and, after the last of them, no executed check ran (``verify_and_record`` of a run kind, any
-    verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
-    continuation refused at $0 asks for nothing) or bound. A reviewed
-    commit as the last effect passed its change review. The finish-door notice and the
-    ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18). Typed calls only,
-    never message content (P5)."""
-    effects = reviewable_effect_projection(llm_trace)
+    """Whether nothing examined this result since it last changed: the turn has reviewable effects and, after the
+    last one that changed it (``_outcome_receipts.result_changes``), no executed check ran (``verify_and_record`` of a
+    run kind, any verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
+    continuation refused at $0 asks for nothing) or bound. A reviewed commit as the last effect passed its change
+    review. The finish-door notice and the ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18).
+    Typed calls only, never message content (P5)."""
+    calls = llm_trace.get("tool_calls") or []
+    effects = _outcome_receipts.result_changes(calls, reviewable_effect_projection(llm_trace))
     if not effects:
         return False
     last = effects[-1]
     if last["tool"] in _EFFECT_COMMIT_TOOLS:
         return False
-    for call in (llm_trace.get("tool_calls") or [])[last["index"] + 1:]:
+    for call in calls[last["index"] + 1:]:
         if not isinstance(call, dict) or call.get("is_error"):
             continue
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        tool = str(call.get("tool") or "")
-        if tool == "verify_and_record" and verify_run_kind(args):
+        if _outcome_receipts.executed_check(call):
             return False
-        if tool == "review_change" and str(args.get("subject") or "") == "result":
+        if call.get("tool") == "review_change" and str(args.get("subject") or "") == "result":
             meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
             receipt = meta.get("review_delivery") if isinstance(meta.get("review_delivery"), dict) else {}
             record_id = str(receipt.get("record_id") or "")
@@ -486,6 +479,7 @@ def reviewable_effect_projection(llm_trace: Dict[str, Any], *, observed_only: bo
                 "status": str(call.get("status") or "ok"),
                 "result": call.get("result"),
                 "artifact_registered": artifact,
+                **({"captured_as_found": True} if artifact and meta.get("captured_as_found") is True else {}),
             })
     return effects
 
@@ -914,8 +908,6 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
             for child_key, child_value in enumerate(clone):
                 if isinstance(child_value, (dict, list)):
                     stack.append((child_value, clone, child_key))
-    if not isinstance(public, dict):
-        return {}
     # ABI-3 projection boundary: the public contract carries NO retired cost alias —
     # a stored legacy row's pair resolves deprecated-wins and leaves it under the honest
     # names only, through the ONE shared normalizer with the write_task_result rewrite
@@ -923,6 +915,14 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)
+    if "review_projection" in public:
+        from ouroboros.review_projection import saved_review_projection
+
+        public["review_projection"] = saved_review_projection(public["review_projection"])
+    from ouroboros.delegate_output import project_task_output_readers
+
+    # A run folder an older receipt printed unnamed is evidence here as well; every ref keeps its stored readers.
+    public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
 
     retention = retention_summary(result)
@@ -1103,6 +1103,10 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         execution_status = EXECUTION_FAILED
         reason_code = usage_reason or REASON_EMPTY_FINAL_TEXT
         failure = {"kind": "agent", "reason_code": reason_code}
+    elif usage_status == EXECUTION_CANCELLED:
+        execution_status = EXECUTION_CANCELLED
+        reason_code = usage_reason or EXECUTION_CANCELLED
+        failure = None
     elif (
         (usage_status == EXECUTION_DEGRADED and usage_reason == REASON_AUTHORING_HANDOVER_INCOMPLETE)
         or bool(llm_trace.get("authoring_handover_incomplete"))
@@ -1198,7 +1202,7 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         objective.update(status=OBJECTIVE_FAIL, source="task_completion", reason="author_stop")
     outcome_axes = {
         "schema_version": 1,
-        "lifecycle": {"status": "completed"},
+        "lifecycle": {"status": "cancelled" if execution_status == EXECUTION_CANCELLED else "completed"},
         "execution": {
             "status": execution_status,
             **({"task_completion": completion} if completion else {}),
@@ -1393,7 +1397,7 @@ def refresh_verification_ledger_artifacts(
 
 
 def _ledger_summary(entries: List[Any]) -> Dict[str, Any]:
-    """Count every entry; a plain host refusal is a control observation, including after refresh."""
+    """Count every entry; host refusals and a control's interruptions are observations, including after refresh."""
     from ouroboros.tool_call_log import is_plain_step_refusal
 
     return {
@@ -1401,7 +1405,8 @@ def _ledger_summary(entries: List[Any]) -> Dict[str, Any]:
         "has_failures": any(
             str(item.get("status") or "").lower() not in _LEDGER_NON_FAILURE_STATUSES
             and not (str(item.get("kind") or "") == "task_contract" and str(item.get("status") or "").lower() in {"draft", "recorded"})
-            and not (item.get("kind") == "tool_call" and is_plain_step_refusal(item))
+            and not (item.get("kind") == "tool_call" and (
+                item.get("status") == HOST_INTERRUPTED or is_plain_step_refusal(item)))
             for item in entries
             if isinstance(item, dict)
         ),
@@ -1463,6 +1468,7 @@ def build_verification_ledger(
             }
             if ignored:
                 entry["blocked_status"] = status
+            entry.update({key: call[key] for key in ("control_reason", "invocation_not_started") if key in call})
             if has_refused_step(call):
                 # Keep only the host's control facts, in their recorded shape for the same reader on refresh.
                 meta = call["tool_result_meta"]

@@ -513,12 +513,44 @@ def _rewrite_staged_identity(staging_dir: pathlib.Path, new_name: str) -> Option
     return new_hash
 
 
-def _landing_refusal(drive_root: pathlib.Path, name: str, target_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
+def _resolve_install_target(drive_root: pathlib.Path, staged: StagedSkill, adapter: AdapterResult,
+                            name_override: Optional[str]) -> pathlib.Path:
+    """Choose the landed name and align the staged manifest and provenance with it."""
+    target_root = _clawhub_skills_root(drive_root)
+    from ouroboros.skill_loader import _sanitize_skill_name
+    # Decide the FINAL landed identity before landing. An update pins the existing
+    # directory via name_override so a re-install never drifts to a new dir
+    # when an earlier cross-bucket collision is gone. A fresh install dodges a
+    # collision with another bucket (identity is the directory basename; a clash
+    # would break both skills).
+    original_name = adapter.sanitized_name
+    if name_override:
+        final_name = _sanitize_skill_name(name_override) or original_name
+    else:
+        final_name = dedupe_marketplace_skill_name(
+            drive_root, target_root, original_name, suffix="clawhub"
+        )
+    if final_name != original_name:
+        adapter.sanitized_name = final_name
+        adapter.target_dirname = final_name
+        # Keep the landed payload self-consistent with the renamed directory.
+        new_manifest_hash = _rewrite_staged_identity(staged.staging_dir, final_name)
+        if isinstance(adapter.provenance, dict):
+            adapter.provenance["sanitized_name"] = final_name
+            if new_manifest_hash:
+                adapter.provenance["translated_manifest_sha256"] = new_manifest_hash
+    return target_root / adapter.target_dirname
+
+
+def _landing_refusal(drive_root: pathlib.Path, name: str, target_dir: pathlib.Path, *,
+                     require_empty: bool = False) -> Optional[Dict[str, Any]]:
     """Why a ClawHub landing of ``name`` at ``target_dir`` must not happen, as ``fail`` arguments: another
     location's package of that name, or a deployment's required package it would replace or shadow."""
     from ouroboros.deployment_extensions import install_refusal
     from ouroboros.skill_loader import _skill_location_conflict_error
 
+    if require_empty and (target_dir.exists() or target_dir.is_symlink()):
+        return {"error": f"The folder for {name} is already taken.", "error_code": "name_taken", "error_status": 409}
     identity_error = _skill_location_conflict_error(drive_root, name=name, location="clawhub", target_dir=target_dir)
     if identity_error:
         return {"error": identity_error}
@@ -571,6 +603,12 @@ def install_skill(
         return fail("slug must be non-empty")
 
     route_url = str(registry_url or "").strip() or None
+    if (install_record or {}).get("starter_reset_id"):
+        from ouroboros.skill_sources import effective_registry_url
+
+        route_url = effective_registry_url(route_url)
+        if not route_url:
+            return fail("The selected registry origin could not be resolved.")
     requested_version = (version or "").strip()
 
     try:
@@ -632,36 +670,22 @@ def install_skill(
         )
 
     _progress("Landing into data plane…")
-    target_root = _clawhub_skills_root(drive_root)
-    from ouroboros.skill_loader import _sanitize_skill_name
-    # Decide the FINAL landed identity before landing. An update pins the existing
-    # directory via target_name_override so a re-install never drifts to a new dir
-    # when an earlier cross-bucket collision is gone. A fresh install dodges a
-    # collision with another bucket (identity is the directory basename; a clash
-    # would break both skills).
-    original_name = adapter_result.sanitized_name
-    if target_name_override:
-        final_name = _sanitize_skill_name(target_name_override) or original_name
-    else:
-        final_name = dedupe_marketplace_skill_name(
-            drive_root, target_root, original_name, suffix="clawhub"
-        )
-    if final_name != original_name:
-        adapter_result.sanitized_name = final_name
-        adapter_result.target_dirname = final_name
-        # Keep the landed payload self-consistent with the renamed directory.
-        new_manifest_hash = _rewrite_staged_identity(staged.staging_dir, final_name)
-        if isinstance(adapter_result.provenance, dict):
-            adapter_result.provenance["sanitized_name"] = final_name
-            if new_manifest_hash:
-                adapter_result.provenance["translated_manifest_sha256"] = new_manifest_hash
-    target_dir = target_root / adapter_result.target_dirname
-    if refusal := _landing_refusal(drive_root, adapter_result.sanitized_name, target_dir):  # before the landing
+    target_dir = _resolve_install_target(drive_root, staged, adapter_result, target_name_override)
+    starter = bool((install_record or {}).get("starter_reset_id"))
+    if refusal := _landing_refusal(drive_root, adapter_result.sanitized_name, target_dir, require_empty=starter):
         staged.cleanup()
         return fail(sanitized_name=adapter_result.sanitized_name, **refusal, **package)
+    from ouroboros.skill_uninstall_state import starter_folder_uninstalled
+
+    if starter and starter_folder_uninstalled(drive_root, target_dir.parent.name, target_dir.name,
+                                              str(install_record["starter_reset_id"])):
+        staged.cleanup()  # the final folder of this Reset's choice, which the owner uninstalled: nothing lands
+        return fail("The owner uninstalled this skill; the Reset does not install it again.",
+                    sanitized_name=adapter_result.sanitized_name, error_code="owner_uninstalled",
+                    error_status=409, **package)
     auto_specs = list((adapter_result.provenance.get("install_specs") or {}).get("auto") or [])
     repair_partial_existing = False
-    if target_dir.exists() and not overwrite and auto_specs:
+    if not starter and target_dir.exists() and not overwrite and auto_specs:
         deps_state = read_deps_state(drive_root, adapter_result.sanitized_name, target_dir)
         existing_provenance = _valid_existing_clawhub_provenance(
             drive_root, adapter_result.sanitized_name, target_dir, slug=cleaned_slug, route_url=route_url,
@@ -690,11 +714,12 @@ def install_skill(
         repair_partial_existing = _has_repairable_clawhub_partial(
             drive_root, adapter_result.sanitized_name, target_dir, slug=cleaned_slug, route_url=route_url,
             version=target_version, sha256=archive.sha256, digest=expected_digest)
-    from ouroboros.skill_install_record import (keep_previous_payload, retain_update_snapshot,
-                                               restore_update_snapshot, write_install_record)
+    from ouroboros.skill_install_record import keep_previous_payload, retain_update_snapshot, restore_update_snapshot
 
     landed_record: Dict[str, Any] = {}
     rollback_snapshot = None
+    # Persist provenance before review so reviewers can cross-check origin.
+    provenance = _registry_install_provenance(adapter_result, summary, route_url, cleaned_slug, target_version)
     def restore() -> None:
         if landed_record.get("pending_update"):
             restore_update_snapshot(drive_root, adapter_result.sanitized_name, "landing_failed")
@@ -712,9 +737,22 @@ def install_skill(
                         error_status=409, candidate=landed_record["release"], **package)
         rollback_snapshot = snapshot_payload_state(drive_root, adapter_result.sanitized_name, target_dir,
                                                    include_state_provenance=True)
-        if retain_update:
-            retain_update_snapshot(rollback_snapshot, landed_record)
-        _land_staged_into_data_plane(staged, target_dir, overwrite=overwrite or repair_partial_existing)
+        if starter:
+            try:
+                _publish_starter_folder(drive_root, staged.staging_dir, target_dir, landed_record, provenance)
+            except OSError as exc:
+                discard_payload_snapshot(rollback_snapshot)
+                rollback_snapshot = None  # exclusive publication failed; the current target belongs to someone else
+                if not isinstance(exc, FileExistsError):
+                    raise
+                staged.cleanup()
+                return fail(f"The folder for {adapter_result.sanitized_name} is already taken.",
+                            sanitized_name=adapter_result.sanitized_name, error_code="name_taken",
+                            error_status=409, **package)
+        else:
+            if retain_update:
+                retain_update_snapshot(rollback_snapshot, landed_record)
+            _land_staged_into_data_plane(staged, target_dir, overwrite=overwrite or repair_partial_existing)
     except Exception as exc:
         restore()
         staged.cleanup()
@@ -725,19 +763,13 @@ def install_skill(
             **package,
         )
     # Do not repoint staged.staging_dir to target_dir: cleanup() rmtrees it.
-    # Persist provenance before review so reviewers can cross-check origin.
-    provenance = _registry_install_provenance(adapter_result, summary, route_url, cleaned_slug, target_version)
-    try:
-        write_provenance(drive_root, adapter_result.sanitized_name, provenance)
-    except Exception:
-        log.warning("Failed to persist provenance for %s", adapter_result.sanitized_name, exc_info=True)
-    try:
-        write_install_record(drive_root, adapter_result.sanitized_name, landed_record)
-    except Exception as exc:
-        restore()
+    if failed := _record_landed(drive_root, adapter_result.sanitized_name, target_dir, provenance, landed_record,
+                                starter=starter):
         staged.cleanup()
-        return fail(f"Could not record the install of the landed skill: {exc}",
-                    sanitized_name=adapter_result.sanitized_name, **package)
+        if failed in _STARTER_HELD:  # a starter's published folder is never rolled back (its journal stays)
+            return fail(_STARTER_HELD[failed], sanitized_name=adapter_result.sanitized_name, error_code=failed, **package)
+        restore()
+        return fail(failed, sanitized_name=adapter_result.sanitized_name, **package)
 
     # Seed grants.json for core settings so the owner-grant bridge has one file.
     try:
@@ -814,6 +846,55 @@ def install_skill(
         error=deps_error if deps_status == "failed" else "",
         provenance=provenance,
     )
+
+
+_STARTER_HELD = {
+    "landing_pending": "The provenance and record of the landed skill will be written on the next try.",
+    "name_taken": "The folder for the landed skill changed before its record; it was left unchanged.",
+}
+
+
+def _publish_starter_folder(drive_root: pathlib.Path, staging_dir: pathlib.Path, target_dir: pathlib.Path,
+                            record: Dict[str, Any], provenance: Dict[str, Any]) -> None:
+    """A starter's exclusive publication: the resolved folder, its provenance and its record are one recoverable
+    publication, so a stop after the rename leaves a journal that lets only this choice's retry finish exactly
+    this folder. Raises the rename's error (``FileExistsError`` for a taken folder) with no journal left."""
+    from ouroboros.platform_file_rename import rename_exclusive
+    from ouroboros.skill_install_record import drop_starter_publication, journal_starter_publication
+
+    journal_starter_publication(drive_root, staging_dir, target_dir, record, provenance=provenance)
+    try:
+        rename_exclusive(staging_dir, target_dir)
+    except OSError:
+        drop_starter_publication(drive_root, target_dir)
+        raise
+
+
+def _record_landed(drive_root: pathlib.Path, name: str, target_dir: pathlib.Path, provenance: Dict[str, Any],
+                   record: Dict[str, Any], *, starter: bool) -> str:
+    """Write a landed folder's provenance, then its install record: "" when the record landed, "landing_pending"
+    for a starter whose journal lets its retry write them, "name_taken" for a starter whose published folder is no
+    longer its own right before either write (``own_publication``: nothing is written or rolled back), else why the
+    record failed."""
+    from ouroboros.skill_install_record import drop_starter_publication, own_publication, write_install_record
+
+    if starter and not own_publication(drive_root, target_dir, record):
+        return "name_taken"
+    try:
+        write_provenance(drive_root, name, provenance)
+    except Exception:
+        if starter:
+            return "landing_pending"
+        log.warning("Failed to persist provenance for %s", name, exc_info=True)
+    if starter and not own_publication(drive_root, target_dir, record):
+        return "name_taken"
+    try:
+        write_install_record(drive_root, name, record)
+    except Exception as exc:
+        return "landing_pending" if starter else f"Could not record the install of the landed skill: {exc}"
+    if starter:
+        drop_starter_publication(drive_root, target_dir)
+    return ""
 
 
 def _registry_install_provenance(adapter_result: AdapterResult, summary: ClawHubSkillSummary,
@@ -932,15 +1013,17 @@ def uninstall_skill(
     except Exception:
         log.debug("failed to clear deps state for %s", cleaned, exc_info=True)
     delete_provenance(drive_root, cleaned)
-    from ouroboros.skill_install_record import clear_install_record, discard_update_snapshot
+    from ouroboros.skill_install_record import clear_install_record, discard_update_snapshot, read_install_record
 
     discard_update_snapshot(drive_root, cleaned)
+    removed = read_install_record(drive_root, cleaned)
     clear_install_record(drive_root, cleaned)
     # CPL4-C11: mark payload-gone so the startup sweep clears the rest of the
     # owner state (grants preserved as owner authority).
     from ouroboros.skill_uninstall_state import write_uninstall_tombstone
 
-    write_uninstall_tombstone(drive_root, cleaned, source="clawhub")
+    write_uninstall_tombstone(drive_root, cleaned, source="clawhub", removed=removed,
+                              bucket="clawhub")  # notes the starter list too
     return UninstallResult(True, cleaned)
 
 

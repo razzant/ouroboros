@@ -26,9 +26,19 @@ _ADDED_OWNERS = {
     "OPENROUTER_HELPER_DEFAULTS": settings_defaults,
     "VALID_SUBAGENTS_MODES": settings_scales,
     "normalize_subagents_mode": settings_scales,
+    "OWNER_COVERAGE_KEY": safety_config,
+    "OWN_LIFE_COVERAGE_KEY": safety_config,
+    "SUPERVISOR_AXES": safety_config,
+    "_own_life_seed": safety_config,
+    "_own_life_upgrade_seed": safety_config,
+    "supervisor_process_inputs": safety_config,
+    "supervisor_levels": safety_config,
+    "supervisor_settings_view": safety_config,
     "_safety_values": safety_config,
     "_resolved_safety_configuration": safety_config,
+    "_proposal_input": safety_config,
     "safety_configuration_requires_owner": safety_config,
+    "SupervisorOwnerRefusal": safety_config,
     "normalize_consciousness_safety": safety_config,
     "OWNER_RULES_KEY": safety_config,
     "_RULES_ADDRESS": safety_config,
@@ -39,6 +49,8 @@ _ADDED_OWNERS = {
     # own life's (safety.py, peer_replies.py, peer_letters.py), everything else follows work_kind.
     "coverage_kind": safety_config,
     "_owner_rules": safety_config,
+    # The Supervisor's model with its lane, one reader for a document and a live send.
+    "safety_route": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -82,6 +94,15 @@ _ADDED_OWNERS = {
     "model_cap_value": settings_scales,
     "_UNCHOSEN_SAVED": settings_scales,
     "unchosen_saved_document": settings_scales,
+    # The built-in model's GPU layers every save once wrote (0) read once as Auto inside the document, whatever
+    # the document's spelling of the number (owner, 29.11.2026).
+    "LOCAL_GPU_KEY": settings_scales,
+    "LOCAL_GPU_LEGACY": settings_scales,
+    "LOCAL_GPU_FORMAT_KEY": settings_scales,
+    "_UNCHOSEN_LAUNCH": settings_scales,
+    # The local runtime chosen alone as the fallback, kept beside a saved blank chain.
+    "LOCAL_FALLBACK_ONLY_KEY": settings_scales,
+    "saved_number": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
     # The lane-era global review effort, frozen as the legacy skill-review fingerprint literal.
@@ -107,6 +128,10 @@ _ADDED_OWNERS = {
     # stays the environment's, and a merged write does not author it (config read and persist seams).
     "SAVED_CHOICE_SETTINGS": settings_defaults,
     "unauthored_saved_choices": settings_defaults,
+    # The explicitly chosen GitHub code copy: the marker of a saved choice and the older whole-form blank it tells
+    # apart (config read and persist seams, the GitHub origin endpoint).
+    "GITHUB_LOCAL_REVISION": settings_defaults,
+    "legacy_github_blank": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
     "get_promote_confirm_wait_sec": runtime_limits,
@@ -135,21 +160,31 @@ _ADDED_OWNERS = {
     "MODEL_ROLE_SETTINGS": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
+    # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
+    "_authored_role_option": model_slots,
+    "_configured_engine": model_slots,
+    # The reviewer's own slot role, and the catalog id Main's reviewer carries.
+    "reviewer_model_role": model_slots,
+    "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
     "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
     "apply_model_role_override": model_slots,
     "_persisted_role": model_slots,
     "model_role_setting_keys": model_slots,
-    # A slot's model as it routes (its USE_LOCAL_* flag), for image candidate choice.
-    "_SLOT_LOCAL_FLAGS": model_slots,
+    # A model as shown, and as a place without a local box saves it.
     "local_lane_label": model_slots,
-    "slot_lane_label": model_slots,
+    "own_lane_text": model_slots,
     "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC": runtime_limits,
     "CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC": runtime_limits,
     "CLAUDEXOR_STOP_EXIT_WAIT_SEC": runtime_limits,
     # Thread-export and retirement responses may re-hash all named bytes before answering.
     "CLAUDEXOR_WHOLE_BYTES_READ_SEC": runtime_limits,
+    # A remote engine's SSH transport bounds (``remote_engines``): one short command, the forward's readiness,
+    # one whole staged copy or result.
+    "REMOTE_ENGINE_SSH_COMMAND_SEC": runtime_limits,
+    "REMOTE_ENGINE_FORWARD_READY_SEC": runtime_limits,
+    "REMOTE_ENGINE_TRANSFER_SEC": runtime_limits,
     # The native platform build envelope is owned by the common runtime-limits leaf.
     "EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC": runtime_limits,
     # Consciousness settings scaffolding: the alarm's SSOT default interval, the closed
@@ -175,6 +210,7 @@ _ADDED_OWNERS = {
     "_WARNED_OPTIONAL_BOUNDS": settings_scales,
     "optional_bound_value": settings_scales,
     "defaults_for_settings_document": settings_scales,
+    "EXISTING_DOCUMENT_DEFAULTS": settings_scales,
     "_optional_bound_setting": runtime_limits,
     "get_max_rounds": runtime_limits,
     "IDLE_LEASE_MAX_SEC": runtime_limits,

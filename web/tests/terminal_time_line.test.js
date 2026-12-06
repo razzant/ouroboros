@@ -9,8 +9,6 @@ import { formatMsgTime, savedTerminalRowNote, terminalTimeNote } from '../module
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 const ended = (occurred_at) => ({ v: 1, source: 'executor_terminal', occurred_at, attempt: {} });
-const at = (value, timeZoneName) => new Date(value).toLocaleString(undefined, {
-    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName });
 
 function inZone(t, zone) {
     const prior = process.env.TZ;
@@ -23,12 +21,13 @@ test('one clock for one minute, both facts only when they differ, a day only off
     const now = new Date('2026-10-17T19:00:00Z');
     const same = terminalTimeNote(ended('2026-10-17T18:46:10Z'), '2026-10-17T18:46:50Z', now);
     assert.equal(same.short, '18:46', 'the row reads like every other message: its own time');
-    assert.equal(same.full, `Task ended ${at('2026-10-17T18:46:10Z')} · Notification added ${at('2026-10-17T18:46:50Z')}`);
+    // A named moment says its day with its year and the 24-hour clock in the interface's words (utils.js absoluteTime).
+    assert.equal(same.full, 'Task ended Oct 17, 2026, 18:46 · Notification added Oct 17, 2026, 18:46');
     assert.equal(terminalTimeNote(ended('2026-10-17T18:41:00Z'), '2026-10-17T18:46:00Z', now).short, 'Ended 18:41 · added 18:46');
     assert.equal(terminalTimeNote(ended('2026-10-16T23:58:00Z'), '2026-10-17T00:03:00Z', now).short,
         'Ended Oct 16, 23:58 · added 00:03');
     assert.equal(terminalTimeNote(ended('2025-12-31T23:58:00Z'), '2026-01-01T00:03:00Z', now).short,
-        'Ended Dec 31, 23:58 · added Jan 1, 00:03', 'a date is the short form, never the year');
+        'Ended Dec 31, 2025, 23:58 · added Jan 1, 00:03', 'a day of another calendar year carries its year (owner 28.11, T1)');
     // Yesterday's single clock is the bubble's own wording.
     assert.equal(terminalTimeNote(ended('2026-10-16T18:46:10Z'), '2026-10-16T18:46:30Z', now).short, 'Yesterday, 18:46');
 });
@@ -39,14 +38,14 @@ test('an unknown end still says so, and is never the notification time', (t) => 
     for (const fact of [{ source: 'unknown', occurred_at: null }, null, undefined, { source: 'executor_terminal', occurred_at: 'nope' }]) {
         const note = terminalTimeNote(fact, '2026-10-17T18:46:00Z', now);
         assert.equal(note.short, 'End time not recorded · added 18:46');
-        assert.equal(note.full, `Task end time not recorded · Notification added ${at('2026-10-17T18:46:00Z')}`);
+        assert.equal(note.full, 'Task end time not recorded · Notification added Oct 17, 2026, 18:46');
     }
     assert.deepEqual(terminalTimeNote(ended('2026-10-17T18:41:00Z'), '', now),
-        { short: 'Ended 18:41', full: `Task ended ${at('2026-10-17T18:41:00Z')}` }, 'an unreadable row time adds nothing');
+        { short: 'Ended 18:41', full: 'Task ended Oct 17, 2026, 18:41' }, 'an unreadable row time adds nothing');
     const cancelled = { v: 1, source: 'supervisor_cancel', occurred_at: '2026-10-17T18:41:00Z', attempt: {} };
     assert.deepEqual(terminalTimeNote(cancelled, '2026-10-17T18:46:00Z', now),
         { short: 'Cancelled 18:41 · added 18:46',
-            full: `Task cancelled ${at(cancelled.occurred_at)} · Notification added ${at('2026-10-17T18:46:00Z')}` });
+            full: 'Task cancelled Oct 17, 2026, 18:41 · Notification added Oct 17, 2026, 18:46' });
     assert.equal(terminalTimeNote(cancelled, '2026-10-17T18:41:20Z', now).short, 'Cancelled 18:41');
     assert.equal(terminalTimeNote(cancelled, '', now).short, 'Cancelled 18:41');
     assert.equal(savedTerminalRowNote({ system_type: 'task_summary', ts: '2026-10-17T18:41:20Z', terminal_time: cancelled }), '',
@@ -58,13 +57,9 @@ test('two different minutes that read alike across a DST fallback carry their zo
     const now = new Date('2026-11-01T12:00:00Z');
     const [end, added] = ['2026-11-01T05:30:10Z', '2026-11-01T06:30:40Z'];
     const note = terminalTimeNote(ended(end), added, now);
-    const zone = value => new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
-        .formatToParts(new Date(value)).find(part => part.type === 'timeZoneName')?.value;
-    const [endZone, addedZone] = [end, added].map(zone);
-    assert.ok(endZone && addedZone, 'both instants have a zone label');
-    assert.notEqual(endZone, addedZone, 'the fallback instants must remain distinguishable');
-    assert.equal(note.short, `Ended 01:30 ${endZone} · added 01:30 ${addedZone}`);
-    assert.equal(note.full, `Task ended ${at(end, 'short')} · Notification added ${at(added, 'short')}`);
+    // The zone names are the interface language's (English here), whatever the device speaks.
+    assert.equal(note.short, 'Ended 01:30 EDT · added 01:30 EST');
+    assert.equal(note.full, 'Task ended Nov 1, 2026, 01:30 EDT · Notification added Nov 1, 2026, 01:30 EST');
 });
 
 test('the bubble clock is one function, and the room timeline keeps the full line', (t) => {
@@ -78,6 +73,7 @@ test('the bubble clock is one function, and the room timeline keeps the full lin
 
 test('a completion row writes its one time line into its own time, with no second note', (t) => {
     inZone(t, 'UTC');
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-17T19:00:00Z') });  // a year off this one adds its year
     const env = installDom();
     try {
         for (const role of ['assistant', 'system']) {

@@ -170,6 +170,11 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
     def current(data, *, write=False, **kwargs):
         if write:
             raise PermissionError('Diagnostic cannot write current facts')
+        if not store.store_path(data).exists():  # a root without a store reads empty, as the store's own reader answers
+            from ouroboros import store_empty
+            with store_empty.empty_store(store._SCHEMA) as db:
+                yield store.Txn(db, data)
+            return
         with closing(connect(store.store_path(data))) as db:
             yield store.Txn(db, data)
 

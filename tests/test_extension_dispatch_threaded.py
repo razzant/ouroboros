@@ -10,6 +10,7 @@ def _request(tmp_path):
     return SimpleNamespace(
         path_params={"skill": "alpha", "rest": "hello"},
         method="GET",
+        headers={},  # no expected-generation header: any live publication of the route answers
         app=SimpleNamespace(
             state=SimpleNamespace(drive_root=tmp_path / "drive", repo_dir=tmp_path / "repo")
         ),

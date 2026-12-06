@@ -86,4 +86,5 @@ def test_heavy_is_absent_from_active_runtime_and_vision_consumers(monkeypatch):
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/light")
     monkeypatch.setenv("OUROBOROS_MODEL_HEAVY", "openai/legacy-heavy")
     assert "openai/legacy-heavy" not in LLMClient().available_models()
-    assert "openai/legacy-heavy" not in _vision_capable_slot_candidates(LLMClient())
+    candidates = [model for model, _local in _vision_capable_slot_candidates(LLMClient())]
+    assert "openai/light" in candidates and "openai/legacy-heavy" not in candidates

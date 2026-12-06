@@ -46,9 +46,10 @@ RETURN_FACTS_KIND = "return_facts"
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
+START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``start_lease.KeptStart``).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY})
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
@@ -87,6 +88,16 @@ OWNER_LOW_TARGET_TOKENS = 250_000
 OWNER_NANO_TARGET_TOKENS = 85_000
 NANO_MIN_HEADROOM_TOKENS = 8_192
 
+# Main's reply has two numbers (#4392). MAIN_REPLY_RESERVE_TOKENS is what Low and Max keep free for the reply when they
+# size the input (the owner's full Low reserve of 2026-10-03) and the most a Main reply asks for without proof of more.
+# MAIN_REPLY_CEILING_TOKENS is the most it ever asks for: a reply grows past the reserve only on a route whose maximum
+# output is stated and fresh and only into room its known total window leaves (``main_reply_ceiling``,
+# ``reply_allowance_tokens``), so the input keeps today's room on every window. Reasoning that consumed 65,536 tokens
+# left whole tasks without an answer (FrontierHarness, 28.11.2026); the ceiling is that benchmark's per-request
+# maximum and keeps route maxima of up to 943,718 from being reserved whole.
+MAIN_REPLY_RESERVE_TOKENS = 65_536
+MAIN_REPLY_CEILING_TOKENS = 131_072
+
 # The owner's return-after-fold slack (L33 2=A): a recovery pass after a size refusal
 # sheds the measured excess plus ceil(boundary / RECLAIM_LOW_WATER_DIVISOR), so the
 # next round's ordinary growth does not meet the same wall at once
@@ -95,12 +106,18 @@ NANO_MIN_HEADROOM_TOKENS = 8_192
 # not a measured optimum; change it here and only here
 # (tests/test_context_budget_ssot.py pins it).
 RECLAIM_LOW_WATER_DIVISOR = 8
+# The room a size-refused round's retry must leave in its window for a long cached tail to be worth its price: one
+# ordinary next round. An hour's write costs twice plain input and pays only if the next request still extends those
+# bytes, while a view left at its ceiling is rewritten by the next refusal (``loop_messages.seal_refused_retry``).
+# Structural, not a setting: half the reply reserve is a disclosed design choice, not a measured optimum.
+REFUSED_RETRY_ROOM_TOKENS = 32_768
 #: An unknown reclaim target: the step takes everything its category can give (the refusal passes).
 WHOLE_CATEGORY = 2**31 - 1
 # The owner's order (7A, 09.10.2026), sized step by step: superseded host rows, then bodies already shown, oldest
 # first, for the measured excess only, then memory for the rest and slack (tellings, useful maps, then the remainder
 # at a measured Max wall, BIBLE P1). Any books still held and unseen bodies yield after a further refusal,
-# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``).
+# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``). Where the refusal
+# gave no number of its own, the first pass's floor stops at my tellings in the frame shown, the Map whole (owner 29.11.2026, #4321).
 REFUSAL_PASSES = (("host_copies", "bodies", "floor"), ("books", "unseen_bodies"))
 # After them a directly required handbook's excess on the refused view takes one yield per further refusal: optional
 # maps, then the book's own map, then ARCHITECTURE's (owner 23.11.2026, 1), each offered on the view the provider or the
@@ -129,38 +146,44 @@ def context_mode_limits(mode: str, owner_mode: str, output_reserve_tokens: int, 
     """``(owner target, reply reserve)`` of a rendered mode.
 
     A target binds only the mode the owner selected: task-local Low and a mode the
-    window lowered keep the window alone. Nano's reserve is the reply floor R of
-    ``reply_allowance_tokens`` (its headroom, never above the caller's ceiling), so
-    the memory floor and the mode selection use the same R as the send.
+    window lowered keep the window alone. The reserve is the reply floor R of
+    ``reply_allowance_tokens`` for the same ceiling (Nano's headroom, Low's and Max's
+    ``MAIN_REPLY_RESERVE_TOKENS``, never above the caller's ceiling), so the memory
+    floor, the mode selection and the send use one R.
     """
     target = {"low": OWNER_LOW_TARGET_TOKENS, "nano": OWNER_NANO_TARGET_TOKENS}.get(mode) if mode == owner_mode else None
-    reserve = min(NANO_MIN_HEADROOM_TOKENS, output_reserve_tokens) if mode == "nano" else output_reserve_tokens
-    return target, max(reserve, working_reserve_tokens or 0)
+    return target, max(_reply_floor(output_reserve_tokens, mode == "nano")[1], working_reserve_tokens or 0)
 
 
 def _reply_floor(caller_max_tokens: int, nano: bool) -> Tuple[int, int]:
     """``(C, R)``: the caller's ceiling and the reply floor of the rendered mode."""
     ceiling = max(0, int(caller_max_tokens))
-    return ceiling, min(NANO_MIN_HEADROOM_TOKENS, ceiling) if nano else ceiling
+    return ceiling, min(NANO_MIN_HEADROOM_TOKENS if nano else MAIN_REPLY_RESERVE_TOKENS, ceiling)
+
+
+COLD_START_TOKEN_DENSITY = 1.65  # conservative cold-estimate multiplier (code/Cyrillic) when sizing raised reply room
 
 
 def reply_allowance_tokens(
     *, caller_max_tokens: int, nano: bool, owner_nano: bool, input_tokens: int,
     raw_input_tokens: Optional[int] = None, window_tokens: Optional[int] = None, exact: bool = False,
-    window_record: Any = None,
+    window_record: Any = None, cold_estimate: bool = False,
 ) -> int:
     """The one reply allowance of a prepared Main candidate (the wire ``max_tokens``).
 
     ``C`` is the caller's ceiling, ``R`` the reply floor (``NANO_MIN_HEADROOM_TOKENS``
-    in a rendered Nano, ``C`` in Low and Max, so those always get ``C``). Under a known
-    window ``W`` the reply gets what the window leaves after the input: an
+    in a rendered Nano, ``MAIN_REPLY_RESERVE_TOKENS`` in Low and Max, never above ``C``,
+    so Low and Max get ``C`` up to that reserve). Under a known window ``W`` the reply
+    gets what the window leaves after the input: an
     approximate count admits by the larger of the calibrated and the raw estimate
+    (priced at ``COLD_START_TOKEN_DENSITY`` while still cold-estimated)
     and leaves a slack of ``W / RECLAIM_LOW_WATER_DIVISOR`` for estimate error; an
     exact count (the local server's tokenizer) needs no slack and may raise an
     over-cautious estimate. Without a window the owner's Nano target stands in for
     it. A known input-only limit leaves the entire reply ceiling; when both limits are
-    known only the total sizes the reply. Continuous in the input, never below ``R``, never above ``C``: a ceiling below
-    the floor (a local lane's 2,048 or quarter window) is never raised.
+    known only the total sizes the reply. A Main ceiling above the reserve reaches this rule only with
+    the facts ``main_reply_ceiling`` asks for. Continuous in the input, never below ``R``, never above ``C``: a ceiling
+    below the floor (a local lane's 2,048 or quarter window) is never raised.
     """
     ceiling, floor = _reply_floor(caller_max_tokens, nano)
     if window_record is not None:
@@ -170,12 +193,45 @@ def reply_allowance_tokens(
             return ceiling
     if window_tokens is not None and int(window_tokens) > 0:
         window = int(window_tokens)
-        measured = int(input_tokens) if exact else max(int(input_tokens), int(raw_input_tokens or input_tokens))
+        raw_floor = int(raw_input_tokens or input_tokens)
+        if cold_estimate and not exact and not nano and ceiling > MAIN_REPLY_RESERVE_TOKENS:
+            raw_floor = math.ceil(raw_floor * COLD_START_TOKEN_DENSITY)
+        measured = int(input_tokens) if exact else max(int(input_tokens), raw_floor)
         slack = 0 if exact else math.ceil(window / RECLAIM_LOW_WATER_DIVISOR)
         return min(ceiling, max(floor, window - measured - slack))
     if owner_nano:
         return min(ceiling, max(floor, OWNER_NANO_TARGET_TOKENS - int(input_tokens)))
     return ceiling
+
+
+def wire_frame_room(raw: int, complete: int, *, mode: str, preferred: str, reserve: int, window: int, record: Any,
+                    admitted: bool, output_reserve: int, ratio: float) -> int:
+    """What a wire frame leaves once its reply is priced (``reply_allowance_tokens``), for comparing frames: a walk's
+    ``raw`` estimate prices the reply, the ``complete`` request is charged; an input-only limit does not pay for it."""
+    reply = reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano", owner_nano=preferred == "nano",
+                                   input_tokens=math.ceil(raw * ratio), raw_input_tokens=raw, window_tokens=window,
+                                   window_record=record)
+    room = record.input_room(reply, under_way=admitted) if record else None
+    return (window - max(reserve, reply) if room is None else room) - math.ceil(complete * ratio)
+
+
+def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> int:
+    """The most a Main request asks for (#4392): its route's ``reserve`` (``MAIN_REPLY_RESERVE_TOKENS`` or less), or up
+    to a proven route maximum (a fresh stated one: metadata or the owner's acknowledgement), never above
+    ``MAIN_REPLY_CEILING_TOKENS``, and only inside a known total window, where ``reply_allowance_tokens`` follows the
+    room the input left. A caller withholds the proof where its own facts say the reserve's room must stay as it was."""
+    if int(proven_maximum or 0) > 0 and total_known:
+        return max(int(reserve), min(MAIN_REPLY_CEILING_TOKENS, int(proven_maximum)))
+    return int(reserve)
+
+
+def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str = "",
+                        nano: bool = False) -> bool:
+    """Whether a Main request may use a proven ceiling above its reserve. A directly required handbook keeps the reply
+    its candidate had without the book (Nano admission charges both); a fresh chat's hinted start keeps the reply its
+    start scope was learned with (``context_window.first_contact_scope``); outside Nano, cold estimates are
+    conservatively priced via ``COLD_START_TOKEN_DENSITY`` inside ``reply_allowance_tokens``."""
+    return not required_book_tokens and not hinted_start and (not nano or measurement_basis != "cold_estimate")
 
 
 def exact_reply_shortfall(*, caller_max_tokens: int, nano: bool, input_tokens: int, window_tokens: Optional[int]) -> bool:
@@ -290,15 +346,17 @@ _CTX_LIMIT_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
 ))
 
 
+def _ctx_limit_match(text: str):
+    return next((match for pattern in _CTX_LIMIT_PATTERNS if (match := pattern.search(text))), None)
+
+
 def _parse_ctx_limit_number(text: str, *, server_forms: bool = True) -> int:
     """Extract a stated context-token limit, or 0 when its units are unknown.
 
     The patterns above first, unchanged; then the server forms of ``size_refusal.FORMS`` (llama.cpp, vLLM's decoder,
     LM Studio), whose window counts only when it is stated in tokens."""
-    for pattern in _CTX_LIMIT_PATTERNS:
-        match = pattern.search(str(text or ""))
-        if match:
-            return int(match.group(1).replace(",", ""))
+    if match := _ctx_limit_match(str(text or "")):
+        return int(match.group(1).replace(",", ""))
     if not server_forms:
         return 0  # keep legacy classification separate from broader fact extraction
     from ouroboros.size_refusal import form_numbers

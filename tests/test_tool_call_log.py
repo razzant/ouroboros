@@ -396,6 +396,28 @@ def test_a_duplicate_host_error_settlement_never_hides_the_real_one(real_first, 
     assert step["status"] == "ok"
 
 
+@pytest.mark.parametrize("real_first", [True, False])
+def test_replay_names_the_provisional_host_error_its_real_settlement_superseded(real_first):
+    """A reopened card retires a frozen host error with the real settlement that superseded it, as the live card did;
+    a call whose only settlement is the host error keeps it, and a clean call carries no such fact."""
+    from types import SimpleNamespace
+
+    from ouroboros.tool_call_log import replay_evidence
+
+    def settled(rows):
+        memory = SimpleNamespace(read_task_recent=lambda *_a, **_kw: (rows, {}))
+        return [o for o in replay_evidence(None, "t", memory=memory)["observations"] if o["fact"] == "settled"]
+
+    start = _log_row("tool_call_started", "i")
+    real, host = _log_row("tool_call", "i", status="ok"), _log_row("tool_call", "i", status="host_error", is_error=True)
+    [retired] = settled([start, *([real, host] if real_first else [host, real])])
+    assert (retired["status"], retired["hostError"], retired.get("hadHostError")) == ("ok", False, True)
+    [kept] = settled([start, host])
+    assert (kept["status"], kept["hostError"], "hadHostError" in kept) == ("error", True, False)
+    [clean] = settled([start, real])
+    assert "hadHostError" not in clean
+
+
 @pytest.mark.parametrize("exc", [RuntimeError("live emit failed"), SystemExit(3)])
 def test_a_failure_after_the_real_settlement_writes_no_second_settlement(tmp_path, monkeypatch, exc):
     def failing_emit(*_args, **_kwargs):
@@ -584,6 +606,21 @@ def test_a_replayed_call_a_control_ended_settles_as_interrupted_as_its_live_row_
     (tmp_path / "logs" / "tools.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     assert [(row["status"], row["hostError"]) for row in replay_evidence(tmp_path, "t")["observations"]] == [
         ("interrupted", False), ("error", True)]
+
+
+def test_replay_carries_the_recorded_entry_phase_with_its_settlement():
+    from types import SimpleNamespace
+    from ouroboros.tool_call_log import replay_evidence
+
+    rows = [_log_row("tool_call_started", "first"),
+            _log_row("tool_call", "first", is_error=True, status="host_error", invocation_not_started=True),
+            _log_row("tool_call", "second", is_error=True, status="host_error"),
+            _log_row("tool_call", is_error=True)]
+    memory = SimpleNamespace(read_task_recent=lambda *args, **kwargs: (rows, {}))
+    evidence = replay_evidence(None, "t", memory=memory)
+    assert [(row["fact"], row["status"], row.get("notStarted")) for row in evidence["observations"]] == [
+        ("started", "unknown", None), ("settled", "error", True), ("settled", "error", None)]
+    assert (evidence["legacy"]["calls"], evidence["legacy"]["errors"]) == (1, 1)
 
 
 def test_settled_diagnostics_belong_to_the_recorded_invocation(tmp_path):

@@ -356,7 +356,8 @@ def test_end_during_a_real_release_ends_the_call(host_world, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_a_real_refusal_by_the_serving_measure_stays_terminal_and_typed(host_world, monkeypatch):
+def test_a_real_refusal_by_the_serving_measure_with_no_range_writes_the_result_whole(host_world, monkeypatch):
+    """The serving measure refuses and no range was saved: the estimate ends nothing; the engine takes it whole, once."""
     from tests._live_stack import stack
     refused_speculative_fits(monkeypatch)
 
@@ -371,12 +372,10 @@ def test_a_real_refusal_by_the_serving_measure_stays_terminal_and_typed(host_wor
                 return None
             monkeypatch.setattr(live.host, 'tool_result_fallback', no_fallback)
             live.wire.tool('kept-call', 'get_task_result', {'task_id': 'none'})
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline and not live.running.done():
-                await asyncio.sleep(.02)
-            assert live.running.done() and len(live.provider.connections) == 1
-            assert not native_output(live.wire, 'kept-call')
-        assert live.result[1]['execution_status'] != 'ok' and 'context_capacity' in str(live.result), live.result
+            await live.wait(lambda: native_output(live.wire, 'kept-call'), 60)
+            await live.quiet()
+            assert not live.running.done() and len(live.provider.connections) == 1
+        assert live.result[1]['execution_status'] == 'ok', live.result
     asyncio.run(scenario())
 
 

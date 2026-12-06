@@ -375,7 +375,9 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
-    return candidate
+    from ouroboros.openrouter_attribution import disable_context_compression
+
+    return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
 
 
 def _target_is_configured(target: Mapping[str, Any]) -> bool:
@@ -383,13 +385,9 @@ def _target_is_configured(target: Mapping[str, Any]) -> bool:
     if provider == "openai-compatible":
         return bool(target.get("base_url") and (target.get("api_key") or target.get("keyless")))
     if provider == "gigachat":
-        return bool(
-            str(target.get("api_key") or "").strip()
-            or (
-                str(target.get("user") or "").strip()
-                and str(target.get("password") or "").strip()
-            )
-        )
+        from ouroboros.credential_refusal import gigachat_auth_ready
+
+        return gigachat_auth_ready(target)
     return bool(str(target.get("api_key") or "").strip())
 
 
@@ -409,6 +407,10 @@ def probe_provider_readiness(
         target = client._resolve_remote_target(model, settings=settings)
         from ouroboros.model_slots import resolve_processing_preference
         target["processing_preference"] = resolve_processing_preference(settings=dict(settings))
+        if str(target.get("provider") or "") == "gigachat" and "access_token" not in target:
+            # Both readiness and construction use the draft's auth. The operator's runtime token cannot confirm a
+            # different account; pin an absent draft token to empty so neither reader borrows it.
+            target["access_token"] = ""
         if not _target_is_configured(target):
             return {
                 "ok": False,
@@ -475,12 +477,10 @@ def probe_provider_readiness(
             dispatch = send_anthropic
 
         elif provider == "gigachat":
-            # The GigaChat library otherwise imports GIGACHAT_ACCESS_TOKEN from
-            # the environment.  A stale inherited token makes its auth wrapper
-            # resend once after 401 even when transport retries are disabled.
-            remote_client = client._new_gigachat_client(
-                {**target, "access_token": ""}, timeout=timeout, max_retries=0,
-            )
+            # The target's token was settled above, so the library never imports a different
+            # GIGACHAT_ACCESS_TOKEN behind it: a stale inherited token would make its auth
+            # wrapper resend once after 401 even when transport retries are disabled.
+            remote_client = client._new_gigachat_client(target, timeout=timeout, max_retries=0)
 
             def send_gigachat(payload):
                 return remote_client.chat(payload)
@@ -523,7 +523,7 @@ __all__ = [
 ]
 
 
-def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
+def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_local: bool = False,
                                  model_role: str = "main", account_override: Optional[str] = None,
                                  observed_after: Optional[float] = None, expected_route: Optional[dict] = None) -> dict:
     """Non-generating observation of the selected upstream, never a paid probe."""
@@ -531,14 +531,20 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
     import time
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.utils import utc_now_iso
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
     from ouroboros.transport_custody import is_loopback_base_url
     try:
-        if provider_for_model(model) == "claudexor":
+        if use_local:
+            from ouroboros.server_window import owned_local_server_ready
+            if owned_local_server_ready(timeout=min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))):
+                return {"kind": "local_model_server", "program": "llama-cpp-python",
+                        "model": "local-model", "observed_at": utc_now_iso()}
+            return {}
+        if provider_for_model(model, use_local=False) == "claudexor":
             from ouroboros.llm_claudexor import catalog_admits_model, model_catalog
             from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
             source, native_model = parse_claudexor_model(model)
-            account = (model_role_option(MODEL_ACCOUNTS_KEY, model_role)
+            account = (model_role_option(MODEL_ACCOUNTS_KEY, model_role, model=model, use_local=False)
                        if account_override is None else account_override)
             effective = expected_route or {}
             effective_profile = effective.get("credentialProfileId")
@@ -549,7 +555,7 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
             account = account or effective_profile
             started = time.time() if observed_after is None else observed_after
             catalog = model_catalog(source, account or None, requested_model=native_model,
-                                    timeout_sec=timeout)
+                                    timeout_sec=timeout, **claudexor_engine_kwargs(model))
             observed = parse_deadline_ts(catalog.get("observedAt"))
             # The existing model catalog owner performs fresh upstream discovery.
             # Old/cache-only metadata cannot establish recovery from this outage.
@@ -580,12 +586,21 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
         from ouroboros.opencode_go import go_client_headers
         with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=False, **verify_kwargs()) as client:
             from ouroboros.llm_ollama import _gate
-            if loopback or _gate(target, before_send=False) is True:
-                from ouroboros.server_window import ollama_server_ready
-                ready = ollama_server_ready(target, client)
+            known_ollama = _gate(target, before_send=False) is True
+            if loopback or known_ollama:
+                from ouroboros.server_window import compatible_local_server_ready, ollama_server_ready
+                allow_other = loopback and not known_ollama
+                until = time.monotonic() + timeout
+                ready = ollama_server_ready(target, client, unnamed_on_absence=allow_other)
                 if ready:
-                    return {"kind": "local_model_server", "program": "ollama",
-                            "model": target["resolved_model"], "observed_at": utc_now_iso()}
+                    program = "ollama"
+                elif ready is None and allow_other:
+                    program = compatible_local_server_ready(target, client, until=until)
+                else:
+                    program = ""
+                if program:
+                    return {"kind": "local_model_server", "program": program, "model": target["resolved_model"],
+                            "observed_at": utc_now_iso()}
                 if ready is False or loopback:
                     return {}
             response = client.head(url, headers=go_client_headers(target.get("provider"), url))

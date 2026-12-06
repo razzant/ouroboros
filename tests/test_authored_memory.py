@@ -702,6 +702,12 @@ def _readers(text):
             if "Read: " in line and "A historical report kept" in line]
 
 
+def _runtime_reader(text, role):
+    """The call (or unknown wording) this actor's Runtime context holds for ``canonical_readers.<role>``."""
+    runtime = json.JSONDecoder().raw_decode(text.split("## Runtime context\n\n", 1)[1])[0]
+    return runtime["canonical_readers"][role].split(" (reader address,", 1)[0]
+
+
 def _run(ctx, call):
     """Dispatch a rendered ``name(key='value', ...)`` call through the actual ToolRegistry as ``ctx``."""
     import ast
@@ -720,8 +726,10 @@ def test_a_root_on_the_canonical_drive_opens_the_report_with_the_call_it_is_show
     root = _actor(env, "t-main", is_direct_chat=True)
     text = _mode_texts(env, memory, {"id": "t-main", "type": "task", "text": "Work."}, root)["max"]
     [deep] = _readers(text)
-    assert deep == "read_file(root='runtime_data', path='memory/deep_review.md')"
-    assert "OLD DEEP REVIEW BODY" in _run(root, deep)
+    assert deep == "`canonical_readers.deep_review` in the Runtime context"
+    call = _runtime_reader(text, "deep_review")
+    assert call == "read_file(root='runtime_data', path='memory/deep_review.md')"
+    assert "OLD DEEP REVIEW BODY" in _run(root, call)
 
 
 @pytest.mark.parametrize(("forked", "focus", "mode"), [
@@ -764,8 +772,10 @@ def test_context_readers_open_canonical_history_in_every_mode_and_focus(tmp_path
         if focus.endswith("child"):
             assert not _readers(text) and "LAST REGISTER LINE" not in text
         else:
-            assert _readers(text) == [expected]
-            assert "OLD DEEP REVIEW BODY" in _run(actor, expected)
+            assert _readers(text) == ["`canonical_readers.deep_review` in the Runtime context"]
+            call = _runtime_reader(text, "deep_review")
+            assert call == expected
+            assert "OLD DEEP REVIEW BODY" in _run(actor, call)
             assert "LAST REGISTER LINE" not in text and REGISTER_INDEX_LINE in text
     for rel in (report, "logs/task_reflections.jsonl", "settings.json", "memory/knowledge_history.jsonl"):
         source = env.drive_root / rel
@@ -791,16 +801,21 @@ def test_a_presence_ceiling_admits_only_what_it_selected(tmp_path, monkeypatch):
     task = {"id": "t-speaker", "type": "task", "text": "hi", "_presence_turn": True, "metadata": {"presence": _PRESENCE}}
     # Addresses are qualified, never access promises. Dispatch refuses the emitted calls.
     denied = _speaker(env, "t-speaker")
-    for reader in _readers(_mode_texts(env, memory, task, denied)["max"]):
-        assert _run(denied, reader).startswith("⚠️ PRESENCE_CAPABILITY_BLOCKED")
+    denied_text = _mode_texts(env, memory, task, denied)["max"]
+    for pointer in _readers(denied_text):
+        assert pointer == "`canonical_readers.deep_review` in the Runtime context"
+        assert _run(denied, _runtime_reader(denied_text, "deep_review")).startswith("⚠️ PRESENCE_CAPABILITY_BLOCKED")
     assert _run(denied, "read_file(root='runtime_data', path='memory/deep_review.md')").startswith(
         "⚠️ PRESENCE_CAPABILITY_BLOCKED")
     # A profile that selected read_file over runtime_data/memory opens the report, not the logs.
     granted = _speaker(env, "t-speaker", PresenceToolTarget("builtin", "read_file"),
                        PresenceResourceTarget("runtime_data", ("read",), "memory"))
-    [deep] = _readers(_mode_texts(env, memory, task, granted)["max"])
-    assert deep == "read_file(root='runtime_data', path='memory/deep_review.md')"
-    assert "OLD DEEP REVIEW BODY" in _run(granted, deep)
+    granted_text = _mode_texts(env, memory, task, granted)["max"]
+    [deep] = _readers(granted_text)
+    assert deep == "`canonical_readers.deep_review` in the Runtime context"
+    call = _runtime_reader(granted_text, "deep_review")
+    assert call == "read_file(root='runtime_data', path='memory/deep_review.md')"
+    assert "OLD DEEP REVIEW BODY" in _run(granted, call)
     assert _run(granted, "read_file(root='runtime_data', path='logs/task_reflections.jsonl')").startswith(
         "⚠️ PRESENCE_RESOURCE_BLOCKED")
 
@@ -813,8 +828,10 @@ def test_unestablished_access_stays_unknown_rather_than_denied(tmp_path, monkeyp
     task = {"id": "t-main", "type": "task", "text": "Work."}
     source = (env.drive_root / "memory" / "deep_review.md").resolve()
     # No tool context (the tool-less update letter): no call is promised and none is denied.
-    [deep] = _readers(_mode_texts(env, memory, task)["max"])
-    assert deep == f"{source} (no tool context here, so whether this actor can open it is unknown)"
+    text = _mode_texts(env, memory, task)["max"]
+    [deep] = _readers(text)
+    assert deep == "`canonical_readers.deep_review` in the Runtime context"
+    assert _runtime_reader(text, "deep_review") == f"{source} (no tool context here, so whether this actor can open it is unknown)"
 
 
 

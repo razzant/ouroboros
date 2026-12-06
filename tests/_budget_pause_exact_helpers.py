@@ -11,7 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.worker_pool_support import fixed_pool
+from tests.worker_pool_support import affirm_ready, fixed_pool
+
+
+def _idle_worker(workers, sent):
+    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+                                         in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
 
 
 def _install_fresh_supervisor_memory(monkeypatch):

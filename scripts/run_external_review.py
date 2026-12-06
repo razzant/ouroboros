@@ -57,7 +57,7 @@ from ouroboros.preflight_receipts import capture_executing_source_baseline  # no
 
 capture_executing_source_baseline()
 from ouroboros.openrouter_attribution import (  # noqa: E402
-    OPENROUTER_APP_HEADERS, PUBLIC_OPENROUTER_BASE_URL, is_public_openrouter_api, openrouter_base_url)
+    OPENROUTER_APP_HEADERS, PUBLIC_OPENROUTER_BASE_URL, context_compression_fields, is_public_openrouter_api, openrouter_base_url)
 # Stdlib-only leaves: nothing may import ``ouroboros.config`` before isolation.
 from ouroboros.review_run_isolation import (  # noqa: E402
     PINNED_PANEL_KEYS, isolate_review_data, parse_run_cap, retire_comma_lists, run_cap_from_env)
@@ -400,13 +400,13 @@ def _probe_model_for_key(token: str, model: str) -> tuple[bool, str]:
 
     def send(payload: dict) -> httpx.Response:
         response = httpx.post(PUBLIC_OPENROUTER_BASE_URL + "/chat/completions", json=payload, timeout=60,
-                              follow_redirects=False,
-                              headers={"Authorization": f"Bearer {token}", **OPENROUTER_APP_HEADERS})
+                              follow_redirects=False, headers={"Authorization": f"Bearer {token}", **OPENROUTER_APP_HEADERS})
         if response.status_code != 200:  # charge unknown
             raise httpx.HTTPStatusError("model probe refused", request=response.request, response=response)
         return response
 
     payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
+    payload.update(context_compression_fields(PUBLIC_OPENROUTER_BASE_URL, payload))
     try:
         response = send(payload) if run_cap_from_env() is None else llm_probe.accounted_one_shot(
             {"provider": "openrouter", "resolved_model": model, "processing_preference": ""}, payload, send,

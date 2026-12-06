@@ -147,6 +147,11 @@ def _origin(origin: Any) -> str:
     return who + signed + when
 
 
+def reply_word_field(reply: Mapping[str, Any]) -> str | None:
+    """The field carrying the replied message's words, including an explicitly empty string."""
+    return next((key for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
+
+
 def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     """A provider reply target for a carried owner corpus: exact supplied words, independently named author.
 
@@ -164,7 +169,8 @@ def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     if reply.get("forward_origin"):  # who sent it stays named; the text's reported origin stands beside, as reported
         origin = f"reported text origin: {_origin(reply['forward_origin'])}"
         author = f"{author} ({origin})" if author else origin
-    words = next((reply[key] for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
+    field = reply_word_field(reply)
+    words = reply[field] if field else None
     if words is None and isinstance(quote, str):
         words, author = quote, (author or "author not recorded") + " (quoted excerpt)"
     address = f"platform message {_ident(ident)} in this room" if ident not in (None, "") else "replied message in this room (id not provided)"
@@ -202,7 +208,7 @@ def _links(message: Mapping[str, Any], text: str) -> list[str]:
     return lines
 
 
-def _reply(message: Mapping[str, Any]) -> list[str]:
+def _reply(message: Mapping[str, Any], parent_reader: str = "") -> list[str]:
     reply = _mapping(message.get("reply_to_message"))
     ident = reply.get("message_id") if reply.get("message_id") not in (None, "") else message.get("reply_to_message_id")
     quote = _first(_mapping(message.get("quote")), "text")
@@ -211,16 +217,21 @@ def _reply(message: Mapping[str, Any]) -> list[str]:
     author = _account(reply.get("from")) or _account(reply.get("sender_chat"))
     words = _first(reply, "text", "caption")
     files = [name for record in reply.get("attachments") or [] if (name := _first(_mapping(record), "file_name"))]
+    quoted, shown = f": {_quoted(words)}", f"; its same words are shown above ({parent_reader})"
+    # A wake's proved parent replaces its copy only where the reference is the shorter text.
+    body = (shown if parent_reader and words and len(shown) < len(quoted) else
+            quoted if words else ", whose words the event does not carry")
     line = ("Replies to " + (f"message {_ident(ident)}" if ident not in (None, "") else "a message")
             + (f" by {author}" if author else "")
-            + (f": {_quoted(words)}" if words else ", whose words the event does not carry")
+            + body
             + (f"; it carried {', '.join(display_name(name) for name in files)}" if files else "")
             + (f"; that message's reported text origin: {_origin(reply['forward_origin'])}"
                if reply.get("forward_origin") else "") + ".")
     return [line, *([f"Quotes from it: {_quoted(quote)}."] if quote else [])]
 
 
-def connector_fact_lines(message: Any, *, text: str = "", sender: str = "", source: str = "") -> list[str]:
+def connector_fact_lines(message: Any, *, text: str = "", sender: str = "", source: str = "",
+                         parent_reader: str = "") -> list[str]:
     """Every fact this module reads from ``message``, one sentence each, in a fixed order; a cut names ``source``."""
     message = _mapping(message)
     whole = f"; whole: {source}" if source else "; no reader of the whole was given"
@@ -240,7 +251,7 @@ def connector_fact_lines(message: Any, *, text: str = "", sender: str = "", sour
                      if message.get("is_automatic_forward") is True else
                      f"Reported text origin: {_origin(message['forward_origin'])}; this does not confirm that all the "
                      f"text was written by {_quoted(sender) if sender else 'the sender'}.")
-    lines += _reply(message)
+    lines += _reply(message, parent_reader)
     if album := message.get("media_group_id"):
         position = message.get("media_group_position")
         lines.append(f"Part of album {_quoted(album)}" + (f" (item {position})" if type(position) is int else "")
@@ -248,7 +259,8 @@ def connector_fact_lines(message: Any, *, text: str = "", sender: str = "", sour
     return lines + _links(message, str(text or ""))
 
 
-def connector_facts(message: Any, *, text: str = "", sender: str = "", source: str = "") -> str:
+def connector_facts(message: Any, *, text: str = "", sender: str = "", source: str = "",
+                    parent_reader: str = "") -> str:
     """The facts as one labelled block, or ``""`` when the message carries none."""
-    lines = connector_fact_lines(message, text=text, sender=sender, source=source)
+    lines = connector_fact_lines(message, text=text, sender=sender, source=source, parent_reader=parent_reader)
     return "\n".join([HEADING, *(f"- {line}" for line in lines)]) if lines else ""

@@ -99,12 +99,12 @@ def test_pack_format_sidecar_prefix_and_shared_sha_duplicated(root):
     assert (report["packed"], report["faults"]) == (2, 0)
     pack_a = root / "observability" / "packs" / "task-a.xz"
     sidecar = json.loads((root / "observability" / "packs" / "task-a.members.json").read_text(encoding="utf-8"))
-    assert pack_a.read_bytes()[:6] == b"\xfd7zXZ\x00"  # one xz stream, stdlib lzma decodes it whole (veto: codec)
+    assert pack_a.read_bytes()[:6] == b"\xfd7zXZ\x00"  # stdlib lzma decodes it whole (veto: codec)
     members = sidecar["members"]
     whole = lzma.decompress(pack_a.read_bytes())
     assert len(whole) == sidecar["raw_total"] and members[0]["kind"] == "checkpoint" and members[0]["offset"] == 0
     assert [m["offset"] for m in members] == sorted(m["offset"] for m in members)
-    for member in members:  # every member complete inside its own pack; no independent frames anywhere
+    for member in members:  # global offsets still address each whole member
         raw = whole[member["offset"]:member["offset"] + member["size"]]
         assert hashlib.sha256(raw).hexdigest() == member["sha256"]
     assert {sidecar[k] for k in ("format_version", "codec", "preset")} == {1, "xz"}
@@ -459,7 +459,9 @@ def test_restore_checkpoint_handles_decodes_only_the_prefix(root, monkeypatch):
     assert packs.pending_restore_bytes(root) == handle["size"] + child_handle["size"]
     import builtins
 
-    consumed = []
+    pack = packs.packs_dir(root) / "task-a.xz"
+    child_pack = packs.packs_dir(child) / "task-a.xz"
+    consumed = {}
     real_open = builtins.open
 
     class Meter:
@@ -471,38 +473,64 @@ def test_restore_checkpoint_handles_decodes_only_the_prefix(root, monkeypatch):
 
         def read(self, size=-1):
             raw = self.handle.read(size)
-            consumed.append(len(raw))
+            path = pathlib.Path(self.handle.name)
+            consumed[path] = consumed.get(path, 0) + len(raw)
             return raw
 
     def opened(path, *args, **kwargs):
         handle = real_open(path, *args, **kwargs)
         return Meter(handle) if str(path).endswith(".xz") else handle
 
+    # A plain stdlib prefix read on each pack includes this Python's compressed read-ahead.
+    for path, ref in ((pack, handle), (child_pack, child_handle)):
+        with real_open(path, "rb") as packed, lzma.LZMAFile(Meter(packed), "rb") as stream:
+            assert len(stream.read(ref["size"])) == ref["size"]
+    prefix_budget = consumed.copy()
+    assert 0 < prefix_budget[pack] < pack.stat().st_size // 8  # genuinely skips the 3 MiB tail
+    consumed.clear()
+
     monkeypatch.setattr(builtins, "open", opened)
     report = packs.restore_checkpoint_handles(root)
     assert report["status"] == "restored" and report["handles"] == 2 and report["packs"] == 2
     assert _handle_path(root, "task-a", handle).read_bytes().startswith(b"# focus")
     assert _handle_path(child, "task-a", child_handle).read_bytes() == b"# child focus\n"
-    assert 0 < sum(consumed) < 64 << 10  # bounded compressed prefix, not the 3 MiB blob
+    assert consumed.keys() == prefix_budget.keys()
+    assert all(0 < count <= prefix_budget[path] for path, count in consumed.items()), consumed
     assert not _loose(refs[0])  # blobs stay packed
     assert packs.pending_restore_bytes(root) == 0
     assert packs.restore_checkpoint_handles(root)["handles"] == 0  # skip-if-present
-    pack = root / "observability" / "packs" / "task-a.xz"
-    pack.write_bytes(pack.read_bytes()[:20])  # the stream header only: no member decodes
+    with pack.open("r+b") as packed:
+        packed.truncate(20)  # the stream header only: no member decodes
     _handle_path(root, "task-a", handle).unlink()
     packs._READERS.clear()
     with pytest.raises(OSError):
         packs.restore_checkpoint_handles(root)
 
 
-def test_unpacker_script_restores_a_task_and_the_v760_reader_reads_it(root):
+def test_unpacker_script_restores_a_task_and_the_v760_reader_reads_it(root, monkeypatch):
     refs, handle = _task(root, "task-a", blobs=2)
-    _run(root)
-    script = root / "observability" / "packs" / packs.UNPACKER_NAME
-    assert script.exists() and (root / "observability" / "packs" / packs.README_NAME).exists()
-    done = subprocess.run([sys.executable, str(script), "task-a"], capture_output=True, text=True, cwd=str(root), check=True)
+    boundary = handle["size"] + refs[0]["size"]  # the first blob fits; the second starts a new stream
+    monkeypatch.setattr(packs, "XZ_FRAME_BYTES", boundary)
+    assert _run(root)["faults"] == 0
+    directory = packs.packs_dir(root)
+    sidecar = packs.read_sidecar(directory / "task-a.members.json")
+    assert [raw for raw, _ in sidecar["xz_frames"]] == [0, boundary]
+    assert [m["sha256"] for m in sidecar["members"]] == [handle["sha256"], *(ref["sha256"] for ref in refs)]
+    assert sidecar["members"][2]["offset"] == boundary
+    path = _handle_path(root, "task-a", handle)
+    assert not any(_loose(ref) for ref in refs) and not path.exists()
+    script = directory / packs.UNPACKER_NAME
+    assert script.exists() and (directory / packs.README_NAME).exists()
+    done = subprocess.run([sys.executable, "-I", "-S", str(script), "task-a"],
+                          capture_output=True, text=True, cwd=str(root), check=True)
     assert "restored 3 file" in done.stdout
-    assert all(_loose(ref) for ref in refs) and _handle_path(root, "task-a", handle).exists()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == handle["sha256"]
+    for ref in refs:
+        with gzip.open(ref["path"], "rb") as stream:
+            assert hashlib.sha256(stream.read()).hexdigest() == ref["sha256"]
+    again = subprocess.run([sys.executable, "-I", "-S", str(script), "--all"],
+                           capture_output=True, text=True, cwd=str(root), check=True)
+    assert "restored 0 file" in again.stdout  # idempotent, even when the old Git tag is unavailable
     v760 = subprocess.run(["git", "show", "v7.6.0:ouroboros/observability.py"], capture_output=True, text=True, cwd=str(REPO))
     if v760.returncode != 0:
         pytest.skip("v7.6.0 is not reachable from this checkout")
@@ -513,8 +541,6 @@ def test_unpacker_script_restores_a_task_and_the_v760_reader_reads_it(root):
                  "_blob_ref_path": obs._blob_ref_path, "OBSERVABILITY_DIR": "observability"}
     exec(compile("from __future__ import annotations\n" + body, "v7.6.0", "exec"), namespace)
     assert namespace["read_blob_ref"](root, refs[1])["message"]["content"].startswith("answer task-a 1")
-    again = subprocess.run([sys.executable, str(script), "--all"], capture_output=True, text=True, cwd=str(root), check=True)
-    assert "restored 0 file" in again.stdout  # idempotent
 
 
 def test_usage_archive_segments_become_xz_and_attempt_ids_stay_findable(root):
@@ -534,7 +560,7 @@ def test_usage_archive_segments_become_xz_and_attempt_ids_stay_findable(root):
     archived = directory / "segment_ep0001.jsonl.xz"
     archived.write_bytes(archived.read_bytes()[:-9])  # truncated: unknown, never absence
     assert _retained_attempt_ids(root, {"att-999"}) is None
-    done = subprocess.run([sys.executable, str(root / "observability" / "packs" / packs.UNPACKER_NAME), "--usage-archive"],
+    done = subprocess.run([sys.executable, "-I", "-S", str(packs.packs_dir(root) / packs.UNPACKER_NAME), "--usage-archive"],
                           capture_output=True, text=True, cwd=str(root))
     assert done.returncode != 0 and "EOFError" in done.stderr
 
@@ -546,7 +572,7 @@ def test_unpacker_restores_usage_archive(root):
     _task(root, "task-a", blobs=1)
     _run(root)
     assert not (directory / "segment_ep0002.jsonl").exists()
-    done = subprocess.run([sys.executable, str(root / "observability" / "packs" / packs.UNPACKER_NAME), "--usage-archive"],
+    done = subprocess.run([sys.executable, "-I", "-S", str(packs.packs_dir(root) / packs.UNPACKER_NAME), "--usage-archive"],
                           capture_output=True, text=True, cwd=str(root), check=True)
     assert (directory / "segment_ep0002.jsonl").read_text(encoding="utf-8") == '{"attempt_id": "a"}\n', done.stdout
 

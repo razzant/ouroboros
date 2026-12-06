@@ -105,7 +105,7 @@ def test_a_room_lists_its_tellings_in_publication_order_then_its_untold_rows_as_
     assert "1 row, " in lines[2] and f"from {addr(rows[0])} to {addr(rows[0])} in reading order" in lines[2]
     assert "2 rows, " in lines[3] and f"from {addr(rows[3])} to {addr(rows[4])} in reading order" in lines[3]
     assert f"memory_read(room_id='1', rows=true, from='{addr(rows[3])}', to='{addr(rows[4])}')" in lines[3]
-    assert "speakers: " in lines[3] and "2026-10-01 00:00 → 2026-10-01 00:00" in lines[3]
+    assert "speakers: " in lines[3] and "2026-10-01 00:00Z → 2026-10-01 00:00Z" in lines[3]
 
 
 def test_untold_rows_are_the_one_open_row_computation(tmp_path, monkeypatch):

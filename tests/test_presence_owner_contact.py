@@ -5,6 +5,7 @@ data roots come from safe_test/pytest before imports; no installed service or
 connector runs. The focus fixture supplies available allowance and wake admission.
 """
 import json
+import pathlib
 import queue
 import threading
 from collections import deque
@@ -406,12 +407,13 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
         r.bus.put(event)
         r.pump()
 
-    ctx = ToolContext(repo_dir=r.root, drive_root=r.root, budget_drive_root=r.root, task_id=root["id"],
+    drive = pathlib.Path(root.get("drive_root") or r.root)  # a root with a folder runs, and reads its mail, on its own
+    ctx = ToolContext(repo_dir=r.root, drive_root=drive, budget_drive_root=r.root, task_id=root["id"],
                       current_chat_id=root["chat_id"], task_metadata=_pooled_metadata(root),
                       task_contract=root["task_contract"], is_direct_chat=False,
                       event_queue=SimpleNamespace(put_nowait=live))
     ctx.messages = []
-    tools = ToolRegistry(repo_dir=r.root, drive_root=r.root)
+    tools = ToolRegistry(repo_dir=r.root, drive_root=drive)
     tools.set_context(ctx)
     assert presence_caller_binding(ctx) is None and not _restricted_actor(ctx)
     assert _scope_authority(ctx)[0] == "root" and reply_carrier(ctx.task_metadata) == {}
@@ -431,7 +433,7 @@ def _exercise_related_root(r, owner, root, host, monkeypatch, source_task):
     owner.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
     [handle] = list(held_owner_messages(owner))[:1]
     assert "Message written to" in _tell_task(owner, root["id"], "Reply to the owner directly", quote=[handle])
-    _drain_incoming_messages([], queue.Queue(), r.root, root["id"], None, set(), owner_ctx=ctx)
+    _drain_incoming_messages([], queue.Queue(), drive, root["id"], None, set(), owner_ctx=ctx)
     [relay_id] = list(ctx._open_relays)
     answered = tools.execute("send_user_message", {"text": "Answered where you asked.", "reply_to_relay": relay_id})
     assert answered.startswith("OK: answer to relay"), answered

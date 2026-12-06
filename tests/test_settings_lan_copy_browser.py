@@ -1,4 +1,4 @@
-"""The address other devices type (Settings › This computer › Who can reach it) on the real page, in Chromium and
+"""The address other devices type (Settings › Host computer › Who can reach it) on the real page, in Chromium and
 WebKit: a row that shows the address as a link with one accessible Copy link button beside it.
 
 The page, its `/api/settings` read and its toast host are the real ones (the subscription suite's fixture answers the
@@ -39,7 +39,7 @@ def _open(page, ui, **meta):
 
 
 def _read_again(page):
-    """Show This computer: a page reads the settings whenever it is shown, so a later read needs no button."""
+    """Show Host computer: a page reads the settings whenever it is shown, so a later read needs no button."""
     open_settings(page, "computer")
     return page.locator(ROW)
 

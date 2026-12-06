@@ -362,6 +362,8 @@ def _file_preview_payload(
 
 async def api_files_list(request: Request) -> JSONResponse:
     rel_path = request.query_params.get("path") or "."
+    # The browser's filter, matched before the cap below cuts the list: a folder longer than its list is searched whole.
+    needle = (request.query_params.get("filter") or "").strip().lower()
     try:
         root_dir, target, _ = _resolve_target(request, rel_path)
         if not target.exists():
@@ -372,12 +374,14 @@ async def api_files_list(request: Request) -> JSONResponse:
         entries: list[dict[str, Any]] = []
         from ouroboros import config as _cfg
         data_root, rows = pathlib.Path(_cfg.DATA_DIR).resolve(strict=False), []
-        for entry in target.iterdir():
+        for entry in (path for path in target.iterdir() if needle in path.name.lower()):
             # Never a link's key (only a row that can be one is resolved), nor such a row the resolver failed on.
             with suppress(OSError, RuntimeError):
                 if not (may_be_secret_file(entry) and is_secret_file(entry, data_root)):
                     rows.append(entry)
-        visible_entries = sorted(rows, key=lambda p: (not p.is_dir(), p.name.lower()))
+        # The folder's own entries before its hidden (dot) ones, folders first in each, sorted before the cap below cuts
+        # the list, so a home full of dot folders still lists its Desktop and Documents (the browser keeps this order).
+        visible_entries = sorted(rows, key=lambda p: (p.name.startswith("."), not p.is_dir(), p.name.lower()))
         for entry in visible_entries:
             if len(entries) >= _FILE_BROWSER_MAX_DIR_ENTRIES:
                 break
@@ -398,15 +402,9 @@ async def api_files_list(request: Request) -> JSONResponse:
 
         target_rel = _relative_path(root_dir, target)
         parts = [] if target_rel == "." else [part for part in target_rel.split("/") if part]
-        breadcrumb = [{"name": str(root_dir), "path": "."}]
-        accum: list[str] = []
-        for part in parts:
-            accum.append(part)
-            breadcrumb.append({"name": part, "path": "/".join(accum)})
-
-        parent_path = "."
-        if target_rel != ".":
-            parent_path = "/".join(parts[:-1]) if len(parts) > 1 else "."
+        breadcrumb = [{"name": str(root_dir), "path": "."}] + [
+            {"name": part, "path": "/".join(parts[:depth + 1])} for depth, part in enumerate(parts)]
+        parent_path = "/".join(parts[:-1]) or "."
 
         return JSONResponse({
             "root_path": str(root_dir),
@@ -416,6 +414,7 @@ async def api_files_list(request: Request) -> JSONResponse:
             "breadcrumb": breadcrumb,
             "entries": entries,
             "truncated": len(visible_entries) > len(entries) or len(entries) >= _FILE_BROWSER_MAX_DIR_ENTRIES,
+            "filter": needle,
             "default_path": ".",
             "default_display_path": str(root_dir),
         })

@@ -10,8 +10,11 @@ rule is retried unchanged.
 
 from __future__ import annotations
 
+import collections
+import inspect
 import json
-from typing import Any, Iterable
+import unicodedata
+from typing import Any, Collection, Iterable
 
 from ouroboros.tools.tool_result import (
     ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result,
@@ -165,3 +168,138 @@ def read_end_spelling(ctx: Any, call: dict, max_lines: Any, end_line: Any, end_c
         return max_lines, notes, argument_refusal(ctx, "TOOL_ARG_ERROR", [
             f"end_line={end_line!r} {conflict}; {ready('max_chars')}max_lines=<lines>)"], effect="Nothing was read.")
     return want, notes + [f"end_line={end} read as max_lines={want} from start_line={start}"], ""
+
+
+# --- a slipped argument NAME ------------------------------------------------
+
+# A refused key is repeated only where that helps and stays safe; values never are.
+ARG_NAME_ECHO_MAX = 40
+
+
+def _one_character_apart(longer: str, shorter: str) -> bool:
+    """Whether ``longer`` is ``shorter`` with exactly one character added."""
+    for index in range(len(longer)):
+        if longer[:index] + longer[index + 1:] == shorter:
+            return True
+    return False
+
+
+def _folded_arg_name(name: str) -> str:
+    """An ASCII parameter name with its case and word separator set aside."""
+    return name.lower().replace("-", "_").replace(" ", "_")
+
+
+def arg_name_relation(rejected: str, candidate: str) -> bool:
+    """Whether one parameter NAME is a plausible single slip of the other.
+
+    A slip is ONE edit of the same name (a single extra character, a single
+    dropped character, or two neighbouring characters swapped), or the same
+    ASCII name in another case or with ``-``/space for ``_``. Nothing else
+    counts. A prefix, a subsequence, a substitution or a different word
+    (``date``/``data``) names a DIFFERENT parameter, and offering one for
+    the other would be a false repair. Real words one edit apart still match
+    here; ``arg_name_hints`` decides which may be offered.
+    """
+    if abs(len(rejected) - len(candidate)) > 1 or not rejected or not candidate or rejected == candidate:
+        return False
+    if len(rejected) == len(candidate) + 1:
+        return _one_character_apart(rejected, candidate)
+    if len(candidate) == len(rejected) + 1:
+        return _one_character_apart(candidate, rejected)
+    if len(rejected) == len(candidate):
+        if rejected.isascii() and _folded_arg_name(rejected) == _folded_arg_name(candidate):
+            return True
+        diffs = [i for i, (a, b) in enumerate(zip(rejected, candidate)) if a != b]
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+            i = diffs[0]
+            if rejected[i] == candidate[i + 1] and rejected[i + 1] == candidate[i]:
+                return True
+    return False
+
+
+def arg_name_hints(
+    rejected: Iterable[str], public: Collection[str], *,
+    supplied: Collection[str] = (), vocabulary: Collection[str] = (),
+) -> list[tuple[str, str]]:
+    """``(refused key as shown, parameter)`` for each key with ONE intended destination.
+
+    EVERY refused key first claims every ``public`` name it could be a slip of,
+    whether or not it may be shown or guessed, so an ambiguous key still blocks
+    the others. A hint then needs one destination that no other key claims and
+    that the call did not send (``supplied``: the extra key is something else).
+    A key some built-in declares (``vocabulary``), as spelled or as an ASCII case/separator
+    variant of a word other than its own destination, is a word the model meant, not
+    a slip. Anything less yields nothing: the choice belongs to the model.
+    """
+    claims = {name: [param for param in public if arg_name_relation(name, param)] for name in sorted(rejected)}
+    claimants = collections.Counter(param for found in claims.values() for param in found)
+    hints: list[tuple[str, str]] = []
+    for name, found in claims.items():
+        if len(found) != 1 or claimants[found[0]] != 1 or found[0] in supplied or name in vocabulary:
+            continue
+        if name.isascii():
+            folded = _folded_arg_name(name)
+            if any(word != found[0] and word.isascii() and _folded_arg_name(word) == folded for word in vocabulary):
+                continue  # another built-in's word is also plausible
+        if shown := shown_arg_name(name, public):
+            hints.append((shown, found[0]))
+    return hints
+
+
+def shown_arg_name(name: str, public: Collection[str]) -> str:
+    """How a refusal may repeat a refused key; ``""`` when it must not.
+
+    A short printable ASCII key is shown with literal backslashes doubled. A
+    short key that is one ``public`` name plus ONE invisible format or
+    space character is shown escaped, so its sender can see that character. A
+    private ``_`` key, a control character, any other non-ASCII text (look-alike
+    letters included) and an overlong key are never repeated.
+    """
+    if not 0 < len(name) <= ARG_NAME_ECHO_MAX or name.startswith("_"):
+        return ""
+    if name.isascii():
+        return name.replace("\\", "\\\\") if name.isprintable() else ""
+    odd = [index for index, char in enumerate(name) if not char.isascii()]
+    if len(odd) != 1 or unicodedata.category(name[odd[0]]) not in ("Cf", "Zs"):
+        return ""
+    if name[:odd[0]] + name[odd[0] + 1:] not in public:
+        return ""
+    return name.encode("unicode_escape").decode("ascii")
+
+
+def missing_public_params(handler: Any, parameters: Any, args: dict[str, Any]) -> tuple[str, ...]:
+    """Shown REQUIRED fields absent from an already-refused call.
+
+    A field counts only when the shown ``parameters`` require it AND the
+    handler declares it by name with no default: a handler that supplies its
+    own default is not missing anything. ``**kwargs`` beside it changes
+    nothing, and a field only ``**kwargs`` would take is the handler's own to
+    require. Naming never refuses: an unknown key or a failed bind already did.
+    """
+    try:
+        properties = parameters.get("properties")
+        required = parameters.get("required")
+        if not isinstance(properties, dict) or not isinstance(required, list):
+            return ()
+        signature = inspect.signature(handler)
+    except (AttributeError, TypeError, ValueError):
+        return ()
+    declared = signature.parameters
+    positional = [p for p in declared.values() if p.kind in (
+        inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    filled = positional[0].name if positional else ""   # the ctx slot, filled by the caller
+    missing: list[str] = []
+    for name in required:
+        name = str(name)
+        if name not in properties or name.startswith("_") or name in args:
+            continue
+        parameter = declared.get(name)
+        if parameter is None or parameter.default is not inspect.Parameter.empty:
+            continue
+        if name == filled:
+            continue     # the caller fills this slot itself, not the model
+        if parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.KEYWORD_ONLY):
+            continue     # a name the call cannot pass by keyword
+        missing.append(name)
+    return tuple(missing)

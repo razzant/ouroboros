@@ -64,12 +64,14 @@ class ReadonlyInputs(NamedTuple):
     instruction: str      # appended to the run's instructions
     selected: Optional[List[Dict[str, Any]]]  # the receipt: None when nothing was asked, else one row per retained file
     selection_note: str   # the selection's own text, restated in a continuation's prompt
+    sources: tuple = ()   # every host path the instructions name for these inputs (``session_host_sources``)
     lineage: Optional[tuple] = None  # (count, bytes) of the automatic lineage copies this start made, else None
 
     @property
     def custody(self) -> Dict[str, Any]:
         """The durable source map on the start's START_REQUESTED row."""
         return {"input_files": self.selected} if self.selected is not None else {}  # an explicit [] is a fact too
+
 
 
 NO_INPUTS = ReadonlyInputs("", "", None, "")
@@ -547,14 +549,15 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
     Only a read-only run (readonly access or an evidence-only investigation) stages inputs; a
     nonempty selection for a writable run refuses typed, while omission and [] never gate it.
     ``thread_folder``: a plan-thread turn's, the folder its engine thread keeps (``prepare_readonly_inputs``).
-    Every refusal follows engine discovery and precedes the request row."""
+    Every refusal follows engine discovery and precedes the request row, and says whose it is: the folder its run
+    works in (``workspace_unprepared``, ``_folder_step``), else this start's inputs (``inputs_unprepared``)."""
     from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.delegate_shared import _fail
 
     def refuse(code: str, detail: str, **facts):
         record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), code)
-        return NO_INPUTS, _fail("delegate_start", code, detail, definitely_unrun=True,
-                                engine_discovery_completed=True, **facts)
+        return NO_INPUTS, _fail("delegate_start", code, detail, definitely_unrun=True, engine_discovery_completed=True,
+                                **({} if facts.get("workspace_unprepared") else {"inputs_unprepared": True}), **facts)
 
     try:
         entries = selection_entries(input_files)
@@ -572,8 +575,9 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
             inputs = inputs._replace(instruction=inputs.instruction + note, selection_note=inputs.selection_note + note)
     except InputSelectionError as exc:
         return refuse(exc.code, exc.detail, input_files=exc.results)
-    except (OSError, ValueError) as exc:
-        return refuse("readonly_inputs_unavailable", str(exc))
+    except (OSError, ValueError) as exc:  # a working folder it could not make is named apart (``_folder_step``)
+        return refuse("readonly_inputs_unavailable", str(exc), **(
+            {"workspace_unprepared": True} if getattr(exc, "workspace_unprepared", False) is True else {}))
     return inputs._replace(selected=inputs.selected if asked else None), None
 
 
@@ -610,18 +614,18 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
 
     if entries is not None:
         prepared = None  # an explicit [] replaces the schedule-time selection too
-    scratch = folderless_scratch_dir(ctx)
+    turn = thread_folder is not None  # a turn works in its thread's folder: what it makes here only stages inputs
+    scratch = _folder_step(folderless_scratch_dir, ctx, own=not turn)
     if scratch is None and not (entries or prepared):
         return ReadonlyInputs("", "", [], "")
     if not invocation_id or pathlib.Path(invocation_id).name != invocation_id:
         raise ValueError("invalid readonly invocation identity")
-    container = None if scratch is None else _owned_container(scratch)
+    container = None if scratch is None else _folder_step(_owned_container, scratch, own=not turn)
     if container is not None and thread_folder == "":
         raise ValueError("The engine's record of this plan thread names no folder (repoRoot), so this read-only "
                          "turn's scope is unknown; nothing was retained, staged, registered or sent. Start a "
                          "fresh plan, or continue once the engine names the thread's folder.")
     rows = _retain_selection(ctx, entries, invocation_id) if entries else list(prepared or [])
-    turn = thread_folder is not None
     outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))
                ] if container is None or turn else []  # the run keeps its folder and names the retained copies
     manifest = pathlib.Path(outside[0]["retained"]).parents[3] / "inputs.json" if outside else None
@@ -630,12 +634,13 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
         outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]  # what the work reads
         manifest = delivered / "inputs.json"
     note = _selection_note(manifest, outside, inside_scope=False) if outside else ""
+    named = tuple(dict.fromkeys([*(str(row["local"]) for row in outside), *([str(manifest)] if manifest else [])]))
     if container is None:
-        return ReadonlyInputs("", "\n" + note, outside, note)
+        return ReadonlyInputs("", "\n" + note, outside, note, named)
     if turn:
-        return ReadonlyInputs(thread_folder, "\n" + note if note else "", outside, note)
+        return ReadonlyInputs(thread_folder, "\n" + note if note else "", outside, note, named)
     root = container / invocation_id
-    root.mkdir(parents=True, exist_ok=False)
+    _folder_step(root.mkdir, parents=True, exist_ok=False)
     lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
     receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
     _write_manifest(root, lineage, receipt)
@@ -648,7 +653,8 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
         "inputs.json maps the selected files, or default native lineage sources, to verified local copies. "
         "Read those local paths when the work order names the original sources. "
         "The manifest describes staged copies, not an additional filesystem-read boundary.\n"
-    ) + note, receipt, note, (len(lineage), sum(int(row["size"]) for row in lineage)) if lineage else None)
+    ) + note, receipt, note, (str(root),),
+        (len(lineage), sum(int(row["size"]) for row in lineage)) if lineage else None)
 
 
 def _selected_rel(row: Dict[str, Any]) -> str:
@@ -662,9 +668,10 @@ def _work_delivery(ctx: Any, invocation_id: str, root: Optional[pathlib.Path], r
     (``session_scratch_owners/inputs-<invocation>``, made by ``workspace_preflight._session_scratch`` apart from
     ``execution``): the custody pass retires it once that task is over or its drive settles, a producer's retention
     marker or an unlistable subtree holding it as any scratch's, and a plan-thread turn keeps naming it meanwhile.
-    ``root``: the folderless scope the service staged, mirrored whole (``inputs.json`` included); else the selected
-    rows' verified copies under ``inputs/selected`` with their own ``inputs.json``. One tar stream the container
-    unpacks as the work domain. None unmanaged: the service's own copies stay what the run reads."""
+    ``root``: the folderless scope the service staged, mirrored whole (``inputs.json`` included), whose folder made
+    here is the run's own (``_folder_step``); else the selected rows' verified copies under ``inputs/selected`` with
+    their own ``inputs.json``, beside a folder the run already has. One tar stream the container unpacks as the work
+    domain. None unmanaged: the service's own copies stay what the run reads."""
     from ouroboros import work_domain
 
     if not work_domain.managed():
@@ -680,8 +687,9 @@ def _work_delivery(ctx: Any, invocation_id: str, root: Optional[pathlib.Path], r
 
     task_id, key, execution = validate_task_id(str(getattr(ctx, "task_id", "") or "")), f"inputs-{invocation_id}", \
         work_domain.settle(execution)
-    owner = _owned_directory(getattr(ctx, "drive_root", ""), ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution)
-    target = _session_scratch(owner, execution)
+    owner = _folder_step(_owned_directory, getattr(ctx, "drive_root", ""),
+                         ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution, own=root is not None)
+    target = _folder_step(_session_scratch, owner, execution, own=root is not None)
     _note_open_scratch(canonical_data_root(ctx), task_id, key, owner)
     members = []
     if root is not None:
@@ -761,6 +769,20 @@ def _retained_root(ctx: Any, folder: str) -> pathlib.Path:
 
     return (task_artifact_dir_path(canonical_data_root(ctx), task_id_for_artifacts(ctx), create=True)
             / "source_handles" / CONTAINER / folder)
+
+
+def _folder_step(make: Any, *args: Any, own: bool = True, **kwargs: Any) -> Any:
+    """One step making the folder a read-only run works in (a folderless run's task scratch, the owned container and
+    the invocation's folder; a managed run's work-domain folder, ``_work_delivery``): its failure says that folder was
+    not prepared (``workspace_unprepared``, which ``start_inputs`` carries), a cause apart from its inputs' and their
+    copies'. ``own`` false: the run already has its folder (a plan-thread turn's, kept by its thread; a task's own
+    workspace), so the same step only stages its inputs and its failure stays theirs."""
+    try:
+        return make(*args, **kwargs)
+    except (OSError, ValueError) as exc:
+        if own:
+            exc.workspace_unprepared = True
+        raise
 
 
 def _owned_container(base: pathlib.Path) -> pathlib.Path:

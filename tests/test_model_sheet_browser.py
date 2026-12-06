@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import traceback
 
 import pytest
 
@@ -53,9 +54,13 @@ MARK = "ROOM_WIRE_TIER"
 _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
-# The tier words after a work's model on its card: the words alone (the line's separator rides at their end).
+# The tier words after a work's model on its card: the words alone. The line's separator rides at their end, and after
+# the words of why or what comes next (`this room's initial model`) one leads them (card_model.js paintCardModel).
 _CARD_TIER = """(sel) => { const node = document.querySelector(sel + ' .card-model-tier');
-    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim() : ''; }"""
+    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim()
+        .replace(/^· /, '') : ''; }"""
+# The card's whole model line as it reads, kept when a check fails.
+_CARD_LINE = "(sel) => document.querySelector(sel + ' .card-model')?.innerText ?? null"
 _PINS = """() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-pin')].filter((pin) => pin.getClientRects().length)
     .map((pin) => { const box = pin.getBoundingClientRect(); return { row: pin.closest('.chat-model-row').dataset.row,
         width: box.width, height: box.height, opacity: getComputedStyle(pin).opacity }; })"""
@@ -340,6 +345,20 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             # served as only when it was served otherwise. An omission leaves the explicit Standard request unsubmitted.
             assert (seen["standard_words"], seen["standard_scope"]) == ("Standard asked · sent with no tier", f"Standard · {WORK_SCOPE_OWN}"), \
                 ("the unsent Standard request stays visible", seen["standard_words"], seen["standard_scope"])
+        except Exception as failure:
+            # A failed check leaves its words, its line, the page and the card's line as they then read in this
+            # case's evidence; the case keeps its own failure.
+            lines = [frame.lineno for frame in traceback.extract_tb(failure.__traceback__)
+                     if pathlib.Path(frame.filename).name == pathlib.Path(__file__).name]
+            seen["failed"] = {"line": lines[-1] if lines else None,
+                              "error": f"{type(failure).__name__}: {failure}"[:4000]}
+            try:
+                _shot(page, evidence, f"tier-failed-{engine}")
+                seen["failed"]["card"] = {"line": page.evaluate(_CARD_LINE, card),
+                                          "tier": page.evaluate(_CARD_TIER, card)}
+            except Exception as unread:
+                seen["failed"]["unread"] = f"{type(unread).__name__}: {unread}"[:1000]
+            raise
         finally:
             provider.release_all()
             (evidence / f"tier-seen-{engine}.json").write_text(json.dumps(seen, indent=1, default=str), encoding="utf-8")
@@ -394,14 +413,14 @@ def test_a_pin_reaches_every_window_survives_a_reload_and_chooses_nothing(direct
             _shot(two, evidence, f"pins-second-window-{engine}")
             assert one.query_selector(".ui-popup.model-sheet") and two.query_selector(".ui-popup.model-sheet"), "a Pin leaves both sheets open"
 
-            # A Pin chooses nothing: no model write, the room still follows Main, no recent model, both capsules as they were.
+            # A Pin chooses nothing: no model write, the room keeps its model, no recent model, both capsules as they were.
             assert not _sent(writes["one"], "owner/chat-model") and not _sent(writes["two"], "owner/chat-model"), writes
-            assert next(p for p in _state(one)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "main"}
+            assert next(p for p in _state(one)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "model", **_route(MAIN)}
             prefs = _preferences(one)
             assert prefs["model_pins"] == [other] and prefs["model_recents"] == [], prefs
             for page in (one, two):
                 capsule_now = page.evaluate(_CAPSULE, capsule)
-                assert (capsule_now["name"], capsule_now["value"], capsule_now["own"]) == ("Main", "mock-main", "false"), capsule_now
+                assert (capsule_now["value"], capsule_now["own"]) == ("mock-main", "true") and capsule_now["name"] != "Main", capsule_now
 
             # A reload keeps it, and the Main chat lists it too: a pin is the owner's, for every room.
             one.reload(wait_until="domcontentloaded")
@@ -452,7 +471,7 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             _legacy_catalog(page)
             _load(page, server["url"])
 
-            # --- (e) The Main chat: its sheet is a room's (no row follows Main; a pick is tests/test_new_work_browser.py's);
+            # --- (e) The Main chat: its sheet is a room's without Main's row (a pick is tests/test_new_work_browser.py's);
             #         its tier is its own, posts at once with no dialog, and never writes Main the role's.
             _open_sheet(page, MAIN_CAPSULE)
             sheet = page.evaluate(_SHEET)
@@ -626,16 +645,16 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
             assert page.evaluate(_CAPSULE, capsule)["focused"], "Escape closes and gives the focus back to the capsule"
 
-            # Opened again: the pinned model stands first; Enter on its Pin takes it back.
+            # Opened again: the pinned model stands first under Main's row; Enter on its Pin takes it back.
             page.keyboard.press("Enter")
             page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=20_000)
             assert page.evaluate(_SHEET)["focus"] == "field"
-            assert walk_to(0)["row"] == f"route|{route}", "the pinned model is the first row"
+            assert walk_to(1)["row"] == f"route|{route}", "the pinned model is the first row under Main's, which has no Pin"
             with page.expect_response(_pin_write) as reply:
                 page.keyboard.press("Enter")
             assert json.loads(reply.value.request.post_data) == {"model_pins": {"unpin": [_route(route)]}}
             page.wait_for_function(f"() => ({_PINNED})().length === 0", timeout=10_000)
-            assert next(p for p in _state(page)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "main"}
+            assert next(p for p in _state(page)["projects"] if p["id"] == room["id"])["model_choice"] == {"kind": "model", **_route(MAIN)}
 
             # The strip's ends: past Fast (the last tier offered here) the arrows and End stay on Fast, which keeps the
             # strip's one tab stop; Home goes to Flex.
@@ -763,6 +782,7 @@ def test_unavailable_inherited_ultrafast_can_be_left_by_keyboard(direct_server_w
         writes = _record(page)
         _load(page, server["url"])
         room = _post(page, "/api/projects", {"name": "Fixture · inherited Ultra"})["project"]
+        _post(page, "/api/owner/chat-model", {"kind": "main", "project_id": room["id"]})  # only following it takes Main's tier
         prefix = _open_project(page, room)
         _open_sheet(page, f"#{prefix}-model-mode")
         ultra = page.locator(_SEG.format("ultrafast"))
@@ -811,6 +831,88 @@ def _main_ultrafast_tabs(server, browser, extra: tuple = (), *, context_options=
     context.route("**/api/settings?response_limit_preview=*", lambda route: route.fulfill(json={}))
     context.route("**/api/claudexor/status*", lambda route: route.fulfill(json=fixture["status"]))
     return path, context.new_page(), context.new_page()
+
+
+# Another interface language, then a later dictionary of it, arriving while the Model sheet is open (i18n.js
+# applyPayload, where the gateway's frames end): the help under its field is said again in place; the words typed into
+# the field, their caret, the row the arrows chose and the focus stay. English brings the English back (owner decision
+# 27.11.2026, #4375 item 1).
+MODEL_ID_HELP = "You can enter a model ID your source supports."
+_APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
+_SHEET_HELP = """() => { const sheet = document.querySelector('.ui-popup.model-sheet'), field = sheet.querySelector('.chat-model-query');
+    return {help: document.getElementById(field.getAttribute('aria-describedby'))?.textContent ?? null, value: field.value,
+            caret: [field.selectionStart, field.selectionEnd], active: field.getAttribute('aria-activedescendant'),
+            focused: document.activeElement === field}; }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_the_sheets_help_follows_the_interface_language_while_it_is_open(direct_server_with_data, monkeypatch, engine):  # noqa: F811
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _serve(server, monkeypatch)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport=DESK)
+        try:
+            _legacy_catalog(page)
+            _load(page, server["url"])
+            _open_sheet(page, MAIN_CAPSULE)
+            page.keyboard.type("mock")
+            page.keyboard.press("ArrowDown")
+            before = page.evaluate(_SHEET_HELP)
+            assert before["help"] == MODEL_ID_HELP and before["value"] == "mock" and before["active"] and before["focused"], before
+            for revision, words in ((1, "Ÿöü čåñ ëñţëř å ṁöðëł ÏÐ ÿöüř šöüřčë šüṗṗöřţš."),
+                                    (2, "Ýóú ćáń éńtéŕ á ḿódél ÍD ýóúŕ śóúŕćé śúṕṕóŕtś.")):
+                page.evaluate(_APPLY, {"language": "art-x-test", "english": False, "revision": revision,
+                                       "entries": {MODEL_ID_HELP: {"text": words}}})
+                assert page.evaluate(_SHEET_HELP) == {**before, "help": words}, revision
+            page.evaluate(_APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+            assert page.evaluate(_SHEET_HELP) == before
+        finally:
+            browser.close()
+
+
+# A phone held sideways (a finger, 844×390) in a language whose help takes two lines: the sheet is shorter than its
+# field, help, list and tier strip together. The list keeps one row of a finger's height and the sheet scrolls, so the
+# first model, brought into view, shows its whole name on a whole row a finger can press (owner decision 27.11.2026,
+# #4375 item 3.1).
+SIDEWAYS = {"viewport": {"width": 844, "height": 390}, "is_mobile": True, "has_touch": True}
+TWO_LINE_HELP = "Sie können die Kennung eines Modells eingeben, das von Ihrer Quelle unterstützt wird."
+_FIRST_MODEL = """() => { const sheet = document.querySelector('.ui-popup.model-sheet'), help = sheet.querySelector('.ui-field-help');
+    const rows = sheet.querySelector('.chat-model-rows'), name = rows.querySelector('.chat-model-row-id'), row = name.closest('.chat-model-row');
+    row.scrollIntoView({block: 'center'});
+    const text = document.createRange();
+    text.selectNodeContents(help);
+    const frames = [rows, sheet].map((node) => node.getBoundingClientRect());
+    const seen = (box) => Math.max(0, Math.min(box.bottom, innerHeight, ...frames.map((frame) => frame.bottom))
+        - Math.max(box.top, 0, ...frames.map((frame) => frame.top)));
+    const [nameBox, rowBox] = [name, row].map((node) => node.getBoundingClientRect());
+    return {sheet: sheet.dataset.sheet || 'floating', lines: new Set([...text.getClientRects()].map((line) => Math.round(line.top))).size,
+            finger: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
+            list: frames[0].height, name: nameBox.height, nameSeen: seen(nameBox), row: rowBox.height, rowSeen: seen(rowBox)}; }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_phone_held_sideways_shows_a_whole_model_under_a_two_line_help(direct_server_with_data, monkeypatch, engine):  # noqa: F811
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _serve(server, monkeypatch)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, **SIDEWAYS)
+        try:
+            _legacy_catalog(page)
+            _load(page, server["url"])
+            _open_sheet(page, MAIN_CAPSULE, finger=True)
+            page.evaluate(_APPLY, {"language": "de", "english": False, "revision": 1, "entries": {MODEL_ID_HELP: {"text": TWO_LINE_HELP}}})
+            first = page.evaluate(_FIRST_MODEL)
+            assert first["lines"] >= 2 and first["name"] > 0 and first["finger"] > 0, first
+            assert first["nameSeen"] >= first["name"] - 0.5, first
+            assert first["rowSeen"] >= min(first["row"], first["finger"]) - 0.5, first
+        finally:
+            browser.close()
 
 
 def test_reopening_model_sheet_reads_a_pin_changed_in_another_tab(direct_server_with_data):  # noqa: F811

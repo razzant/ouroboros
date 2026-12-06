@@ -224,12 +224,12 @@ def test_runs_as_records_applied_facts_never_requested_as_applied():
     # Receipt PRESENT: applied account/access/model all land in `effective`.
     with_receipt = SimpleNamespace(slot_id="t_applied", status="ok", usage={
         "delegated_route": "codex", "resolved_model": "gpt-5.6-sol",
-        "applied_profile": "koshak", "applied_access": "readonly",
+        "applied_profile": "lagoon", "applied_access": "readonly",
         "verdict_method": "structured",
     })
     record_reviewer_slot_executions("multi_model_review", [with_receipt], {"t_applied": slot})
     row = reviewer_slot_last_executions()["t_applied"]
-    assert row["effective"]["profile_id"] == "koshak"
+    assert row["effective"]["profile_id"] == "lagoon"
     assert row["effective"]["access"] == "readonly"
     assert row["effective"]["model"] == "gpt-5.6-sol"
     # requested stays REQUESTED, distinct from applied: the pin the owner asked

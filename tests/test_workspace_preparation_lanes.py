@@ -322,10 +322,13 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
 
 def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_readonly_repair(tmp_path):
     """The delegated folder entry refuses the same sources with the same words for a writer, in the guard's own
-    geometry; an evidence-only investigation keeps its one repair, the explicit readonly lowering."""
+    geometry; an evidence-only investigation keeps its one repair, the explicit readonly lowering. Each is a folder
+    its validation refused, so the refused start says its working folder was not prepared, an investigation's too."""
+    import json
     from types import SimpleNamespace
 
-    from ouroboros.delegate_directory import prepare_directory_execution
+    from ouroboros.delegate_directory import directory_execution_refusal, prepare_directory_execution
+    from ouroboros.workspace_admission import WorkspaceRootError
 
     runtime, data, _copy, repo, _outside = _overlapping_sources(tmp_path)
     copy_ = data / "task_drives" / "parent" / "plain"  # an ordinary folder: the delegated entry's own case
@@ -333,9 +336,10 @@ def test_a_delegated_writer_hears_what_works_and_an_investigation_keeps_its_read
     ctx = SimpleNamespace(repo_dir=repo, drive_root=data, budget_drive_root=data)
 
     def refusal(path, *, investigation=False):
-        with pytest.raises(ValueError) as refused:
+        with pytest.raises(WorkspaceRootError) as refused:
             prepare_directory_execution(ctx, None, str(path), SimpleNamespace(mode="execute", investigation=investigation),
                                         None, None)
+        assert json.loads(directory_execution_refusal(refused.value).text)["workspace_unprepared"] is True, path
         return str(refused.value)
 
     assert refusal(f" {copy_} ") == refusal(copy_) and "input_files" in refusal(copy_)

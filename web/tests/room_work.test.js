@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { createHostStart } from '../modules/host_starting_status.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
 
 // The instance's work state for one room, from the works a test states (the server's shapes).
+// The current complete, supervisor-ready read over an open socket: the only one that proves a room has no work.
+const PROVEN = { latest: () => ({ supervisor_ready: true, works: [], works_complete: true }) };
+
 function workState(works = [], activeRoom = null, chatId = 1) {
     return reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(chatId, works, activeRoom) }, chatId);
 }
@@ -68,6 +74,35 @@ test('a work\'s row goes to its current episode\'s card, else another shown epis
     assert.equal(workCard(held, new Map([['h0', helper]])), null, 'a helper card is never the work\'s place');
     assert.equal(workCard(held, new Map([['c', card({ root: { isConnected: true, hidden: true } })]])), null,
         'an earlier episode hidden under the chain\'s card is not shown');
+});
+
+// Both sheets under a bar (the work list, the consciousness chip's Shade) hang from one measure (DESIGN "Room work
+// status"; owner 27.11, right-to-left variant A): from the status capsule's start to the bar's last control, mirrored.
+test('a sheet hangs from the status capsule to the bar\'s last control either way; a lone title lends it the bar\'s end', () => {
+    const rect = (left, right, top = 8, bottom = 40) => ({ left, right, top, bottom, width: right - left, height: bottom - top });
+    const hang = (title, controls, direction = 'ltr') => {
+        const written = {};
+        const node = (box, listed = false) => ({ getBoundingClientRect: () => box, getClientRects: () => [box],
+            closest: () => (listed ? {} : null) });
+        const titleRow = { getBoundingClientRect: () => title, contains: () => false };
+        // A 1000 px bar; a control inside an open list (the list's own rows) never counts as the bar's edge.
+        const bar = { querySelector: () => titleRow, querySelectorAll: () => [...controls.map((box) => node(box)), node(rect(0, 1000), true)] };
+        const anchor = { isConnected: true, getBoundingClientRect: () => rect(0, 1000, 0, 0),
+            style: { setProperty: (name, value) => { written[name] = value; } } };
+        const prior = globalThis.getComputedStyle;
+        globalThis.getComputedStyle = () => ({ direction });
+        try { hangUnderCapsules(bar, anchor); } finally { globalThis.getComputedStyle = prior; }
+        return [written['--rw-left'], written['--rw-right'], written['--rw-top']];
+    };
+    // Left to right: from the status capsule's left edge to the last control's right edge, under the capsule; a
+    // control leading the bar (a Project's named return) stays outside the span.
+    assert.deepEqual(hang(rect(60, 300), [rect(16, 52), rect(700, 760), rect(768, 984)]), ['60px', '16px', '40px']);
+    // Right to left, mirrored: from the last control's left edge to the status capsule's right edge (a measure from the
+    // capsule's left edge to the controls' right one left a 2 px sheet here).
+    assert.deepEqual(hang(rect(700, 940), [rect(948, 984), rect(16, 232), rect(240, 300)], 'rtl'), ['16px', '60px', '40px']);
+    // A bar of its title alone: from the title to the bar's end, its left one right to left.
+    assert.deepEqual(hang(rect(16, 300), []), ['16px', '0px', '40px']);
+    assert.deepEqual(hang(rect(700, 984), [], 'rtl'), ['0px', '16px', '40px']);
 });
 
 test('the mounted list holds its order while open, settles ended work and only navigates to a question', async () => {
@@ -708,7 +743,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         badge.textContent = 'Online';
         let works = [];
         work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
-            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
             works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
         const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
@@ -746,7 +781,7 @@ test('an open list says the socket is down, and that the server answers once the
         const { bar, titleRow, page, badge, messages } = projectRoom(mount);
         let connected = false, answers = false;
         work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
-            ws: { isConnected: () => connected, serverAnswersWhileDown: () => answers },
+            ws: { isConnected: () => connected, serverAnswersWhileDown: () => answers }, stateSnapshots: PROVEN,
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const note = bar.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0]
@@ -760,6 +795,78 @@ test('an open list says the socket is down, and that the server answers once the
         work.update();
         assert.equal(note.textContent, 'Nothing running or queued.', 'an open socket ends it, whatever was observed');
     } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": only the room's current complete, supervisor-ready read over an open socket proves it has
+// no work; a read without its work, an explicitly incomplete one and a failed poll (none held, the host still ready)
+// leave the list unconfirmed, and Room commands keeps Search in every case (review P1).
+test('a room says Nothing running or queued only on a complete current read; otherwise its list may be incomplete', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const made = [];
+    const partial = 'Not all current work could be confirmed; this list may be incomplete.';
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const mainRoom = () => {
+            const page = node('div', 'page', mount);
+            const header = node('div', 'chat-page-header', page);
+            node('div', 'app-page-title-row', header);
+            const badge = node('span', 'status-badge online', node('div', 'app-page-actions', header));
+            Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+            const host = createHostStart();
+            let state = emptyWorkState(), work = null;
+            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); };
+            const source = createStateSnapshotSequencer(apply, () => Date.now(), (time) => apply(null, time));
+            work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
+                hostReady: host.ready, stateSnapshots: source, liveCardRecords: new Map(), pendingSubmissions: new Map() });
+            made.push(work);
+            return { source, open: () => header.querySelector('.rw-trigger').click(),
+                said: () => [header.querySelector('.rw-note').textContent,
+                    header.querySelector('.rw-extras').children.map((el) => el.dataset.roomCommand)] };
+        };
+        for (const [body, note] of [[{ supervisor_ready: true }, partial],
+            [{ supervisor_ready: true, works: [], works_complete: false }, partial],
+            [{ supervisor_ready: true, works: [], works_complete: true }, 'Nothing running or queued.']]) {
+            const room = mainRoom();
+            room.source.apply(room.source.begin(), body);
+            room.open();
+            assert.deepEqual(room.said(), [note, ['search']], JSON.stringify(body));
+        }
+        const room = mainRoom();
+        room.source.apply(room.source.begin(), { supervisor_ready: true, works: [], works_complete: true });
+        room.open();
+        assert.equal(room.said()[0], 'Nothing running or queued.');
+        assert.equal(room.source.fail(room.source.begin()), true, 'the next poll fails with the socket open');
+        assert.deepEqual(room.said(), [partial, ['search']], 'a failed poll proves nothing: none is held');
+    } finally { made.forEach((work) => work.destroy()); restoreDom(prior); }
+});
+
+// Search this chat is one label in two doors, the composer's "+" and the room's list: the list reads it through its
+// source translation (the overlay never walks the list), so a memory holding only that translation serves both; the
+// group's label is the list's own key (review P2).
+test('the room\'s Search this chat reads the install\'s translation of the composer\'s words', () => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'de', english: false, entries: { 'Search this chat': { text: 'Diesen Chat durchsuchen' } } });
+    const { prior: dom, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        node('div', 'app-page-title-row', header);
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions', header));
+        Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        assert.deepEqual([header.querySelector('.rw-extras').children[0].textContent, header.querySelector('.rw-commands').textContent],
+            ['Diesen Chat durchsuchen', 'Room commands']);
+    } finally { work?.destroy(); restoreDom(dom); applyPayload(prior); }
 });
 
 test('Main with no work opens its list for that sentence, and closes it when the socket opens', () => {
@@ -835,6 +942,332 @@ test('a starting host opens even an empty Main\'s list, which says in words what
         latest = { supervisor_ready: true };
         work.update();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'readiness ends the sentence and its list');
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status" and "A room's bar is the law of places" (owner 27.11.2026, #4371 item 6, #4369 item 3):
+// one status button opens the room's list, whose last group, Room commands, starts with Search this chat in every
+// room at every width; so a room at rest opens for it too, and the search it opens gives Escape back to the status.
+test('Search this chat heads Room commands in every room: an idle Main opens for it and its search returns to the status', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const made = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const opened = [];
+        const searchOf = (room) => ({ open: () => opened.push([room, document.activeElement]) });
+        let works = [];
+        const mainRoom = (search) => {
+            const page = node('div', 'page', mount);
+            const header = node('div', 'chat-page-header', page);
+            const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+            const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+            Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+            made.push(createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search,
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+                works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() }));
+            const parts = Object.fromEntries(['rw-trigger', 'rw-caret', 'rw-commands', 'rw-extras', 'rw-note', 'rw-shade-body']
+                .map((name) => [name, [titleRow, header].map((root) => (root.classList.contains(name) ? root
+                    : root.querySelector(`.${name}`))).find(Boolean)]));
+            return { work: made.at(-1), ...parts };
+        };
+        const commands = (room) => room['rw-extras'].children.map((el) => el.dataset.roomCommand || el.className);
+        // Without the room's search (a bare instance) an idle Main has nothing to list: its status stays a plain word.
+        const bare = mainRoom(null);
+        assert.deepEqual([bare['rw-trigger'].disabled, bare['rw-commands'].hidden, commands(bare)], [true, true, []]);
+        const main = mainRoom(searchOf('main'));
+        const { work, 'rw-trigger': trigger } = main;
+        assert.deepEqual([trigger.disabled, main['rw-caret'].hidden], [false, false], 'an idle Main opens for its commands');
+        assert.deepEqual(commands(main), ['search']);
+        assert.deepEqual([main['rw-commands'].textContent, main['rw-commands'].hidden, main['rw-extras'].getAttribute('role'),
+            main['rw-extras'].getAttribute('aria-labelledby')], ['Room commands', false, 'group', main['rw-commands'].id]);
+        assert.equal(main['rw-extras'].children[0].textContent, 'Search this chat', 'the composer\'s own words');
+        // A keyboard open lands on the first command, never on the label; nothing listed is said above the commands.
+        trigger.listeners.get('keydown')[0]({ key: 'ArrowDown', preventDefault() {} });
+        assert.equal(work.isOpen(), true);
+        assert.equal(document.activeElement, main['rw-extras'].children[0]);
+        assert.deepEqual([main['rw-note'].textContent, main['rw-note'].hidden], ['Nothing running or queued.', false]);
+        const order = main['rw-shade-body'].children.map((el) => el.className.split(' ').at(-1));
+        assert.deepEqual(order.slice(-3), ['rw-note', 'rw-commands', 'rw-extras'], 'the commands come last, under their label');
+        // Search this chat ends this look on the status, which the search then remembers as its Escape's return.
+        main['rw-extras'].children[0].click();
+        assert.equal(work.isOpen(), false);
+        assert.deepEqual(opened, [['main', trigger]]);
+        // Work comes and goes: the one Search row stays, and the status stays a door.
+        works = [running('t-run')];
+        work.update();
+        trigger.click();
+        assert.deepEqual([commands(main), main['rw-note'].hidden], [['search'], true]);
+        work.close();
+        works = [];
+        work.update();
+        assert.deepEqual([commands(main), trigger.disabled], [['search'], false]);
+        // A Project's list has its own Search, which opens that room's search, never Main's.
+        const { bar, titleRow, page, badge, messages } = projectRoom(mount);
+        Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+        made.push(createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages, search: searchOf('project'),
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() }));
+        const projectTrigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        projectTrigger.click();
+        bar.querySelector('.rw-extras').children[0].click();
+        assert.deepEqual(opened.at(-1), ['project', projectTrigger]);
+    } finally { for (const work of made) work.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status" (owner 27.11.2026, #4371 item 6): a bar that has folded its own controls into the room's list
+// ends its status in the shell's ⋯, and a bar that folds nothing (a Project's) keeps its caret. A narrow bar draws a
+// question waiting for the owner's answer as the question glyph in the owner's dot's place, whether or not it folded
+// anything, and a bar out of sight keeps its last answer. Moving work keeps its moving dots, an action only the owner
+// takes and an answer whose delivery is unknown keep the dot, and a wide bar keeps its caret, its dot and its word.
+test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting question as the question glyph; an action, moving work and a wide bar do not', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const part = (name) => trigger.children.find((el) => el.classList.contains(name));
+        const [mark, question, caret] = ['status-mark', 'rw-question', 'rw-caret'].map(part);
+        assert.deepEqual(trigger.children.map((el) => el.className.split(' ')[0]).filter((name) => name !== 'rw-sr'),
+            ['status-badge', 'status-mark', 'rw-question', 'rw-caret'], 'the glyph stands in the mark\'s place');
+        assert.equal(question.getAttribute('aria-hidden'), 'true', 'drawn; the word and the note say it');
+        assert.ok(question.innerHTML.startsWith('<svg') && question.innerHTML.includes('M9.09 9a3 3 0 0 1 5.83 1'),
+            'the shared question glyph (page_icons.js), never one cloned from the page');
+        const paint = (view) => {
+            badge.textContent = view.text;
+            Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
+            work.update();
+            return [mark.hidden ? '' : `${mark.dataset.shape} ${mark.dataset.hue}`, question.hidden ? '' : 'question'];
+        };
+        const inRoom = (activity, turn = []) => roomStatusView({ ...emptyWorkState(), room: room(activity, { turn }) });
+        const asked = [{ kind: 'question', task_id: 't-ask', quiz_id: 'q-1' }];
+        const unanswered = [{ kind: 'open_question', task_id: 't-ask', quiz_id: 'q-1' }];
+        const delivery = [{ kind: 'open_question', task_id: 't-ask', quiz_id: 'q-1', code: 'delivery_unknown' }];
+        const action = [{ kind: 'action', task_id: 't-q' }];
+        const root = document.documentElement;
+        const cases = () => [inRoom('waiting', asked), inRoom('queued', asked), inRoom('idle', unanswered),
+            inRoom('working', asked), inRoom('paused', action), inRoom('idle', delivery), inRoom('idle')].map(paint);
+        // A wide bar: the caret, and the owner's dot wherever nothing moves.
+        assert.deepEqual(cases(), [['dot owner', ''], ['dot owner', ''], ['dot owner', ''], ['moving owner', ''],
+            ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
+        assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
+        // A narrow bar that folds nothing (a Project's, only Search in its list): the caret stays, and the question glyph
+        // keeps its own rule.
+        root.dataset.layout = 'stack';
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question']);
+        assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
+        // A narrow bar that folded its Restart into the list (page_header.js placement, which then updates the room): ⋯,
+        // and the question glyph only where the producer says a question waits on the owner's dot.
+        const restart = document.createElement('button');
+        restart.dataset.chatCommand = 'restart';
+        header.querySelector('.rw-extras').appendChild(restart);
+        work.update();
+        assert.deepEqual([caret.hidden, caret.dataset.more], [false, '1']);
+        assert.ok(caret.innerHTML.includes('data-glyph="fluent"'), 'the shell\'s one ⋯ (page_icons.js SHELL_ICONS.more)');
+        assert.deepEqual(cases(), [['', 'question'], ['', 'question'], ['', 'question'], ['moving owner', ''],
+            ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
+        assert.equal(trigger.children.filter((el) => el.classList.contains('status-mark')).length, 1, 'one mark node still');
+        // Wide again, its Restart back in the bar: the caret and the dot come back.
+        restart.remove();
+        delete root.dataset.layout;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
+        assert.deepEqual([Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, '']);
+        // A desk bar measured under a full row is narrow; out of sight (no width, an update in the background) it decides
+        // nothing and keeps its last answer until it has a width again (review P9).
+        let width = 500;
+        Object.defineProperty(header, 'clientWidth', { get: () => width, configurable: true });
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question']);
+        width = 0;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question'], 'out of sight: still narrow');
+        width = 900;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
+        width = 0;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', ''], 'out of sight: still wide');
+    } finally { delete document.documentElement.dataset.layout; work?.destroy(); restoreDom(prior); }
+});
+
+// The ⋯ takes its caret's own slot (room_work.css; its rendered slot is pinned in tests/test_room_work_browser.py), so
+// the switch either way moves nothing and measures no word: a paint that changes nothing measures nothing, a new word
+// is measured once (the lane's 390 px phone, tests/test_floating_shell_browser.py status fitting).
+test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint that changes nothing, measures no word', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        let measured = 0;  // each fit reads the word's scrollWidth (fitWord's cut)
+        Object.defineProperty(badge, 'scrollWidth', { get: () => { measured += 1; return 0; } });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
+        const paint = (state) => {
+            const view = roomStatusView(state);
+            badge.textContent = view.text;
+            Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
+            work.update();
+            return measured;
+        };
+        const working = workState([], room('working'));
+        const fitted = paint(working);
+        assert.ok(fitted > 0, 'a new word is measured');
+        assert.equal(paint(working), fitted, 'a paint that changes nothing measures nothing');
+        // The bar folds its Restart into the list (page_header.js placement, which then updates the room): ⋯.
+        const restart = document.createElement('button');
+        restart.dataset.chatCommand = 'restart';
+        header.querySelector('.rw-extras').appendChild(restart);
+        work.update();
+        assert.equal(caret.dataset.more, '1');
+        assert.equal(measured, fitted, 'the switch to ⋯ measures nothing');
+        assert.equal(paint(working), fitted, 'nor does an unchanged paint after it');
+        restart.remove();
+        work.update();
+        assert.equal(Object.hasOwn(caret.dataset, 'more'), false);
+        assert.equal(measured, fitted, 'nor the switch back to the caret');
+        assert.ok(paint(workState([], room('idle'))) > fitted, 'a new word is measured again');
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// A closed list folds away the way it unfolded, and its host keeps the open sheet's layer over the composer
+// (room_work.css) until the list is gone: at once where nothing moves, when its fade ends where it fades, and still
+// while it is open again (review P7; the drawn layer is measured in tests/test_room_work_browser.py, a short room).
+test('a closed list keeps its layer over the composer until its fade ends; with no motion both go at once', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const surface = header.querySelector('.rw-surface');
+        const layer = () => [header.hasAttribute('data-rw-open'), surface.hidden];
+        // No element animations: closed, the list and its layer go at once. The marker names the list that set it.
+        trigger.click();
+        assert.deepEqual(layer(), [true, false]);
+        assert.equal(header.getAttribute('data-rw-open'), surface.id);
+        trigger.click();
+        assert.deepEqual(layer(), [false, true]);
+        // A fade (the stylesheet's token, an element animation that ends when told): the layer stays while the list is
+        // still drawn, and goes with it when the fade ends.
+        window.getComputedStyle = () => ({ getPropertyValue: (name) => (name === '--motion-fade' ? '180ms' : '') });
+        const fade = () => {
+            let end;
+            const fold = { cancelled: false, finished: new Promise((resolve) => { end = resolve; }), cancel() { this.cancelled = true; } };
+            surface.animate = () => fold;
+            return [fold, end];
+        };
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const [fold, end] = fade();
+        trigger.click();
+        trigger.click();
+        assert.deepEqual(layer(), [true, false], 'still drawn: still over the composer');
+        end();
+        await settle();
+        assert.deepEqual([...layer(), fold.cancelled], [false, true, true]);
+        // Opened again while it fades: it stops folding and keeps its layer, whenever that fade would have ended.
+        const [again, endAgain] = fade();
+        trigger.click();
+        trigger.click();
+        trigger.click();
+        assert.deepEqual([...layer(), again.cancelled], [true, false, true]);
+        endAgain();
+        await settle();
+        assert.deepEqual([...layer(), header.getAttribute('data-rw-open')], [true, false, surface.id]);
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// Every Project's room shares the panel that carries the open list's marker. A Project left with its list open folds it
+// away; the next Project's list, opened before that fade ends, keeps the panel's cover when the fade ends and when the
+// room left is torn down: a list takes back only the marker that names it (review P12).
+test('a Project left while its list fades leaves the next Project\'s open list its cover, to the end and at teardown', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const made = [];
+    try {
+        const a = projectRoom(mount), b = projectRoom(mount);
+        const panel = a.page.closest('.project-panel');
+        panel.appendChild(b.page);
+        b.page.closest = a.page.closest;  // both rooms live in the one panel, as app.js mounts them
+        const make = ({ page, badge, messages }) => {
+            const work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages, search: { open() {} },
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+                works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+            made.push(work);
+            return work;
+        };
+        const triggers = () => a.titleRow.children.filter((el) => el.classList.contains('rw-trigger'));
+        const marker = () => (panel.hasAttribute('data-rw-open') ? panel.getAttribute('data-rw-open') : null);
+        window.getComputedStyle = () => ({ getPropertyValue: (name) => (name === '--motion-fade' ? '180ms' : '') });
+        const roomA = make(a);
+        const surfaceA = a.bar.querySelector('.rw-surface');
+        let endA;
+        surfaceA.animate = () => ({ finished: new Promise((resolve) => { endA = resolve; }), cancel() {} });
+        triggers()[0].click();
+        assert.equal(marker(), surfaceA.id);
+        // Project A is left with its list open (app.js leaves its room and hides its page): its list starts folding.
+        roomA.leave();
+        a.page.hidden = true;
+        const roomB = make(b);
+        const surfaceB = a.bar.querySelectorAll('.rw-surface').find((node) => node !== surfaceA);
+        triggers().at(-1).click();
+        assert.deepEqual([roomB.isOpen(), marker()], [true, surfaceB.id], 'B\'s list names the cover');
+        // A's fade ends after B opened: B keeps the cover.
+        endA();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual([roomB.isOpen(), marker()], [true, surfaceB.id], 'the fade of the room left never uncovers B');
+        // A's teardown leaves it too; B's own teardown takes it.
+        roomA.destroy();
+        assert.equal(marker(), surfaceB.id, 'the room left, torn down, never uncovers B');
+        roomB.destroy();
+        assert.equal(marker(), null);
+    } finally { for (const work of made) work.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": View question takes its row's end where the row has no ⋯ (its producer says so), and the
+// list's narrow width puts it under the row's words (room_work.css work-list).
+// Which rows have their ⋯; where each View question is drawn (the row's end, or under its words in a narrow list) is
+// measured in the browser (tests/test_room_work_browser.py, a question row without its ⋯).
+test('a question row without ⋯ gives View question its end; a work row keeps its ⋯ slot', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page),
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState([asking('t-ask', 'q-ask'), running('t-run')],
+                room('waiting', { turn: [{ kind: 'open_question', task_id: 't-old', quiz_id: 'q-old' }] })),
+            liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+        const rows = header.querySelector('.rw-list').children.map((row) => [row.dataset.id, row.dataset.verb, row.dataset.more]);
+        assert.deepEqual(rows, [['question:t-old:q-old', 'question', '0'], ['t-ask', 'question', '1'], ['t-run', '', '1']]);
     } finally { work?.destroy(); restoreDom(prior); }
 });
 

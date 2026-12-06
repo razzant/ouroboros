@@ -30,7 +30,8 @@ export function compareHistoryPosition(left, right) {
     return stream || Number(left.offset) - Number(right.offset);
 }
 
-const position = row => row.historySource ? { source: row.historySource, offset: row.historyOffset } : null;
+const positionOf = row => row.historySource ? { source: row.historySource, offset: row.historyOffset } : null;
+const position = row => row.historyLater ? null : positionOf(row);
 
 /** Untimed rows do not compare; exact ties with no comparable position retain arrival order. */
 export function compareTimelineOrder(a, b) {
@@ -49,6 +50,23 @@ export function stampNodeTimestamp(node, raw, { anchor = false } = {}) {
     if (tsTail) node.dataset.tsTail = tsTail;
     else delete node.dataset.tsTail;
     return order < 0;
+}
+
+/** A card stands at its earliest row, whose time and physical position (`at`) are one coordinate: a row moves both or neither,
+ * and an earlier time no row gives leaves no position to compare. The position of a later row only names a page that holds
+ * the card (`historyLater`; chat_history_reveal.js departure). Returns whether the card's place moved. */
+export function anchorCard(record, raw, at) {
+    const { dataset } = record.root, { ts, tsTail } = timelineTime(raw);
+    if (!Number.isFinite(ts)) return false;
+    const order = compareTimelineTime({ ts, tsTail }, dataset), earlier = !(order >= 0);  // or the card's first time
+    const known = positionOf(dataset), own = position(dataset), before = at && (!known || compareHistoryPosition(at, known) < 0);
+    const takes = at && (earlier || (order === 0 ? !own || before : !own && before));
+    if (earlier) stampNodeTimestamp(record.root, raw);
+    if (takes) Object.assign(dataset, { historySource: at.source, historyOffset: String(at.offset) });
+    if (takes ? order > 0 : earlier && known) dataset.historyLater = '1';
+    else if (takes) delete dataset.historyLater;
+    record.historyPosition = position(dataset);
+    return earlier ? Boolean(order < 0 || at) : Boolean(takes && order === 0);
 }
 
 // Monotonic causal order across history HTTP read starts and live bubble writes in this document:

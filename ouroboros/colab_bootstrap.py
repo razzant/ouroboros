@@ -17,8 +17,10 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.config import (
     SETTINGS_DEFAULTS, defaults_for_settings_document, normalize_settings_raw, serialize_settings,
 )
+from ouroboros.settings_defaults import GITHUB_LOCAL_REVISION
 from ouroboros.settings_scales import (
-    EFFORT_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY, SUBAGENT_CAP_FORMAT_KEY,
+    EFFORT_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY, LOCAL_GPU_FORMAT_KEY, MODEL_CAP_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, OWNER_CAP_KEY,
+    SUBAGENT_CAP_FORMAT_KEY,
     document_optional_value, normalize_effort_document, optional_bound_value,
 )
 from ouroboros.update_channels import get_managed_update_fetch_timeout_sec, normalize_update_channel
@@ -27,6 +29,10 @@ from ouroboros.utils import atomic_write_json, write_text_atomic
 DEFAULT_COLAB_APP_ROOT = "/content/drive/MyDrive/Ouroboros"
 DEFAULT_COLAB_REPO_DIR = "/content/ouroboros_repo"
 DEFAULT_OFFICIAL_REPO_URL = "https://github.com/razzant/ouroboros.git"
+# The quickstart cell reads this from the checkout it selected before starting that checkout's server with a GitHub
+# token and no chosen code copy: this server connects or creates a copy only after the owner chose one. An older
+# server (no such name) connects or creates one from the token alone.
+CODE_COPY_WAITS_FOR_CHOICE = True
 
 _SECRET_KEYS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY", "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN")
 
@@ -86,8 +92,7 @@ def collect_colab_secrets() -> Dict[str, str]:
     Cloud.ru are collected optionally, and OpenRouter is prompted only if none
     is found, so a single-direct-provider Colab user is not forced to enter
     OpenRouter.
-    The GitHub token is optional (it only enables personal self-modification
-    persistence), so a quick prototype never blocks on a GitHub prompt.
+    The optional GitHub token enables GitHub tools and can restore a chosen code copy.
     """
     # Providers the one-click Colab launch can auto-route models for via
     # apply_runtime_provider_defaults (OpenRouter is the default aggregator;
@@ -179,15 +184,18 @@ def build_colab_settings(
     # review-lane migration) runs BEFORE the defaults are merged — after the merge the
     # renamed key is already present as its default and the customization under the
     # former key is lost, then written back to Drive as the owner's choice. Private
-    # sentinel keys stay out of the document.
+    # sentinel keys stay out of the document; its format markers and local-only Fallback stay in.
     loaded = {k: v for k, v in normalize_settings_raw(document).items()
-              if not str(k).startswith("_") or k in (EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY, MODEL_CAP_FORMAT_KEY,
-                                                      SUBAGENT_CAP_FORMAT_KEY)} if document else {}
+              if not str(k).startswith("_") or k in (GITHUB_LOCAL_REVISION, EFFORT_FORMAT_KEY, OWNER_CAP_FORMAT_KEY,
+                                                      MODEL_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY,
+                                                      LOCAL_GPU_FORMAT_KEY, LOCAL_FALLBACK_ONLY_KEY)} if document else {}
     if OWNER_CAP_FORMAT_KEY not in document and optional_bound_value(OWNER_CAP_KEY, document.get(OWNER_CAP_KEY)) == 1:
         loaded[OWNER_CAP_KEY] = ""  # Colab's own first-launch 1, read once as blank (migration A)
     settings.update(normalize_effort_document(loaded))
     if github_repo:
         settings["GITHUB_REPO"] = github_repo
+    elif "GITHUB_REPO" not in loaded:
+        settings.pop("GITHUB_REPO", None)
     for key, explicit in (
         ("TOTAL_BUDGET", None if total_budget is None else float(total_budget)),
         ("OUROBOROS_RUNTIME_MODE", runtime_mode),
@@ -206,18 +214,35 @@ def build_colab_settings(
     )
     if network_password:
         settings["OUROBOROS_NETWORK_PASSWORD"] = network_password
-    # Slots the document does not author take the configured provider's proposals (the
-    # loader's rule): an OpenAI-only Colab gets OpenAI's ids, while saved values and the
-    # explicit model overrides above stay. The freshly collected secrets are in the
-    # document, so a first launch's factory catalog (never-configured cell) is minted from
-    # the provider it holds credentials for and pinned on Drive by this very write.
+    # This write authors every key it holds. A model role, its local lane and its account the document leaves
+    # unset are taken as the server's read of this document takes them (``config.settings_of_document``: a saved
+    # value beats the environment, blank included; an operator's own variable stands in, never our mirror of one),
+    # so a role and the account and lane beside it arrive together. An unset Light or Fallbacks stays unsaved and
+    # follows the configured access, as an untouched Settings proposal does: an OpenAI-only Colab gets OpenAI's
+    # ids, a subscription Main no paid service role, a local Fallback box ticked later the local chain. Saved values
+    # and the explicit model overrides above stay. The freshly collected secrets are in the document, so a first
+    # launch's factory catalog (never-configured cell) is minted from the provider it holds credentials for and
+    # pinned on Drive by this very write.
+    from ouroboros.config import settings_of_document
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.review_pool_migration import apply_at_read_seam
     from ouroboros.server_runtime import (
-        apply_runtime_provider_defaults, authored_model_slots, propose_unauthored_model_slots,
+        MODEL_SLOT_KEYS, SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, propose_unauthored_model_slots,
     )
-    propose_unauthored_model_slots(settings, authored_model_slots(loaded))
+    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+
+    routes = {*SAVED_MODEL_ROLE_KEYS, MODEL_ACCOUNTS_KEY,
+              *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_"))}
+    stood_in: Dict[str, Any] = {}
+    with settings_read_environ(skill_environ()):
+        settings_of_document(document, present=present, sources_out=stood_in)
+    settings.update({key: value for key, value in stood_in.items() if key in routes})
+    following = set(MODEL_SLOT_KEYS) - loaded.keys() - stood_in.keys()
+    propose_unauthored_model_slots(settings, set(MODEL_SLOT_KEYS) - following)
     settings, _changed, _changed_keys = apply_runtime_provider_defaults(settings)
     apply_at_read_seam(settings, merged=True)
+    for key in following & {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"}:
+        settings.pop(key, None)
     return settings
 
 
@@ -272,7 +297,7 @@ def export_colab_env(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings_pa
     return env
 
 
-def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
+def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str, slug: str) -> bool:
     """Fast-forward the local branch to origin/<branch> if origin is ahead.
 
     Restores self-modification commits pushed to the personal origin in an
@@ -281,27 +306,48 @@ def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
     official HEAD that ``clone_or_update_repo`` already established.
     """
     cwd = str(repo_dir)
+    ref = f"refs/ouroboros-colab/personal/{branch}"
     try:
-        _run_colab_git_network(["fetch", "origin", branch], cwd=repo_dir)
-        rc = subprocess.run(["git", "merge", "--ff-only", f"origin/{branch}"], cwd=cwd, capture_output=True).returncode
-        return rc == 0
+        from ouroboros.repo_remotes import automatic_push_off, origin_endpoints
+        from supervisor.git_ops_remotes import _remote_in_use, personal_transfer_credentials
+
+        with _remote_in_use():
+            origin = origin_endpoints(repo_dir)
+            if automatic_push_off(repo_dir) or not origin.matches(slug):
+                return False
+            # Git uses origin's first fetch URL; scope credentials to it and leave the push URL alone.
+            config = personal_transfer_credentials(origin.fetch[:1])
+            options = [arg for entry in config for arg in ("-c", entry)]
+            _run_colab_git_network([*options, "fetch", "--no-write-fetch-head", "--refmap=", "origin",
+                                    f"+refs/heads/{branch}:{ref}"], cwd=repo_dir)
+            tip = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=cwd,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            if automatic_push_off(repo_dir) or origin_endpoints(repo_dir) != origin:
+                return False
+            rc = subprocess.run(["git", "merge", "--ff-only", tip], cwd=cwd, capture_output=True).returncode
+            return rc == 0
     except Exception:
         return False
 
 
 def configure_colab_personal_origin(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings: Dict[str, Any], *, branch: str = "ouroboros") -> Dict[str, Any]:
-    """Configure the personal origin remote, creating a fork when needed, and
-    best-effort restore prior self-modification commits pushed to that origin."""
+    """Best-effort restore from a previously chosen code copy."""
+    from supervisor.git_ops_updates import FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending
+
+    if colab_checkout_kind(pathlib.Path(repo_dir)) == "foreign":
+        return {"ok": False, "message": FOREIGN_COLAB_CHECKOUT}
+    if colab_update_pending(pathlib.Path(repo_dir)):
+        return {"ok": False, "message": "Personal origin left unchanged during Colab update recovery."}
+    slug = str(settings.get("GITHUB_REPO") or "").strip()
+    if not slug:
+        return {"ok": True, "message": "No code copy configured", "repo": "", "restored_from_origin": False}
     token = str(settings.get("GITHUB_TOKEN") or "").strip()
     if not token:
         return {"ok": False, "error": "GITHUB_TOKEN is not configured"}
     from supervisor import git_ops
-    git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), remote_url="")
-    ok, message, resolved = git_ops.configure_personal_remote(str(settings.get("GITHUB_REPO") or ""), token, auto_fork=True, confirm_replace_origin=False)
-    restored = False
-    if ok and resolved:
-        settings["GITHUB_REPO"] = resolved
-        restored = _ff_to_origin_if_ahead(repo_dir, branch)
+    git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), "", *git_ops.managed_branch_defaults(pathlib.Path(repo_dir)))
+    ok, message, resolved = git_ops.configure_personal_remote(slug, token)
+    restored = bool(ok and resolved and _ff_to_origin_if_ahead(repo_dir, branch, resolved))
     return {"ok": ok, "message": message, "repo": resolved, "restored_from_origin": restored}
 
 
@@ -312,7 +358,18 @@ def clone_or_update_repo(
     local_branch: str = "ouroboros",
 ) -> pathlib.Path:
     """Fetch one official channel while keeping the local work branch stable."""
+    from supervisor.git_ops import MANAGED_REPO_META_NAME
+    from supervisor.git_ops_updates import (
+        FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending, read_managed_repo_record,
+    )
+
     repo_dir = pathlib.Path(repo_dir)
+    record = read_managed_repo_record(repo_dir)
+    colab = colab_checkout_kind(repo_dir, record)
+    if colab == "foreign":
+        raise RuntimeError(FOREIGN_COLAB_CHECKOUT)
+    if colab_update_pending(repo_dir):
+        return repo_dir  # the existing transaction, not the latest feed, owns this startup
     fresh_clone = False
     if not (repo_dir / ".git").exists():
         if repo_dir.exists():
@@ -323,14 +380,11 @@ def clone_or_update_repo(
     if "managed" in remotes:
         subprocess.run(["git", "remote", "set-url", "managed", source_url], cwd=str(repo_dir), check=False)
     else:
-        from ouroboros.repo_remotes import normalize_repo_slug
-        origin_url = ""
-        if "origin" in remotes:
-            origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=str(repo_dir), capture_output=True, text=True, check=False).stdout.strip()
-        # Only reclassify a clone-default origin still pointing at the official
-        # upstream as `managed`; a personal `origin` is the persistence target and
-        # must be preserved (role-based remotes: managed=official, origin=personal).
-        if "origin" in remotes and normalize_repo_slug(origin_url) == normalize_repo_slug(source_url):
+        from ouroboros.repo_remotes import origin_endpoints, same_repository
+
+        origin = origin_endpoints(repo_dir)
+        if (origin.replaceable and origin.fetch and origin.push
+                and all(same_repository(url, source_url, repo_dir) for url in (*origin.fetch, *origin.push))):
             subprocess.run(["git", "remote", "rename", "origin", "managed"], cwd=str(repo_dir), check=False)
             subprocess.run(["git", "remote", "set-url", "managed", source_url], cwd=str(repo_dir), check=False)
         else:
@@ -383,7 +437,7 @@ def clone_or_update_repo(
     if not remote_ref or not resolved:
         raise RuntimeError(target_error or f"official update target is unavailable: {branch_ref}")
 
-    if not official_ref_has_constitution(remote_ref, repo_dir=repo_dir):
+    if not official_ref_has_constitution(resolved, repo_dir=repo_dir):
         raise RuntimeError(
             f"official update target lacks a non-empty regular BIBLE.md: {remote_ref}"
         )
@@ -391,11 +445,11 @@ def clone_or_update_repo(
     if fresh_clone:
         # `git clone --no-checkout` still creates a local branch for the remote
         # HEAD. Never let that unrelated default override the selected channel.
-        subprocess.run(["git", "checkout", "-B", local_branch, remote_ref], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "checkout", "-B", local_branch, resolved], cwd=str(repo_dir), check=True)
     elif has_local_branch:
         subprocess.run(["git", "checkout", local_branch], cwd=str(repo_dir), check=True)
         can_fast_forward = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", "HEAD", remote_ref],
+            ["git", "merge-base", "--is-ancestor", "HEAD", resolved],
             cwd=str(repo_dir),
             capture_output=True,
         )
@@ -403,7 +457,7 @@ def clone_or_update_repo(
             # Failure here (for example local dirty files) must preserve the
             # checkout; the normal smart updater can reconcile it later.
             subprocess.run(
-                ["git", "merge", "--ff-only", remote_ref],
+                ["git", "merge", "--ff-only", resolved],
                 cwd=str(repo_dir),
                 capture_output=True,
                 check=False,
@@ -413,7 +467,7 @@ def clone_or_update_repo(
         # Local-ahead and truly diverged checkouts stay untouched. The selected
         # channel is persisted below and the normal smart updater owns merging.
     else:
-        subprocess.run(["git", "checkout", "-B", local_branch, remote_ref], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "checkout", "-B", local_branch, resolved], cwd=str(repo_dir), check=True)
     local_stable_branch = "ouroboros-stable"
     has_local_stable = subprocess.run(
         ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{local_stable_branch}"],
@@ -423,7 +477,7 @@ def clone_or_update_repo(
     if not has_local_stable:
         # Desktop creates this fallback from its bundled source SHA. Colab has
         # no bundle: prefer the fetched Stable channel even when the first run
-        # intentionally selected QA/Development, then never auto-advance it.
+        # intentionally selected QA/Development. Only the ready server advances it.
         stable_seed, _stable_sha, _stable_error = resolve_managed_update_target(
             "managed",
             "main",
@@ -444,7 +498,7 @@ def clone_or_update_repo(
     # Source-mode Colab owns the same managed-update contract as desktop. This
     # marker describes provenance/local branches; runtime settings choose the feed.
     atomic_write_json(
-        repo_dir / ".git" / "ouroboros-managed.json",
+        repo_dir / ".git" / MANAGED_REPO_META_NAME,
         {
             "schema_version": 1,
             "app_version": app_version,
@@ -457,6 +511,7 @@ def clone_or_update_repo(
             "managed_local_stable_branch": local_stable_branch,
             "managed_remote_stable_branch": "ouroboros-stable",
             "colab_source_mode": True,
+            **({"managed_repo_dir": str(repo_dir.resolve(strict=True))} if colab in ("", "bound") else {}),
         },
         trailing_newline=True,
     )

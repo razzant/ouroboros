@@ -126,7 +126,7 @@ def test_a_stored_value_wins_over_the_environment_for_an_ordinary_key(
 
 
 @pytest.mark.parametrize("key,env_value", [
-    ("OUROBOROS_CONTEXT_MODE", "low"),
+    ("OUROBOROS_CONTEXT_MODE", "nano"),
     ("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false"),
     ("OUROBOROS_SAFETY_MODE", "off"),
 ])
@@ -244,6 +244,7 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
         {"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
          "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+         "OUROBOROS_ONBOARDING_RESET_STARTERS",
          # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
          "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
     # One writer, but an ordinary runtime setting otherwise: exported to the environment like the rest.

@@ -90,6 +90,9 @@ class ConfiguredReviewerSlot:
     delivery: str = ""
     # Captured catalog rights; absent historical rows remain read-only.
     access: str = ""
+    # A session row's remote engine connection (``remote_engines``): its seat starts there through the same staged
+    # transport as a delegated run; '' = the owned engine. Never run locally in its place.
+    engine: str = ""
 
     @property
     def is_session(self) -> bool:
@@ -143,12 +146,13 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> Configured
     """ONE catalog row as the frozen reviewer row every review surface runs.
 
     ``slot_id`` IS the row's stored id; model, route, pin, effort, processing and
-    delivery are the row's own facts under ``settings`` (the same effective
-    identity ``configured_subagents.engine_identity`` names). A session row
-    additionally promises one concrete harness route, as a lane row did.
+    delivery are the row's own facts under ``settings``, seated where its agent's own
+    Engine says (``remote_placement.seat_route``: off This Mac, that computer's Auto
+    account). A session row also promises one concrete harness route, as a lane row did.
     """
+    from ouroboros.remote_placement import seat_route
     where = where or f"row {row.subagent_id!r}"
-    route = row.route
+    route = seat_route(row.subagent_id, row.route, settings)
     processing = resolve_processing_preference(
         override=row.processing_preference or None, settings=dict(settings or {}))
     if route.is_session:
@@ -156,7 +160,7 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> Configured
         return ConfiguredReviewerSlot(
             slot_id=row.subagent_id, kind=ROUTE_KIND_SESSION, target_id=route.target_id,
             effort=row.effort, session_target=route.target_id, profile_id=route.credential_profile_id,
-            subagent_id=row.subagent_id, processing_preference=processing, access=row.access,
+            subagent_id=row.subagent_id, processing_preference=processing, access=row.access, engine=route.engine,
         )
     return ConfiguredReviewerSlot(
         slot_id=row.subagent_id, kind=ROUTE_KIND_API, target_id=route.target_id,
@@ -190,7 +194,8 @@ def _parse_catalog(settings: Any) -> Any:
     raw = settings.get(SUBAGENTS_SETTING) if hasattr(settings, "get") else None
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    return parse_configured_subagents(raw)
+    from ouroboros.remote_placement import with_computers
+    return with_computers(parse_configured_subagents(raw), settings)  # names rows; a seat is placed per row
 
 
 def _pool_rows(settings: Any) -> List[ConfiguredReviewerSlot]:
@@ -342,16 +347,16 @@ def review_strictness(mode: Optional[str] = None) -> str:
     return "cyber_pro" if mode_has_unrestricted_agency(mode if mode is not None else get_runtime_mode()) else "advisory"
 
 
-def review_cost_facts(cost: Any, *, route: str = "", model: str = "", observed: Any = None) -> Dict[str, Any]:
+def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
+                      observed: Any = None) -> Dict[str, Any]:
     """Measured money, subscription delivery or unknown; never estimate a receipt.
 
-    ``route``/``model`` are the requested row. ``observed`` is the route the attempt was witnessed
-    on (an execution row's or a ledger seat's ``effective``): once it names a session, a model or a
-    provider, that route decides the kind, so money measured on another provider is never filed
-    under the requested subscription. The amount never decides the route."""
+    ``route``/``model`` are the requested row, ``provider`` the one it resolves to where the caller knows its
+    lane. ``observed`` is the route the attempt was witnessed on (an execution row's or a ledger seat's
+    ``effective``): once it names a session, a model or a provider, that route decides the kind, so money measured
+    on another provider is never filed under the requested subscription. The amount never decides the route."""
     from ouroboros.provider_models import provider_for_model
 
-    provider = ""
     seen = observed if isinstance(observed, dict) and observed.get("route") else {}
     if str(seen.get("route") or "").split(":", 1)[0] == ROUTE_KIND_SESSION or seen.get("model") or seen.get("provider"):
         route, model, provider = str(seen["route"]).split(":", 1)[0], str(seen.get("model") or ""), str(seen.get("provider") or "")
@@ -540,6 +545,7 @@ def _delivery_slot(
         session_target=row.session_target,
         session_profile=row.profile_id,
         session_access=row.access if row.is_session else "",
+        engine=row.engine if row.is_session else "",  # where the seat runs travels with it (``remote_engines``)
         subagent_id=row.subagent_id,
         processing_preference=row.processing_preference,
         # The row's saved delivery is its own fact, stated explicitly in BOTH
@@ -629,6 +635,7 @@ def commit_triad_delivery() -> Dict[str, Any]:
         "session_targets": [slot.session_target for slot in slots],
         "session_profiles": [slot.session_profile for slot in slots],
         "session_accesses": [slot.session_access for slot in slots],
+        "engines": [slot.engine for slot in slots],  # a session seat's remote engine ('' = owned)
         "slot_ids": [slot.slot_id for slot in slots],
         "subagent_ids": [slot.subagent_id for slot in slots],
         # Per-row delivery class (#1334, F8): the row's own explicit fact; no
@@ -743,7 +750,7 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
     from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, reported_review_cost
     from ouroboros.utils import utc_now_iso
 
-    from ouroboros.review_execution_projection import api_review_dispatch_evidence
+    from ouroboros.review_execution_projection import api_reply_model, api_review_dispatch_evidence
 
     rows: Dict[str, Dict[str, Any]] = {}
     for actor in actors or []:
@@ -760,19 +767,19 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
         # Explicit refusal (with or without a billing receipt) is not an execution, on either
         # route: Settings' projection shows no applied identity for a session nobody sent.
         # Absence of legacy evidence keeps the prior reading; a dispatched session is unchanged.
-        dispatched = (operation_state != "not_dispatched"
-                      and (session or api_review_dispatch_evidence(usage, operation_state=operation_state) is not False))
+        dispatch_evidence = api_review_dispatch_evidence(usage, operation_state=operation_state)
+        dispatched = operation_state != "not_dispatched" and (session or dispatch_evidence is not False)
+        reported = api_reply_model(usage) if dispatched and not session else ""
         effective: Dict[str, Any] = {
-            # For a session the harness resolves route/model on its side; for
-            # api_chat what was sent is what ran.
             "route": (f"agent_session:{delegated_route}" if delegated_route
                       else route_kind),
-            # APPLIED honesty: a session whose telemetry disclosed no resolved
-            # model shows ABSENCE — the requested model must never be dressed
-            # up as the applied one. An api row names the model its own reply
-            # was served on (a route the model wait switched to included); a
-            # reply that names none keeps the sent one.
-            "model": str(usage.get("resolved_model") or ("" if session else getattr(slot, "model", "")) or ""),
+            **({"physical_dispatch_observed": True} if dispatched and (dispatch_evidence is True or usage.get("delegated_run_id")) else {}),
+            # APPLIED honesty: a session shows the model its engine's final attempt
+            # resolved, an api row the one its own reply named (``api_reply_model``; a
+            # route the model wait switched to included). Neither the request's label
+            # nor the accounting target the reply is priced under (``resolved_model``)
+            # names what answered: a reply that names none leaves the model unknown.
+            "model": str(usage.get("resolved_model") or "") if session else reported,
             # No scalar "effort": keep host-send evidence and the engine's
             # sourced report separate from the requested row below.
             "verdict_method": str(usage.get("verdict_method") or ""),
@@ -796,13 +803,12 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
             effective["profile_id"] = str(usage["applied_profile"])
         if usage.get("applied_access"):
             effective["access"] = str(usage["applied_access"])
-        if not session and usage.get("provider"):
-            effective["provider"] = str(usage["provider"])  # the provider that reply was served by
-        if not session and getattr(actor, "status", "") == "error" and usage.get("physical_dispatch_observed") is True:
-            if "resolved_model" in usage:
-                effective["model"] = usage["resolved_model"] or ""
-            if "provider" in usage:
-                effective["provider"] = usage["provider"]  # None is an observed gap, not the requested route
+        if not session:
+            if getattr(actor, "status", "") == "error" and usage.get("physical_dispatch_observed") is True:
+                effective.update({"provider": usage["provider"]} if "provider" in usage else {})  # None remains an observed gap
+                effective["model"] = usage.get("resolved_model", effective["model"]) or ""
+            elif usage.get("provider"):
+                effective["provider"] = str(usage["provider"])  # the provider that reply was served by
         if not dispatched:
             # Nothing was witnessed sending: no route, model, verdict or account to
             # claim. ``requested`` below keeps the configured row intact.
@@ -827,6 +833,7 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
                 "processing_preference": str(getattr(slot, "processing_preference", "") or ""),
             },
             "effective": effective,
+            **({"reported_model": reported} if reported else {}),
             **({"effort": dict(usage["effort"])} if isinstance(usage.get("effort"), dict) else {}),
             "capability_delta": usage.get("capability_delta") or [],
             "status": str(getattr(actor, "status", "") or ""),
@@ -857,12 +864,12 @@ def collected_slot_execution(seat: Dict[str, Any], raw: Dict[str, Any], *, surfa
     session's delegated route, a resolved model or provider), never a configured default or a price."""
     from types import SimpleNamespace
 
-    from ouroboros.review_execution_projection import api_review_dispatch_evidence
+    from ouroboros.review_execution_projection import api_reply_model, api_review_dispatch_evidence
 
     usage, state = raw.get("usage"), str(raw.get("operation_state") or "")
     sent = api_review_dispatch_evidence(usage, operation_state=state) if isinstance(usage, dict) else False
     if sent is None:
-        sent = bool(str(usage.get("delegated_route") or "") or str(usage.get("resolved_model") or usage.get("provider") or ""))
+        sent = bool(usage.get("delegated_route") or usage.get("resolved_model") or usage.get("provider") or api_reply_model(usage))
     if sent is not True:
         return {}
     requested = seat.get("requested") if isinstance(seat.get("requested"), dict) else {}
@@ -954,15 +961,15 @@ def reviewer_slot_last_executions() -> Dict[str, Any]:
 
 
 def public_slot_executions(entries: Dict[str, Any]) -> Dict[str, Any]:
-    """The slot-execution receipts as a gateway payload shows them (``GET /api/review-pool``): each seat's
-    measured cost the way the review card names it, ``cost: {kind, usd}``, never the retired ``cost_usd``
-    alias (frozen contracts §11.4). The receipts themselves keep their ledger spelling."""
+    """GET /api/review-pool shows review-card ``cost: {kind, usd}`` (§11.4), never ``cost_usd``.
+    Keep the stored receipts and their money intact."""
+    from ouroboros.review_execution_projection import public_slot_execution
     from ouroboros.review_projection import _seat_cost
 
-    return {slot: {**{key: value for key, value in entry.items() if key not in ("cost_usd", "cost_kind")},
-                   "cost": _seat_cost(entry)}
-            if isinstance(entry, dict) and {"cost_usd", "cost_kind"} & entry.keys() else entry
-            for slot, entry in (entries or {}).items()}
+    return {slot: {**{key: value for key, value in shown.items() if key not in ("cost_usd", "cost_kind")},
+                   "cost": _seat_cost(shown)}
+            if isinstance(shown, dict) and {"cost_usd", "cost_kind"} & shown.keys() else shown
+            for slot, entry in (entries or {}).items() for shown in (public_slot_execution(entry),)}
 
 
 __all__ = [

@@ -446,9 +446,17 @@ flowchart LR
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
-  in `data/state/skills/<name>/deps.json`. Its Python venv names the app's interpreter: after
-  the app moves or brings another Python minor, Enable or the next startup re-points or rebuilds
-  it; until then the skill's Python is refused, never swapped for another interpreter.
+  in `data/state/skills/<name>/deps.json`. On the app's host Python specs install with the app's own pip, at least
+  26.2.2; an older one (a failed dependency sync) is not run, and the Python install fails until an Update or restart
+  syncs it. A venv the installer makes starts with that pip, which the skill may change; an existing venv keeps
+  whatever pip it has. A bare `python`/`python3` step runs the venv's interpreter; before the venv exists (a `download`
+  listed first) both come from PATH, else the app's interpreter, and `pip` only from PATH. A work container's image
+  makes and fills its venv with its own `python3` and pip ([DEPLOYMENT](DEPLOYMENT.md)). A recent pip refuses some
+  old packages whose version or metadata breaks today's standards; such a package needs a newer release. The venv
+  names that interpreter: after the app moves or brings another Python minor, Enable or the next startup re-points or
+  rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
+  host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
+  if interrupted after creation or pip seeding.
   In-process extension scopes are non-reentrant: no-dependency handlers of
   DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
   run one at a time (your callbacks stay sequential, as under the old
@@ -1250,8 +1258,8 @@ also defer a core-only wake decision after capture. Retry the same event on HTTP
 
 Signal logic and its parameters belong to the connector's own settings. The host performs the existing fact
 membership matching, stores no new Place field, and does not match message text. A signal does not manufacture
-`mention`, addressed status or owner identity. The existing bot rule is unchanged: bot events require
-`from_bot` selected, and `from_bot` itself is an OR wake reason, not merely a gate requiring another selected match.
+`mention`, addressed status or owner identity. On `/presence/turn`, checked kinds match text from people and bots alike.
+`from_bot` adds every bot message. A bot needs `from_bot` selected both at `/call/open` and when its voice turn starts.
 
 ```yaml
 facts: [mention, {id: signal.words, label: "Words you chose appear (connector setting)"}]
@@ -1295,7 +1303,9 @@ Each entry has exactly nonblank `id` and `label` strings (at most 200 characters
 Invalid event identity returns 400 `presence_identity_invalid`. The voice line, owner match, focused
 Safety facts and delivery stamp read the event snapshot only; an undeclared event has no identity.
 Outside that focus, Safety and own-wake text use the first valid identity among the place's newest 50
-captured arrivals, or none. The sheet requests its `account_id` on the declared status route, for identity and readiness;
+captured arrivals, or none. Own-account suppression (below) needs `event.identity.sends_as` and the
+actor id; a connector that predates `presence_identity` leaves its own posts to the configured wake
+kinds like any other participant. The sheet requests its `account_id` on the declared status route, for identity and readiness;
 Connect omits it to list instances. Return only that account, never a neighbor. An optional response `account_id`
 must match the query; older responses without it remain supported. The server never dispatches a connector route for a place view, focus, Safety check or own wake.
 Neither carrier adds fields to `places.json`.
@@ -1391,7 +1401,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   relation points at a specific message the watched identity wrote; membership of a thread the
   watched identity started or wrote in is `my_thread`, never `reply_to_me` (a thread root's author
   is not a reply target). A new discussion is not a
-  `new_issue`; `any_message` is the generic alternative. Bots require an explicit bot wake item.
+  `new_issue`; `any_message` is the generic alternative. For text, `from_bot` adds every bot message to the other checked kinds. A bot's voice call requires it.
   The focus frame (`prompts/FOCUS.md`) states these facts to the mind in plain words and never a
   verdict about whom the message is for; that judgment stays with the mind.
 - Optional `event.message.mentions`: `[{"id": str, "name": str|null, "is_self": bool}]`, every account the
@@ -1423,7 +1433,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   Kind `state_change` marks a change, not new words: state-only action (empty `text`) or revision (exact current
   words; another author's ride `forward_origin`); an older connector's `message.previous_source_event_id`
   (the revised observation) reads the same, `edited_at` alone never does. With no actor id a change never wakes,
-  whatever the wake list says: background for a live author or sole reader (a bot's only under `from_bot`), else
+  whatever the wake list says: background for a live author or sole reader, a bot's change the same as a person's, else
   heard (`change_actor_unknown`; `/identity` `presence_change_context: 1`).
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
@@ -1452,7 +1462,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   has no id; `kind: user` does not mean the owner. `event.thread_id` is the proven conversation, empty when
   unresolved. Invalid: 400 `presence_reaction_invalid`. After Paused/Off it settles `silent`
   (`reaction_context_only`), never a focus or retry, whatever the wake list says; a live author of a resolved
-  target's conversation hears it as background (a bot only under `from_bot`), which ends no wait and reopens no
+  target's conversation hears it as background, a bot's reaction the same as a person's, which ends no wait and reopens no
   final. `/identity` `presence_reaction_context: 1` (strictly that integer; an older host has no such key) promises
   this for `schema_version: 1` and tells a connector to send it; without it a connector keeps reactions locally and
   never replays them, live or as history: `/presence/history` refuses a whole batch holding one, recording none of
@@ -1562,8 +1572,8 @@ owner-paused and money-paused work receives nothing and is not resumed. Each arr
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.
-Paused, Off/Panic and a bot event without a bot wake item stay heard only. The mail carries the
-arrival's text, source event id, exact `message` and `conversation` facts, observed `facts` and
+Paused and Off/Panic stay heard only. A bot can wake a live author under the same rules as a person; a wake grants
+no permission to speak. The mail carries the arrival's text, source event id, exact `message` and `conversation` facts, observed `facts` and
 attachments. An attached `transport_queue` keeps every fact but its `events` there, completeness
 included. The mail's `context_source_ref` then names the arrival's room row by its exact address:
 `memory_read(source_ref=…)` returns the facts recorded with it, the whole snapshot included, and the
@@ -1628,7 +1638,7 @@ Delegated children still escalate to their parent.
 For promised work without an event, `start_task` and `schedule_followup`
 retain the Presence carrier and resource/control semantics. Starts and
 independent schedules require `destination`: `place` keeps this path; `owner`
-starts private work, or refuses a schedule so that private root can schedule
+starts private work, or refuses a schedule so private root can schedule
 itself. Scheduled roots deliver via connector tools, never polling the old
 event or their final text; they read the conversation's current previous turn.
 Any turn of the place lists, reads and withdraws its related follow-ups,
@@ -2106,19 +2116,20 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Its additive `prepare_session(options)` defaults to None for older hosts; a supporting host returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` indicating canonical arrivals delivered on adoption. The additive `ContextUpdate.respond` defaults to true; false delivers catch-up history without asking for another answer. Providers opt in with `LiveSession.silent_context_updates=True`; its absent/false default preserves sequential renewal for older implementations. The additive host operation `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; its old-host default is false, and returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received: a fresh fit holds those rows, a native resume writes them before their pointer (old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
+`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
 The host owns admission, current canonical history, ordinary context fitting, tools,
-mailbox, accounting and Stop. The feature owns call state, media, captions, language
-choices and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
-refits current rows and schemas through the ordinary window ladder. Feature instructions
-then owner instructions are included in the fit. Known overflow refuses with a typed
-sentence if the ladder cannot fit it. Provider windows use the route's ordinary density
+mailbox, accounting and Stop. The feature owns call state, media, captions, languages
+and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
+refits current rows and schemas through the ordinary window ladder. Feature then owner
+instructions are in the fit. Known overflow the ladder cannot fit refuses
+with a typed sentence. Provider windows use the route's ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
-windows use raw chars/4; Grok usage excludes instructions and never teaches density.
-The sealed wire, including provider language additions, is budgeted before opening. Fresh candidates use the shared source-view remedies, memory floor, seed and exact oldest-whole-row physical cut; a provider must never independently shorten the selected input. Pricing is read-only, includes its passive room fact, and publishes its exact reader only for the selected candidate. Usable response exposure is hashed off the media loop from a snapshot of actually delivered rows; queued data is not exposure.
+windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
+the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
+The sealed wire, including provider language additions, is budgeted before opening. Fresh candidates use the shared source-view remedies, memory floor, seed and exact oldest-whole-row physical cut; a provider must never independently shorten the selected input. Pricing is read-only, includes its passive room fact and publishes its exact reader only for the chosen candidate. Usable response exposure is hashed off the media loop from a snapshot of delivered rows, never queued data.
 The final physical guard honours the route reserve. The first full candidate also tries
 to leave one eighth for work through the ordinary ladder; missing room starts with a
-notice when input plus reserve still fits. Reconnects measure remaining room without
+notice if input plus reserve fits. Reconnects measure remaining room without
 charging another start. Opened prefixes become ordinary observed views for
 `compact_context`; the driver applies queued authored views through the shared text
 application at its quiet boundary and reconnects with the measured result.
@@ -2133,12 +2144,12 @@ time. For optional delivery evidence, shared `JsonSession.hold_context` and `hol
 The factory's `observe("usage", raw)` reports JSON
 `{"usage": {...}, "raw_usage": {...}}` for that physical connection; `close()` emits
 its final sample before returning. Samples and responses share one watermark. The call's
-own thread writes connection samples to the ledger, so the call loop never waits on those
-writes; a connection keeps one valid sample waiting, which takes in its next. A connection's close
+own thread writes connection samples to the ledger, so the call loop never waits on
+them; a connection keeps one valid sample waiting, which takes in its next. A connection's close
 waits for its own samples and fails if one could not be written; the money check reads what
 is written. The host
 settles growth after Stop/budget exhaustion without admitting work or inventing responses;
-response IDs dedupe across the call, including resumed connections. Reservations
+response IDs dedupe across the call and resumed connections. Reservations
 survive reconnects; final call teardown abandons responses without a receipt.
 `billable_audio_seconds` remains evidence.
 The host uses the retained exact LiteLLM quote. Unpriced
@@ -2151,12 +2162,12 @@ handler may await `record_fact`. A control ending the batch still leaves each ca
 effects keep exact results, an interrupted call states an unknown outcome, the rest say they did not start, then
 `tool_batch` raises that control. Each handler's start reads the call's own end, so Stop or End taken meanwhile starts
 nothing more (End records the same rows, raising nothing). Native outputs answer only the issuing conversation; a fresh
-one holds the unit in setup, and a refused fit ends the call typed `context_capacity`. `tool_batch` returns a list-compatible
+fit holds the unit in setup; if refused, the serving one gets it as one host fact. `tool_batch` returns a list-compatible
 `ToolBatch`; forward its `silent` ids in `ToolOutputs.silent`. `observe_context(row)`
 records a labelled peer observation without private host access. Final captions are
 durable immediately; whole-turn checkpoints are coalesced. The server's host-attributed
 `call:<call_id>:open` fact answers the owner's admitted action; the feature sends
-`Respond(host.opening)` once per call, including across reconnections.
+`Respond(host.opening)` once per call, across reconnections.
 
 `renewal_due()` uses held input and observed growth against the route reserve/window.
 Provider-specific audio-drop policy stays in the provider. `renewal_ready` carries
@@ -2166,7 +2177,10 @@ a forced switch waits for it, and a loss with it set gives a fresh session the h
 `input_started` may name a `response_id` already begun for its words when no VAD start preceded them, so that response
 answers them. History keeps speaking order: a spoken row follows the owner's words begun before its response and never
 waits for words begun after it; owner rows are never held. Words are counted by `input_started`, which may name the
-`item_id` their transcript will carry (transcripts of different utterances can land in any order). A final owner
+`item_id` their transcript will carry (transcripts of different utterances can land in any order). An optional `audio_ms`
+on `input_started`, on `input_done`, or on a final owner caption that arrives before its `input_done` places that
+boundary on the audio sent on this connection; without it a meeting caption is named only when every frame its words
+could cover agrees. A final owner
 caption closes the words of its item; one whose item was never named closes the oldest open words that no item names;
 a converted batch that leaves nothing said or awaiting recognition closes them all. A provider that names an item owes
 it one final owner caption: when recognition fails, an empty one, which closes the words and writes no row. A native resume needs a handle published after the open calls and last native result; one history outran
@@ -2181,9 +2195,10 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 
 ```python
 def register(api):
-    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills
-    # catalog names all of them; enable_tools("<skill name>") loads, in one call, the member
-    # schemas this task can see that fit the request.
+    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
+    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
+    # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
         "search",
         handler=do_search,
@@ -2234,6 +2249,13 @@ def register(api):
     # failed read locks fields and Save; reopen the form to retry. Password
     # fields are never pre-filled, so treat an empty password on save as
     # "unchanged". Reference: skills/telegram/plugin.py, GET+POST settings/save.
+    # Submit always POSTs the field values as JSON to the component's route
+    # (a fieldless action is never read first and POSTs {}); Settings ignores
+    # `method` and `target`, so a GET-only route answers 405. Beside the button
+    # appears the answer's `message`, else a summary of its `{state}` objects,
+    # else "Saved." ("Status checked." for a status form, below); a non-2xx
+    # answer, `error` or `ok: false` shows as a failure. A `json` component
+    # shows only its own `value`/`data`, never an answer.
     # A form whose fields are all disabled is a status (Telegram's Connection):
     # its neutral button checks again (busy_label) and refills them from the
     # POST answer, announcing no save; a disabled textarea is shown whole.
@@ -2241,7 +2263,7 @@ def register(api):
         "config",
         title="Search settings",
         schema={"components": [
-            {"type": "form", "route": "config/save", "method": "POST", "fields": [...]},
+            {"type": "form", "route": "config/save", "fields": [...]},
         ]},
     )
 
@@ -2451,6 +2473,16 @@ skill's health record, once it exists, keeps that permission open and dated, and
 is told. Only a success that lists it in
 `permissions_available` (`{"ok": true, "permissions_available": ["accessibility"], ...}`) closes it: a skill that
 reports refusals but never what is available keeps the line open.
+
+### Attaching an image to a result
+
+A successful extension tool (`ext_…`) result whose JSON carries `"auto_attach_image": "<local path>"`, and that
+does not report its own failure (`TOOL_REPORTED_FAILURE`), attaches that image in the same round, sparing a
+`view_image` call (the bundled `unix_computer_use` screenshot uses it). MCP result text never attaches this way.
+The file passes `view_image`'s own checks: a root `view_image` may read (relative means the task's workspace),
+an image by its bytes, at most 20 MiB. Failure never fails the call; the path stays in the result. Routes that
+cannot see images get a caption or placeholder. Optional `auto_attach_source` names the capture target, so a
+newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 
@@ -3372,7 +3404,7 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. Note that the adapter
+translation pipeline. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 

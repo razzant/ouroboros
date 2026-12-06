@@ -338,6 +338,29 @@ def test_gi_extension_takes_libpython_only_from_its_own_interpreter(tmp_path):
         linked('_gi.so', "/x/_gi.so: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found\n", interpreter)
 
 
+def test_native_qualification_hands_evidence_back_before_it_widens_permissions():
+    """#3619: the build container ran as root and wrote the AppImage and its
+    evidence into the runner's directory, so the runner user cannot chmod what
+    it does not own. The ownership hand-back must precede the permission
+    widening that lets the unprivileged qualifier user write there."""
+    import yaml
+
+    workflow = yaml.safe_load((REPO / '.github/workflows/linux-appimage-native.yml').read_text(encoding='utf-8'))
+    exercise = next(step['run'] for step in workflow['jobs']['native']['steps']
+                    if step.get('name', '').startswith('Exercise actual AppImage '))
+    evidence = '"$RUNNER_TEMP/ob688-evidence"'
+    commands = [line for line in exercise.splitlines()
+                if line.startswith(('sudo chown ', 'chmod ')) and line.endswith(f' {evidence}')]
+    assert commands == [
+        f'sudo chown -R "$(id -u):$(id -g)" {evidence}',
+        f'chmod -R a+rwX {evidence}',
+    ]
+    # The desktop container runs as the unprivileged qualifier user: without the
+    # widened permissions it cannot write its own evidence.
+    recipe = (REPO / 'packaging/appimage/native-qualification.Dockerfile').read_text()
+    assert 'USER qualifier' in recipe
+
+
 def test_native_recipe_uses_only_the_signed_ordinary_archive():
     import re
 

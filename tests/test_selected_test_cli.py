@@ -37,17 +37,17 @@ def refuse_long_pytest_launches(monkeypatch, limit=WINDOWS_COMMAND_LINE):
     """Refuse a pytest launch whose command line reaches ``limit`` characters, as Windows does (WinError 206)
     before the program starts: this platform takes such a line, so the guard is what makes a long scope fail
     here. Returns the argv of every pytest launch that was accepted."""
-    real, accepted = subprocess.Popen, []
+    # Preserve the class identity used by the tracked Git launcher to choose containment.
+    original_init, accepted = subprocess.Popen.__init__, []
 
-    class Bounded(real):
-        def __init__(self, args, *rest, **options):
-            if list(args[1:3]) == ["-m", "pytest"]:
-                if len(subprocess.list2cmdline(args)) >= limit:
-                    raise FileNotFoundError(2, "[WinError 206] The filename or extension is too long")
-                accepted.append(list(args))
-            super().__init__(args, *rest, **options)
+    def bounded_init(self, args, *rest, **options):
+        if list(args[1:3]) == ["-m", "pytest"]:
+            if len(subprocess.list2cmdline(args)) >= limit:
+                raise FileNotFoundError(2, "[WinError 206] The filename or extension is too long")
+            accepted.append(list(args))
+        return original_init(self, args, *rest, **options)
 
-    monkeypatch.setattr(subprocess, "Popen", Bounded)
+    monkeypatch.setattr(subprocess.Popen, "__init__", bounded_init)
     return accepted
 
 

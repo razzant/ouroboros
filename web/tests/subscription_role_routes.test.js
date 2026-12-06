@@ -40,7 +40,23 @@ test('each delivery owner retains its own kind and account field', () => {
     assert.deepEqual(validateAvailableSubagentsSetting(roster()), []);
 });
 
-test('subscription source choices round-trip and do not hide a saved undiscovered source', () => {
+test('the setup catalog projects the local choice without changing the same-source draft pin', () => {
+    const draft = roster(), { route: edited } = draft.items[0];
+    edited.target_id = routeTargetFromModel(edited, 'gpt-test (local)');
+    const local = { kind: 'api_model', target_id: `${route().target_id} (local)` };
+    assert.deepEqual(validateAvailableSubagentsSetting(draft), []);
+    assert.match(parseAvailableSubagentsSetting(draft).error, /account pin on an API route/, 'raw saved values stay strict');
+    const prepared = buildAvailableSubagentsSetting(draft);
+    assert.deepEqual(prepared.items[0].route, local);
+    const parsed = parseAvailableSubagentsSetting(JSON.stringify(prepared));
+    assert.equal(parsed.error, '');
+    assert.deepEqual(parsed.setting.items[0].route, local);
+    assert.equal(edited.credential_profile_id, route().credential_profile_id);
+    edited.target_id = routeTargetFromModel(edited, 'gpt-test');
+    assert.deepEqual(buildAvailableSubagentsSetting(draft), roster());
+});
+
+ test('subscription source choices round-trip and do not hide a saved undiscovered source', () => {
     assert.equal(encodeRouteChoice({ route: route() }), 'subscription:opaque-source');
     assert.deepEqual(decodeRouteChoice('subscription:opaque-source'), { kind: 'api_model', source: 'opaque-source' });
     const groups = routeChoiceGroups({ modelSources: sources, harnesses: [{ id: 'cursor' }] });

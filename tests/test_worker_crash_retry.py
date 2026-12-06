@@ -24,7 +24,17 @@ from tests._worker_recovery_helpers import _make_worker
 @pytest.fixture(autouse=True)
 def _isolate_worker_crash_state(tmp_path, monkeypatch):
     """Crash history is process-global and must not leak between serial tests."""
+    import importlib
+
     import supervisor.workers as workers
+
+    # Tests below patch ``ouroboros.task_results.{load,write}_task_result``. A module the reap path
+    # imports lazily for the first time inside such a patch binds the MagicMock for the rest of the
+    # process (``from ouroboros.task_results import write_task_result``), so a later test's park
+    # projection wrote to a mock and its card stayed ``running`` (supervisor.park_confirmation, #4820).
+    # Import them here, before any patch, so every test sees the real functions it did not patch.
+    for module in ("ouroboros.task_status", "supervisor.events_task_done", "supervisor.park_confirmation"):
+        importlib.import_module(module)
 
     import queue as stdqueue
     import supervisor.queue as q
@@ -666,12 +676,13 @@ def test_deep_self_review_crash_emits_task_done_event(tmp_path):
     assert task_done_events[0]["status"] == "failed"
 
 
-def _reserved_job(tmp_path, monkeypatch, *, exitcode=1, attempt=1, child=False):
+def _reserved_job(tmp_path, monkeypatch, *, exitcode=1, attempt=1, child=False, task=None):
     import queue as stdqueue
     import supervisor.queue as q
     import supervisor.workers as W
 
-    task = _make_task('saved-terminal', attempt=attempt)
+    if task is None:
+        task = _make_task('saved-terminal', attempt=attempt)
     if child:
         from ouroboros.headless import prepare_task_drive
 
@@ -696,6 +707,117 @@ def _reserved_job(tmp_path, monkeypatch, *, exitcode=1, attempt=1, child=False):
     assert W.RUNNING[task['id']] is meta
     assert worker.reaping and worker.busy_task_id == task['id']
     return job, events
+
+
+@pytest.mark.parametrize("outcome", ["retry", "origin-paused", "unreadable"])
+def test_scheduled_crash_retry_does_not_wait_under_q(tmp_path, monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ouroboros import delegate_recovery, headless, owner_hurry
+    from ouroboros.owner_pause import install_fence, read_fence
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue as q, queue_schedules as schedules, task_reaper as reaper, workers as w
+    from supervisor.schedule_lifecycle import patch_scheduled_task
+    from tests.test_retry_pause_stop_transfer import _Drained, _ReapPump
+
+    origin, sid, tid = "origin-3787", "edit-3787", "crash-3787"
+    write_task_result(tmp_path, origin, "running", root_task_id=origin)
+    schedules._write_scheduled_tasks({"tasks": [{
+        "id": sid, "name": "Before", "source": "task_followup", "last_task_id": tid,
+        "followup_origin": {"task_id": origin, "root_task_id": origin},
+        "trigger": {"type": "cron", "expr": "0 0 * * *"},
+        "task": {"type": "task", "text": "Synthetic"},
+    }]}, tmp_path)
+    task = q.enqueue_task({**_make_task(tid), "root_task_id": tid, "metadata": {"schedule_id": sid}})
+    assert not task.get("_admission_blocked")
+    q.PENDING.remove(task)  # the fake worker took this admitted attempt
+    write_task_result(tmp_path, tid, "running", task_attempt=1)
+    job, events = _reserved_job(tmp_path, monkeypatch, task=task)
+    pump = _ReapPump()
+    monkeypatch.setattr(reaper, "reap_queue", pump)
+    monkeypatch.setattr(q, "_reap_queue", pump)
+    monkeypatch.setattr(reaper, "_deferred_reap_jobs", [])
+    monkeypatch.setattr(headless, "prepare_terminal_task_files",
+                        lambda *_a: {"terminal_source_present": False})
+    handoff, reset = MagicMock(return_value={}), MagicMock()
+    monkeypatch.setattr(delegate_recovery, "prepare_worker_crash_handoff", handoff)
+    monkeypatch.setattr(owner_hurry, "retry_reset", reset)
+
+    entered, release, acquire_entered = Event(), Event(), Event()
+    table, write = schedules._scheduled_tasks_path(tmp_path), schedules.atomic_write_json
+    acquire = schedules.acquire_exclusive_file_lock
+
+    def slow_write(path, *a, **kw):
+        if path == table and not entered.is_set():
+            assert not q._queue_lock._is_owned()
+            entered.set()
+            assert release.wait(15)
+        return write(path, *a, **kw)
+
+    def observe_acquire(path, **kw):
+        if path == table.with_name(table.name + ".lock"):
+            acquire_entered.set()
+        return acquire(path, **kw)
+
+    def pump_once():
+        with pytest.raises(_Drained):
+            reaper.reaper_loop()
+
+    monkeypatch.setattr(schedules, "atomic_write_json", slow_write)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        edit = pool.submit(patch_scheduled_task, sid, {"name": "After"},
+                           reason="test", actor="owner:test", drive_root=tmp_path)
+        try:
+            assert entered.wait(5)
+            monkeypatch.setattr(schedules, "acquire_exclusive_file_lock", observe_acquire)
+            pump.put(job)
+            recovering = pool.submit(pump_once)
+            assert acquire_entered.wait(5)
+            peer = pool.submit(q.enqueue_task, _make_task("unrelated-3787"))
+            assert not peer.result(timeout=3).get("_admission_blocked")
+            recovering.result(timeout=3)
+            assert not edit.done(), "B completed before the writer released the sidecar"
+            assert w.RUNNING[tid] is job["meta"] and job["worker"].reaping
+            assert reaper._deferred_reap_jobs == [job] and events.empty()
+            assert load_task_result(tmp_path, tid)["status"] == "interrupted"
+            w.respawn_worker.assert_not_called()
+            if outcome == "origin-paused":
+                pause, _ = install_fence(tmp_path, origin, request_id="o1-origin-pause")
+            w.ensure_workers_healthy()
+            w.ensure_workers_healthy()
+            assert pump.qsize() == 1
+            reconstruct, cost_reads = w.reconstruct_task_cost, []
+            monkeypatch.setattr(w, "reconstruct_task_cost",
+                                lambda *a, **k: cost_reads.append(a) or reconstruct(*a, **k))
+            pump_once()  # another health pass sees contention, never prepares or increments again
+            assert reaper._deferred_reap_jobs == [job] and events.empty()
+            assert cost_reads == [], "a pass that writes no outcome reads no cost ledger"
+        finally:
+            release.set()
+        assert edit.result(timeout=5)["name"] == "After"
+    if outcome == "unreadable":
+        table.write_bytes(b"{broken")
+    w.ensure_workers_healthy()
+    pump_once()
+    assert not reaper._deferred_reap_jobs and tid not in w.RUNNING
+    assert handoff.call_args.kwargs["new_attempt"] == 2
+    handoff.assert_called_once()
+    reset.assert_called_once()
+    w.respawn_worker.assert_called_once_with(0, expected_worker=job["worker"])
+    retried = [row for row in q.PENDING if row["id"] == tid]
+    if outcome == "retry":
+        assert [row["_attempt"] for row in retried] == [2] and events.empty()
+    else:
+        assert not retried
+        result = load_task_result(tmp_path, tid)
+        assert result["reason_code"] == "worker_crash_retry_admission_blocked"
+        if outcome == "unreadable":
+            assert table.read_bytes() == b"{broken"
+            assert "origin_owner_paused" not in result["result"]
+        else:
+            assert read_fence(tmp_path, origin)["fence_id"] == pause["fence_id"]
+            assert schedules.load_schedule_store(tmp_path)["tasks"][0]["followup_wait"] == "origin_owner_paused"
 
 
 def test_dead_detection_queues_without_result_reads_or_cost_scans(tmp_path, monkeypatch):

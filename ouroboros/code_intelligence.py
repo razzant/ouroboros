@@ -701,37 +701,38 @@ def _path_fact(repo_root: pathlib.Path, path: pathlib.Path) -> FileFact:
     return FileFact(rel, "", stat_size, _language(path), 0, disposition=disposition)
 
 
-def _file_fact(repo_root: pathlib.Path, path: pathlib.Path) -> FileFact:
+def _file_fact(repo_root: pathlib.Path, path: pathlib.Path, *,
+               raw: bytes | None = None, digest: str = "") -> FileFact:
     admitted = _path_fact(repo_root, path)
     if admitted.disposition != "not_parsed":
         return admitted
     rel = admitted.path
-    try:
-        raw = work_domain.read_bytes(path, limit=_MAX_INDEX_FILE_BYTES + 1)
-    except work_domain.WorkDomainUnsettled:
-        raise
-    except OSError as exc:
-        return FileFact(rel, "", 0, _language(path), 0, disposition=f"read_error:{exc}")
+    if raw is None:
+        try:
+            raw = work_domain.read_bytes(path, limit=_MAX_INDEX_FILE_BYTES + 1)
+        except work_domain.WorkDomainUnsettled:
+            raise
+        except OSError as exc:
+            return FileFact(rel, "", 0, admitted.language, 0, disposition=f"read_error:{exc}")
     if len(raw) > _MAX_INDEX_FILE_BYTES:
-        return FileFact(rel, "", len(raw), _language(path), 0, disposition="oversized")
-    digest = hashlib.sha256(raw).hexdigest()
-    lang = _language(path)
+        return FileFact(rel, "", len(raw), admitted.language, 0, disposition="oversized")
+    digest = digest or hashlib.sha256(raw).hexdigest()
     token_est = max(1, len(raw) // 4)
     if b"\0" in raw[:4096]:
-        return FileFact(rel, digest, len(raw), lang, token_est, disposition="binary")
+        return FileFact(rel, digest, len(raw), admitted.language, token_est, disposition="binary")
     text = raw.decode("utf-8", errors="replace")
     local_imports = _ImportFacts()
-    if lang == "python":
+    if admitted.language == "python":
         symbols, imports, syntax_error, calls = _python_facts(text, pathlib.PurePosixPath(rel), import_facts=local_imports)
         import_method = "python ast"
         if syntax_error or text.encode("utf-8") != raw:
             # Preserve partial-tree import syntax in invalid Python as well.
             local_imports = _ImportFacts()
-            parsed = _treesitter_facts(text, lang, raw=raw, import_facts=local_imports)
+            parsed = _treesitter_facts(text, admitted.language, raw=raw, import_facts=local_imports)
             local_imports.complete &= parsed is not None
             import_method = "tree-sitter/python" if parsed is not None else ""
         return FileFact(
-            rel, digest, len(raw), lang, token_est,
+            rel, digest, len(raw), admitted.language, token_est,
             syntax_error=syntax_error,
             symbols=symbols,
             imports=imports,
@@ -740,31 +741,31 @@ def _file_fact(repo_root: pathlib.Path, path: pathlib.Path) -> FileFact:
             import_facts_complete=local_imports.complete,
             import_facts_method=import_method,
         )
-    if lang in _TS_LANGUAGES:
-        ts = _treesitter_facts(text, lang, raw=raw, import_facts=local_imports)
+    if admitted.language in _TS_LANGUAGES:
+        ts = _treesitter_facts(text, admitted.language, raw=raw, import_facts=local_imports)
         if ts is not None:
             symbols, ts_imports, syntax_error, calls = ts
             # JS/TS keep their dedicated import + route extraction (route detection
             # is framework-shaped, not a tags concern); symbols/calls now come from
             # tree-sitter instead of the old per-line regex.
-            if lang in {"javascript", "typescript"}:
+            if admitted.language in {"javascript", "typescript"}:
                 imports = extract_js_imports(text)
                 routes = extract_routes(text)[:50]
             else:
                 imports = ts_imports
                 routes = []
             return FileFact(
-                rel, digest, len(raw), lang, token_est,
+                rel, digest, len(raw), admitted.language, token_est,
                 syntax_error=syntax_error, symbols=symbols, imports=imports,
                 routes=routes, call_sites=calls,
                 import_facts=local_imports.rows,
                 import_facts_complete=local_imports.complete,
-                import_facts_method=f"tree-sitter/{_TS_LANGUAGES[lang]}",
+                import_facts_method=f"tree-sitter/{_TS_LANGUAGES[admitted.language]}",
             )
     # A known code language without grammar/tree-sitter, or an unknown suffix: no outline parser
     # ran, so surface a VISIBLE structural-unavailable disposition, never an indexed empty
     # outline or a silent guess. The text still participates in occurrence evidence.
-    return FileFact(rel, digest, len(raw), lang, token_est, disposition=f"structural_unavailable:{lang}")
+    return FileFact(rel, digest, len(raw), admitted.language, token_est, disposition=f"structural_unavailable:{admitted.language}")
 
 
 def _name_absent(name: str, raw: bytes, language: str) -> bool:
@@ -846,7 +847,7 @@ def build_code_inventory(
         if not work_domain.is_file(path) and not (work_domain.kind(path) == "link"):
             continue
         rel = path.relative_to(root).as_posix()
-        # Admit containment/name/size before cache validation, so an oversized cache entry never forces a hash read.
+        # This pass's bytes and, when present, its hash feed the parser; after OSError the earlier read retry remains.
         raw, cached_file = None, cached_by_path.get(rel)
         admitted = _path_fact(root, path) if cached_file is not None or (parse and name) else None
         if admitted is not None and admitted.disposition == "not_parsed":
@@ -856,17 +857,16 @@ def build_code_inventory(
                 raise
             except OSError:
                 pass
-        if (cached_file is not None and raw is not None
-                and len(raw) <= _MAX_INDEX_FILE_BYTES
-                and cached_file.language == _language(path)
-                and (cached_file.disposition != "indexed"
-                     or cached_file.language == "python" or cached_file.language in _TS_LANGUAGES)
-                and cached_file.sha256 == hashlib.sha256(raw).hexdigest()):
+        cache_comparable = (cached_file is not None and raw is not None
+                            and len(raw) <= _MAX_INDEX_FILE_BYTES and cached_file.language == admitted.language
+                            and (cached_file.disposition != "indexed"
+                                 or cached_file.language == "python" or cached_file.language in _TS_LANGUAGES))
+        if cache_comparable and cached_file.sha256 == (digest := hashlib.sha256(raw).hexdigest()):
             files.append(cached_file)
         elif parse and name and raw is not None and len(raw) <= _MAX_INDEX_FILE_BYTES and _name_absent(name, raw, admitted.language):
             files.append(replace(admitted, disposition="name_absent"))
         else:
-            files.append(_file_fact(root, path) if parse else _path_fact(root, path))
+            files.append(_file_fact(root, path, raw=raw, digest=digest if cache_comparable else "") if parse else _path_fact(root, path))
     inventory = CodeInventory(
         schema_version=CODE_INTELLIGENCE_SCHEMA_VERSION,
         repo_root=str(root),

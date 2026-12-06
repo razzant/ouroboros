@@ -34,6 +34,7 @@ def test_a_carried_turns_heartbeat_reports_its_carriers_own_size_to_the_lane_cen
     from supervisor.worker_chat_lane import CarrierTurn
 
     monkeypatch.setattr(update_generation_facts, "_rss", lambda: (812 * MIB, "peak"))
+    monkeypatch.setattr(conversation_lane, "IS_MACOS", False)  # the plain beat (macOS adds its provenance: below)
     monkeypatch.setattr(cost_projection, "live_root_cost_projection", lambda *a, **k: {})
     task = {"id": "turn-v", "type": "task", "chat_id": 1, "project_id": "p", "_execution_owner": dict(CARRIED),
             "_conversation_prepare": {"admitted_at": time.time(), "reply_expected": False}}
@@ -60,8 +61,9 @@ def test_a_carried_turns_heartbeat_reports_its_carriers_own_size_to_the_lane_cen
     _handle_task_heartbeat({**beat, "ts": _stamp(5), "_carrier_rss": {"rss_bytes": 3, "rss_measure": "peak"}}, ctx)
     _handle_task_heartbeat({"type": "task_heartbeat", "task_id": "job", "phase": "running", "ts": _stamp(),
                             "_carrier_rss": {"rss_bytes": 9 * MIB, "rss_measure": "peak"}}, ctx)
-    assert carrier_slot.rss == {"rss_bytes": 812 * MIB, "rss_measure": "peak"}  # an older beat never overwrites
-    assert project.rss == {"rss_bytes": 9 * MIB, "rss_measure": "peak"} and len(pushed) == 3
+    size = lambda slot: (slot.rss["rss_bytes"], slot.rss["rss_measure"], slot.rss["task_id"])  # noqa: E731
+    assert size(carrier_slot) == (812 * MIB, "peak", "turn-v")  # an older beat never overwrites
+    assert size(project) == (9 * MIB, "peak", "job") and len(pushed) == 3
 
     # The census the per-minute row carries: every carrier, the spare before its first turn's beat included.
     monkeypatch.setattr(workers, "WORKERS", ctx.WORKERS)
@@ -70,6 +72,63 @@ def test_a_carried_turns_heartbeat_reports_its_carriers_own_size_to_the_lane_cen
     from ouroboros import server_liveness
 
     assert server_liveness._load_sections()["conversation_lane"] is conversation_lane.carrier_vitals
+
+
+def test_a_carried_turn_on_macos_sizes_its_carrier_once_its_context_is_in_it_and_its_beats_stay_heartbeat_sizes(
+        tmp_path, monkeypatch):
+    """The conversation lane's own producer (``CarrierTurn``, its endpoint and beats) and the server's consumers, with
+    the carrier's reader substituted: its first frame from ``requested`` on carries its size, once (``context_built``
+    is too early); its beats, before and after, stay the lane's heartbeat sizes, the frame sets only the slot's loaded
+    size, and a newer larger current beat counts as that loaded process's growth."""
+    from ouroboros import cost_projection
+    from supervisor import conversation_lane, pool_admission
+    from supervisor.events_worker_reports import _handle_task_heartbeat
+    from supervisor.log_addressing import task_event_queue
+    from supervisor.worker_chat_lane import CarrierTurn
+
+    sizes = iter([100 * MIB, 900 * MIB, 950 * MIB])
+    # Early beat, loaded reading, later growth: do not depend on the resolution of the host clock.
+    monkeypatch.setattr(conversation_lane, "time", SimpleNamespace(monotonic=iter((10, 20, 30)).__next__))
+    monkeypatch.setattr(conversation_lane, "IS_MACOS", True)
+    monkeypatch.setattr(conversation_lane, "os", SimpleNamespace(getpid=lambda: 1007))  # the carrier slot's process
+    monkeypatch.setattr(conversation_lane, "carrier_rss",
+                        lambda: {"rss_bytes": next(sizes), "rss_measure": "footprint"})
+    monkeypatch.setattr(cost_projection, "live_root_cost_projection", lambda *a, **k: {})
+    task = {"id": "turn-v", "type": "task", "chat_id": 1, "project_id": "p", "_execution_owner": dict(CARRIED),
+            "_conversation_prepare": {"admitted_at": time.time(), "reply_expected": False}}
+    sent: list = []
+    carrier = CarrierTurn(task, tmp_path, SimpleNamespace(put=sent.append), worker_id=7)
+    try:
+        endpoint = task_event_queue(SimpleNamespace(put=sent.append), task, **carrier.hooks())
+        endpoint.put({"type": "task_heartbeat", "task_id": "turn-v", "phase": "start", "ts": _stamp(10)})
+        endpoint.put({"type": "log_event", "data": {"type": "context_building_finished", "task_id": "turn-v"}})
+        endpoint.put({"type": "main_llm_call_state", "task_id": "turn-v", "llm_call_id": "c", "phase": "started"})
+        endpoint.put({"type": "task_heartbeat", "task_id": "turn-v", "phase": "running", "ts": _stamp()})
+    finally:
+        carrier.ended()
+    phases = [frame for frame in sent if frame.get("type") == "direct_turn_phase"]
+    beats = [frame for frame in sent if frame.get("type") == "task_heartbeat"]
+    measured = phases[-1]["_carrier_rss"].pop("at")  # when this process measured itself
+    assert [(frame["phase"], frame.get("_carrier_rss")) for frame in phases] == [
+        ("context_built", None),
+        ("requested", {"rss_bytes": 900 * MIB, "rss_measure": "footprint", "loaded": True, "pid": 1007})]
+    phases[-1]["_carrier_rss"]["at"] = measured
+    assert [{key: value for key, value in beat["_carrier_rss"].items() if key != "at"} for beat in beats] == [
+        {"rss_bytes": size, "rss_measure": "footprint", "pid": 1007, "phase_generation": ""}
+        for size in (100 * MIB, 950 * MIB)], "a macOS beat names its process and handoff, dated by its measurement"
+
+    slot = _slot(7, busy="turn-v")
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS={7: slot}, bridge=SimpleNamespace(push_log=lambda row: None),
+                          RUNNING={"turn-v": {"task": task, "worker_id": 7, "started_at": time.time() - 30}})
+    _handle_task_heartbeat(beats[0], ctx)
+    for frame in phases:
+        conversation_lane.handle_direct_turn_phase(frame, ctx)
+    assert {key: slot.rss[key] for key in ("rss_bytes", "rss_measure", "task_id")} == {
+        "rss_bytes": 100 * MIB, "rss_measure": "footprint", "task_id": "turn-v"} and slot.rss["at"] < measured
+    assert slot.loaded_rss == {"rss_bytes": 900 * MIB, "rss_measure": "footprint", "pid": 1007, "task_id": "turn-v",
+                               "phase_generation": "", "at": measured}
+    _handle_task_heartbeat(beats[1], ctx)
+    assert slot.rss["rss_bytes"] == 950 * MIB and pool_admission.loaded_size(slot) == 950 * MIB
 
 
 def _journal(root, *rows):

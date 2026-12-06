@@ -172,6 +172,28 @@ test('onLifecycle hears each lifecycle end, changed projection or not; never a s
     assert.equal(ends, 3, 'destroy releases the socket and its listeners');
 });
 
+test('a place notice on the lifecycle socket reads nothing of the skills: only onPlaceChange hears it', async () => {
+    const reads = client([{}, {}, {}]);
+    const store = createContributionsStore({ client: reads });
+    const handlers = new Map();
+    const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); } };
+    let ends = 0, places = 0;
+    store.onLifecycle(() => { ends += 1; });
+    store.onPlaceChange?.(() => { places += 1; });
+    store.attach({ ws, target: new EventTarget() });
+    await tick();
+    assert.equal(reads.calls.length, 1, 'the boot read');
+    handlers.get('extension_lifecycle')({ type: 'extension_lifecycle', skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+    await tick();
+    assert.equal(reads.calls.length, 1, 'no read of the contributions');
+    assert.equal(ends, 0, 'Skills, Widgets and Settings hear no lifecycle');
+    assert.equal(places, 1, 'Circles hears it');
+    handlers.get('extension_lifecycle')({ type: 'extension_lifecycle', skill: 'ouroboros', action: 'enable' });
+    await tick();
+    assert.deepEqual([reads.calls.length, ends, places], [2, 1, 1], 'any other lifecycle notice is a skill\'s');
+    store.destroy();
+});
+
 function room(initial = '') {
     let text = initial;
     const composer = {

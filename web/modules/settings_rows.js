@@ -51,7 +51,7 @@ export const ROWS = [
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Shell commands and scripts are read first too. File edits are not.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
@@ -59,11 +59,11 @@ export const ROWS = [
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Shell commands and scripts are read first too. File edits are not.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'permissions:rules', keys: [], page: 'permissions', fold: false,
-        name: 'Your rules', meta: 'Ouroboros reads them every time; the Supervisor reads them before actions.', more: '',
+        name: 'Your rules', meta: 'Ouroboros reads them every time; the Supervisor reads them when it checks an action.', more: '',
         control: { kind: 'door', to: 'rules' }, aliases: ['rules'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:supervisor', keys: [], page: 'permissions', fold: false,
         name: 'Supervisor model', meta: '', more: '',
@@ -154,7 +154,7 @@ export const ROWS = [
         meta: 'Chosen in a reply’s menu: Read aloud, then its voice.', more: '',
         control: { kind: 'door', to: 'main:context' }, aliases: ['voice', 'text to speech'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // This computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
+    // Host computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
     { id: 'computer:autostart', keys: [], page: 'computer', fold: false, name: 'Start when I sign in', meta: '', more: '',
         control: { kind: 'custom', as: 'switch' }, aliases: ['Start on sign-in', 'autostart', 'startup'], writer: 'host', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_DESKTOP_KEEP_RUNNING', keys: ['OUROBOROS_DESKTOP_KEEP_RUNNING'], page: 'computer', fold: false,
@@ -218,13 +218,17 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_AUTONOMY', keys: ['OUROBOROS_CONSCIOUSNESS_AUTONOMY'], page: 'dashboard:consciousness', fold: false,
         name: 'How far it goes', meta: '', more: '',
         control: { kind: 'strip', options: [{ value: 'observe', label: 'Advises' }, { value: 'act', label: 'Acts' },
-            { value: 'full', label: 'Evolves' }] },
-        aliases: ['Autonomy', 'Consciousness autonomy'],
+            { value: 'full', label: 'Changes itself' }] },
+        aliases: ['Autonomy', 'Consciousness autonomy', 'Changes itself', 'Evolves'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
-        control: { kind: 'pair', unit: 's', min: 60, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] },
-        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval'],
+        // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
+        // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
+        control: { kind: 'pair', min: 60, units: [
+            { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
+            { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
+        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
         writer: 'wakeRange', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'dashboard:consciousness', fold: false,
         name: 'Own tasks at once', meta: 'Zero: it thinks and writes, and starts no tasks.', more: '',
@@ -247,7 +251,7 @@ export const ROWS = [
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'consciousness-safety', keys: [], page: 'dashboard:consciousness', fold: false,
-        name: 'Its actions are checked', meta: '', more: '',
+        name: 'Safety checks', meta: '', more: '',
         control: { kind: 'door' },
         aliases: [],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
@@ -267,7 +271,7 @@ export const ROWS = [
     { id: 'OUROBOROS_POST_TASK_EVOLUTION', keys: ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'],
         page: 'dashboard:evolution', fold: false,
         name: 'After finishing your tasks', meta: '', more: '',
-        control: { kind: 'custom', options: [{ value: 'off', label: 'Off' }, { value: 'llm', label: 'After each task' },
+        control: { kind: 'custom', options: [{ value: 'off', label: 'Never' }, { value: 'llm', label: 'After each task' },
             { value: 'every_n', label: 'Every N tasks' }] },
         aliases: ['Post-Task Self-Evolution', 'Every N Tasks', 'evolution cadence'],
         writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: '' },
@@ -340,14 +344,16 @@ export const ROWS = [
         aliases: ['Refresh all', 'Refresh catalog'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Settings › Models (model_roles.js): the rows around the roles, then the fold. The roles themselves are lines
-    // the page draws (HAND_WRITTEN). Context is the room's: the door shows the install's value and opens Main.
+    // Settings › Models (model_roles.js): the rows around the roles, then the fold; how images reach a model stands
+    // under Vision model among the roles. The roles themselves are lines the page draws (HAND_WRITTEN). Context is
+    // the room's: the door shows the install's value and opens Main.
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,
-        name: 'Images for models without vision', meta: 'Auto asks a vision model to describe them.',
+        name: 'Images for models', meta: 'Auto asks a vision model to describe them.',
         more: 'Auto sends images unless the model says it has no vision; then a vision model writes a caption, or a short note takes the image’s place. Always send sends them even then; an image the provider refuses becomes a note. Always describe replaces every image with a caption. Leave out replaces it with a note and starts no caption work. The local model and GigaChat cannot carry images in any mode.',
         control: { kind: 'select', options: [{ value: 'auto', label: 'Auto' }, { value: 'caption', label: 'Always describe' },
             { value: 'inline', label: 'Always send' }, { value: 'off', label: 'Leave out' }] },
-        aliases: ['Image Input', 'Caption', 'Inline', 'Pictures for models that cannot see'],
+        aliases: ['Images for models without vision', 'When a model cannot read images', 'Image Input', 'Caption', 'Inline',
+            'Pictures for models that cannot see'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:context', keys: [], page: 'models', fold: false,
         name: 'Context', meta: 'Set under the message field in Main. Project rooms and running work keep their own.', more: '',
@@ -383,6 +389,13 @@ export const ROWS = [
         control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_STANDING_TOOLS', keys: ['OUROBOROS_STANDING_TOOLS'], page: 'models', fold: true,
+        name: 'Standing tools from task start',
+        meta: 'Extra built-in tool or extension skill names loaded in Low and Max from task start (comma-separated). Nano keeps its compact set.',
+        more: 'Tools outside the standing set stay callable from round one via call_tool without changing the request tools array. Applies to new tasks.',
+        control: { kind: 'text' },
+        aliases: ['Standing tools', 'Schemas from task start', 'Tool residency', 'OUROBOROS_STANDING_TOOLS'],
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
     // Settings › Models › Local model (settings_local_model.js): what Start launches. A saved change applies when
     // the local model is stopped and started again, never by restarting Ouroboros.
@@ -397,18 +410,18 @@ export const ROWS = [
         aliases: ['GGUF Filename (for HF repos)', 'GGUF Filename'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_CONTEXT_LENGTH', keys: ['LOCAL_MODEL_CONTEXT_LENGTH'], page: 'models/local', fold: false,
-        name: 'Context length', meta: 'Tokens the model is started with. 0 starts it with 65536.', more: '',
+        name: 'Context length', meta: 'Tokens the model is started with. 0 starts it with 80000.', more: '',
         control: { kind: 'number', min: 0 },
         aliases: ['Context Length'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_N_GPU_LAYERS', keys: ['LOCAL_MODEL_N_GPU_LAYERS'], page: 'models/local', fold: true,
-        name: 'Layers on the GPU', meta: '-1 puts every layer there.', more: '',
+        name: 'Layers on the GPU', meta: '-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor.', more: '',
         control: { kind: 'number', min: -1 },
         aliases: ['GPU Layers (-1 = all)', 'GPU Layers'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_PORT', keys: ['LOCAL_MODEL_PORT'], page: 'models/local', fold: true,
         name: 'Port', meta: 'Where the local model listens on this computer.', more: '',
-        control: { kind: 'number', min: 1, max: 65535 },
+        control: { kind: 'number', min: 1, max: 65535, integer: 'exact' },  // as Start reads it (`launchPort`)
         aliases: ['Local model port'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_CHAT_FORMAT', keys: ['LOCAL_MODEL_CHAT_FORMAT'], page: 'models/local', fold: true,
@@ -456,13 +469,13 @@ export const ROWS = [
     // rows of the same kind that the page learns of when it reads. The legacy base address stands in the fold of the
     // OpenAI key's page.
     { id: 'GITHUB_TOKEN', keys: ['GITHUB_TOKEN'], page: 'accounts', fold: false,
-        name: 'GitHub token', meta: 'Pull requests, issues and its own repository.', more: '',
+        name: 'GitHub token', meta: 'Gives tools access to issues and pull requests without connecting a code copy.', more: '',
         control: { kind: 'secret' }, aliases: ['GitHub Token', 'Stored Secrets', 'Secrets', 'personal access token', 'PAT'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'GITHUB_REPO', keys: ['GITHUB_REPO'], page: 'accounts', fold: false,
-        name: 'GitHub repository', meta: 'Where Ouroboros keeps its own code, as owner/name.', more: '',
-        control: { kind: 'text', empty: 'none' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        name: 'GitHub code copy', meta: 'Optional destination for changes to Ouroboros itself.', more: '',
+        control: { kind: 'door', to: 'accounts/github-code' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OPENAI_BASE_URL', keys: ['OPENAI_BASE_URL'], page: 'accounts/key/openai', fold: true,
         name: 'Legacy base address', meta: 'An older OpenAI-style server reached with the OpenAI key. Empty uses OpenAI itself.',
         more: 'For installs that still use one. A new custom server gets its own key under OpenAI Compatible. '
@@ -492,6 +505,20 @@ export const HAND_WRITTEN = [
     { id: 'accounts:key:zai', keys: ['ZAI_API_KEY', 'ZAI_PLAN'], page: 'accounts/key/zai', name: 'Z.ai key', aliases: ['Z.ai (GLM)', 'GLM', 'More providers'] },
     { id: 'accounts:key:gigachat', keys: ['GIGACHAT_CREDENTIALS', 'GIGACHAT_SCOPE', 'GIGACHAT_USER', 'GIGACHAT_PASSWORD', 'GIGACHAT_BASE_URL', 'GIGACHAT_VERIFY_SSL_CERTS'],
         page: 'accounts/key/gigachat', name: 'GigaChat key', aliases: ['GigaChat', 'More providers'] },
+    // Claudexor engines (settings_computers.js): each saved server engine is a head opening its page
+    // (settings_engine_connections.js); a page's Accepts new sessions, Save and Remove write one entry of
+    // OUROBOROS_ENGINE_CONNECTIONS, and Connect binds the owner's trust to the checked store (OUROBOROS_ENGINE_TRUST).
+    { id: 'OUROBOROS_ENGINE_CONNECTIONS', keys: ['OUROBOROS_ENGINE_CONNECTIONS'], page: 'engines', name: 'Claudexor engines',
+        meta: 'Where Claude Code, Codex, Cursor and subscription models run. Models paid by key use no engine.',
+        aliases: ['Add engine', 'Computers', 'Remote engine', 'SSH', 'VPS', 'Server', 'Claudexor'], writer: 'generic' },
+    { id: 'OUROBOROS_ENGINE_TRUST', keys: ['OUROBOROS_ENGINE_TRUST'], page: 'engines', name: 'Trusted engines',
+        meta: 'The engine each trust was given to, as its check proved it', aliases: [], writer: 'generic' },
+    // Where new sessions start (remote_placement): the engines' default and each agent's own Engine field.
+    { id: 'OUROBOROS_NEW_SESSIONS_COMPUTER', keys: ['OUROBOROS_NEW_SESSIONS_COMPUTER'], page: 'engines', name: 'Default engine for agents',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.',
+        aliases: ['Engine', 'Computer', 'Run on server'], writer: 'generic' },
+    { id: 'OUROBOROS_SUBAGENT_COMPUTERS', keys: ['OUROBOROS_SUBAGENT_COMPUTERS'], page: 'agents', name: 'Engine',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.', aliases: ['Computer'], writer: 'generic' },
     // Extensions › MCP servers: the list of tool servers, a head each; a head's switch and a server's Save write one entry.
     { id: 'MCP_SERVERS', keys: ['MCP_SERVERS'], page: 'tools', name: 'MCP servers', aliases: ['MCP Servers', 'Add server', 'Tool servers'], writer: 'generic' },
     // Settings › Models: a line per role, each opening its own page. The routes of Main, Light and the Safety
@@ -504,9 +531,9 @@ export const HAND_WRITTEN = [
     { id: 'models:light', keys: ['OUROBOROS_MODEL_LIGHT', 'USE_LOCAL_LIGHT'], page: 'models', name: 'Light',
         meta: 'Small jobs: titles, summaries, quick checks.', aliases: ['Light model'], writer: 'checker' },
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
-        meta: 'Reads a step before it runs. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
-    { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision',
-        meta: 'Describes images for models without vision.', aliases: ['Vision model'], writer: 'generic' },
+        meta: 'Checks selected actions before they run. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
+    { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision model',
+        meta: 'Describes images for models without vision.', aliases: ['Vision'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
@@ -517,8 +544,9 @@ export const HAND_WRITTEN = [
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of
 // Settings (`to`: a path or a door id). `glyph` names its picture; the tabs Settings had are aliases, so search still
-// finds them. `reads` names the sources its answer comes from, read again when its page is left or saved (the home's
-// READS; a row of this device's choices reads none, the device is asked at every repaint).
+// finds them, and a title its page had is `was`, which the rows on that page answer to as well. `reads` names the
+// sources its answer comes from, read again when its page is left or saved (the home's READS; a row of this device's
+// choices reads none, the device is asked at every repaint).
 export const HOME_ROWS = [
     { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
     { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
@@ -529,6 +557,8 @@ export const HOME_ROWS = [
     { id: 'home:permissions', group: 'Limits', name: 'Permissions and checks', to: 'permissions', glyph: 'shield', aliases: ['Behavior', 'Access', 'Safety', 'Review'], reads: ['settings'] },
     { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'dashboard:costs', glyph: 'wallet', aliases: ['Budget', 'Spending'] },
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
+    // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
+    { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
     // Extensions holds skills and MCP servers (extensions.js): Settings keeps one door to it, found by the names its
     // pages and the Skills and Tools rows had.
     { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'page:skills', glyph: 'skills',
@@ -538,7 +568,7 @@ export const HOME_ROWS = [
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
     { id: 'home:updates', group: 'System', name: 'Updates', to: 'dashboard:updates', glyph: 'refresh', aliases: ['Update channel'] },
     { id: 'home:storage', group: 'System', name: 'Storage', to: 'dashboard:storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'] },
-    { id: 'home:computer', group: 'System', name: 'This computer', to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
+    { id: 'home:computer', group: 'System', name: 'Host computer', was: ['This computer'], to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 
 // Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills

@@ -62,11 +62,51 @@ def persisted(tmp_path, history, fields=None):
     return pointer, reader, authored
 
 
+def resident_rows(messages, family="commit"):
+    """The newest valid copy of each resident row identity of ``family``, in the order the identities first
+    appeared: for the change family one contribution per review record, then the task accounts row."""
+    from ouroboros.review_history_view import _review_index_identity
+
+    newest = {}
+    for row in messages:
+        identity = _review_index_identity(row)
+        if identity is not None and identity[0] == family:
+            newest[identity] = row
+    return newest
+
+
+def record_view(messages, record_id):
+    """The resident view of one review record's newest part, as its producer wrote it (``_resident_view``)."""
+    from ouroboros.review_resident_rows import _resident_view
+
+    return dict(_resident_view(resident_rows(messages)[("commit", "record:" + record_id)]))
+
+
+def commit_view(messages):
+    """The task's change dispute as resident now, merged from its newest parts in producer order (records, then the
+    task accounts): each read back as its producer wrote it, every address keyed apart per row."""
+    from ouroboros.review_resident_rows import _resident_view
+
+    rows = sorted(resident_rows(messages).items(), key=lambda item: item[0][1] == "accounts")
+    merged = {"decision_rows": [], "addresses": {}}
+    for n, (_identity, row) in enumerate(rows):
+        current = dict(_resident_view(row))
+        for decision in current.get("decision_rows") or []:
+            source = decision.get("source") if isinstance(decision, dict) else None
+            merged["decision_rows"].append({**decision, "source": f"{n}:{source}"} if isinstance(source, str)
+                                           and source in current["addresses"] else decision)
+        merged["addresses"].update({f"{n}:{key}": value for key, value in current["addresses"].items()})
+        merged.update({key: value for key, value in current.items()
+                       if key not in ("decision_rows", "addresses", "record_subjects")})
+    return merged
+
+
 def same_decisions(current, history):
     """The resident row's decisions, read back through a display if it has one (``_expanded_view``), equal the
     producer's verbatim as canonical JSON (``true`` is not ``1``); each ``source`` key names an address entry bound
     to the same immutable source (an unbound source stays as the producer wrote it)."""
-    from ouroboros.review_history_view import _decision_ref, _expanded_view
+    from ouroboros.review_history_view import _decision_ref
+    from ouroboros.review_resident_rows import _expanded_view
 
     rows, original = _expanded_view(current).get("decision_rows") or [], history["decision_rows"]
     assert len(rows) == len(original), (len(rows), len(original))
@@ -291,8 +331,8 @@ def test_no_review_updates_or_sources_do_not_require_review_state(tmp_path, monk
         pytest.fail("Unrelated authored context must not open review task state")
     monkeypatch.setattr(task_results, "load_task_result", forbidden)
     empty = SimpleNamespace()
-    assert view.review_context_updates(empty) == ([], {})
-    assert view.review_context_updates(empty, families={}) == ([], {})
+    assert view.review_context_updates(empty) == []
+    assert view.review_context_updates(empty, families={}) == []
     account = capsule([])
     meta = account["content"][0]["_context_capsule"]
     meta["unit_id"] = "view:ordinary"

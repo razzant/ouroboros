@@ -71,10 +71,11 @@ def projected_proposals(environ: Mapping) -> dict:
     return echo if isinstance(echo, dict) else {}
 
 
-# The digest of every settings value this process tree's projection left in the environment as its own, handed
-# down beside the echo. The loader never reads it; a skill read does (``skill_environ``), so a value this tree mirrored
-# from an earlier document, in this process or one it inherited from, never passes for an operator's variable there.
+# Projected value digests (or explicit absence), handed down beside the proposal echo. Skill reads use this record
+# to distinguish mirrors from the operator's variables; the settings loader also uses it for the two worker caps.
+# Their shadowed launch inputs are non-secret values, kept alongside the digests for the lifetime of the process tree.
 PROJECTED_SETTINGS_ENV = "OUROBOROS_PROJECTED_SETTINGS"
+_SHADOWED_CAP_INPUTS = "_shadowed_cap_inputs"
 NETWORK_PASSWORD_KEY = "OUROBOROS_NETWORK_PASSWORD"
 LAUNCHER_RESET_PROTECTION_ENV = "OUROBOROS_LAUNCHER_RESET_PROTECTION"
 
@@ -137,7 +138,34 @@ def _value_digest(value: str) -> str:
 
 def projected_settings(environ: Mapping) -> dict:
     """Values this process tree last projected, by digest."""
-    return _projection_record(environ) or {}
+    record = _projection_record(environ) or {}
+    record.pop(_SHADOWED_CAP_INPUTS, None)
+    return record
+
+
+def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw: Mapping | None = None) -> dict:
+    """Launch inputs for the live worker caps, even while a saved number or blank shadows them.
+
+    These two non-secret inputs ride the existing projection record to child processes. A changed variable is
+    independent; an unchanged mirror (including a projected absence) is not a launch choice of its own.
+    Without a record, equality with the already-read document is the legacy mirror convention; a known
+    empty record distinguishes an independent launch input even when it matches the saved number.
+    """
+    from ouroboros.settings_scales import OWNER_NUMBERS
+
+    record = _projection_record(environ) if record is None else record
+    shadowed = record.get(_SHADOWED_CAP_INPUTS) if record else None
+    legacy = record is None and isinstance(raw, Mapping)
+    result = {}
+    for key in OWNER_NUMBERS:
+        value = environ.get(key)
+        if record and key in record and record[key] == (None if value is None else _value_digest(value)):
+            prior = shadowed.get(key) if isinstance(shadowed, dict) else None
+            value = prior if isinstance(prior, str) else None
+        elif legacy and (saved := raw.get(key)) not in (None, "") and value == str(saved):
+            value = None
+        result[key] = value
+    return result
 
 
 def drop_projection(environ) -> None:
@@ -146,10 +174,12 @@ def drop_projection(environ) -> None:
         ours, echo = projected_settings(environ), projected_proposals(environ)
         if not ours and not echo:
             return
+        caps = operator_cap_inputs(environ)
         for key, digest in ours.items():
             value = environ.get(key)
             if value is not None and _value_digest(value) == digest:
                 del environ[key]
+        environ.update({key: value for key, value in caps.items() if value is not None})
         environ[PROJECTED_SETTINGS_ENV] = "{}"
         environ[PROJECTED_PROPOSALS_ENV] = json.dumps(
             {key: value for key, value in echo.items() if environ.get(key) == value}, sort_keys=True)
@@ -199,7 +229,8 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
             echo[key] = after
     environ[PROJECTED_PROPOSALS_ENV] = json.dumps(echo, sort_keys=True)
     document, reading, record = _read_document(), {}, {}
-    for key in exported:
+    caps = operator_cap_inputs(before, record=prior, raw=document[0] if document else None)
+    for key in exported - caps.keys():
         value = environ.get(key)
         if value is None:
             continue
@@ -210,6 +241,12 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
                        or _left_to_operator(key, value, previous, before, settings, document, reading)))
         if not theirs:
             record[key] = _value_digest(value)
+    for key, original in caps.items():
+        if (value := environ.get(key)) == original:
+            continue
+        record[key] = _value_digest(value) if value is not None else None
+        if original is not None:
+            record.setdefault(_SHADOWED_CAP_INPUTS, {})[key] = original
     environ[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
 
 
@@ -292,14 +329,34 @@ def runtime_setting(key: str, default=None):
         served, value = live_setting(key, default)
         if served:
             return effective_value(key, value)
+    return entry_setting(key, default)
+
+
+def entry_setting(key: str, default=None, environ: Mapping | None = None):
+    """The read a key keeps where no live view answers it: a next-task key from the task's snapshot, else the process
+    environment, or ``environ`` (a copy taken earlier) for a rule that must read one moment. Deployment policy last.
+
+    The task's snapshot outranks a scoped route reading's pinned environment just as it outranks the process's: every
+    route key is a next-task key, so a reader handed one environment and a reader that finds the scope's own answer a
+    task's key from the same place (``route_choice.live_reader``), and a later process projection cannot make the
+    capture and the dispatch seam name different endpoints for one task."""
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.route_choice import ROUTE_SETTING_KEYS, pinned_route_environ
+
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None and _next_task_setting(key):
         return effective_value(key, snapshot.environ.get(key, default))
-    return effective_value(key, os.environ.get(key, default))
+    if environ is None and key in ROUTE_SETTING_KEYS:
+        pinned = pinned_route_environ()
+        if pinned is not None:
+            return effective_value(key, pinned.get(key, default))
+    return effective_value(key, (os.environ if environ is None else environ).get(key, default))
 
 
 def runtime_environ() -> dict[str, str]:
     """Explicit child environment with this task's next-task settings overlaid."""
+    from ouroboros.settings_scales import OWNER_NUMBERS
+
     with SETTINGS_ENV_LOCK:
         env = dict(os.environ)
     # Launcher authority belongs only to the launcher-owned server process. A
@@ -310,12 +367,19 @@ def runtime_environ() -> dict[str, str]:
     env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None:
+        live_record = _projection_record(env)
         for key in _projected_keys() | snapshot.settings.keys():
             if _next_task_setting(key):
                 if key not in snapshot.environ:
                     env.pop(key, None)
                 else:
                     env[key] = snapshot.environ[key]
+        if live_record is not None:
+            # Live cap strings do not take the task overlay; their provenance must follow the same generation.
+            cap_entries = (*OWNER_NUMBERS, _SHADOWED_CAP_INPUTS)
+            merged = {k: v for k, v in (_projection_record(env) or {}).items() if k not in cap_entries}
+            merged.update({k: live_record[k] for k in cap_entries if k in live_record})
+            env[PROJECTED_SETTINGS_ENV] = json.dumps(merged, sort_keys=True)
     from ouroboros.deployment_policy import effective_environ
     from ouroboros.route_choice import live_environ_overlay
 
@@ -326,6 +390,7 @@ def runtime_environ() -> dict[str, str]:
 
 def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False) -> str:
     """Current room from lineage or admitted facts, never a working directory."""
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import RoomResolver, get_reserved_project
 
@@ -338,7 +403,9 @@ def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False)
     project = get_reserved_project(root, actor.get("project_id"), strict=True)
     if project:
         return project["id"]
-    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if actor.get("chat_id") else ""
+    # A chat outside the Project range names no Project room (``is_project_chat_id``): no registry read, and with it no
+    # read of the bindings that prove a missing registry's history, in a turn's unstarted preparation.
+    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if is_project_chat_id(actor.get("chat_id")) else ""
 
 
 def _with_cognition(snapshot: TaskSettingsSnapshot, cognition: Mapping) -> TaskSettingsSnapshot:
@@ -402,9 +469,13 @@ def captured_cognition() -> dict | None:
     snapshot = _TASK_SETTINGS.get()
     if snapshot is None:
         return None
-    cognition = cognition_from_settings(snapshot.environ)
+    raw_mode = snapshot.environ.get("OUROBOROS_CONTEXT_MODE") or snapshot.settings.get("OUROBOROS_CONTEXT_MODE", "max")
+    cognition = cognition_from_settings({**snapshot.environ, "OUROBOROS_CONTEXT_MODE": raw_mode})
     cognition.pop("subagents_mode")
-    marker = snapshot.environ.get("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")
+    marker = snapshot.environ.get(
+        "OUROBOROS_CONTEXT_MODE_AUTO_LOW",
+        "false" if not snapshot.environ.get("OUROBOROS_CONTEXT_MODE") else "",
+    )
     if cognition["context_mode"] == "low" and not owner_declared_low(marker):
         cognition["context_mode_auto_low"] = marker
     return cognition
@@ -543,8 +614,10 @@ def skill_environ() -> dict:
 
 def _without_our_mirrors(source: Mapping) -> dict:
     """``source`` without the values its own projection record (``projected_settings``) names as this tree's."""
-    ours = projected_settings(source)
-    return {key: value for key, value in source.items() if key not in ours or ours[key] != _value_digest(value)}
+    ours = _projection_record(source) or {}
+    clean = {key: value for key, value in source.items() if key not in ours or ours[key] != _value_digest(value)}
+    clean.update({key: value for key, value in operator_cap_inputs(source, record=ours).items() if value is not None})
+    return clean
 
 
 def skill_settings(settings_reader=None, *, strict: bool = False) -> dict:

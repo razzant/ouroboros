@@ -9,6 +9,7 @@ from ouroboros.projects_registry import create_project
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.store_import import run_legacy_reconcile
 from ouroboros.task_results import write_task_result
+from tests._bindings import load_bindings, save_bindings
 from tests._queue_state import gateway, read_state  # noqa: F401
 
 
@@ -414,11 +415,9 @@ def test_model_wait_without_current_owner_action_evidence_discloses_gap(tmp_path
 
 
 def test_main_actions_require_a_known_room_even_in_a_partial_census(tmp_path):
-    from ouroboros import projects_registry
-
     project = project_task(tmp_path)
     # One binding that cannot be read, and one to a Project the registry does not hold.
-    projects_registry._save_bindings(tmp_path, {"bindings": {"bad-parent": None, "moved-away": {
+    save_bindings(tmp_path, {"bindings": {"bad-parent": None, "moved-away": {
         "task_id": "moved-away", "project_id": "no-such-project", "project_chat_id": 4242}}})
     parked = {"phase": "budget_paused", "pause_cause": "budget", "can_resume": True}
     rows = [dict(parked, activity_id=task, chat_id=chat) for task, chat in (
@@ -707,8 +706,8 @@ def test_hidden_and_unreadable_neighbours_never_borrow_a_placed_rows_room(tmp_pa
     assert blind["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "survey"},
                                             {"reason": "action_room_unknown", "task_id": "helper"}]
     # One helper's ancestor binding is unreadable: that helper is the gap, its neighbours keep their rooms.
-    bindings = dict(projects_registry._load_bindings(tmp_path, fresh=True)["bindings"])
-    projects_registry._save_bindings(tmp_path, {"bindings": {**bindings, "torn": None}})
+    bindings = dict(load_bindings(tmp_path)["bindings"])
+    save_bindings(tmp_path, {"bindings": {**bindings, "torn": None}})
     torn = main_decisions_snapshot(tmp_path, [*rows, _parked("orphan", project_id=lane, parent_task_id="torn")], {})
     assert [row["task_id"] for row in torn["main_attention"]] == ["survey", "helper"]
     assert torn["main_attention_complete"] is False

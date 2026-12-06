@@ -70,18 +70,31 @@ class WindowRecord:
         the reply refuses such a request once, and that refusal proves the total."""
         return self.input_room(under_way=True)
 
+    @property
+    def admitted_floor(self) -> Optional[int]:
+        """The reply floor ``admitted`` charges the total: ``floor`` while nothing proves the total holds the reply,
+        None where it charges the whole reserve. With the limits it decides ``admitted`` at every reserve (a start
+        walk's key holds it: ``context_fit.build_context_fit_plan``)."""
+        return self.floor if self.total and self.total.source not in _REPLY_INSIDE else None
+
     def input_room(self, reply: int = 0, *, under_way: bool = False) -> Optional[int]:
-        """Compare the input limit whole, and charge any extra wire reserve only to a total.
+        """Input available for this request under its binding limit."""
+        return self.input_bound(reply, under_way=under_way)[0]
+
+    def input_bound(self, reply: int = 0, *, under_way: bool = False) -> tuple[Optional[int], Optional[WindowLimit], int]:
+        """Return the input available, the limit that decided it, and the reply charged to that limit.
 
         A total with unknown reply semantics keeps its existing under-way floor: a larger
         actual reply costs only what the admitting frame didn't already reserve.
         """
-        limits = [self.input.tokens] if self.input else []
         if self.total:
-            floor = (min(self.reserve, self.floor) if under_way and self.floor is not None
-                     and self.total.source not in _REPLY_INSIDE else self.reserve)
-            limits.append(max(0, self.total.tokens - floor) - max(0, reply - self.reserve))
-        return min(limits) if limits else None
+            floor = (min(self.reserve, self.admitted_floor) if under_way and self.admitted_floor is not None
+                     else self.reserve)
+            extra = max(0, reply - self.reserve)
+            room = max(0, self.total.tokens - floor) - extra
+            if self.input is None or room < self.input.tokens:
+                return room, self.total, floor + extra
+        return (self.input.tokens, self.input, 0) if self.input else (None, None, 0)
 
     @property
     def boundary(self) -> Optional[int]:
@@ -314,8 +327,10 @@ def signed_first_contact(physical, target, payload, reply_cap):
     if physical is None:
         return None
     planned = (physical.first_contact_plan or ("",))[0]
+    cap = planned.rpartition(":")[2]  # a reply the window rule raised past the planned one compares with no start
     compare = (planned and physical.view_kind == "owner_turn" and physical.rendered_mode in {"max", "low"}
-               and physical.preferred_mode in {"max", "low"} and physical.round_id)
+               and physical.preferred_mode in {"max", "low"} and physical.round_id
+               and not (cap.isdigit() and int(reply_cap) > int(cap)))
     actual = first_contact_scope(target, reply_cap, payload=payload) if planned else ""
     scope = actual if (compare and actual and payload.get("model") == target.get("resolved_model")
             and infer_tool_dialect(payload) == "function"
@@ -867,17 +882,21 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     accepted request of this conversation), passed only when measured and outside the Chat start-hint scope.
     A numberless refusal of a request sent inside the reply reservation of a stated total says that total holds the
     reply too, so it is recorded as the total's own refusal (``WindowRecord.admitted`` then charges the reserve).
+    A numberless refusal of a request whose numeric reply was raised past the Main reserve (#4392) records that whole
+    request as the refused total: the reply may alone have overrun the window, so its input is no refused size.
     Without a stated limit or a measured size a refusal adds no ceiling, and a refusal of one input string's
     length (``INPUT_STRING_LENGTH_CODES``) adds none at any size: it says nothing of the token window.
     A refusal recognised only by HTTP 413 or by a cited number equal to a declared limit (``UNTAUGHT_BASES``)
     writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
     limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
-    records nothing at any size either. Below an accepted input, a token limit teaches only a single-server route
+    records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
+    (#3334). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
     serving endpoint; its smaller statement sizes only this round (``loop_model_call._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
     from ouroboros import capability_evidence as ce
-    from ouroboros.context_budget import INPUT_STRING_LENGTH_CODES
+    from ouroboros.context_anchor import sent_reply_tokens
+    from ouroboros.context_budget import INPUT_STRING_LENGTH_CODES, MAIN_REPLY_RESERVE_TOKENS
 
     plan = observed_plan(plan, usage, candidate)
     if (plan is None or not getattr(plan, "window_witness_bound", True)
@@ -891,9 +910,12 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
         return False
     scope = observation_scope(plan)
     # A native Ollama refusal teaches only the load statement it was dispatched under, on its own scope.
-    if refusal.ollama_scope and (refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
+    if (refusal.nominal_window is not None or refusal.ollama_scope) and (
+            not scope or refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
         return False
     limit = refusal.token_window
+    if limit and refusal.store_kind == "unknown":
+        return False
     if not limit and refusal.retry_only:
         return False
     if not limit:
@@ -902,9 +924,10 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
             record, size = getattr(plan, "window_record", None), int(refused_input)
             total = record.total.tokens if record is not None and record.total else 0
             confirms = total - (record.reserve if record is not None else 0) < size <= total
+            raised = reply if (reply := sent_reply_tokens(candidate)) > MAIN_REPLY_RESERVE_TOKENS else 0
             if confirms or not chat:
                 record_observation(ce.canonical_evidence_root(), scope, basis=basis,
-                                   refused=total if confirms else size, kind="total" if confirms else "input",
+                                   refused=total if confirms else size + raised, kind="total" if confirms or raised else "input",
                                    read_sequence=refusal.ollama_read_sequence)
                 return True
         return False

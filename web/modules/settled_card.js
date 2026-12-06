@@ -279,7 +279,8 @@ export function attemptOf(row) {
     // The normal supervisor task_done frame names its physical owner instead of flattening its ordinal.
     const owner = row?.execution_owner;
     const ownerAttempt = row?.task_id && owner?.task_id === row.task_id ? owner.task_attempt : undefined;
-    return [row?.task_attempt, row?._attempt, witness?.task_attempt, witness?._attempt, ownerAttempt]
+    // A child's words saved without an end name the attempt whose ending their page shows on them (CLIENT_CONTRACT §5).
+    return [row?.task_attempt, row?._attempt, witness?.task_attempt, witness?._attempt, ownerAttempt, row?.outcome_attempt]
         .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
 }
 
@@ -298,9 +299,10 @@ export function selectCardAttempt(record, attempt) {
     if (record.causeHeld || record.collapsedActivity === record.wakeSummary) record.collapsedActivity = '';
     // Keep observed invocations, not the previous attempt's scalar estimates, as the running count.
     if (record.toolFold) record.toolFold.host = null;
-    const journal = record.toolFold && toolEvidenceView(record.toolFold);
+    const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
+    const journal = observed ? toolEvidenceView(record.toolFold) : null;
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
-        toolCalls: record.portalActivity?.tool_calls ?? (journal?.calls || null), toolErrors: journal?.calls ? journal.errors : null,
+        toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
         quietEffective: false, causeHeld: false, wakeSummary: '', collapsedActivityLead: '' });
 }
 
@@ -357,7 +359,7 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     const summary = facts.journal || (owned && (calls > 0 || errors > 0))
         ? noteToolHostMetrics(record, owned ? facts : { evidence: facts.evidence }) : null;
     if (summary) {
-        if (summary.calls > 0 || record.toolCalls != null) record.toolCalls = summary.calls;
+        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size) record.toolCalls = summary.calls;
         record.toolErrors = summary.errors;
     }
     return { owned, summary };

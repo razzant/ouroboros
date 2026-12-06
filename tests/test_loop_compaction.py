@@ -69,7 +69,7 @@ def _plan(*, preferred="max"):
         model="same-model", route_fp="route-a", preferred_mode=preferred, core_sha256="a" * 64,
         status="confirmed", stale=False,  # evidence-shaped, as ``is_known`` reads the real plan
         window_tokens=500_000, output_reserve_tokens=65_536,
-        projection=lambda _mode: SimpleNamespace(calibration_ratio=1.0),
+        projection=lambda _mode: SimpleNamespace(calibration_ratio=1.0, memory_facts={}),
         reproject_transcript=reproject, reproject_for_route=Mock(),
     )
     # The rebound plan names the selected mode, as the real projection does.
@@ -473,6 +473,36 @@ def test_a_fallbacks_reentry_reads_whether_the_round_already_changed_the_candida
     assert rescues == ([] if changes else ["chosen_bodies"])
 
 
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "capability-changed"])
+def test_a_capability_change_known_at_the_refusal_is_told_once_inside_the_refused_line(tmp_path, monkeypatch, changed):
+    """#4207: a capability change known at a size refusal is appended once before the passes; the target grows by
+    its measured price, so their input bound stays the refused line, and the retry carries it without a new read."""
+    from ouroboros import capability_breakage as breakage, loop, loop_model_call as lmc
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+
+    context = _ctx(tmp_path)
+    setattr(context.tools._ctx, breakage._TOLD, {"facts": {}, "mcp": True, "skills": True})
+    broken = {"mcp:docs": "calls unanswered since 2026-12-02T10:00:00+00:00 (synthetic)"} if changed else {}
+    reads, seen, sends = [], [], []
+    monkeypatch.setattr(breakage, "read_facts", lambda *_a, **_k: reads.append(1) or breakage.Observed(broken=dict(broken)))
+
+    def size(ctx):  # the synthetic estimate: one token a character
+        return sum(len(str(row.get("content") or "")) for row in ctx.messages)
+
+    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda ctx, **_k: _fit(estimated_input=10_000 + size(ctx)))
+    line = 10_000 + size(context) - 1_000  # the refused line: the estimate before, less the measured excess
+    monkeypatch.setattr(lmc, "_refusal_target", lambda *_a, **_k: (1_000, 0))
+    monkeypatch.setattr(lmc, "_apply_refusal_pass", lambda ctx, steps, fit, target, *_a, **_k: seen.append((
+        target, fit.measurement.estimated_input_tokens - target, [row.get(HOST_CONTEXT_KIND_KEY) for row in ctx.messages])) or True)
+    monkeypatch.setattr(loop, "_dispatch_round_model", lambda ctx, disposition, **kwargs: sends.append(kwargs) or (
+        {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0))
+    assert lmc._recover_context_overflow(context, _failed_capture(), 0)[0]["content"] == "fits"
+    (target, ceiling, kinds), = seen
+    price = len(breakage.change_text({}, breakage.Observed(broken=broken))[0])
+    assert ceiling == line and target == 1_000 + price and kinds.count(breakage.CHANGE_KIND) == int(changed)
+    assert len(reads) == 1 and sends[0]["tell_changes"] is False
+
+
 def test_unchanged_candidate_after_every_pass_gets_no_retry(tmp_path, monkeypatch):
     """Negative: when no step changes the candidate there is no paid retry at all; the round returns
     unanswered to the ordinary recovery with both passes spent."""
@@ -530,26 +560,66 @@ def test_a_fallback_candidate_in_the_same_round_walks_no_pass_again(tmp_path, mo
 
 @pytest.mark.parametrize("saved", [True, False])
 def test_the_measured_first_floor_retries_with_whole_books_or_maps(tmp_path, monkeypatch, saved):
-    """A measured first floor decides both books and memory before the next dispatch."""
+    """A first floor a stated number measured decides both books and memory before the next dispatch."""
     from ouroboros import capability_evidence as ce, loop, loop_model_call
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)  # a measured refusal is durable
     context = _ctx(tmp_path)
-    target = 520_000 - 480_000 + SLACK  # measured from the accepted floor
+    target = 520_000 + 65_536 - 500_000 + SLACK  # measured from the stated limit
     before = _fit(estimated_input=520_000, anchor_input=480_000, anchor_round=3, accepted_input=480_000)
     after = replace(before, measurement=replace(before.measurement, estimated_input_tokens=520_000 - target))
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([before, before, after]))
     monkeypatch.setattr(loop_model_call, "_run_emergency_address_pass",
                         lambda ctx, fit, *, rung, goal_tokens=None: SimpleNamespace(status="no_eligible"))
     coarsened = []
-    def floor(ctx, fit, *, saving=None, slack=0, telling_floor=False):
-        coarsened.append((saving, slack, telling_floor))
+    def floor(ctx, fit, *, saving=None, slack=0, telling_floor=False, measured=False):
+        coarsened.append((saving, slack, telling_floor, measured))
         if telling_floor and not saved:
             ctx.active_context_mode = 'low'
             ctx.messages[0] = {'role': 'system', 'content': 'LOW_SYSTEM'}
         return True
 
     monkeypatch.setattr(loop_model_call, "_coarsen_memory_view", floor)
+    monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: None)
+    sends = []
+
+    def dispatch(ctx, disposition, *, candidate_predicate=None, **_kwargs):
+        sends.append(candidate_predicate)
+        if len(sends) == 1:
+            ctx.accumulated_usage["_last_llm_provider_message"] = STATED
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+            return None, 0.0
+        assert candidate_predicate(_candidate_request(disposition, size=800))
+        return {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: _failed_capture())
+    msg, _cost, mode = loop._call_round_model(context)
+    assert msg["content"] == "fits" and len(sends) == 2
+    assert coarsened == [(target - SLACK, SLACK, True, True)]
+    assert mode == ('max' if saved else 'low') and context.messages[0]['content'] == f'{mode.upper()}_SYSTEM'
+    context.context_fit_plan.reproject_for_route.assert_not_called()  # no separate books rung
+
+
+def test_a_numberless_refusal_inside_the_reply_reservation_holds_its_tellings_and_keeps_its_measured_line(
+        tmp_path, monkeypatch):
+    """#4321 (review r1): a request sent inside the reply reservation of a stated total is refused with no number.
+    That total still sizes the passes, so the floor is asked the excess over it with the total's own eighth and its
+    line bounds the retry (#4207); but the total is the host's own inference, so the first floor holds memory at my
+    tellings instead of taking them for the Body Map's parts."""
+    from ouroboros import capability_evidence as ce, loop, loop_model_call
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)  # a measured refusal is durable
+    context = _ctx(tmp_path)
+    band = {"tokens": 300_000, "usable": 234_464, "admitted": 291_808}  # 300k total: its reserve, its reply floor
+    before = _fit(estimated_input=240_000, anchor_input=160_000, anchor_round=3, accepted_input=160_000)
+    before = replace(before, measurement=replace(before.measurement, window=band))
+    assert before.measurement.probes_reply_reservation
+    monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([before]))  # every count reads the band
+    monkeypatch.setattr(loop_model_call, "_run_emergency_address_pass",
+                        lambda ctx, fit, *, rung, goal_tokens=None: SimpleNamespace(status="no_eligible"))
+    coarsened = []
+    monkeypatch.setattr(loop_model_call, "_coarsen_memory_view", lambda ctx, fit, **order: coarsened.append(order) or True)
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: None)
     sends = []
 
@@ -565,10 +635,42 @@ def test_the_measured_first_floor_retries_with_whole_books_or_maps(tmp_path, mon
     monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
     monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: _failed_capture())
     msg, _cost, mode = loop._call_round_model(context)
-    assert msg["content"] == "fits" and len(sends) == 2
-    assert coarsened == [(target - SLACK, SLACK, True)]
-    assert mode == ('max' if saved else 'low') and context.messages[0]['content'] == f'{mode.upper()}_SYSTEM'
-    context.context_fit_plan.reproject_for_route.assert_not_called()  # no separate books rung
+    eighth = math.ceil(300_000 / RECLAIM_LOW_WATER_DIVISOR)
+    assert msg["content"] == "fits" and len(sends) == 2 and mode == "max"
+    assert coarsened == [{"saving": 240_000 + 65_536 - 300_000, "slack": eighth, "tellings_only": True, "measured": True}]
+
+
+def test_wake_prediction_then_provider_refusal_keeps_tellings_and_protects_chosen_reads(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from ouroboros import loop, loop_model_call as lmc
+
+    ctx = _ctx(tmp_path)
+    local = lmc._refused_candidate({**asdict(_failed_capture()), "predicted_free_tokens": -1_000,
+                                    "predicted_slack_tokens": 2_000})
+    fit = _fit(anchor_input=110_000, accepted_input=110_000)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *a, **kw: fit)
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: _failed_capture(size=900))
+    steps = []
+
+    def apply(ctx, step, fit, target, slack=None):
+        steps.append((step, ctx.refusal_policy["tellings_only"], ctx.refusal_policy["provider_refused"]))
+        return 1 if step == "floor" else None
+
+    sends = []
+    def dispatch(ctx, disposition, *, candidate_predicate, **kw):
+        size = 900 if not sends else 800
+        assert candidate_predicate(_candidate_request(disposition, size=size))
+        sends.append(size)
+        if len(sends) == 1:
+            ctx.accumulated_usage.update(_last_llm_error_kind="context_overflow", _last_llm_provider_message=NUMBERLESS)
+            return None, 0
+        return {"content": "fits"}, 0
+
+    monkeypatch.setattr(lmc, "_apply_refusal_step", apply)
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    msg, _, _ = lmc._recover_context_overflow(ctx, local, 0, prepared=lmc.WAKE_DELIVERY_STEP)
+    assert msg == {"content": "fits"} and sends == [900, 800]
+    assert steps == [(step, True, False) for step in lmc.REFUSAL_PASSES[0]]
 
 
 def test_already_low_overflow_never_emits_max_to_low_toast(tmp_path, monkeypatch):
@@ -580,7 +682,7 @@ def test_already_low_overflow_never_emits_max_to_low_toast(tmp_path, monkeypatch
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit(profile="owner_low", mode="low")]))
     monkeypatch.setattr(loop_model_call, "_run_emergency_address_pass",
                         lambda ctx, fit, *, rung, goal_tokens=None: SimpleNamespace(status="no_eligible"))
-    monkeypatch.setattr(loop_model_call, "_coarsen_memory_view", lambda ctx, fit, *, saving=None, slack=0: True)
+    monkeypatch.setattr(loop_model_call, "_coarsen_memory_view", lambda ctx, fit, *, saving=None, slack=0, tellings_only=False: tellings_only)
 
     def dispatch(ctx, disposition, *, candidate_predicate=None, **_kwargs):
         nonlocal calls
@@ -710,6 +812,53 @@ def test_strict_shrink_predicate_requires_entire_physical_tuple():
     # A same-model account rotation (another route fingerprint, same provider/model/round) cannot veto
     # the retry; its fresh capacity binds the retry through the rebound plan's own measurement.
     assert predicate(replace(accepted, physical_context=replace(accepted.physical_context, route_fp="other-account"))) is True
+    # A refused reply raised past the reserve (#4392) is resent once at most at the reserve: its view also carries the
+    # host's report of that refusal, so it is smaller as a whole request (the view grew by fewer bytes than the reply
+    # fell in tokens), not in bytes. A reply still above the reserve, a view grown by the drop or more, a failed reply
+    # already at the reserve, an engine that sends no output field (Claudexor) and paid output recovery
+    # (``same_round=False``) keep strict input shrink.
+    raised = replace(failed, max_completion_tokens=131_072)
+    reported = replace(accepted, candidate_context_size_bytes=1_300, max_completion_tokens=65_536)
+    assert loop._strict_context_shrink_predicate(raised)(reported) is True
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, max_completion_tokens=100_000)) is False
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, candidate_context_size_bytes=1_000 + 65_536)) is False
+    assert predicate(replace(reported, max_completion_tokens=2_048)) is False
+    native = loop._strict_context_shrink_predicate(replace(raised, provider="claudexor"))
+    assert native(replace(reported, provider="claudexor")) is False
+    assert loop._strict_context_shrink_predicate(raised, same_round=False)(reported) is False
+
+
+@pytest.mark.parametrize(("sent_reply", "pass_first"), [(131_072, False), (65_536, True)])
+def test_a_refused_raised_reply_first_resends_its_view_at_the_reserve(tmp_path, monkeypatch, sent_reply, pass_first):
+    """#4522 review (Opus A1, Fable A2, Astra): a refusal of a reply raised past the reserve is answered first by the
+    same view at the reserve, the request every route was sent before the raise; memory pays nothing for the host's
+    own raise. A refusal of a request at the reserve keeps the passes before its first retry."""
+    from ouroboros import loop, loop_model_call
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+
+    context = _ctx(tmp_path)
+    failed = replace(_failed_capture(size=1_000), max_completion_tokens=sent_reply)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
+    passes, sends = [], []
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_step",
+                        lambda ctx, step, fit, target, slack=None: passes.append(step) or 300)
+
+    def dispatch(ctx, disposition, *, candidate_predicate=None, max_tokens=None, **_kwargs):
+        sends.append((max_tokens, bool(passes)))
+        if len(sends) == 1:
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+            return None, 0.0
+        # The resend's view also carries the host's report of the refusal; a pass leaves a smaller one.
+        request = _candidate_request(disposition, size=700 if passes else 1_300, reserve=max_tokens)
+        if not candidate_predicate(request):
+            raise PhysicalAttemptPreconditionFailed("not smaller")
+        return {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: failed)
+    msg, _cost, _mode = loop._call_round_model(context)
+    assert msg["content"] == "fits" and len(sends) == 2
+    assert sends[1] == (65_536, pass_first)  # the retry asks at most the reserve; only a reserve refusal sheds first
 
 
 def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(tmp_path, monkeypatch):
@@ -718,7 +867,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
 
     from ouroboros import loop
     from ouroboros import usage_accounting as ua
-    from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
     def _unresolved(**extra):
         return ua.PhysicalAttemptCapture(
@@ -739,7 +888,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
     context = _ctx(tmp_path)
     context.llm = _Overflow()
     context.accumulated_usage.update(execution_id="exec", **{
-        TRANSPORT_DEATHS_KEY: {"round_id": "exec:round:1", "count": 1, "backoff_sec": 4.0}})
+        RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "exec:round:1"}})
     fit = _fit()  # Pure measurement may run again for the per-send facts line.
 
     def measure(ctx, **_kwargs):
@@ -756,7 +905,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
     assert msg is None
     assert context.llm.calls == 1  # the current refusal; no compaction retry
     assert context.accumulated_usage["_last_llm_error_kind"] == "context_overflow"
-    assert context.accumulated_usage[TRANSPORT_DEATHS_KEY]["count"] == 1
+    assert context.accumulated_usage[RESTORED_UNKNOWN_ROUND_KEY]["round_id"]
     assert steps == [] and not context.tools._ctx._context_overflow_retries
     assert mode == "max"  # the retry was refused before any low re-projection
     rows = [json.loads(line) for line in (tmp_path / "logs" / "events.jsonl").read_text().splitlines() if line.strip()]

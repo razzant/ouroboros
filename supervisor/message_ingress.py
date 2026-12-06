@@ -539,7 +539,7 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any) -> Op
                                  "Nothing was sent: check the model, then send again.")
     # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
     return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
-            **{key: saved[key] for key in ("processing_route", "processing_connection") if key in saved}}
+            **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
 
 
 def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None,

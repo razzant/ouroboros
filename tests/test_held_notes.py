@@ -825,6 +825,29 @@ def test_window_takes_the_body_map_to_its_parts_then_the_index_outline_then_head
     assert "knowledge_read(topic='b', scope='global', version=" in _held(emergency)
 
 
+def test_a_numberless_first_pass_never_bare_links_a_shown_head(world):
+    """#4321: the first pass after a refusal without a number keeps the frame shown — a held head
+    shown at its summary is never bare-linked to make that pass fit, in Low or Nano. A measured pass over the same ask
+    may still reach the physical emergency floor, where the exact reader is the legal last form."""
+    captured = _ordered_world(world)
+    sent = _plan(world, 30_000, core=captured)  # a Low frame: heads shown at their summaries, none at reader
+    assert sent.initial_mode == "low" and _cuts(sent) and all(form == "summary" for _t, form in _cuts(sent))
+    messages = sent.messages_for("low")
+
+    def repass(target, mode, **order):
+        return sent.reproject_for_route(window_tokens=target, known_window=True, ratio=1.0,
+            output_reserve=RESERVE, tool_schemas=[], start_mode=mode, current_messages=messages,
+            admitted=True, refused_tokens=1, slack_tokens=2**31, **order)
+
+    measured = repass(12_000, "nano")  # a measured pass: the emergency floor is legal, bare links included
+    assert measured.initial_mode == "nano" and any(form == "reader" for _t, form in _cuts(measured))
+    told = repass(12_000, "nano", tellings_only=True)  # the numberless first pass keeps the shown frame
+    assert not any(form == "reader" for _t, form in _cuts(told)), _cuts(told)
+    assert _cuts(told) and all(form == "summary" for _t, form in _cuts(told))
+    low_told = repass(12_000, "low", tellings_only=True)  # Low never bare-links a shown head on any pass
+    assert not any(form == "reader" for _t, form in _cuts(low_told))
+
+
 def test_a_smaller_window_never_shows_more_of_a_head_and_no_head_yields_beside_a_whole_index(world):
     """Down one descending sweep of windows, from the whole Body Map in Max through the lowered frame (the Map at its
     parts) to the emergency floor: the set of whole heads never grows, a Max frame shortens none, wherever a head has
@@ -1150,9 +1173,9 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     Where the Map's text changed (a chapter title at the same uncut price, or added mechanisms), the short parts list
     stays short, retains the current full Map behind a fresh reader, never reuses the old reader, and leaves the
     historical source untouched. The restore prices its tools by M2's own reconciliation
-    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a list saved before the
-    MCP gateway existed, ``_gateway_due``), the changed schema and its own notice reach the restored request beside the
-    parts list's reader and both heads."""
+    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a changed definition and
+    a door the saved list lacks), the changed schema and its own notice reach the restored request beside the parts
+    list's reader and both heads."""
     from ouroboros import owner_wait
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.compact_context import record_context_view
@@ -1218,9 +1241,11 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     monkeypatch.setattr(owner_wait, "_continuation_fit_route", lambda *_a, **_kw: ({
         "model": "fixture", "use_local_model": False, "model_role": "main", "model_route": {},
         "credential_profile_id": None}, ""))
-    from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME
+    # The door a list saved before it lacks: since #4818 the universal ``call_tool``, not call_mcp_tool; a list saved
+    # without choices moves to it (``continuation_tools.reconcile_restored_tools``).
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
-    changed = [{"type": "function", "function": {"name": MCP_GATEWAY_TOOL_NAME, "description": "Call an MCP tool.",
+    changed = [{"type": "function", "function": {"name": TOOL_GATEWAY_NAME, "description": "Call a catalog tool.",
                                                   "parameters": {"type": "object"}}},
                {"type": "function", "function": {"name": "read_loaded_source", "description": "source " * 120,
                                                   "parameters": {"type": "object"}}}]
@@ -1259,9 +1284,12 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
     notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(
         row.get("content"))]
-    assert restoring["tool_schemas"] == current  # the catalog the next send carries
+    # The catalog the next send carries. A list saved before the door moves onto today's standing list and the door
+    # (#4818): the saved on-demand tool leaves the wire and stays callable through ``call_tool``.
+    migrated = [row for row in current if row["function"]["name"] == TOOL_GATEWAY_NAME]
+    assert restoring["tool_schemas"] == (migrated if mismatch == "changed_schema" else current)
     assert (notices == [f"[SYSTEM NOTICE]\nThe tool set changed since this task's last request: +added "
-                        f"{MCP_GATEWAY_TOOL_NAME}; \u2212removed none; ~changed read_loaded_source."]) is (mismatch == "changed_schema")
+                        f"{TOOL_GATEWAY_NAME}; \u2212removed read_loaded_source; ~changed none."]) is (mismatch == "changed_schema")
 
 
 def test_required_handbook_joins_after_the_ordinary_map_frame_has_fit(world):
@@ -1933,6 +1961,12 @@ def test_reprojection_voice_and_cold_resume_keep_held_rows_and_refresh_unrelated
         assert "[First held title](<moving.md>)" in block and new_summary in block
     assert overview.revision in _held(resumed) and new_overview.revision not in block
     assert block.count("Protected overview before the wait.") == 1 and "Below the head." in block
+    # The carried companion is the overview, never WORLD, which rides the changing block after its declared head (#3231).
+    carried = held_notes.continuation_capture(initial, initial.initial_mode)[held_notes.CAPTURE_KEY]["companions"]
+    assert carried["shared_understanding"]["section_id"] == "shared_understanding"
+    heads = [part.section_id for part in resumed.core.dynamic_head_sections]
+    assert heads[0] == "shared_understanding" and "world" not in heads, heads
+    assert "world" in [part.section_id for part in resumed.core.dynamic_sections]
     [receipt] = [row for row in resumed.low_projection.memory_facts["host_sections_addressed"] if row.get("held_note_form")]
     reader = receipt["source_ref"]["read"]
     registry = ToolRegistry(repo_dir=cold.repo_dir, drive_root=cold.drive_root)

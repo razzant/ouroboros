@@ -198,14 +198,17 @@ def test_a_fitting_fallback_still_delivers_natively_on_its_own_conversation():
     asyncio.run(scenario())
 
 
-def test_a_refused_delivery_with_no_fallback_stays_terminal_on_its_own_conversation():
+def test_a_refused_delivery_with_no_fallback_is_written_whole_on_its_own_conversation():
+    """No fit is coming and no range was saved: the host's estimate does not end the call; the engine takes it whole."""
     async def scenario():
         async with withheld() as world:
             world.verdict = False
             await asyncio.wait_for(world.entered.wait(), 2)
             world.release.set()
-            with pytest.raises(RealtimeSetupError, match='window'):
-                await asyncio.wait_for(world.task, 2)
+            await until(lambda: outputs(world.first))
+            await settled(world)
+            assert [command.messages[0]['content'] for command in outputs(world.first)] == ['Done.']
+            assert not world.call.deferred_tool_outputs, 'custody ends with the successful write'
     asyncio.run(scenario())
 
 
@@ -337,10 +340,10 @@ def test_a_refusal_arriving_between_connections_counts_only_for_a_conversation_t
             await until(lambda: len(world.host.sessions) == 2)
             second = world.host.sessions[1]
             second.emit('ready', **READY)
-            if resumes:  # measured again for the conversation that continues, and refused
-                with pytest.raises(RealtimeSetupError, match='window'):
-                    await asyncio.wait_for(world.task, 2)
-                assert not outputs(second)
+            if resumes:  # measured again for the conversation that continues, refused, and still written there
+                await until(lambda: outputs(second))
+                await settled(world)
+                assert len(outputs(second)) == 1 and not pointers(second)
                 return
             await until(lambda: pointers(second) == 1)
             await settled(world)

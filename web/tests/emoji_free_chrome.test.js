@@ -1,6 +1,6 @@
 // Built-in chrome carries no decorative emoji (DESIGN "Chat authorship and System rows"):
-// labels and banners are words, a pictorial control is a monochrome stroke vector whose
-// accessible name follows its state, and an applied owner hurry is a named element, not
+// labels and banners are words, a pictorial control is a monochrome vector (the player's are the set's Regular
+// glyphs) whose accessible name follows its state, and an applied owner hurry is a named element, not
 // a CSS-only glyph. Authored content is outside this guard.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -10,8 +10,10 @@ import { createChatInstance } from '../modules/chat.js';
 import { restartNoticeText, senderLabel } from '../modules/chat_activity.js';
 import { outcomeLine } from '../modules/settings_controls.js';
 import { rowById } from '../modules/settings_rows.js';
+import { skipReviewButtonHtml } from '../modules/skill_presentation.js';
 import { installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { fixture as mediaFixture } from './helpers/media_dom.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const web = new URL('../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, web), 'utf8');
@@ -28,12 +30,16 @@ test('sender labels and the restart notice are words; any other reload says noth
 });
 
 test('fixed warning decoration is gone while the tone and words stay', () => {
-    // Skip review keeps its warning as a stroke glyph beside the words, never an emoji.
-    const skills = read('modules/skill_presentation.js');
-    assert.match(skills, /class="btn btn-default btn-sm skills-skip-btn"/);
-    assert.match(skills, /<span class="skills-skip-glyph" aria-hidden="true">\$\{WARNING_GLYPH\}<\/span>\$\{escapeHtml\(label\)\}<\/button>/);
-    assert.match(skills, /export const WARNING_GLYPH = strokeIcon\(WARNING_PATH, 14\);/);
-    assert.doesNotMatch(skills, /\u26a0/);
+    // Skip review keeps its warning as the set's glyph beside the words, never an emoji: as rendered, the button's
+    // decoration is exactly the set's warning, hidden from the accessible name, which is the words alone.
+    const skip = skipReviewButtonHtml('data-skip="1"', 'Skip review');
+    const glyph = skip.match(/<span class="skills-skip-glyph" aria-hidden="true">(<svg [^>]*>(.*?)<\/svg>)<\/span>/);
+    assert.ok(glyph, skip);
+    assert.equal(glyph[2], FLUENT['warning-20-filled']);
+    assert.match(glyph[1], /fill="currentColor"/);
+    assert.match(skip, /^<button type="button" class="btn btn-default btn-sm skills-skip-btn" data-skip="1">/);
+    assert.equal(skip.replace(glyph[0], '').replace(/<[^>]+>/g, ''), 'Skip review');
+    assert.doesNotMatch(skip + read('modules/skill_presentation.js'), /\u26a0/);
     // A setting row's save result says the server's warnings in words, in the warning tone, and no decoration is
     // prefixed to either.
     const warned = outcomeLine(rowById('TOTAL_BUDGET'),
@@ -78,28 +84,41 @@ test('an applied owner hurry is a visible, named mark on its card', () => {
     assert.doesNotMatch(read('style.css'), /data-owner-hurry\][^{]*::after/);
 });
 
-test('player controls are stroke vectors whose icon and name follow mute and play state', async () => {
+test('player controls are the set\'s glyphs whose icon and name follow mute and play state', async () => {
     const fx = mediaFixture();
+    // The control draws exactly this glyph of the set (a path is compared whole, so an empty or another glyph fails).
+    const draws = (html, key) => {
+        const body = FLUENT[`${key}-20-regular`];
+        assert.ok(body?.startsWith('<path d="'), key);
+        return html.includes(`${body}</svg>`);
+    };
+    // The stub keeps the markup a node was given; the drawn player is read from it as built.
+    const markupOf = (node) => [node.innerHTML, ...(node.children || []).map(markupOf)].join('');
     try {
         const bubble = fx.controller.buildMediaBubble({ type: 'video', role: 'assistant', video_base64: 'aGVsbG8=', mime: 'video/mp4' });
         const control = (action) => bubble.querySelector(`[data-media-action="${action}"]`);
-        for (const action of ['play', 'mute', 'fullscreen']) {
+        const built = markupOf(bubble);
+        const button = (action) => built.match(new RegExp(`<button [^>]*data-media-action="${action}"[^>]*>([\\s\\S]*?)</button>`));
+        for (const [action, key] of [['play', 'play'], ['mute', 'speaker-2'], ['fullscreen', 'full-screen-maximize'],
+            ['repeat', 'arrow-clockwise'], ['download', 'arrow-download']]) {
             assert.ok(control(action).querySelector('svg'), `${action} draws a vector`);
+            assert.ok(draws(button(action)?.[1] || '', key), `${action} draws ${key}`);
         }
+        // Repeat plays the clip once more from its start, so it is the one turn back, never the looping repeat-all.
+        assert.match(button('repeat')[0], /aria-label="Repeat"/);
         const video = bubble.querySelector('video');
         await control('mute').click();
         assert.equal(video.muted, true);
         assert.equal(control('mute').attributes.get('aria-label'), 'Unmute');
-        assert.match(control('mute').innerHTML, /<line x1="22" x2="16" y1="9" y2="15">/);
+        assert.ok(draws(control('mute').innerHTML, 'speaker-mute') && !draws(control('mute').innerHTML, 'speaker-2'), 'muted: the struck speaker');
         await control('mute').click();
         assert.equal(video.muted, false);
         assert.equal(control('mute').attributes.get('aria-label'), 'Mute');
-        assert.doesNotMatch(control('mute').innerHTML, /<line/);
-        assert.match(control('mute').innerHTML, /M19\.364 18\.364/);
+        assert.ok(draws(control('mute').innerHTML, 'speaker-2') && !draws(control('mute').innerHTML, 'speaker-mute'), 'sound on: the speaker');
         await control('play').click();
         assert.equal(video.paused, false);
         assert.equal(control('play').attributes.get('aria-label'), 'Pause');
-        assert.match(control('play').innerHTML, /<rect x="14"/);
+        assert.ok(draws(control('play').innerHTML, 'pause') && !draws(control('play').innerHTML, 'play'), 'playing: Pause');
     } finally {
         fx.controller.destroy();
         fx.restore();

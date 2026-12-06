@@ -210,6 +210,19 @@ def test_the_facts_line_states_where_the_size_comes_from():
     assert ACCEPTED_INPUTS_KEY not in usage  # the line reads facts; it records nothing
 
 
+@pytest.mark.parametrize(("sent", "transmitted"), [(65_536, 65_536), (None, 131_072)])
+def test_acceptance_records_the_reply_its_send_asked(tmp_path, sent, transmitted):
+    """#4522 review (Carbon C2): a send may hold a planned raise at the reserve; the observation keeps what was sent,
+    and the plan's allowance only when no capture states one."""
+    from ouroboros import capability_evidence as ce
+
+    plan, usage = _plan(), {"_context_reply_allowance_tokens": 131_072}
+    candidate = SimpleNamespace(max_completion_tokens=sent) if sent else None
+    _accept(_settled(usage, prompt=100_000, estimate=100_000), plan, round_idx=1, candidate=candidate)
+    [row] = ce._load(tmp_path)["main_windows"][plan.route_fp]["observations"]
+    assert row["transmitted"] == transmitted
+
+
 @pytest.mark.parametrize("reserve", [None, 8_192, 65_536])
 def test_acceptance_records_the_planned_reserve_separately_from_the_wire(tmp_path, reserve):
     from ouroboros import capability_evidence as ce

@@ -20,6 +20,7 @@ import pathlib
 
 import pytest
 
+from tests._bindings import load_bindings
 from tests._shared import producer_evidence_dir
 
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -143,7 +144,7 @@ def test_ui_two_cards_one_origin_convert_into_their_own_projects(direct_server_w
             assert replayed["project"]["id"] == second[0]
             assert len(page.request.get(f"{url}/api/projects").json()["projects"]) == 2
 
-            bindings = json.loads((data_dir / "state" / "project_task_bindings.json").read_text())["bindings"]
+            bindings = load_bindings(data_dir)["bindings"]
             assert bindings["t1direct"]["project_id"] == first[0]
             assert bindings["t2promoted"]["project_id"] == second[0]
 
@@ -263,7 +264,7 @@ def test_ui_live_sibling_keeps_its_own_button_until_converted_without_reload(dir
             )
             state = page.request.get(f"{url}/api/state").json()
             assert "l1direct" in state["task_bindings"] and "l2root" not in state["task_bindings"], state["task_bindings"]
-            bindings = json.loads((data_dir / "state" / "project_task_bindings.json").read_text())["bindings"]
+            bindings = load_bindings(data_dir)["bindings"]
             assert "l1direct" in bindings and "l2root" not in bindings, sorted(bindings)
             assert c2.locator("[data-turn-into-project]").count() == 1
             assert c2.locator(".chat-live-project-card-btn").count() == 0
@@ -292,7 +293,7 @@ def test_ui_live_sibling_keeps_its_own_button_until_converted_without_reload(dir
             page.screenshot(path=str(shots / "13_live_sibling_own_pointer_no_reload.png"), full_page=True)
             projects = page.request.get(f"{url}/api/projects").json()["projects"]
             assert len(projects) == 2, [p.get("id") for p in projects]
-            bindings = json.loads((data_dir / "state" / "project_task_bindings.json").read_text())["bindings"]
+            bindings = load_bindings(data_dir)["bindings"]
             assert bindings["l1direct"]["project_id"] != bindings["l2root"]["project_id"]
             assert not page.locator('.toast.error, .toast-error, [data-toast-tone="error"]').count()
         finally:

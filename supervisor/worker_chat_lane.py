@@ -766,11 +766,12 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     apply_consciousness_authority(task)
     from ouroboros.settings_integrity import record_subagents_admission
     record_subagents_admission(task, root)
-    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, capture_lead  # the admitted primary and tier
+    from ouroboros.remote_recipients import STARTED_KEY
+    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, capture_lead
     carried = set(task.get("metadata") if isinstance(task.get("metadata"), dict) else ())
     capture_lead(task, root)
     stamped = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY)
+    admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY, STARTED_KEY)
                 if key not in carried and isinstance(stamped.get(key), dict)}
     if broadcast is not None and admitted:
         # An owner turn carries both from its admission (``_stamp_admitted_choice``). Where that stamped nothing,
@@ -825,19 +826,27 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             text = hold_text()
             record_held_task(agent.env.drive_root, task, text, **origin)
         elif stopped or exhausted:
+            from ouroboros.consciousness_authority import is_own_clock_wake
             from ouroboros.outcomes import infra_failed_axes
+            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
-            notice = {} if stopped else _budget_spent_notice()
-            text = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
+            owner_stopped = stopped
+            own_stop = exhausted and is_own_clock_wake(metadata)
+            stopped = owner_stopped or own_stop
+            notice = {} if owner_stopped else _budget_spent_notice()
+            text = "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped else notice["text"]
+            axes = infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
+                                     review_trigger="before_task_start")
+            if own_stop:
+                axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
             write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
                 _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
                                                             else incoming),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
-                outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
-                                               review_trigger="before_task_start"),
+                outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:
@@ -888,13 +897,15 @@ class TurnPhaseFrames:
     task's own frames, and each phase it newly passes leaves as a ``direct_turn_phase`` frame naming its attempt and
     execution, and the worker slot carrying it, which ``conversation_lane.handle_direct_turn_phase`` lands on the
     RUNNING row that slot holds. A conversation turn's carrier (``CarrierTurn``) and a pooled task's endpoint
-    (``pooled_turn_phases``) both publish through it."""
+    (``pooled_turn_phases``) both publish through it. On macOS its first frame from ``requested`` on (a Main call or a
+    review lease) carries this process's size, measured after that phase (``conversation_lane.loaded_rss``)."""
 
     def __init__(self, task_id: str, attempt: int, execution: Any, out_q: Any, worker_id: Any = None,
                  phase_generation: str = "") -> None:
         self.task_id, self.attempt, self.execution, self._out_q = task_id, attempt, execution, out_q
         self.worker_id = worker_id
         self.phase_generation = str(phase_generation or "")
+        self.sized = False  # whether this execution's loaded size (``publish``) was sent
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
         before = self.execution.phase
@@ -910,6 +921,10 @@ class TurnPhaseFrames:
             frame["worker_id"] = self.worker_id
         if self.phase_generation:
             frame["phase_generation"] = self.phase_generation
+        from supervisor.conversation_lane import loaded_rss
+
+        if not self.sized and (sample := loaded_rss(self.execution.phase)):  # once, at its first phase that qualifies
+            self.sized, frame["_carrier_rss"] = True, sample
         try:
             self._out_q.put(frame)
         except Exception:
@@ -985,12 +1000,14 @@ class CarrierTurn:
         if (not task.get("project_id") and not wake_cause(metadata) and not task.get("_presence_turn")
                 and not (task.get("admission_author") or {}).get("late_report_ref")):
             from ouroboros.project_naming import spawn_turn_namer
+            from ouroboros.route_choice import task_lead
 
             naming = _late_input_naming(drive_root, task)  # a late input's head: what it answers, never its frame
             if naming is None or naming[1]:  # an authored title needs no namer; Light's failure keeps a standing name
                 self._namer = lambda: spawn_turn_namer(  # noqa: E731
                     drive_root, self.task_id, naming[1] if naming else str(task.get("text") or ""),
                     broadcast=lambda msg: out_q.put(dict(msg)), fallback_candidates=(task.get("suggested_name") or "",),
+                    turn_lead=task_lead(task.get("metadata")),  # at first work: the carrier's first step may stamp it
                 )
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
@@ -1183,6 +1200,21 @@ def conversation_turn_live() -> bool:
         return live_turn_count() > 0
 
 
+def _remote_after_panic(root) -> None:
+    """Send best-effort model-operation cancels after the receipt, off the boot path. No local forward cleanup."""
+    import threading
+
+    def run() -> None:
+        try:
+            from ouroboros.remote_stops import cancel_open_model_operations
+
+            cancel_open_model_operations(root)
+        except Exception:
+            log.warning("Remote model cancels after Panic did not complete", exc_info=True)
+
+    threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
+
+
 def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
@@ -1197,9 +1229,8 @@ def auto_resume_after_restart() -> None:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
                 log.error("Owner restart holds are not durable; its door is kept.")
                 return
-            from supervisor.queue_schedules import schedule_transaction
-            from supervisor.followup_policy import record_restart
-            with schedule_transaction(root):
+            from supervisor.followup_policy import record_restart, restart_schedule_transaction
+            with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
         identity = panic_input(root)
@@ -1214,7 +1245,20 @@ def auto_resume_after_restart() -> None:
             from supervisor.state import update_state
 
             update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS)
+            from ouroboros.delegate_recovery import remote_engines_named
+
+            remote = remote_engines_named(root)  # no connection and no recorded remote work: nothing remote waited on
+            if remote:
+                try:  # a launcher's Panic never ran the server's remote step: the owed stops are durable first
+                    from ouroboros.remote_stops import record_owed_stops
+
+                    record_owed_stops(root)
+                except Exception:
+                    log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
+                    return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
+            if remote:
+                _remote_after_panic(root)
             remove_received_panic(root, identity)
             return
         if restart:

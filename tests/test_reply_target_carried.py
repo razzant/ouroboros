@@ -339,7 +339,7 @@ def test_a_source_known_with_more_is_shown_whole_again_never_hidden_behind_an_ea
 
 def test_native_steering_separates_sender_selection_from_host_reference(tmp_path):
     import json
-    from ouroboros.delegate_interactions import _placement_text
+    from ouroboros.delegate_message_store import placement_text
     from ouroboros.dialogue_provenance import excerpt_citation
 
     full = PROPOSAL + " Keep the remaining notes. " * 12
@@ -347,9 +347,9 @@ def test_native_steering_separates_sender_selection_from_host_reference(tmp_path
     reference = {**target, "excerpt": {"text": "Sender's rendered words", "start_utf16": 4}}
     quote = {"source": {"chat_id": 1, "ts": "2026-11-04T12:00:00Z"},
              "owner_row": {"text": "Explain the observation.", "reply_to": reference, "_owner_source_root": tmp_path}}
-    frame, marker = _placement_text(quote, "owner-handle", "child")
+    frame, marker = placement_text(quote, "owner-handle", "child")
     header, host, citation = frame.splitlines()[-3:]
-    assert header.startswith("[Host reference:") and json.loads(host) == {**target, "text": full}
+    assert header.startswith("[Host reference:") and json.loads(host) == {**target, "text": full, "source_available": True}
     assert citation == excerpt_citation(reference)
     assert "Explain the observation." in frame and marker["address"] == "owner-handle"
 
@@ -591,7 +591,9 @@ def test_held_owner_row_carries_the_captured_source_without_rewriting_its_addres
     assert "text" not in quote["reply_to"] and "attachments" not in quote["reply_to"], "a client reads the preview alone"
     assert quote["owner_row"]["reply_to"] == reference, "the accepted row is not rewritten with projection fields"
     assert owner_source_row(quote["owner_row"]) == owner and owner_row_address(quote["owner_row"]) == address
-    monkeypatch.setattr("ouroboros.chat_chain.resolve_row", lambda *_: pytest.fail("the captured source needs no history read"))
+    # A receiver may look the source up again (``owner_relay.with_reply_source`` reads a reference that carries no
+    # ``source_available`` fact); with the history unreadable, only the carried capture can give it the words and files.
+    monkeypatch.setattr("ouroboros.chat_chain.resolve_row", unavailable)
     receiver = context(tmp_path)
     receiver.task_id = "receiver"
     frames = []

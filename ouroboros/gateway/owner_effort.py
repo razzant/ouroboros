@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import nullcontext
 from typing import Any, Dict, Mapping
 
 from starlette.requests import Request
@@ -175,15 +176,22 @@ MAIN_CONFIRMATION = ("Confirm Ultrafast for this model and account in Settings â
 
 def _effective_main_route(settings: dict) -> dict:
     from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_choice import box_checked
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
-    return _active_main_route(apply_runtime_provider_defaults(settings)[0])
+    normalized = apply_runtime_provider_defaults(settings)[0]
+    model = str(normalized.get("OUROBOROS_MODEL") or "").strip()
+    # The old unheaded spelling of a local Main (``qwen3 (local)``) keeps its label's lane; a headed id, its box's.
+    legacy = model.endswith(" (local)") and parse_model_route(model, use_local=False).model == model
+    return _active_main_route(normalized, use_local_override=None if legacy else box_checked(normalized.get("USE_LOCAL_MAIN")))
 
 
 def _main_destination(settings: dict) -> list:
     """``[model, use_local, pin]`` Main's own work runs on in ``settings``, as its Ultrafast rule names a destination:
-    the active route by the resolver every route consumer shares, with its pinned subscription account (``""``:
-    Auto, an API route or the local lane)."""
+    the active route on its box's lane, so a headed id that ends in `` (local)`` (``kind::``, a named engine's) is a
+    network id under an unticked box, while the old unheaded spelling of a local Main stays local, with its pinned
+    subscription account (``""``: Auto, an API route or the local lane)."""
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
     route = _effective_main_route(settings)
@@ -219,18 +227,30 @@ def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -
         chosen = json.loads(condition.get("ultrafast", ""))
     except (TypeError, ValueError):
         chosen = None
-    if not isinstance(chosen, list) or len(chosen) != 5 or chosen[:3] != target or type(chosen[1]) is not bool:
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
+
+    engine = claudexor_engine(model, use_local=local) if pin else ""
+    if (not isinstance(chosen, list) or len(chosen) != (6 if engine else 5)
+            or chosen[:3] != target or type(chosen[1]) is not bool):
         raise BindingRefused(MAIN_CONFIRMATION)
     if refusal := destination_refusal(condition, connection, True):
         raise BindingRefused(refusal)
-    store, fingerprint = chosen[3:]
+    store, fingerprint = chosen[3:5]
     if pin:
-        from ouroboros.gateway.models import observed_profile
-        from ouroboros.provider_models import parse_claudexor_model
-
         if not all(isinstance(value, str) and value for value in (store, fingerprint)):
             raise BindingRefused("The catalog could not identify this pinned account. Refresh it, choose Auto, or choose Standard.")
-        if observed_profile(parse_claudexor_model(model)[0], pin) != (store, fingerprint):
+        source, native_model = parse_claudexor_model(model)
+        if engine:
+            from ouroboros.gateway.engine_connections import observed_remote_main_pin
+
+            if chosen[5] not in ("listed", "unknown"):
+                raise BindingRefused(MAIN_CONFIRMATION)
+            observed = observed_remote_main_pin(engine, source, native_model, pin, settings=after)
+        else:
+            from ouroboros.gateway.models import observed_profile
+
+            observed = observed_profile(source, pin)
+        if observed != tuple(chosen[3:]):
             raise SettingsChangedElsewhere("The pinned account changed or could not be verified. Reopen Models and choose again.")
     elif store != "" or fingerprint != "":
         raise BindingRefused("Auto and API routes do not bind an individual subscription account.")
@@ -273,9 +293,14 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error(str(exc), 400, code="chat_model_invalid")
     if refusal := _scope_refusal(body, project_id):
         return unsaved_error(refusal, 400, code="chat_model_invalid")
+    if not project_id:
+        try:  # the Main chat's own text holds the pair, or nothing is written (``main_chat_route_setting``)
+            main_chat_route_setting(choice)
+        except ValueError as exc:
+            return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
         if project_id:
-            try:
+            try:  # its own model on a server engine: the owner's consent lands in this same room write
                 previous, choice = update_project_model_choice(request_drive_root(request), project_id, choice)
             except ValueError as exc:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
@@ -342,24 +367,36 @@ def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse
 
 def _write_main_chat(request: Request | None, key: str, value: str, origin: dict | None, *,
                      confirmed: list | None = None) -> dict:
-    """One of the Main chat's own two settings, written under the document's lock; a value already saved writes
-    nothing. Neither is a role's key, so Main's model, account, window and tier stay as they are. ``confirmed``: what
+    """One of the Main chat's own two settings, written under the document's lock; a repeat of a server choice checks its recipient
+    under the lock. Neither is a role's key, so Main's model, account, window and tier stay as they are. ``confirmed``: what
     an Ultrafast was asked for, which that locked read judges before anything lands (``keep_chat_ultrafast``), a
     tier already saved included. Returns the chat's choice as that read held it."""
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.remote_recipients import current_answer, main_chat_choice_is_confirmed, main_chat_choice_write
+
     held: dict = {}
+    model_choice = key == MAIN_CHAT_MODEL_KEY
+    remote = model_choice and bool(claudexor_engine(value))
+    answered = model_choice and current_answer() is not None
 
     def transform(current):
         held.update(main_chat_choice(current))
-        return None if confirmed is None and str(current.get(key) or "") == value else {**current, key: value}
+        if (not answered and confirmed is None and str(current.get(key) or "") == value
+                and (not remote or main_chat_choice_is_confirmed(current))):
+            return None
+        return {**current, key: value}
 
     transform.chat_ultrafast = confirmed  # server-made: no request names it
-    record_settings_change(request, _owner_update_settings(transform, settings_document_digest(), authored_keys=(key,)),
-                           origin=origin)
+    with main_chat_choice_write() if remote or answered else nullcontext():
+        receipt = _owner_update_settings(transform, settings_document_digest(), authored_keys=(key,))
+    record_settings_change(request, receipt, origin=origin)
     return held
 
 
 def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None) -> tuple[dict, dict]:
-    """Save the model new work in the Main chat starts on, which a new room copies; Main's reference follows Main.
+    """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
+    it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
+    follows Main.
     The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin)
@@ -493,23 +530,28 @@ def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed
 
 def _write_main_route(request: Request | None, choice: dict, *, origin: dict | None = None) -> dict:
     """Main's role writer owns the save (a cited ``switch_model(scope="main")``; Settings â€º Models has its own):
-    only same-source subscription pins survive, and a manual window goes with a changed model."""
+    only same-source subscription pins on the same engine survive, and a manual window goes with a changed model."""
     from ouroboros.gateway.settings import _active_main_route
     from ouroboros.model_slots import (
         MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, apply_model_role_override,
         model_role_option, normalize_model_role_options,
     )
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
+    from ouroboros.route_choice import box_checked
 
     result = {"ok": True, "project_id": ""}
 
     def transform(current):
-        old = _active_main_route(current)
+        old = _active_main_route(current, use_local_override=box_checked(current.get("USE_LOCAL_MAIN")))
         model, local = choice["model"], choice["use_local"]
-        subscription = not local and provider_for_model(model) == "claudexor"
+        subscription = provider_for_model(model, use_local=local) == "claudexor"
         pin = str(model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=current) or "")
-        keep = (subscription and not old["use_local"] and old["provider"] == "claudexor"
-                and parse_claudexor_model(model)[0] == parse_claudexor_model(old["model"])[0])
+        try:
+            keep = (subscription and not old["use_local"] and old["provider"] == "claudexor"
+                    and parse_claudexor_model(model)[0] == parse_claudexor_model(old["model"])[0]
+                    and claudexor_engine(model, use_local=False) == claudexor_engine(old["model"], use_local=False))
+        except ValueError:  # an unreadable saved route keeps no pin; the new choice is saved as chosen
+            keep = False
         updated = apply_model_role_override(current, role="main", model=model,
                                             credential_profile_id=pin if keep else "", use_local=local)
         reset = False

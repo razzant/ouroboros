@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
+import re
 from dataclasses import replace
 
 from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveEvent, Respond, ToolOutputs, Video
@@ -74,6 +75,21 @@ def transcription_echoed(requested, echoed):
     return isinstance(echoed, dict) and all(echoed.get(key) == requested.get(key) for key in ("model", "language"))
 
 
+def _at(event, key):
+    """Where VAD put a speech boundary on the audio this connection appended (ms), when the event says."""
+    value = event.get(key)
+    return {"audio_ms": value} if type(value) in (int, float) and value >= 0 else {}
+
+
+def code_refused(error, event_id, config):
+    """The transcriber's refusal of the one code our event ``event_id`` pinned (#4446). Recorded 28.11.2026 for an
+    invalid code: invalid_value naming this field and our event id, the session left as it was. The transcriber takes a
+    fixed set of codes that a valid recorded tag (bn-BD, nb-NO) can miss; only this answer is asked again, once, with no
+    code, so recognition detects each utterance as with several languages."""
+    return ("language" in config and error.get("code") == "invalid_value"
+            and error.get("param") == "session.audio.input.transcription.language" and error.get("event_id") == event_id)
+
+
 class OpenAISession(JsonSession):
     silent_context_updates = True
     def __init__(self, selected, options, *, connect, observe):
@@ -135,10 +151,17 @@ class OpenAISession(JsonSession):
         # A recognition-language change: requested (config, tags it applies, future), then sent with its event id.
         self.language_request = self.language_update = None
         self.language_number = 0
+        # The whole setup sent once more with no code after the transcriber refused its one (#4446); once that echo
+        # confirms detection, what recognition holds instead of the list it opened with (the call records it).
+        self.unpinned_setup = self.recognition_held = None
+        # True only while open() awaits the setup session.update's own answer: an already accepted, late or foreign
+        # error is never that refusal and never earns the one retry (#4446).
+        self.setup_pending = False
         self.context_queue = []
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = False
         self.cancel_now = ""  # an answer the server opened while the owner was speaking
+        self.answer_failed = False  # a failed answer ends this connection: nothing more is written on it
         self.waiting_tools = set()
         self.input_transcripts, self.output_transcripts = set(), set()
         self.item_responses = {}  # output item -> the response it belongs to
@@ -165,11 +188,21 @@ class OpenAISession(JsonSession):
 
     async def open(self):
         await self.connect_wire()
+        # The largest single message of the opening is the first thing this socket shows about its line.
+        largest = max(self.events, key=lambda event: len(canonical_json(event)), default=None)
         for outgoing in self.events:
-            await self.write(outgoing)
+            self.setup_pending = outgoing is self.events[0]
+            await (self.write_opening if outgoing is largest else self.write)(outgoing)
             while True:
                 event = await self.read()
                 kind = event.get("type")
+                if kind == "error":  # read() passes only the pending setup's refused code as benign (#4446)
+                    if self.unpinned_setup is None:  # not the pending setup's refusal: previous fatal diagnostics
+                        raise RealtimeSetupError("provider_error",
+                                                 "provider refused a live event; see the task evidence")
+                    outgoing = self.unpinned_setup
+                    await self.write(outgoing)
+                    continue
                 if kind == "session.updated" and outgoing["type"] == "session.update":
                     actual, expected = event.get("session", {}), outgoing["session"]
                     for field in ("instructions", "tools", "truncation", "output_modalities", "max_output_tokens"):
@@ -177,6 +210,12 @@ class OpenAISession(JsonSession):
                             raise RealtimeSetupError("session_mismatch", f"OpenAI changed {field}")
                     if actual.get("audio", {}).get("input", {}).get("turn_detection") is not None:
                         raise RealtimeSetupError("session_mismatch", "OpenAI started VAD before complete setup")
+                    if outgoing is self.unpinned_setup:  # detection holds only once the echo says so
+                        if not transcription_echoed(expected["audio"]["input"]["transcription"],
+                                                    echoed_transcription(actual)):
+                            raise RealtimeSetupError("session_mismatch", "OpenAI changed transcription")
+                        self.recognition_held = ()
+                    self.setup_pending = False  # the setup's answer arrived: no later error can retry it
                     break
                 if kind == "conversation.item.done" and outgoing.get("item", {}).get("id") == event.get("item", {}).get("id"):
                     actual, sent = event["item"], outgoing["item"]
@@ -210,6 +249,8 @@ class OpenAISession(JsonSession):
             events, self.pending = self.pending, []
             return events
         events = self.convert(await self.read())
+        if self.answer_failed:
+            return events  # its receipt and safe reason reach the host before anything could be written
         if self.cancel_now:
             rid, self.cancel_now = self.cancel_now, ""
             self.pending_cancel = rid
@@ -238,28 +279,43 @@ class OpenAISession(JsonSession):
             await self.advance_context()
             return await request[2]
         finally:
-            if self.language_request is request:
+            if self.language_request is not None and self.language_request[2] is request[2]:  # or its one retry
                 self.language_request = None
             if not request[2].done():
                 request[2].cancel()
 
     def language_refused(self, error):
-        """28.11.2026: an invalid code is refused naming our event id; an unsupported field names none, only its param."""
+        """28.11.2026: an invalid code is refused naming our event id; an unsupported field names none, only its param.
+        A code the transcriber does not take is asked once more with none, alone on the wire, for the same answer."""
         pending = self.language_update
         if pending is None or not (error.get("event_id") == pending[0] or error.get("event_id") is None
                                    and str(error.get("param", "")).startswith("session.audio.input.transcription")):
             return False
         self.language_update = None
-        if not pending[3].done():
+        if pending[3].done():
+            return True
+        if code_refused(error, pending[0], pending[1]):
+            self.language_request = (transcription(()), (), pending[3])  # the next advance_context writes it
+        else:
             pending[3].set_result(None)
         return True
 
     def is_benign_error(self, event):
         error = event.get("error")
-        if event.get("type") == "error" and isinstance(error, dict) and self.language_refused(error):
-            return True  # the session keeps its previous recognition; the call applies the list by renewal
-        if (event.get("type") != "error" or not isinstance(error, dict) or not self.pending_cancel
-                or error.get("code") != "response_cancel_not_active"
+        if event.get("type") != "error" or not isinstance(error, dict):
+            return False
+        if self.language_refused(error):
+            return True  # the session keeps its previous recognition: detection is asked for, or the call renews
+        setup = self.events[0]
+        # setup_pending, not "not ready": the refusal must answer the setup update open() is still waiting for;
+        # ready stays false through items and VAD, where an already accepted or late error is fatal as before.
+        if self.setup_pending and self.unpinned_setup is None and code_refused(
+                error, setup["event_id"], setup["session"]["audio"]["input"]["transcription"]):
+            audio = setup["session"]["audio"]
+            self.unpinned_setup = {**setup, "event_id": setup["event_id"] + "_unpinned", "session": {
+                **setup["session"], "audio": {**audio, "input": {**audio["input"], "transcription": transcription(())}}}}
+            return True  # open() sends the refused setup again whole, with no code, and checks it as any setup
+        if (not self.pending_cancel or error.get("code") != "response_cancel_not_active"
                 or error.get("event_id") not in (None, "cancel_" + self.pending_cancel)
                 or error.get("response_id") not in (None, self.pending_cancel)
                 or event.get("response_id") not in (None, self.pending_cancel)):
@@ -281,7 +337,7 @@ class OpenAISession(JsonSession):
     async def advance_context(self):
         """Only this provider owns the ordering of item ACKs and responses."""
         async with self.context_lock:
-            if (not self.ready or self.active_response or self.response_requested or self.outstanding
+            if (not self.ready or self.answer_failed or self.active_response or self.response_requested or self.outstanding
                     or self.tool_update is not None or self.language_update is not None):
                 return
             if self.language_request is not None:
@@ -327,7 +383,7 @@ class OpenAISession(JsonSession):
         self.outstanding[item["id"]] = item
         if source and image:
             self.source_images[source] = item["id"]
-        await self.write({"type": "conversation.item.create", "item": item})
+        await (self.write_picture if image else self.write)({"type": "conversation.item.create", "item": item})
 
     def convert(self, event):
         kind, item = event.get("type", ""), event.get("item_id", "")
@@ -378,11 +434,11 @@ class OpenAISession(JsonSession):
                 # interrupt_response=true makes VAD cancel before notifying us.
                 # Keep the response active until its final usage receipt arrives.
                 self.cancelled.add(self.active_response)
-            return ([LiveEvent("input_started", {"item_id": item} if item else {})]
+            return ([LiveEvent("input_started", {**({"item_id": item} if item else {}), **_at(event, "audio_start_ms")})]
                     + ([LiveEvent("speech_started", {"item_id": item})] if self.options.interruptions else []))
         if kind == "input_audio_buffer.speech_stopped":
             self.speech_active = False
-            return [LiveEvent("input_done")]
+            return [LiveEvent("input_done", _at(event, "audio_end_ms"))]
         if kind == "input_audio_buffer.committed":
             self.input_transcripts.add(item)
             self.want_response = True
@@ -440,19 +496,32 @@ class OpenAISession(JsonSession):
             status = response.get("status", "incomplete")
             if status == "cancelled" and (rid in self.cancelled or (response.get("status_details") or {}).get("reason") == "turn_detected"):
                 status = "interrupted"
-            if response.get("status") == "cancelled":
-                self.cancelled.add(rid)
-                # A cancelled answer's item may never get a final transcript. Its words stay
-                # in self.text for final_captions(); it no longer holds the connection busy.
+            partial = []
+            if response.get("status") in ("cancelled", "incomplete"):
+                if response.get("status") == "cancelled":
+                    self.cancelled.add(rid)
+                # Its item may never get a final transcript, and it no longer holds the connection busy. A cancelled
+                # answer's words stay in self.text for final_captions(); an incomplete one's partial caption is final now.
                 for owned in [key for key, owner in self.item_responses.items() if owner == rid]:
                     self.output_transcripts.discard(owned)
                     del self.item_responses[owned]
+                    if response.get("status") == "incomplete" and self.text.get(owned):
+                        partial.append(LiveEvent("caption", {"speaker": "ouroboros", "item_id": owned,  # as final_captions
+                            "text": self.text.pop(owned), "final": True, "replace": True, "incomplete": True}))
             self.capture_response_context(rid)
-            events = [LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
+            events = [*partial, LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
                 "response_id": rid, "status": status, "continues": False})]
-            # A failed response still reports usage before the host stops it.
-            if response.get("status") not in {"completed", "cancelled"}:
-                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False}))
+            # Usage is settled first. ``incomplete`` (an output limit or a filter) keeps its partial caption and the
+            # session for the next turn; ``failed`` (or no status) ends with the engine's own code, never its text,
+            # which may echo credentials. Neither closed the socket, so neither says the provider ended it.
+            if response.get("status") not in {"completed", "cancelled", "incomplete"}:
+                self.answer_failed = True
+                details = response.get("status_details") or {}
+                code = next((str(value) for value in ((details.get("error") or {}).get("code"),
+                             (details.get("error") or {}).get("type"), details.get("reason"))
+                             if value and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(value))), "no code")
+                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False,
+                    "detail": f"OpenAI {'failed' if response.get('status') == 'failed' else 'ended'} its answer ({code})"}))
             for output in response.get("output", []) if response.get("status") == "completed" else ():
                 if output.get("type") == "function_call":
                     self.waiting_tools.add(output["call_id"])
@@ -463,13 +532,18 @@ class OpenAISession(JsonSession):
         return []
 
     async def send(self, command):
+        if self.answer_failed:
+            return  # a failed answer ended this connection: no microphone, frame or command is written on it
         if isinstance(command, Audio):
             if command.rate != 24000 or len(command.pcm) % 2:
                 raise RealtimeSetupError("audio_format", "OpenAI expects PCM16 mono at 24000 Hz")
             await self.write({"type": "input_audio_buffer.append", "audio": base64.b64encode(command.pcm).decode()})
+            self.heard(len(command.pcm) / 48000)
         elif isinstance(command, Video):
             # Frames are observations. They do not trigger a response by themselves.
             async with self.context_lock:
+                if self.answer_failed:
+                    return  # its answer failed while this frame waited for the lock: nothing more on this connection
                 await self.create_host_item({"type": "message", "role": "user",
                     "content": [{"type": "input_image", "image_url": "data:" + command.mime + ";base64,"
                                 + base64.b64encode(command.data).decode()}]}, source=command.source)

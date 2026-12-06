@@ -51,7 +51,9 @@ def submit_hub_eligibility(
     ``disabled`` is only the compatibility projection of
     ``not task_start_allowed``.  Repairable review states keep the ordinary task
     available; ordinary publication requires fresh critic or current author authority;
-    Cyber Pro retains review and scanner evidence as advice.
+    Cyber Pro retains review and scanner evidence as advice.  ``needs_key`` names the
+    setting whose absence is the refusal (a typed fact a client may offer to open, never
+    read out of ``reason``); it is empty whenever something else decides.
     """
     src = str(source or "native").lower()
     # Normalize the verdict the SAME way the backend publish gate does, so a raw verdict
@@ -66,6 +68,7 @@ def submit_hub_eligibility(
             "disabled": True,
             "state": "hard_block",
             "reason": "",
+            "needs_key": "",
         }
     if not github_token_configured:
         return {
@@ -75,6 +78,7 @@ def submit_hub_eligibility(
             "disabled": True,
             "state": "hard_block",
             "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys",
+            "needs_key": "GITHUB_TOKEN",
         }
     if cyber:
         reason = "Open Publish to inspect current bytes; review and scanner findings are advisory in Cyber Pro"
@@ -98,4 +102,5 @@ def submit_hub_eligibility(
         "disabled": False,
         "state": "needs_attention",
         "reason": reason,
+        "needs_key": "",
     }

@@ -17,6 +17,7 @@ import pathlib
 from typing import Any, Dict, List
 
 SAFETY_HELD_STATUSES = frozenset({"safety_returned", "safety_unavailable"})  # a call Safety returned or could not read
+HOST_INTERRUPTED = "interrupted"  # a control ended an issued call (``tool_call_log.host_settlement``): no tool failure
 _BLOCKING_TOOL_STATUSES = frozenset({
     # T1: the statuses below the blank line were produced but partitioned nowhere,
     # so a call could be an honest error while every bucket of the honest breakdown
@@ -56,6 +57,7 @@ _BLOCKING_TOOL_STATUSES = frozenset({
     "executor_error",            # nearest analogue: `error` (the executor crashed)
     "extension_error",           # nearest analogue: `error` (the extension raised)
     "git_error",                 # nearest analogue: `error`; is_error stays false, so unreachable here
+    "host_error",                # an actual host failure, not a control that cut a batch short
     "mcp_error",                 # nearest analogue: `error` (the provider reported one)
     "review_blocked",            # nearest analogue: `blocked`; is_error stays false, so unreachable here
     "run_script_error",          # nearest analogue: `error`
@@ -293,7 +295,7 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
         addressed = any(values.get(k) for k in (*effect.targets, effect.conversation)) or any(
             address.effect == effect.effect for address in touched)
         return (str(descriptor["extension_generation"]), recorded) if addressed and not (effect.problem or problem) else None
-    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_mcp_tool"}:
+    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return None  # no historical declaration of the destination
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
     targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))
@@ -314,7 +316,7 @@ def _tool_error_record(item: Dict[str, Any], *, recovered_by: int | None = None)
     # T11: forensic disclosure for the signal-death class - a millisecond
     # lifetime names a kernel kill, and the attested runtime separates a broken
     # PATH node from the bundled substitute. Absent keys stay absent.
-    for extra in ("duration_ms", "resolved_runtime"):
+    for extra in ("duration_ms", "resolved_runtime", "control_reason", "invocation_not_started"):
         if item.get(extra) is not None:
             record[extra] = item.get(extra)
     if recovered_by is not None:
@@ -343,7 +345,7 @@ _DETAILS_ONLY_COMMAND_STATUSES = frozenset({"non_zero_exit", "shell_error", "tim
 # and protection gates and the shell guard ahead of ``check_safety``; the MCP name lookup; an extension found not
 # live; a launch refused at hand-off): such a call never got past Safety and leaves a held call named. A status a
 # handler can return as well stays here, since naming a held call too long is the safe side.
-_BEFORE_SAFETY_STATUSES = _UNEXECUTED_STATUSES | frozenset({
+_BEFORE_SAFETY_STATUSES = _UNEXECUTED_STATUSES | {HOST_INTERRUPTED} | frozenset({
     "blocked", "cognitive_tool_required", "cwd_blocked", "edit_ops_blocked", "edit_text_blocked", "error", "git_error",
     "git_via_shell_blocked", "light_mode_blocked", "protected_blocked", "resource_constraint_blocked", "resource_policy_blocked",
     "root_required_active_workspace", "root_required_user_files", "skill_payload_blocked", "unavailable",
@@ -378,6 +380,9 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
     ignored_items: List[Dict[str, Any]] = []
     policy_denials: List[Dict[str, Any]] = []
     for idx, item in enumerate(calls):
+        if item.get("status") == HOST_INTERRUPTED:
+            ignored_items.append(_tool_error_record(item))  # neither a tool failure nor evidence of success
+            continue
         if not item.get("is_error"):
             continue
         tool = str(item.get("tool") or "unknown")
@@ -443,7 +448,8 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
             later_status = str(later.get("status") or "ok")
-            if (later_status in SAFETY_HELD_STATUSES | _BEFORE_SAFETY_STATUSES if held
+            if ((later_status in SAFETY_HELD_STATUSES | _BEFORE_SAFETY_STATUSES
+                 or later.get("invocation_not_started") is True) if held
                     else later.get("is_error") or later_status not in _OK_TOOL_STATUSES):
                 continue
             # The registry's cognitive redirect returns before the handler. Its trace bucket is now "ok"

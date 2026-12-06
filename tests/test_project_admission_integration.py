@@ -347,3 +347,24 @@ def test_main_promotion_preserves_absence_in_queue_snapshot_and_result(host):  #
     assert "_project_admission" not in host.pending[0]
     assert "_project_admission" not in load_task_result(host.root, "main")
     assert "_project_admission" not in json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8"))["pending"][0]["task"]
+
+
+def test_admission_under_the_queue_lock_waits_on_the_bindings_no_longer_than_a_slice(host, tmp_path, monkeypatch):  # noqa: F811
+    """enqueue_task reads the bindings under Q: a busy store answers typed within the short slice (the existing
+    refusal), never after the store's full wait; a readable store admits."""
+    from ouroboros import store, store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor import queue
+
+    real, waits = store_bindings._current, []
+
+    def busy(*args, **kwargs):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    row = queue.enqueue_task({"id": "busy-1", "type": "task", "text": "Synthetic work", "chat_id": 1, "root_task_id": "busy-1"})
+    assert (row.get("_admission_blocked"), row.get("_admission_contention")) == ("contention", True), row  # the hold path
+    assert waits == [ACQUISITION_SLICE_SEC]
+    monkeypatch.setattr(store_bindings, "_current", real)
+    assert not admit(host, tmp_path, tid="calm-1").get("_admission_blocked")

@@ -18,6 +18,7 @@ from tests.test_hurry_initial_lifecycle import pool  # noqa: F401
 from tests.test_main_project_consistency import owner_turn
 from tests.test_project_hold_recovery import accepted, restore_unreadable, resume_after_app_stop, worker
 from tests.test_swarm_host_admission import host  # noqa: F401
+from tests._bindings import break_bindings, heal_bindings, load_bindings, save_bindings
 from tests._store_shared import delete_result, result_exists, result_signature, seed_result, unreadable_result
 from tests._cases import chosen_rows
 
@@ -38,7 +39,8 @@ def test_exact_registry_loss_preserves_every_row_and_binding(tmp_path, monkeypat
     registry.bind_task_to_project(tmp_path, "task", "target", origin={"absent": "system"})
     path = registry._registry_path(tmp_path)
     original = path.read_bytes()
-    bindings = registry._bindings_path(tmp_path).read_bytes()
+    bindings = load_bindings(tmp_path)
+    assert bindings["bindings"]["task"]["project_id"] == "target"
     assert recovery.recovery_notice(tmp_path) is None
     path.unlink()
     for write in (lambda: registry.create_project(tmp_path, "other"),
@@ -52,7 +54,7 @@ def test_exact_registry_loss_preserves_every_row_and_binding(tmp_path, monkeypat
     assert not direct and receipts[-1]["status"] == "project_unavailable"
     assert not path.exists() and recovery.recovery_notice(tmp_path) is None
     registry.reconcile_projects(tmp_path)
-    assert path.read_bytes() == original and registry._bindings_path(tmp_path).read_bytes() == bindings
+    assert path.read_bytes() == original and load_bindings(tmp_path) == bindings
     assert recovery.recovery_notice(tmp_path) == {"kind": "exact_registry_restored"}
     with registry.project_admission_guard(tmp_path, basis) as current:
         assert current["working_dir"] == "/synthetic/new-folder"
@@ -128,7 +130,7 @@ def test_registry_loss_from_the_same_active_room_requires_proven_freshness(tmp_p
     store.mkdir(parents=True)
     marker = store / ".project.json"
     marker.write_text(json.dumps(active))
-    registry._save_bindings(tmp_path, {"bindings": {"t": {"project_id": "target"}}})
+    save_bindings(tmp_path, {"bindings": {"t": {"project_id": "target"}}})
     if proof == "clean":
         import subprocess
         import sys
@@ -703,9 +705,7 @@ def test_assisted_resolver_recovers_same_id_after_restore_scope_hold(pool, prior
     _acknowledged_resolver_restart(pool.root, queue.PENDING)
     if prior == "possible":  # the resolver may already have reached a worker
         write_task_result(pool.root, RESOLVER, "scheduled", admitted_dispatch="possible")
-    bindings = registry._bindings_path(pool.root)
-    bindings.parent.mkdir(parents=True, exist_ok=True)
-    bindings.write_text("{torn", encoding="utf-8")
+    break_bindings(pool.root)
     queue.PENDING.clear()
     queue.restore_pending_from_snapshot()
     assert update_merge.enqueue_assisted_resolution_task(tx) == RESOLVER  # boot recovery refreshes it
@@ -713,7 +713,7 @@ def test_assisted_resolver_recovers_same_id_after_restore_scope_hold(pool, prior
     assert held["id"] == RESOLVER and held["_project_admission_restore_hold"]
     workers.assign_tasks()
     assert not _drain(pool.slot)
-    bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    heal_bindings(pool.root)
     workers.assign_tasks()
     workers.assign_tasks()
     assert _drain(pool.slot) == [RESOLVER] and not queue.PENDING
@@ -764,9 +764,7 @@ def test_resolver_refused_by_its_admission_is_never_claimed_started(pool, prior)
     if prior:
         write_task_result(pool.root, RESOLVER, prior, admitted_dispatch="possible")
     before = load_task_result(pool.root, RESOLVER)
-    bindings = registry._bindings_path(pool.root)
-    bindings.parent.mkdir(parents=True, exist_ok=True)
-    bindings.write_text("{torn", encoding="utf-8")
+    break_bindings(pool.root)
     tx = {"task_id": RESOLVER, "phase": "assisted_resolution", "owner_chat_id": 1, "target_sha": "target",
           "resolver_submitted_id": ""}  # the apply's transaction: nothing submitted yet
     update_merge.write_update_tx(tx)
@@ -774,7 +772,7 @@ def test_resolver_refused_by_its_admission_is_never_claimed_started(pool, prior)
     assert not queue.PENDING and load_task_result(pool.root, RESOLVER) == before  # no receipt, no row
     assert _unadmitted(pool.root) == ["project_routing_fence_lookup_failed"]
     assert update_merge.read_update_tx()["resolver_submitted_id"] == ""  # a proven refusal submitted nothing
-    bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    heal_bindings(pool.root)
     assert update_merge.enqueue_assisted_resolution_task(tx) == RESOLVER  # the next attempt admits it
     workers.assign_tasks()
     assert _drain(pool.slot) == [RESOLVER]
@@ -846,10 +844,7 @@ def test_boot_recovery_claims_no_resume_until_its_resolver_is_admitted(pool, tmp
 
     repo = _boot_recovery(pool, tmp_path, monkeypatch)
     if fault == "bindings":
-        broken = registry._bindings_path(pool.root)
-        broken.parent.mkdir(parents=True, exist_ok=True)
-        original = '{"bindings": {}}'.encode()
-        broken.write_text("{torn", encoding="utf-8")
+        break_bindings(pool.root)
     else:  # the prior resolver's own result is unreadable: it may have run
         write_task_result(pool.root, RESOLVER, "interrupted", admitted_dispatch="possible")
         original = result_signature(pool.root, RESOLVER)
@@ -864,7 +859,7 @@ def test_boot_recovery_claims_no_resume_until_its_resolver_is_admitted(pool, tmp
     assert (repo / "a.txt").read_text(encoding="utf-8") == "the resolver's precious resolution\n"
     assert not queue.PENDING and not queue.RUNNING
     if fault == "bindings":
-        broken.write_bytes(original)
+        heal_bindings(pool.root)
     else:
         unreadable["on"] = False
         assert result_signature(pool.root, RESOLVER) == original
@@ -979,9 +974,7 @@ def test_assisted_apply_reports_started_only_for_an_admitted_resolver(pool, monk
     monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: None)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     if bindings == "torn":
-        path = registry._bindings_path(pool.root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{torn", encoding="utf-8")
+        break_bindings(pool.root)
     plan = {"base_sha": base, "target_sha": "b" * 40, "local_snapshot": base, "kind": "conflicting",
             "code_conflict_paths": ["ouroboros/config.py"], "doc_conflict_paths": []}
     response = control._start_assisted_merge_fenced(

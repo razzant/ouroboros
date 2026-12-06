@@ -22,7 +22,8 @@ adopts no turn state, runs no tool call, and is replaced by a NEW operation
 that names no account, so the engine's own ranking decides where every redo
 lands. Some rounds are refused outright instead: a pin names ONE account, an
 already admitted candidate is bound to exact bytes a redo would change, and a
-caller with no time or no send left cannot pay for another ask. When no redo is
+caller with no time or no send left cannot pay for another ask. A strict
+single-send round spent its send on the mismatched answer. When no redo is
 left, the typed `model_substituted` refusal reaches the caller, whose
 configured fallback chain owns what happens next.
 
@@ -64,6 +65,12 @@ import hashlib
 import json
 from typing import Any
 
+from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+# The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
+from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop and its tests
+    _STATUSLESS_FORMAT_CODE, UNREPAIRABLE_FIELD_CODES, request_parameter_refusal,
+)
+
 from ouroboros import config
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -103,10 +110,14 @@ def _identity(route: Any) -> dict:
 
 def plan_account(plan: Any, target: dict, role: str) -> dict:
     """The account an Auto plan of this route and role rests on: its exact account-bound record of the same source
-    and model with a known, fresh window. A pool bound, an unknown window and a profile without its fingerprint
-    qualify nothing (``{}``)."""
+    and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned one
+    or a named remote one, names none of this engine's accounts). A pool bound, an unknown window and a profile
+    without its fingerprint qualify nothing (``{}``)."""
+    from ouroboros.provider_models import claudexor_engine
+
     route = _identity(getattr(plan, "model_route", None))
     if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
+            or claudexor_engine(str(getattr(plan, "model", "") or ""), use_local=False) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or getattr(plan, "status", "") != "confirmed"
@@ -126,6 +137,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
+    A role's pin is read for the route sent (``model_role_option`` with ``model``): a pin is its engine's own.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
@@ -133,7 +145,8 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role = parameters.get("model_role", "")
-    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)
+    pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
+        MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
     failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
@@ -182,11 +195,11 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
         _FAILED_PROFILE.set((*key, route["credentialProfileId"]))
 
 
-def same_route_refusal(accumulated_usage: dict) -> bool:
+def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
 
-    # A smaller, unsent fallback cannot qualify a new recap on the still-acting rejected route.
+    # An unsent fallback's size says nothing about the still-acting route's rejected request.
     walk = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     displaced = walk.get("failure") or {}
     reached = walk.get("reached") or {}
@@ -194,10 +207,82 @@ def same_route_refusal(accumulated_usage: dict) -> bool:
     return (str(accumulated_usage.get("_last_llm_error_kind") or "") == "model_substituted"
             or str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation"
             or (displaced.get("failure_code") == "bad_request" and acting.get("llm_call_id")
-                and displaced.get("llm_call_id") == acting["llm_call_id"])
+                and displaced.get("llm_call_id") == acting["llm_call_id"]
+                and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage))
+            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
+            or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
+
+
+def stamp_parameter_refusal(failure: dict, code: str | None, limit: dict | None) -> None:
+    """Keep one refusal on its own row, with a wire value only from that same physical attempt."""
+    if code and failure.get("failure_code") in {"bad_request", "provider_body_error"}:
+        failure["request_parameter_code"] = code
+        if limit and limit["attempt_id"] == failure.get("physical_attempt_id"):
+            failure["refused_output_limit"] = limit
+
+
+def received_parameter_refusal(failure: dict) -> bool:
+    from ouroboros.loop_transport import ended_provider_failure
+
+    kind, stamped = failure.get("failure_code"), failure.get("request_parameter_code")
+    code = stamped or (failure.get("provider_code") if kind == "bad_request" else None)
+    status = failure.get("status_code")
+    return (kind in {"bad_request", "provider_body_error"} and ended_provider_failure(failure)
+            and not failure.get("provider_not_dispatched") and status in (None, 0, 400, 422)
+            and isinstance(code, str) and (code in UNREPAIRABLE_FIELD_CODES
+                 or (stamped == _STATUSLESS_FORMAT_CODE and status in (None, 0))))
+
+
+def _acting_parameter_failure(usage: dict) -> dict:
+    return (usage.get("_acting_route_failure", usage.get("_last_llm_failure")) or {})
+
+
+def recap_parameter_failure(usage: dict) -> dict:
+    """Snapshot the deciding field refusal before the next logical call clears the last-attempt slots."""
+    failure = _acting_parameter_failure(usage)
+    return failure if received_parameter_refusal(failure) else {}
+
+
+def _comparable_output_limit(failure: dict) -> dict:
+    limit = failure.get("refused_output_limit") or {}
+    return limit if received_parameter_refusal(failure) and limit else {}
+
+
+def unrepairable_field_refused(usage: dict, *, compare_output_limit: bool = False) -> bool:
+    failure = recap_parameter_failure(usage)
+    return bool(failure and not (compare_output_limit and _comparable_output_limit(failure)))
+
+
+class UnrepairedRequestParameter(PhysicalAttemptPreparationFailed):
+    """A recap did not demonstrate a repaired field on the rejecting route."""
+
+    def __init__(self, failure: dict):
+        super().__init__("The final candidate did not repair its route's rejected request field.")
+        self.failure = failure
+
+
+def recap_parameter_predicate(failure: dict, *, model: str, use_local: bool):
+    """Re-use this rail's refusal after a pause; an explicitly changed model/local route has its own evidence.
+
+    Only a positive different value in the final prepared request can repair the same route's output allowance.
+    Changed wording or requested allowances that clamp to the same value prove nothing about that field.
+    """
+    if not failure or (failure.get("model"), bool(failure.get("use_local"))) != (model, use_local):
+        return None
+    limit = _comparable_output_limit(failure)
+    if not limit:
+        raise UnrepairedRequestParameter(failure)
+    from ouroboros.request_wire_recovery import output_limit_evidence
+
+    def admit(request):
+        candidate = output_limit_evidence(limit["field"], request)
+        if not candidate or candidate["binding"] != limit["binding"] or candidate["value"] == limit["value"]:
+            raise UnrepairedRequestParameter(failure)
+        return True
+
+    return admit
 
 
 def capability_refused(accumulated_usage: dict) -> bool:
@@ -338,11 +423,15 @@ class SubstitutionBudget:
         re-asked raises instead, so the other model's answer never becomes the
         caller's — whatever the reason the redo is unavailable.
         """
+        from ouroboros.transport_custody import single_physical_send_active
+
         fact = substitution_fact(result)
         if fact is None:
             return False
         reason = _redo_allowed(invocation.payload) or (
             "" if self.used < self.redos else "redos_exhausted")
+        if not reason and single_physical_send_active():
+            reason = "send_budget_spent"
         self.used += 1
         account = str((result.get("route") or {}).get("credentialProfileId") or "")
         self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})

@@ -356,7 +356,7 @@ export function connectionRowHtml(card, row = {}) {
             <div class="harness-account-actions">
                 <button type="button" class="btn btn-default" data-connection-test${builtin ? ` data-provider-test="${card.kind}"` : ''} title="${TEST_TITLE}">Test</button>
                 <button type="button" class="btn btn-default" data-connection-toggle>${row.enabled === false ? 'Enable' : 'Disable'}</button>
-                <button type="button" class="btn btn-default" data-connection-remove>Remove</button>
+                <button type="button" class="btn btn-danger" data-connection-remove>Remove</button>
             </div>
             <div class="connection-fields">
                 <div class="form-row">${fields}</div>

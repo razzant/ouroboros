@@ -6,7 +6,7 @@ socket loss even when the served SHA changes: the path of an interface hosted ap
 answers from ``Transport.core`` when each read arrives, and the test changes it only after every read the page started
 has landed. The kept page must keep its draft, caret, focus, reading place, document and nodes while both version
 labels follow the new core; the core's own marked page still reloads onto the changed SHA, and a page opened after the
-change reads the new version at load. About is a page of Settings now (This computer › About), drawn when it opens:
+change reads the new version at load. About is a page of Settings now (Host computer › About), drawn when it opens:
 it is opened after the change and must name the new core without a reload. A real server restart: ``tests/test_version_labels_restart_browser.py``.
 """
 from __future__ import annotations
@@ -95,7 +95,7 @@ def labels(core):
 
 
 def about_label(page, timeout=20_000):
-    """Open Settings › This computer › About and return the version it names once its own health read painted it."""
+    """Open Settings › Host computer › About and return the version it names once its own health read painted it."""
     open_settings(page, "computer/about")
     page.locator("#about-version").wait_for(state="visible", timeout=timeout)
     page.wait_for_function("() => document.getElementById('about-version').textContent.trim() !== ''", timeout=timeout)

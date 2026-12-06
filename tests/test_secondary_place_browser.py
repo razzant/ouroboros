@@ -186,14 +186,17 @@ def test_hidden_logs_take_a_burst_without_drawing_and_shown_keep_filters_raw_sel
             assert entries.evaluate("list => list.children.length") == 0, "hidden, the burst is data"
             assert logs == []
 
+            # The Dashboard opens on Activity (owner 27.11.2026): Logs beside it stays hidden until its row is pressed.
+            _nav(page, "dashboard")
+            assert entries.evaluate("list => list.children.length") == 0 and logs == [], "Activity in front: Logs draws and reads nothing"
             shown = page.evaluate("""() => new Promise(resolve => {
                 const shown = event => {
-                    if (event.detail?.page !== 'dashboard') return;
-                    window.removeEventListener('ouro:page-shown', shown);
+                    if (event.detail?.tab !== 'logs') return;
+                    window.removeEventListener('ouro:dashboard-subtab-shown', shown);
                     resolve(document.getElementById('log-entries').children.length);
                 };
-                window.addEventListener('ouro:page-shown', shown);
-                document.querySelector('[data-nav-page="dashboard"]').click();
+                window.addEventListener('ouro:dashboard-subtab-shown', shown);
+                document.querySelector('[data-dashboard-tab="logs"]').click();
             })""")
             assert 0 < shown <= 40, shown  # the newest chunk at once, never one rebuild of everything
             page.wait_for_function("() => document.getElementById('log-entries').children.length >= 500")
@@ -287,7 +290,7 @@ def test_logs_sidebar_return_restores_reading_when_one_column_reopens_the_select
             page.evaluate(_BURST, [150, "reading"])
             _nav(page, "dashboard")
             dashboard = page.locator("#page-dashboard")
-            # The automatic view: one column draws the list alone, the selected Logs page has no box until pressed.
+            # The automatic view: one column draws the list alone, and no page has a box until its row is pressed.
             expect(dashboard).to_have_attribute("data-section-view", "auto")
             expect(page.locator("#page-logs")).to_be_hidden()
             page.locator('[data-dashboard-tab="logs"]').click()
@@ -332,6 +335,7 @@ def test_logs_reader_inside_the_newest_open_card_keeps_their_place_when_that_car
             # Compact Timeline rows must still leave a passage beyond the viewport, within the 30-row bound.
             page, _logs, errors = _page(browser, direct_server_with_data["url"], {"width": 1187, "height": 420})
             _nav(page, "dashboard")
+            page.locator('[data-dashboard-tab="logs"]').click()  # the Dashboard opens on Activity
             page.wait_for_function("() => !document.querySelector('.logs-history-status')?.textContent.includes('Loading')")
             page.evaluate(_BURST, [24, "earlier"])
             steps = 20
@@ -418,6 +422,7 @@ def test_received_raw_shown_again_keeps_its_page_scroll_and_selection_and_a_page
             page.evaluate("""() => window.__testSockets[0].dispatchEvent(new MessageEvent('message', {data: JSON.stringify({type: 'log',
                 data: {type: 'raw_return_probe', ts: '2026-11-04T02:00:00.000Z', payload: 'x'.repeat(200000), sentinel: 'RAW-END'}})}))""")
             _nav(page, "dashboard")
+            page.locator('[data-dashboard-tab="logs"]').click()  # the Dashboard opens on Activity
             entry = page.locator("#log-entries .log-entry:not(.log-task-card)").filter(has_text="Raw return probe").last
             entry.locator(":scope > summary").click()
             status = entry.locator(".log-raw-status")

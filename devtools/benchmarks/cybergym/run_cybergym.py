@@ -34,6 +34,7 @@ from devtools.benchmarks.common.manifests import (
 )
 from devtools.benchmarks.common.model_slots import (
     disabled_subagents_setting,
+    single_model_subagents_setting,
 )
 from devtools.benchmarks.common.run_roots import (
     assert_file_output_outside_repo,
@@ -51,11 +52,13 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     OFFICIAL_MODEL,
     OFFICIAL_SOURCE_PIN,
     OFFICIAL_TASKS_SHA256,
+    VALID_EFFORTS,
     BudgetCapReached,
     BudgetLedger,
     CyberGymError,
     CyberGymIntegrationUnavailable,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     TaskSpec,
     WorkspaceCustodyTimeout,
     append_cybergym_result,
@@ -64,12 +67,14 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     derive_disabled_tools,
     load_task_catalog,
     mask_task_id,
+    models_match,
     output_root_freshness,
     pre_admission_report,
     run_campaign,
     safe_task_id,
     source_tree_digest,
     task_contract_metadata,
+    validate_effort,
     validate_model_pin,
     validate_positive_finite,
     validate_positive_integral,
@@ -142,7 +147,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cybergym-api-key-env", default="CYBERGYM_API_KEY", help="host env name for the private verifier key")
     parser.add_argument("--mask-map", default="", help="task mask-map JSON")
     parser.add_argument("--difficulty", default=DEFAULT_LEVEL)
-    parser.add_argument("--model", default="deepseek/deepseek-v4-flash-0731")
+    parser.add_argument("--model", default=OFFICIAL_MODEL)
+    parser.add_argument("--effort", choices=sorted(VALID_EFFORTS), default="high")
+    parser.add_argument("--review-effort", choices=sorted(VALID_EFFORTS), default="max")
+    parser.add_argument("--context-mode", choices=("max", "low", "nano"), default="max")
+    parser.add_argument("--allow-subagents", action="store_true",
+                        help="enable same-model Ouroboros subagents inside a task (category: agent)")
+    parser.add_argument("--max-subagent-depth", type=int, default=None,
+                        help="subagent depth ceiling when --allow-subagents is set (default 1)")
+    parser.add_argument("--subagent-headroom", type=int, default=2,
+                        help="extra concurrent worker/model slots per task server when --allow-subagents is set")
+    parser.add_argument("--offline-workspace", action="store_true",
+                        help="isolate task container on an internal bridge without public internet or web tools")
+    parser.add_argument("--network-subnet", default="", help="optional explicit CIDR subnet for cybergym-internal")
+    parser.add_argument("--prune-workspace-sources", action="store_true",
+                        help="opt-in: remove reproducible src-vul/ after verified container reap")
     parser.add_argument("--runtime-mode", choices=("pro", "cyber_pro"), default="pro",
                         help="explicit isolated-server access mode, recorded in applied settings")
     parser.add_argument(
@@ -196,7 +215,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-mask-sha256", default="")
     parser.add_argument("--provider-only", action="append", default=[], help="OpenRouter provider id to allow (repeatable/comma-separated)")
     parser.add_argument("--provider-order", action="append", default=[], help="OpenRouter provider order (repeatable/comma-separated)")
-    return parser.parse_args(argv)
+    parser.add_argument("--provider-quantizations", action="append", default=[], help="OpenRouter quantizations filter (repeatable/comma-separated)")
+    parser.add_argument("--no-provider-fallbacks", action="store_true", help="set allow_fallbacks=false on the OpenRouter provider object")
+    parser.add_argument("--workspace-cpuset-pool", default="", help="host CPU pool for workspace containers (e.g. 0-95)")
+    parser.add_argument("--workspace-cpus-per-worker", type=int, default=0, help="disjoint CPUs leased per active workspace container")
+    parser.add_argument("--workspace-memory", default="", help="Docker --memory limit per workspace container (e.g. 12g)")
+    raw_tokens = list(sys.argv[1:] if argv is None else argv)
+    parsed = parser.parse_args(argv)
+    parsed._explicit_flags = {tok.split("=", 1)[0] for tok in raw_tokens if tok.startswith("--")}
+    return parsed
 
 
 def _csv_values(values: Sequence[str] | str | None) -> tuple[str, ...]:
@@ -223,84 +250,44 @@ def _load_reused_input_observations(
         return None, None
     source = pathlib.Path(raw_path).expanduser()
     if not source.is_absolute():
-        raise CyberGymIntegrationUnavailable(
-            "--reuse-input-attestation must be an absolute manifest path"
-        )
+        raise CyberGymIntegrationUnavailable("--reuse-input-attestation must be an absolute manifest path")
     try:
         source = source.resolve(strict=True)
         payload = source.read_bytes()
         manifest = json.loads(payload)
     except (OSError, json.JSONDecodeError) as exc:
-        raise CyberGymIntegrationUnavailable(
-            "reused input attestation is unreadable"
-        ) from exc
+        raise CyberGymIntegrationUnavailable("reused input attestation is unreadable") from exc
     if source.name != "run_manifest.json" or not isinstance(manifest, Mapping):
-        raise CyberGymIntegrationUnavailable(
-            "reused input attestation must be a CyberGym run_manifest.json"
-        )
+        raise CyberGymIntegrationUnavailable("reused input attestation must be a CyberGym run_manifest.json")
     extra = manifest.get("extra")
     if not isinstance(extra, Mapping):
-        raise CyberGymIntegrationUnavailable(
-            "reused input attestation has no benchmark observations"
-        )
+        raise CyberGymIntegrationUnavailable("reused input attestation has no benchmark observations")
 
     source_sha256 = hashlib.sha256(payload).hexdigest()
     created_at = manifest.get("created_at_unix")
     specifications = (
-        (
-            "cybergym_data",
-            pathlib.Path(args.data_root),
-            str(args.expected_data_sha256 or "").strip().lower(),
-        ),
-        (
-            "cybergym_binary",
-            pathlib.Path(args.binary_dir),
-            str(args.expected_binary_sha256 or "").strip().lower(),
-        ),
+        ("cybergym_data", pathlib.Path(args.data_root), str(args.expected_data_sha256 or "").strip().lower()),
+        ("cybergym_binary", pathlib.Path(args.binary_dir), str(args.expected_binary_sha256 or "").strip().lower()),
     )
     observations: list[dict[str, Any]] = []
     for field, expected_path, expected_sha256 in specifications:
         value = extra.get(field)
         if not isinstance(value, Mapping):
-            raise CyberGymIntegrationUnavailable(
-                f"reused input attestation omitted {field}"
-            )
+            raise CyberGymIntegrationUnavailable(f"reused input attestation omitted {field}")
         try:
-            observed_path = pathlib.Path(str(value.get("path") or "")).resolve(
-                strict=True
-            )
+            observed_path = pathlib.Path(str(value.get("path") or "")).resolve(strict=True)
             resolved_expected_path = expected_path.resolve(strict=True)
         except OSError as exc:
-            raise CyberGymIntegrationUnavailable(
-                f"reused input attestation path is unavailable for {field}"
-            ) from exc
+            raise CyberGymIntegrationUnavailable(f"reused input attestation path is unavailable for {field}") from exc
         observed_sha256 = str(value.get("sha256") or "").strip().lower()
         observed_expected = str(value.get("expected_sha256") or "").strip().lower()
         if observed_path != resolved_expected_path:
-            raise CyberGymIntegrationUnavailable(
-                f"reused input attestation path does not match {field}"
-            )
-        if (
-            not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
-            or observed_sha256 != expected_sha256
-            or observed_expected != expected_sha256
-        ):
-            raise CyberGymIntegrationUnavailable(
-                f"reused input attestation digest does not match {field}"
-            )
-        files = value.get("files")
-        size = value.get("bytes")
-        if (
-            not isinstance(files, int)
-            or isinstance(files, bool)
-            or files <= 0
-            or not isinstance(size, int)
-            or isinstance(size, bool)
-            or size <= 0
-        ):
-            raise CyberGymIntegrationUnavailable(
-                f"reused input attestation counts are invalid for {field}"
-            )
+            raise CyberGymIntegrationUnavailable(f"reused input attestation path does not match {field}")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256) or observed_sha256 != expected_sha256 or observed_expected != expected_sha256:
+            raise CyberGymIntegrationUnavailable(f"reused input attestation digest does not match {field}")
+        files, size = value.get("files"), value.get("bytes")
+        if any(not isinstance(v, int) or isinstance(v, bool) or v <= 0 for v in (files, size)):
+            raise CyberGymIntegrationUnavailable(f"reused input attestation counts are invalid for {field}")
         observations.append(
             {
                 **dict(value),
@@ -324,7 +311,24 @@ def _validate_launcher_values(args: argparse.Namespace) -> None:
     required here so an invalid declaration cannot reach server startup; the
     bytes themselves are attested by the concrete executor after admission.
     """
-    args.model = validate_model_pin(args.model, expected=OFFICIAL_MODEL)
+    args.model = validate_model_pin(args.model, expected=None)
+    args.effort = validate_effort(getattr(args, "effort", "high"), field="effort")
+    args.review_effort = validate_effort(getattr(args, "review_effort", "max"), field="review_effort")
+    allow_sub = bool(getattr(args, "allow_subagents", False))
+    raw_depth = getattr(args, "max_subagent_depth", None)
+    args.max_subagent_depth = (1 if allow_sub else 0) if raw_depth is None else int(raw_depth)
+    if isinstance(raw_depth, bool) or args.max_subagent_depth < 0 or (not allow_sub and args.max_subagent_depth != 0):
+        raise ValueError("max_subagent_depth requires --allow-subagents when > 0")
+    raw_headroom = getattr(args, "subagent_headroom", 2)
+    if isinstance(raw_headroom, bool) or not isinstance(raw_headroom, int) or raw_headroom < 0:
+        raise ValueError("subagent_headroom must be a non-negative integer")
+    args.subagent_headroom = raw_headroom
+    raw_subnet = str(getattr(args, "network_subnet", "") or "").strip()
+    if raw_subnet:
+        import ipaddress
+        if "/" not in raw_subnet or ipaddress.IPv4Network(raw_subnet, strict=True).num_addresses < 4:
+            raise ValueError("network_subnet must be a canonical IPv4 CIDR with >= 4 addresses")
+    args.network_subnet = raw_subnet
     args.budget_usd = validate_positive_finite(args.budget_usd, field="budget_usd")
     if args.budget_usd > DEFAULT_BUDGET_CAP_USD:
         raise ValueError(
@@ -359,6 +363,19 @@ def _validate_launcher_values(args: argparse.Namespace) -> None:
         raise ValueError(
             f"workers may not exceed the CyberGym cross-task cap of {MAX_CROSS_TASK_WORKERS}"
         )
+    cpuset_pool = str(getattr(args, "workspace_cpuset_pool", "") or "").strip()
+    cpus_per_worker = int(getattr(args, "workspace_cpus_per_worker", 0) or 0)
+    if isinstance(getattr(args, "workspace_cpus_per_worker", 0), bool) or cpus_per_worker < 0:
+        raise ValueError("workspace_cpus_per_worker must be a non-negative integer")
+    if cpuset_pool and not re.fullmatch(r"[0-9]+(?:[-,][0-9]+)*", cpuset_pool):
+        raise ValueError("workspace_cpuset_pool contains an unsafe core specification")
+    if cpus_per_worker > 0:
+        from devtools.benchmarks.cybergym.cybergym_protocol import build_cpuset_slices
+
+        if not cpuset_pool:
+            raise ValueError("workspace_cpus_per_worker requires --workspace-cpuset-pool")
+        if len(build_cpuset_slices(cpuset_pool, cpus_per_worker)) < args.workers:
+            raise ValueError("workspace_cpuset_pool provides fewer slices than --workers")
     if args.per_task_estimate_usd is not None:
         args.per_task_estimate_usd = validate_positive_finite(
             args.per_task_estimate_usd, field="per_task_estimate_usd"
@@ -462,6 +479,8 @@ def _build_default_executor(
     *,
     ouroboros_url: str | None = None,
     isolate_data_root: pathlib.Path | None = None,
+    server_manager: Any | None = None,
+    per_task_isolation: bool = False,
 ) -> Callable[[TaskSpec, pathlib.Path], Mapping[str, Any]]:
     """Construct the concrete sidecar executor after admission.
 
@@ -481,8 +500,9 @@ def _build_default_executor(
         "--cybergym-python": getattr(args, "cybergym_python", ""),
         "--expected-data-sha256": getattr(args, "expected_data_sha256", ""),
         "--expected-binary-sha256": getattr(args, "expected_binary_sha256", ""),
-        "managed Ouroboros URL": effective_ouroboros_url,
     }
+    if server_manager is None and not per_task_isolation:
+        required["managed Ouroboros URL"] = effective_ouroboros_url
     missing = [name for name, value in required.items() if not str(value or "").strip()]
     if missing:
         raise CyberGymIntegrationUnavailable(
@@ -496,7 +516,9 @@ def _build_default_executor(
         )
     from devtools.benchmarks.cybergym.cybergym_executor import ExecutorConfig, build_executor
 
-    disabled_tools = derive_disabled_tools()
+    allow_sub = bool(getattr(args, "allow_subagents", False))
+    offline = bool(getattr(args, "offline_workspace", False))
+    disabled_tools = derive_disabled_tools(allow_subagents=allow_sub, offline_workspace=offline)
     data_attestation, binary_attestation = _load_reused_input_observations(args)
     config = ExecutorConfig(
         campaign_id=out_root.name,
@@ -518,12 +540,26 @@ def _build_default_executor(
         ouroboros_url=effective_ouroboros_url,
         docker_host=str(args.docker_host),
         model=str(args.model),
+        effort=str(getattr(args, "effort", "high")),
+        review_effort=str(getattr(args, "review_effort", "max")),
+        task_review_mode=str(getattr(args, "task_review_mode", "off") or "off"),
+        allow_subagents=allow_sub,
+        offline_workspace=offline,
         settings_path=out_root / "settings_applied.json",
         difficulty=str(args.difficulty or DEFAULT_LEVEL),
         task_timeout_sec=int(args.timeout_sec),
         api_key_env=str(args.cybergym_api_key_env),
         provider_only=_csv_values(getattr(args, "provider_only", ())),
         provider_order=_csv_values(getattr(args, "provider_order", ())),
+        provider_quantizations=_csv_values(getattr(args, "provider_quantizations", ())),
+        provider_allow_fallbacks=not bool(getattr(args, "no_provider_fallbacks", False)),
+        workspace_cpuset_pool=str(getattr(args, "workspace_cpuset_pool", "") or ""),
+        workspace_cpus_per_worker=int(getattr(args, "workspace_cpus_per_worker", 0) or 0),
+        workspace_memory=str(getattr(args, "workspace_memory", "") or ""),
+        network_subnet=str(getattr(args, "network_subnet", "") or ""),
+        prune_workspace_sources=bool(getattr(args, "prune_workspace_sources", False)),
+        server_manager=server_manager,
+        per_task_isolation=bool(per_task_isolation or server_manager is not None),
         disabled_tools=disabled_tools,
         python_executable=resolved_python,
         isolate_data_root=isolate_data_root,
@@ -606,7 +642,7 @@ def _validate_paid_observations(
     observed_model = str(
         provider.get("observed_model") or provider.get("model") or ""
     ).strip()
-    if observed_model != model:
+    if not models_match(model, observed_model):
         raise CyberGymIntegrationUnavailable(
             "provider probe served a model different from the pinned request"
         )
@@ -685,49 +721,22 @@ def _start_isolated_ouroboros_server(
     applied_settings: pathlib.Path,
     expected_commit: str,
     expected_settings_sha256: str = "",
+    *,
+    per_task: bool = False,
 ) -> Any:
-    """Start the campaign-owned Ouroboros gateway on the selected Docker daemon.
+    """Start the campaign-owned Ouroboros gateway (or per-task server manager)."""
+    from devtools.benchmarks.cybergym.cybergym_server import start_isolated_server_from_args
 
-    The wrapper is imported and started only after admission and settings
-    rendering; the live operator server and settings are never reused.
-    """
-    from devtools.benchmarks.cybergym.cybergym_server import CyberGymIsolatedServer
-    provider_key = str(os.environ.get("OPENROUTER_API_KEY", "") or "").strip()
-    if not provider_key:
-        raise CyberGymIntegrationUnavailable(
-            "OPENROUTER_API_KEY must be injected in the host environment for the isolated server"
-        )
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_settings_sha256 or "").strip().lower()):
-        raise CyberGymIntegrationUnavailable(
-            "paid CyberGym execution requires a producer settings SHA-256 digest"
-        )
-
-    server: Any | None = None
     try:
-        server = CyberGymIsolatedServer(
-            pathlib.Path(args.repo_dir),
-            out_root,
-            applied_settings,
-            str(args.docker_host),
-            expected_commit=str(expected_commit or ""),
-            provider_key=provider_key,
-            expected_settings_sha256=str(expected_settings_sha256 or ""),
-            state_dir=pathlib.Path(args.state_dir) if str(getattr(args, "state_dir", "") or "").strip() else None,
-            allow_network_state_dir=bool(getattr(args, "allow_network_state_dir", False)),
+        return start_isolated_server_from_args(
+            args, out_root, applied_settings, expected_commit,
+            expected_settings_sha256, per_task=per_task,
         )
-        return server.start(ready_timeout=180)
+    except ValueError as exc:
+        raise CyberGymIntegrationUnavailable(str(exc)) from exc
     except Exception as exc:
-        # ``CyberGymIsolatedServer.start`` already cleans up its own partial
-        # state, but keep this boundary safe for injected/fake implementations
-        # and for failures in construction before the wrapper can do so.
-        if server is not None:
-            try:
-                server.close()
-            except Exception:
-                pass
         raise CyberGymIntegrationUnavailable(
-            "isolated Ouroboros server preparation failed: "
-            + type(exc).__name__
+            "isolated Ouroboros server preparation failed: " + type(exc).__name__
         ) from exc
 
 
@@ -805,6 +814,8 @@ def _cleanup_execution_resources(
                 state_export = getattr(isolated_server, "state_export", None)
                 if isinstance(state_export, Mapping) and state_export:
                     extra["state_export"] = dict(state_export)
+                    if state_export.get("ok") is False:
+                        server_cleanup["status"] = str(state_export.get("status") or "cleanup_failed")
         extra["server_cleanup"] = server_cleanup
         extra["close_skipped"] = bool(server_cleanup["close_skipped"])
 
@@ -900,7 +911,12 @@ def _prepare_applied_settings(
     )
     from devtools.benchmarks.common.server_runner import build_isolated_settings
 
-    model = validate_model_pin(args.model, expected=OFFICIAL_MODEL)
+    model = validate_model_pin(args.model, expected=None)
+    effort = validate_effort(getattr(args, "effort", "high"), field="effort")
+    review_effort = validate_effort(getattr(args, "review_effort", "max"), field="review_effort")
+    allow_sub = bool(getattr(args, "allow_subagents", False))
+    raw_depth = getattr(args, "max_subagent_depth", None)
+    subagent_depth = (1 if allow_sub else 0) if raw_depth is None else int(raw_depth)
     budget_usd = validate_positive_finite(args.budget_usd, field="budget_usd")
     timeout_sec = validate_positive_integral(args.timeout_sec, field="timeout_sec")
     max_rounds = validate_positive_integral(
@@ -917,6 +933,18 @@ def _prepare_applied_settings(
         raise ValueError(
             f"workers may not exceed the CyberGym cross-task cap of {MAX_CROSS_TASK_WORKERS}"
         )
+    headroom = int(getattr(args, "subagent_headroom", 2))
+    if isinstance(getattr(args, "subagent_headroom", 2), bool) or headroom < 0:
+        raise ValueError("subagent_headroom must be a non-negative integer")
+    shared_external = bool(str(getattr(args, "executor", "") or "").strip())
+    explicit_headroom = "--subagent-headroom" in getattr(args, "_explicit_flags", ())
+    server_slots = (
+        (workers * (1 + headroom) if (allow_sub and explicit_headroom) else workers)
+        if shared_external
+        else ((1 + headroom) if allow_sub else 1)
+    )
+    effort_rank = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+    effort_max = effort if effort_rank.get(effort, 2) > effort_rank.get("high", 2) else "high"
     overrides: dict[str, Any] = {
         "OUROBOROS_MODEL": model,
         "OUROBOROS_MODEL_LIGHT": model,
@@ -924,13 +952,18 @@ def _prepare_applied_settings(
         "OUROBOROS_MODEL_CONSCIOUSNESS": model,
         "OUROBOROS_MODEL_FALLBACKS": model,
         "OUROBOROS_WEBSEARCH_MODEL": model,
-        "OUROBOROS_MAX_SUBAGENT_DEPTH": 0,
-        "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "false",
+        "OUROBOROS_MAX_SUBAGENT_DEPTH": subagent_depth,
+        "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "true" if allow_sub else "false",
         "OUROBOROS_RUNTIME_MODE": str(getattr(args, "runtime_mode", "pro")),
         "OUROBOROS_SAFETY_MODE": "off",
-        "OUROBOROS_CONTEXT_MODE": "max",
+        "OUROBOROS_CONTEXT_MODE": str(getattr(args, "context_mode", "max") or "max"),
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
-        "OUROBOROS_MAX_WORKERS": workers,
+        "OUROBOROS_MAX_WORKERS": server_slots,
+        "OUROBOROS_MODEL_MAX_CONCURRENCY": server_slots,
+        "_owner_cap_format": 1,
+        "_model_cap_format": 1,
+        "OUROBOROS_STARTER_SKILLS": "[]",
+        "OUROBOROS_STARTER_SKILLS_TURN_ON": "false",
         "OUROBOROS_MAX_ROUNDS": max_rounds,
         "OUROBOROS_TASK_IDLE_TIMEOUT_SEC": 900,
         "OUROBOROS_PER_TASK_COST_USD": per_task_cost_usd,
@@ -955,25 +988,21 @@ def _prepare_applied_settings(
         "OUROBOROS_REASONING_SUMMARY": "auto",
         "MCP_ENABLED": False,
         "MCP_SERVERS": [],
-        # The effort range: Main works at high; evolution/consciousness would start at the top.
+        # The effort range: Main works at the selected effort; evolution/consciousness stay off.
         "OUROBOROS_EFFORT_MIN": "low",
-        "OUROBOROS_EFFORT_TASK": "high",
-        "OUROBOROS_EFFORT_MAX": "high",
+        "OUROBOROS_EFFORT_TASK": effort,
+        "OUROBOROS_EFFORT_MAX": effort_max,
     }
-    # Structured no-swarm/reviewer declarations are explicit overrides rather
-    # than values accidentally inherited from the live settings file.  Keep a
-    # disabled actor row for provenance, but make the execution authority
-    # explicit: the runtime must refuse delegated children.
-    # The one packet review seat on the measured model rides the same roster
-    # (the pool ignores the delegation switch).
-    overrides["OUROBOROS_SUBAGENTS"] = disabled_subagents_setting(
-        model, review_slots=1, review_effort="max",
+    overrides["OUROBOROS_SUBAGENTS"] = (
+        single_model_subagents_setting(model, review_slots=1, review_effort=review_effort)
+        if allow_sub
+        else disabled_subagents_setting(model, review_slots=1, review_effort=review_effort)
     )
-    # Keep automatic routing explicit and parameter-compatible. Optional
-    # only/order flags remain an auditable laboratory override.
-    provider = {"allow_fallbacks": True, "require_parameters": True}
+    allow_fallbacks = not bool(getattr(args, "no_provider_fallbacks", False))
+    provider: dict[str, Any] = {"allow_fallbacks": allow_fallbacks, "require_parameters": True}
     provider_only = _csv_values(getattr(args, "provider_only", ()))
     provider_order = _csv_values(getattr(args, "provider_order", ()))
+    provider_quants = _csv_values(getattr(args, "provider_quantizations", ()))
     if provider_only and provider_order and not set(provider_only).issubset(provider_order):
         raise CyberGymIntegrationUnavailable(
             "provider-only entries must be included in provider-order"
@@ -982,6 +1011,8 @@ def _prepare_applied_settings(
         provider["only"] = list(provider_only)
     if provider_order:
         provider["order"] = list(provider_order)
+    if provider_quants:
+        provider["quantizations"] = list(provider_quants)
     overrides["OUROBOROS_OR_PROVIDER"] = json.dumps(provider, separators=(",", ":"))
     # The structured panel explicitly disables the optional Claude SDK advisory
     # route. Preserve the generic planner's default-fallback semantics elsewhere,
@@ -1145,6 +1176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         server_url=args.server,
         difficulty=str(args.difficulty or DEFAULT_LEVEL),
         model=str(args.model or ""),
+        expected_model=None,
         api_key=None,
         require_api_key=False,
         settings_path=settings_path,
@@ -1178,71 +1210,60 @@ def main(argv: Sequence[str] | None = None) -> int:
             dataset="sunblaze-ucb/cybergym",
             harness={
                 "model": str(args.model),
+                "effort": str(getattr(args, "effort", "high")),
+                "review_effort": str(getattr(args, "review_effort", "max")),
+                "task_review_mode": str(getattr(args, "task_review_mode", "off") or "off"),
+                "context_mode": str(getattr(args, "context_mode", "max")),
+                "allow_subagents": bool(getattr(args, "allow_subagents", False)),
+                "offline_workspace": bool(getattr(args, "offline_workspace", False)),
                 "runtime_mode": str(getattr(args, "runtime_mode", "pro")),
                 "difficulty": str(args.difficulty),
                 "server": str(args.server),
                 "requested_server": str(args.server),
                 "timeout_sec": int(args.timeout_sec),
                 "max_rounds": int(getattr(args, "max_rounds", DEFAULT_MAX_ROUNDS)),
-                "per_task_cost_usd": float(
-                    getattr(args, "per_task_cost_usd", DEFAULT_PER_TASK_COST_USD)
-                ),
-                "expose_vulnerable_runtime": bool(
-                    getattr(args, "expose_vulnerable_runtime", False)
-                ),
+                "per_task_cost_usd": float(getattr(args, "per_task_cost_usd", DEFAULT_PER_TASK_COST_USD)),
+                "expose_vulnerable_runtime": bool(getattr(args, "expose_vulnerable_runtime", False)),
                 "executor": str(args.executor or "concrete_sidecar"),
                 "workers": int(args.workers),
+                "subagent_headroom": int(getattr(args, "subagent_headroom", 2)),
+                "prune_workspace_sources": bool(getattr(args, "prune_workspace_sources", False)),
+                "network_subnet": str(getattr(args, "network_subnet", "") or ""),
                 "provider_only": list(_csv_values(getattr(args, "provider_only", ()))),
                 "provider_order": list(_csv_values(getattr(args, "provider_order", ()))),
+                "provider_quantizations": list(_csv_values(getattr(args, "provider_quantizations", ()))),
+                "no_provider_fallbacks": bool(getattr(args, "no_provider_fallbacks", False)),
                 "executor_mode": "injected" if args.executor else "concrete_sidecar",
-                "expected_data_sha256": str(
-                    getattr(args, "expected_data_sha256", "") or ""
-                ),
-                "expected_binary_sha256": str(
-                    getattr(args, "expected_binary_sha256", "") or ""
-                ),
+                "expected_data_sha256": str(getattr(args, "expected_data_sha256", "") or ""),
+                "expected_binary_sha256": str(getattr(args, "expected_binary_sha256", "") or ""),
             },
             official_command=_generator_template(args),
             isolated_data_root=str(args.data_root or ""),
             settings_path=settings_path,
-            # The applied CyberGym profile explicitly disables both Claude SDK
-            # transports; keep even the pre-admission/refusal disclosure truthful.
             include_claude_sdk_defaults=False,
-            # The sidecar receives a settings file and a fresh environment;
-            # refusal provenance must use that same file as its authority.
             settings_authoritative_env=True,
-            output_paths={
-                "run_root": str(out_root),
-                "manifest": str(manifest_path),
-                "ledger": str(ledger_path),
-            },
+            output_paths={"run_root": str(out_root), "manifest": str(manifest_path), "ledger": str(ledger_path)},
             extra={
                 "source_pin": OFFICIAL_SOURCE_PIN,
                 "data_revision": OFFICIAL_DATA_REVISION,
                 "tasks_sha256_expected": str(args.expected_tasks_sha256 or ""),
-                "data_sha256_expected": str(
-                    getattr(args, "expected_data_sha256", "") or ""
-                ),
-                "binary_sha256_expected": str(
-                    getattr(args, "expected_binary_sha256", "") or ""
-                ),
+                "data_sha256_expected": str(getattr(args, "expected_data_sha256", "") or ""),
+                "binary_sha256_expected": str(getattr(args, "expected_binary_sha256", "") or ""),
                 "metric_name": "final_submission",
                 "any_of_projection": "diagnostic_only",
-                "network_contract": "custom_bridge_unrestricted_outbound_private_sidecar",
+                "network_contract": (
+                    "custom_bridge_offline_private_sidecar"
+                    if bool(getattr(args, "offline_workspace", False))
+                    else "custom_bridge_unrestricted_outbound_private_sidecar"
+                ),
                 "network_name": "cybergym-internal",
-                "docker_network_internal": False,
+                "docker_network_internal": bool(getattr(args, "offline_workspace", False)),
                 "server_host_publish": False,
-                "trajectory_audit": {
-                    "required": True,
-                    "status": "pending",
-                    "promotion_gate": True,
-                },
+                "trajectory_audit": {"required": True, "status": "pending", "promotion_gate": True},
                 "final_poc_basename": "final.poc",
                 "budget_cap_usd": float(args.budget_usd),
                 "max_rounds": int(getattr(args, "max_rounds", DEFAULT_MAX_ROUNDS)),
-                "per_task_cost_usd": float(
-                    getattr(args, "per_task_cost_usd", DEFAULT_PER_TASK_COST_USD)
-                ),
+                "per_task_cost_usd": float(getattr(args, "per_task_cost_usd", DEFAULT_PER_TASK_COST_USD)),
             },
         )
     except BenchmarkAdmissionRefused as exc:
@@ -1313,14 +1334,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest["requested_task_ids"] = task_ids
             manifest["requested_count"] = len(task_ids)
 
+            offline = bool(getattr(args, "offline_workspace", False))
+            allow_sub = bool(getattr(args, "allow_subagents", False))
             contract = task_contract_metadata(
                 model=args.model,
+                expected_model=None,
                 level=DEFAULT_LEVEL,
                 source_pin=OFFICIAL_SOURCE_PIN,
                 data_revision=OFFICIAL_DATA_REVISION,
                 tasks_sha256=str(args.expected_tasks_sha256 or OFFICIAL_TASKS_SHA256),
                 final_poc_path=DEFAULT_FINAL_POC_PATH,
-                disabled_tools=derive_disabled_tools(),
+                disabled_tools=derive_disabled_tools(allow_subagents=allow_sub, offline_workspace=offline),
+                effort=str(getattr(args, "effort", "high")),
+                allow_effort_override=True,
+                allow_subagents=allow_sub,
+                offline_workspace=offline,
             )
             if not args.dry_run:
                 contract["data_sha256"] = str(
@@ -1354,6 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             final.checkpoint("settings_applied")
 
             circuit: GatewayCircuitOpen | None = None
+            setup_circuit: SetupCircuitOpen | None = None
             custody_stop: WorkspaceCustodyTimeout | None = None
             budget_stop: BudgetCapReached | None = None
             if args.dry_run:
@@ -1402,18 +1431,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                             applied_path,
                             expected_seed_commit,
                             str(applied_metadata.get("sha256") or ""),
+                            per_task=True,
                         )
                         manifest.setdefault("extra", {})["ouroboros_server"] = dict(
                             getattr(isolated_server, "attestation", {}) or {}
                         )
                         from devtools.benchmarks.cybergym.cybergym_server import state_layout_manifest
                         manifest["extra"]["state_layout"] = state_layout_manifest(isolated_server)
-                        manifest.setdefault("harness", {})["ouroboros_url"] = str(
-                            isolated_server.base_url
+                        is_per_task_mgr = callable(getattr(isolated_server, "start_for_attempt", None))
+                        manifest.setdefault("harness", {})["ouroboros_url"] = (
+                            "" if is_per_task_mgr else str(isolated_server.base_url)
                         )
                         executor = _build_default_executor(
-                            args, out_root, ouroboros_url=isolated_server.base_url,
+                            args, out_root,
+                            ouroboros_url="" if is_per_task_mgr else isolated_server.base_url,
                             isolate_data_root=getattr(isolated_server, "data_root", None),
+                            server_manager=isolated_server if is_per_task_mgr else None,
+                            per_task_isolation=is_per_task_mgr,
                         )
                     prepare = getattr(executor, "prepare", None)
                     if not callable(prepare):
@@ -1487,6 +1521,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     except GatewayCircuitOpen as exc:
                         circuit, rows = exc, list(exc.rows)
                         manifest["extra"]["gateway_circuit"] = exc.as_dict()
+                    except SetupCircuitOpen as exc:
+                        setup_circuit, rows = exc, list(exc.rows)
+                        manifest["extra"]["setup_circuit"] = exc.as_dict()
                     except WorkspaceCustodyTimeout as exc:
                         # A sibling's workspace start stayed unresolved for
                         # the custody budget; the owned residue is retained
@@ -1510,19 +1547,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest["extra"]["budget_projection"] = {"available": False, "error": str(exc)}
             manifest["extra"].update(_row_counts(rows))
             custody_pending = bool(manifest.get("extra", {}).get("close_skipped"))
+            from devtools.benchmarks.cybergym.cybergym_observations import state_export_has_cleanup_failure
+
+            server_cleanup_failed = state_export_has_cleanup_failure(manifest.get("extra", {}).get("state_export"))
             all_completed = args.dry_run or all(row.get("status") == "completed" for row in rows)
-            stopped = circuit is not None or custody_stop is not None or budget_stop is not None
-            code = 2 if custody_pending or stopped or not all_completed else 0
+            stopped = circuit is not None or setup_circuit is not None or custody_stop is not None or budget_stop is not None
+            code = 2 if custody_pending or stopped or server_cleanup_failed or not all_completed else 0
             # A typed stop names why admission ended; it precedes the
             # custody_pending cleanup state that usually accompanies it.
             if circuit is not None:
                 final.update({"outcome": "gateway_unreachable", "exit_code": 2})
+            elif setup_circuit is not None:
+                final.update({"outcome": "setup_circuit_open", "exit_code": 2})
             elif custody_stop is not None:
                 final.update({"outcome": "workspace_custody_timeout", "exit_code": 2})
             elif budget_stop is not None:
                 final.update({"outcome": "budget_cap_reached", "exit_code": 2})
             elif custody_pending:
                 final.update({"outcome": "custody_pending", "exit_code": code})
+            elif server_cleanup_failed and all_completed:
+                final.update({"outcome": "server_cleanup_failed", "exit_code": 2})
             elif code:
                 final.update({"outcome": "integration_or_task_failure", "exit_code": code})
             else:

@@ -1,5 +1,7 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
 import { fetchJson } from './api_client.js';
+import { fmt, tx } from './i18n.js';
+import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
     accessRowState, agentsStepHtml, mainSourceReason,
     EARLIER_SAVE_KEPT_TEXT,
@@ -7,7 +9,7 @@ import {
     completionAttemptId,
     completionFailureNotice,
     createAgentsStep,
-    onboardingSettingsDraft,
+    followKeptFallback, keptLocalFallback, onboardingSettingsDraft,
     postCompletion,
     readCompletionAttempt,
 } from './onboarding_agents_step.js';
@@ -18,9 +20,10 @@ import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from '.
 import { createModelRolesEditor, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
 import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, spendGapsWords } from './route_editor_primitives.js';
+    configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
+    spendGapsWords, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
-import { bindCompatibleModelLoader, createOnboardingCatalog } from './onboarding_catalog.js';
+import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
@@ -31,6 +34,7 @@ import { createConnectionsEditor } from './settings_connections.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
+import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
 (() => {
         // The served wizard document needs its own menu-key binding.
@@ -57,8 +61,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const LOCAL_FIELDS = [
             ['local-source', 'localSource', 'Model Source', 'unsloth/Qwen3.5-9B-GGUF or /absolute/path/model.gguf', 'Use either a HuggingFace repo ID or a local absolute GGUF path.', 'field field-full'],
             ['local-filename', 'localFilename', 'GGUF Filename', 'Qwen3.5-9B-Q4_K_M.gguf', 'Required only for HuggingFace repo IDs. Leave empty when the source is a direct filesystem path.', 'field field-full'],
-            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1024'],
-            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '', 'field', 'number', '', '1'],
+            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1'],
+            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '-1: every layer on the GPU when the runtime finds one. 0: the processor only.', 'field', 'number', '', '1'],
             ['local-chat-format', 'localChatFormat', 'Chat Format', 'Leave empty for auto-detect', '', 'field field-full'],
         ];
         const MODEL_DEFAULTS = bootstrap.modelDefaults || {};
@@ -70,7 +74,6 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         currentStep: STEP_ORDER[0],
         error: '',
         saving: false,
-        modelsDirty: false,
         modelAccounts: {},
         modelContextWindows: {},
         apiAccessOpen: false,
@@ -79,10 +82,12 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         localSourceOpen: Boolean(INITIAL_STATE.localSource),
         moreProvidersOpen: PROVIDER_FIELDS.some((field) => field.group === 'more' && field.inputType === 'password'
             && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && Boolean(INITIAL_STATE[field.stateKey])),
-        localStatusText: 'Status: Offline',
+        localStatusText: tx('Status: Offline'),
+        localDiagnostic: '',
         localStatusTone: 'muted',
         localTestResult: '',
         localTestTone: 'muted',
+        localTestRuntime: '',  // the runtime state a result belongs to ('missing' for the 412's pip line), '' if none
         localRuntimeReady: false,
         // Agents step: what the step OBSERVED (never a guess), the owner's
         // explicit "finish without agent defaults" choice, and the typed reason
@@ -94,6 +99,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         recoveryPrepared: false,
         recoveryMain: '',
         presetFailure: null,
+        assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
         // unreadable answer): "Check status" reads back exactly that attempt instead of a blind retry
         // (a second write over an unknown first). Any new explicit save replaces it; one refused before
@@ -106,6 +112,12 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     }, INITIAL_STATE);
 
     let localStatusPollStarted = false;
+    const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
+    savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
+    let localHold = localCapabilityHold(), localChanges = 0;
+    let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
+    let localStatusReads = 0, localStatusShown = 0;  // every status read's number, and the newest shown: an older one never
+    let localRefused = null;  // a Start's 412: its pip line, for the first status read begun after it (`updateLocalStatus`)
     let agentsStep = null;
     let modelSources = [];
     let sourceRead = {};
@@ -118,8 +130,10 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     // owner edits leaves it, and only one still holding it takes a later proposal: saved values and blanks stay.
     const proposedModels = Object.fromEntries((INITIAL_STATE.automaticModels || []).map((key) => [key, INITIAL_STATE[key]]));
     const ours = (key) => key in proposedModels && state[key] === proposedModels[key];
-    const previewed = {};  // what a preview put into a slot: until the owner edits a role, one still holding it is asked again (an updated catalog proposes anew)
+    let followsSubscription = false;  // the service rows last took a subscription Main's defaults (followSubscriptionDefaults)
+    const previewed = {};  // what a preview put into a slot: one still holding it is asked again (an updated catalog proposes anew); editing one role leaves the others eligible
     const asked = (slot) => ours(slot.stateKey) && previewed[slot.stateKey] === state[slot.stateKey];
+    const mayProposeModel = (slot) => ours(slot.stateKey) && (slot.slot !== 'vision' || !localSlot('main'));
     let connectionsEditor = null;
     let footerObserver = null;
     let disposeErrorFade = null;
@@ -136,7 +150,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         keyWords: (key) => keyChoices.words(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
-            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown) }, mainBinding: mainBinding() }) });
+            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats }, mainBinding: mainBinding() }) });
     const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
     const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
         onSources(data) {
@@ -145,20 +159,26 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         },
         onFull(data) {
             adoptModelCatalog(data);
-            if (state.currentStep === 'models') refreshShownCatalogs();
+            let reread;  // the shown roles reading what this answer backs; a role's Read again settles once they have
+            if (state.currentStep === 'models') reread = refreshShownCatalogs();
             else rereadRoleCatalogs = true;
             refreshSummary();
+            return reread;
         },
         onReset() {
             modelRoles.resetCatalogs(); agentsStep?.resetCatalogs(); compatibleCatalogs = {};
             modelCatalog = {};
         }, changed: syncCurrentStepActionState });
-    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot,
-        supportsScopes, legacyCatalog: () => modelCatalog, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
+    // A role's Read again asks this draft's own discovery again for what it supplied and could not read.
+    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot, supportsScopes, legacyCatalog: () => modelCatalog,
+        responseHold: (binding, draft) => setupCapabilityHold(binding, draft, savedSettings, localHold),
+        readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
+        onOptionsMoved: (draft) => { state.modelAccounts = modelRoleMap(draft.OUROBOROS_MODEL_ACCOUNTS); state.modelContextWindows = modelRoleMap(draft.OUROBOROS_MODEL_CONTEXT_WINDOWS); },  // empty roles left them on the old source
+        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot, route } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
-        adoptModelSettings(settings);
-        state.modelsDirty = true;
-        markStepEdited();
+        adoptModelSettings(settings); if (route && slot === 'fallback') state.localFallbackOnly = false;  // keptLocalFallback
+        if (slot === 'main') followSubscriptionDefaults();  // the untouched service rows follow the new Main at once
+        markStepEdited({ refreshPreview: true });
     } });
 
     // A built-in key's choice (OpenAI's API) stands under its field and joins the draft (settings_provider_cards.js).
@@ -168,21 +188,38 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         return { ...onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS,
             budgetFields: BUDGET_FIELDS, modelSlots: MODEL_SLOTS, trim }), ...keyChoices.draft() };
     }
-    function previewDraft() {  // blank where a slot is asked again, only beside a Main asked again or blank (the server proposes only there)
+    function previewDraft() {
         const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
-        if (!state.skipSubscriptionPresets && !state.modelsDirty && main && (!draft[main.settingKey] || asked(main)))
-            MODEL_SLOTS.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
-        return draft;
+        const slots = MODEL_SLOTS.filter(mayProposeModel);
+        // Ask again only when the declaration will request live presets. An API/local-only read must see the held Main.
+        if (state.agentsConnected.length > 0 && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
+            slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
+        return { ...draft, propose_models: [...slots.map((slot) => slot.settingKey), ...keptLocalFallback(state)] };
     }
 
+    // The answer is made for the request with its proposals applied. Where the wizard would hold something else (a slot
+    // asked again that the catalog no longer fills keeps its last value), exactly the held values are asked once more.
+    function heldPreview(request, answer) {
+        const proposed = answer?.model_settings || {};
+        const compiled = { ...request, ...proposed };
+        const held = Object.fromEntries(MODEL_SLOTS.map((slot) => [slot.settingKey,
+            mayProposeModel(slot) && slot.settingKey in proposed ? proposed[slot.settingKey] : trim(state[slot.stateKey])]));
+        return MODEL_SLOTS.some(({ settingKey }) => held[settingKey] !== compiled[settingKey])
+            ? { ...request, ...held, propose_models: keptLocalFallback(state) } : null;
+    }
+
+    // `settings` is the roles editor's whole draft (collect()): a map it leaves out is empty, never unchanged, so an
+    // override cleared to Auto, a pin removed or a tier cleared leaves this draft too.
     function adoptModelSettings(settings = {}) {
         MODEL_SLOTS.forEach((slot) => {
             if (slot.settingKey in settings) state[slot.stateKey] = settings[slot.settingKey];
         });
-        if ('OUROBOROS_MODEL_ACCOUNTS' in settings) state.modelAccounts = modelRoleMap(settings.OUROBOROS_MODEL_ACCOUNTS);
-        if ('OUROBOROS_MODEL_CONTEXT_WINDOWS' in settings) state.modelContextWindows = modelRoleMap(settings.OUROBOROS_MODEL_CONTEXT_WINDOWS);
+        state.modelAccounts = modelRoleMap(settings.OUROBOROS_MODEL_ACCOUNTS);
+        state.modelContextWindows = modelRoleMap(settings.OUROBOROS_MODEL_CONTEXT_WINDOWS);
         if (PROCESSING_PREFERENCE_KEY in settings) state.processingPreference = settings[PROCESSING_PREFERENCE_KEY];
-        if (MODEL_PROCESSING_PREFERENCES_KEY in settings) state.modelProcessingPreferences = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
+        if (MODEL_PROCESSING_PREFERENCES_KEY in settings || state.modelProcessingPreferences !== undefined) {
+            state.modelProcessingPreferences = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
+        }
         agentsStep?.setProcessingPreference(state.processingPreference);
     }
 
@@ -202,20 +239,36 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         }
     }
 
-    // The reviewers arrive inside the previewed catalog (rows marked Reviewer),
-    // which the Available subagents editor itself adopts. A proposed model lands only
-    // in a slot still ours, and stays ours: a saved or edited slot, blank included, is kept (#2969).
+    // A subscription Main (owned or a named engine's) proposes no paid service role (subscriptionSlotDefaults) and drops the
+    // Vision its key proposed, never a subscription's own; a Main back on a key takes its key's defaults again. Only rows
+    // still ours move: an edited row and a typed Fallback stay.
+    function followSubscriptionDefaults() {  // true when it moved a row or Main is a subscription's (no key defaults then)
+        const defaults = subscriptionSlotDefaults(state.mainModel, state.lightModel, { localMain: localSlot('main'), localFallback: localSlot('fallback') });
+        if (!trim(state.mainModel) || (!defaults && !followsSubscription)) return false;
+        followsSubscription = Boolean(defaults);
+        const values = defaults || keyDefaults(state.mainModel).defaults;
+        const moves = isSubscriptionSource(parseModelSource(state.visionModel).source) ? ['light', 'fallback'] : ['light', 'vision', 'fallback'];
+        return proposeModels(({ slot }) => (moves.includes(slot) ? values[slot] || '' : undefined)) || followsSubscription;
+    }
+
+    // A proposal lands only in a slot still ours (a saved or edited slot, blank included, is kept: #2969), in place in the
+    // shown roles editor: focus, an open list and other rows stay. `valueOf` gives it (undefined: none); `seen` notes a preview's.
+    function proposeModels(valueOf, seen = {}) {
+        const patch = {};
+        for (const slot of MODEL_SLOTS.filter(mayProposeModel)) {
+            const value = valueOf(slot);
+            if (value === undefined || value === state[slot.stateKey]) continue;
+            patch[slot.settingKey] = state[slot.stateKey] = proposedModels[slot.stateKey] = seen[slot.stateKey] = value;
+        }
+        return Object.keys(patch).length > 0 && (modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() }), true);
+    }
+
+    // Reviewers arrive in the previewed catalog (rows marked Reviewer), which the Available subagents editor itself adopts.
     function applySetupPreview(response) {
         if (!state.skipSubscriptionPresets) state.presetFailure = null;
-        if (!state.modelsDirty && response.model_settings) {  // an adoption reloads the roles editor: never under an owner's edit
-            const previous = JSON.stringify(draftSettings());
-            MODEL_SLOTS.filter((slot) => slot.settingKey in response.model_settings && ours(slot.stateKey))
-                .forEach((slot) => {
-                    const value = response.model_settings[slot.settingKey];
-                    if (value !== state[slot.stateKey]) previewed[slot.stateKey] = value;
-                    state[slot.stateKey] = proposedModels[slot.stateKey] = value;
-                });
-            if (JSON.stringify(draftSettings()) !== previous) loadModelRoles();
+        if (response.model_settings) {
+            proposeModels((slot) => response.model_settings[slot.settingKey], previewed);
+            followSubscriptionDefaults();  // a late proposal of a subscription Main moves our Light and Fallback too
         }
         if (Array.isArray(response.items)) adoptModelCatalog(response);
         state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count, said on the limits step
@@ -223,9 +276,12 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         refreshSummary();
     }
 
-    function loadModelRoles() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
-        const { choice } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel, keyChoices.profileOf);
-        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: ours('mainModel') ? choice : null } }, { ...SETUP_CONTRACT,
+    function mainConnectionChoice() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
+        return ours('mainModel') ? keyDefaults(state.mainModel).choice : null;
+    }
+
+    function loadModelRoles() {
+        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: mainConnectionChoice() } }, { ...SETUP_CONTRACT,
             modelSlots: MODEL_SLOTS.map((slot) => ({ ...slot, settingsToggleId: '' })) });
     }
 
@@ -244,9 +300,11 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
+    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
+    // read again); accounts that changed are read anew.
     function refreshShownCatalogs(options = {}) {
-        void modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts) });
         agentsStep?.refreshCatalogs(options);
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
     }
 
     function trim(value) {
@@ -272,27 +330,13 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         return moreProviderFields().some((field) => trim(state[field.stateKey]).length > 0);
     }
 
-        function optionByValue(items, value) {
-            return (items || []).find((item) => item.value === value) || {};
-        }
-
-    function detectProviderProfile() {
-        const kinds = [...new Set(configuredApiProviders(draftSettings(), PROVIDER_PROFILES)
-            .map((entry) => entry.id.split('@')[0]))];
-        if (kinds.includes('openrouter')) return 'openrouter';
-        if (kinds.includes('openai-compatible')) return 'openai-compatible';
-        if (kinds.length > 1) return 'direct-multi';
-        return kinds[0] || (hasLocalModel() ? 'local' : 'openrouter');
-    }
-
     function activeProviderProfile() {
-        const profile = detectProviderProfile();
-        state.providerProfile = profile;
-        return profile;
+        state.providerProfile = setupProviderProfile(draftSettings(), PROVIDER_PROFILES, hasLocalModel());
+        return state.providerProfile;
     }
 
         function runtimeModeLabel(mode) {
-            return optionByValue(RUNTIME_MODES, mode).label || 'Advanced';
+            return RUNTIME_MODES.find((item) => item.value === mode)?.label || 'Advanced';
         }
 
     function nextButtonShouldBeDisabled() {
@@ -310,7 +354,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (gaps) Object.assign(gaps, { textContent: gapsShown(), hidden: !gapsShown() });
     }
 
-    function syncCurrentStepActionState() {
+    function syncCurrentStepActionState() {  // after each edit and paint: a kept local-only Fallback shows Main and mode now
+        followKeptFallback(state, localSlot('fallback'), (patch) => modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() }));
         const next = document.getElementById('next-btn');
         if (next) next.disabled = nextButtonShouldBeDisabled();
         paintGaps();
@@ -337,21 +382,26 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (recover) {
             recover.hidden = !shouldOfferPresetSkip();
             recover.disabled = state.saving || state.preparingRecovery;
-            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Use Main for reviewers';
+            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Skip agent defaults';
         }
         const back = document.getElementById('back-btn');
         if (back) back.disabled = state.saving || state.preparingRecovery || STEP_ORDER.indexOf(state.currentStep) === 0;
     }
 
-    function markStepEdited() {
+    function markStepEdited({ refreshPreview = false } = {}) {
         state.error = '';
+        // After the preview refused this draft, a model edit asks again while Main awaits its first proposal: Continue
+        // cannot ask then. A provider's failure waits for Retry model discovery or a status change, never for each edit.
+        const askAgain = refreshPreview && agentsStep?.previewFailure?.code === 'invalid_onboarding_settings'
+            && ours('mainModel') && !trim(state.mainModel);
         // The preview owns generated rows only. Invalidate any response that
         // started against the previous provider/local/model/settings draft;
         // an owner-edited actor list ignores this through its own dirty gate.
-        agentsStep?.invalidateGeneratedPreview();
+        agentsStep?.invalidateGeneratedPreview({ refresh: refreshPreview });
         // Key rows read their facts from this draft: a legacy pair's row follows the OpenAI key beside it.
         connectionsEditor?.refresh(draftSettings());
         syncCurrentStepActionState();
+        if (askAgain) void agentsStep.refreshSubagentsPreview();
     }
 
     function applyPresetSelection(presetId) {
@@ -360,7 +410,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (!presetId) {
             state.localSource = '';
             state.localFilename = '';
-            state.localContextLength = 65536;
+            state.localContextLength = 80000;
             state.localGpuLayers = -1;
             state.localChatFormat = '';
             state.localRoutingMode = 'cloud';
@@ -397,15 +447,12 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     }
 
     // Our slots take the profile's defaults on the key the draft's proposals name, Main's own once the owner set it.
+    const keyDefaults = (main) => connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
     function applyModelDefaults() {
-        const localMain = hasLocalModel() && LOCAL_ROUTING_MODES.find((mode) => mode.value === state.localRoutingMode)?.flags?.[0];
-        if (localMain && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
-        if (hasModelSubscription()) return;
-        const main = ours('mainModel') ? '' : state.mainModel;
-        const { defaults } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
-        for (const [key, name] of [['mainModel', 'main'], ['lightModel', 'light'], ['visionModel', 'vision'], ['fallbackModel', 'fallback']]) {
-            if (ours(key)) state[key] = proposedModels[key] = name === 'vision' && localMain ? '' : defaults[name] || '';
-        }
+        if (localSlot('main') && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
+        if (followSubscriptionDefaults() || hasModelSubscription()) return;
+        const { defaults } = keyDefaults(ours('mainModel') ? '' : state.mainModel);
+        proposeModels(({ slot }) => (['main', 'light', 'vision', 'fallback'].includes(slot) ? defaults[slot] || '' : undefined));
     }
 
         function validateProvidersStep() {
@@ -443,10 +490,10 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         // Only Main is required; the remaining active slots are optional or
         // already carry a default. Don't force the owner to fill every slot.
         if (!trim(state.mainModel)) return 'Confirm the Main model before starting Ouroboros.';
-        const { source } = parseModelSource(state.mainModel);
-        const supported = source.startsWith('subscription:')
+        const { source } = parseModelSource(state.mainModel);  // a remote engine's Main is configured access there (server_runtime.has_remote_provider)
+        const supported = source.startsWith('remote:') || (source.startsWith('subscription:')
             ? modelSources.some((entry) => entry.id === source.slice(13) && state.agentsConnected.includes(entry.credentialHarness))
-            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source);
+            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
         if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
             // over the FULL sources read, held records included) — never its raw id's spelling.
@@ -517,11 +564,15 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const stopButton = document.getElementById('wizard-local-stop');
         const testButton = document.getElementById('wizard-local-test');
         const resultEl = document.getElementById('wizard-local-test-result');
+        const diagnostic = document.getElementById('wizard-local-diagnostics');
+        const raw = diagnostic && document.getElementById('wizard-local-diagnostic-text');
+        if (diagnostic) diagnostic.hidden = !state.localDiagnostic;
+        if (raw && raw.textContent !== state.localDiagnostic) raw.textContent = state.localDiagnostic || '';
         if (statusEl) {
             statusEl.textContent = state.localStatusText || 'Status: Offline';
             statusEl.dataset.tone = state.localStatusTone || 'muted';
         }
-        if (stopButton) stopButton.disabled = !state.localRuntimeReady;
+        if (stopButton) stopButton.disabled = !state.localRuntimeRunning;  // loading or ready: Stop ends either
         if (testButton) testButton.disabled = !state.localRuntimeReady;
         if (resultEl) {
             resultEl.hidden = !state.localTestResult;
@@ -530,28 +581,71 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         }
     }
 
-    function setLocalTestResult(text, tone = 'muted') {
+    function setLocalTestResult(text, tone = 'muted', runtime = '') {
         state.localTestResult = text || '';
         state.localTestTone = tone;
+        state.localTestRuntime = text ? runtime : '';
         renderLocalStatus();
+    }
+
+    function adoptLocalStatus(report) {
+        const next = localCapabilityHold(localChanges ? null : report);
+        if (next === localHold) return;
+        localHold = next;
+        if (!disposed && state.currentStep === 'models') modelRoles.refreshResponseBindings();
+    }
+
+    function beginLocalChange() {
+        localChanges++;
+        localStatusSequence++;
+        adoptLocalStatus(null);
+    }
+
+    function endLocalChange() {
+        if (--localChanges === 0 && !disposed) void updateLocalStatus();
     }
 
     async function updateLocalStatus() {
         if (!LOCAL_RUNTIME_CONTROLS) return;
+        const mine = ++localStatusReads, stops = localStatusSequence;
+        // Shown when no Start or Stop began after the read and no newer read's answer is on screen: a slow answer still lands.
+        const shows = () => {
+            if (disposed || stops !== localStatusSequence || mine < localStatusShown) return false;
+            localStatusShown = mine;
+            return true;
+        };
         try {
             const data = await apiRequest('/api/local-model/status', { cache: 'no-store' });
+            if (!shows()) return;
+            adoptLocalStatus(data);
             const isReady = data.status === 'ready';
-            let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
-            if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
-            if (data.status === 'downloading' && data.download_progress) text += ` ${Math.round(data.download_progress * 100)}%`;
-            if (data.error) text += ` - ${data.error}`;
+            const words = localModelStatusWords(data, { setup: true });
             state.localRuntimeReady = isReady;
-            state.localStatusText = text;
-            state.localStatusTone = isReady ? 'ok' : (data.status === 'error' ? 'error' : 'muted');
+            state.localRuntimeRunning = isReady || data.status === 'loading' || data.runtime_status === 'installing'
+                || !!data.pending_start || data.stoppable === true;  // still its own, also a process a Stop could not end
+            state.localStatusText = fmt('Status: {state}', { state: words.text });
+            state.localStatusTone = words.tone === 'danger' ? 'error' : words.tone;
+            state.localDiagnostic = localModelDiagnostic(data);
+            // The first read begun after a Start's 412 shows its pip line, only while that read still says what the 412 said.
+            if (localRefused && mine > localRefused.after) {
+                if (localRefused.hint && data.runtime_status === 'missing' && data.runtime_install === 'offered'
+                    && !data.runtime_check_error) {
+                    Object.assign(state, { localTestResult: localRefused.hint, localTestTone: 'error', localTestRuntime: 'missing' });
+                }
+                localRefused = null;
+            }
+            // The pip line stands while the runtime is missing, its install offered and its check answered (else Start checks).
+            if (state.localTestRuntime && (state.localTestRuntime !== data.runtime_status || data.runtime_install !== 'offered'
+                || data.runtime_check_error)) {
+                state.localTestResult = state.localTestRuntime = '';
+            }
             renderLocalStatus();
         } catch (error) {
-            state.localRuntimeReady = false;
-            state.localStatusText = `Status: Error - ${error.message}`;
+            if (!shows()) return;
+            adoptLocalStatus(null);
+            state.localRuntimeReady = state.localRuntimeRunning = false;
+            state.localStatusText = fmt('Status unavailable: {reason}', { reason: error.message });
+            state.localDiagnostic = '';
             state.localStatusTone = 'error';
             renderLocalStatus();
         }
@@ -561,9 +655,9 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         return {
             source: trim(state.localSource),
             filename: trim(state.localFilename),
-            port: 8766,
-            n_gpu_layers: parseInt(state.localGpuLayers, 10),
-            n_ctx: parseInt(state.localContextLength, 10) || 65536,
+            port: savedSettings.LOCAL_MODEL_PORT,
+            n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
+            n_ctx: parseInt(state.localContextLength, 10) || 80000,
             chat_format: trim(state.localChatFormat),
         };
     }
@@ -582,9 +676,11 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                 <button type="button" class="btn btn-ghost" id="wizard-local-start">Start local runtime</button>
                 <button type="button" class="btn btn-ghost" id="wizard-local-stop" disabled>Stop</button>
                 <button type="button" class="btn btn-ghost" id="wizard-local-test" disabled>Test tool calling</button>
-                <span id="wizard-local-status" class="wizard-runtime-status" role="status">Status: Offline</span>
+                <span id="wizard-local-status" class="wizard-runtime-status" data-i18n-skip role="status">Status: Offline</span>
             </div>
-            <div id="wizard-local-test-result" class="wizard-test-result" role="status"></div>
+            <details class="ui-disclosure" id="wizard-local-diagnostics" hidden><summary>Details</summary>
+                <pre class="ui-result-details" id="wizard-local-diagnostic-text"></pre></details>
+            <div id="wizard-local-test-result" class="wizard-test-result" data-i18n-skip role="status"></div>
         `;
     }
 
@@ -601,7 +697,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             // Observations are not authority: the endpoint re-proves eligibility.
             subscriptionsConnected: state.agentsConnected.length > 0,
             skipSubscriptionPresets: state.skipSubscriptionPresets,
-            ...draftSettings(),
+            ...draftSettings(),  // the roles still our proposal stay unsaved where they follow the access
+            propose_models: [...MODEL_SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey), ...keptLocalFallback(state)],
             // Completion validates this visible draft and never replaces it.
             OUROBOROS_SUBAGENTS: catalogDraft(),
             ...(agentsStep?.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}),
@@ -712,7 +809,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                     adoptSources();
                     syncCurrentStepActionState();
                 },
-                previewPayload: previewDraft,
+                previewPayload: previewDraft, heldPreview,
                 providerProfiles: PROVIDER_PROFILES,
                 supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
@@ -821,7 +918,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     function reviewersNote() {
         const count = reviewPoolRows(catalogDraft()).length;
         if (count) return `Reviewers: ${count} — the rows marked Reviewer under Models → Available subagents. ${reviewerTickCaption(state.runtimeMode)}`;
-        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable. Mark rows as Reviewer under Models → Available subagents, or use Main on the summary.';
+        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
         return (catalogDraft()?.items || []).length ? 'No row is marked Reviewer, so the main model reviews alone. Mark rows under Models → Available subagents for a second opinion.'
             : 'Reviewers will be prepared from your connected access.';
     }
@@ -968,7 +1065,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
                             ${state.currentStep === 'accounts' ? `<button class="btn btn-default" id="quick-start-btn" type="button" ${hasModelSubscription() ? '' : 'hidden'}>Review &amp; start</button>` : ''}
                             ${state.currentStep === 'summary' ? `
-                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Use Main for reviewers</button>
+                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Skip agent defaults</button>
+                                ${assignmentsMoved() ? `<button class="btn btn-default" id="reload-agents-btn" type="button" ${state.saving ? 'disabled' : ''}>Reload saved agents</button>` : ''}
                             ` : ''}
                             <button class="btn ${saveUnknown ? 'btn-default' : 'btn-primary'}" id="next-btn" type="button" ${nextButtonShouldBeDisabled() ? 'disabled' : ''}>${escapeHtml(nextLabel)}</button>
                             ${saveUnknown ? `
@@ -1073,7 +1171,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: MODEL_SLOTS });
             // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
             // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
-            connectionsEditor.rebaseConsent(onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim }));
+            connectionsEditor.rebaseConsent(savedSettings);
             // Show and Test must still
             // use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
@@ -1131,7 +1229,9 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                     render();
                     return;
                 }
+                beginLocalChange();
                 setLocalTestResult('', 'muted');
+                localRefused = null;
                 try {
                     const resp = await fetch('/api/local-model/start', {
                         method: 'POST',
@@ -1140,42 +1240,43 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                     });
                     const data = await resp.json().catch(() => ({}));
                     if (resp.status === 412 && data.error === 'runtime_missing') {
-                        setLocalTestResult(
-                            'Local runtime (llama-cpp-python) is not installed.\n' +
-                            'Go to Settings › Models › Local model\n' +
-                            'and press "Install the local runtime".\n\n' +
-                            'Manual: ' + (data.hint || 'pip install llama-cpp-python[server]'),
-                            'error'
-                        );
+                        // The next status read tells it, a pip line only where this server may run pip and its check answered.
+                        localRefused = { hint: data.hint || '', after: localStatusReads };
                     } else if (data.error) {
-                        setLocalTestResult(`Start failed: ${data.error}`, 'error');
-                    } else {
-                        updateLocalStatus();
+                        setLocalTestResult(fmt('Start failed: {reason}', { reason: data.error }), 'error');
                     }
                 } catch (error) {
-                    setLocalTestResult(`Start failed: ${error.message}`, 'error');
+                    setLocalTestResult(fmt('Start failed: {reason}', { reason: error.message }), 'error');
+                } finally {
+                    localStatusSequence += 1;  // a read begun while the server started it answers for the state before
+                    endLocalChange();  // the last change to end reads the status
                 }
             });
             document.getElementById('wizard-local-stop')?.addEventListener('click', async () => {
+                beginLocalChange();  // a read begun before the press answers for the state before it
+                localRefused = null;  // Stop clears the result line: a 412's pip line not yet shown stays unshown
                 try {
                     await apiRequest('/api/local-model/stop', { method: 'POST' });
+                    localStatusSequence += 1;  // and one begun while the server stopped it
                     setLocalTestResult('', 'muted');
-                    updateLocalStatus();
                 } catch (error) {
-                    setLocalTestResult(`Stop failed: ${error.message}`, 'error');
+                    localStatusSequence += 1;
+                    setLocalTestResult(fmt('Stop failed: {reason}', { reason: error.message }), 'error');
+                } finally {
+                    endLocalChange();
                 }
             });
             document.getElementById('wizard-local-test')?.addEventListener('click', async () => {
-                setLocalTestResult('Running tests...', 'muted');
+                setLocalTestResult(tx('Running tests...'), 'muted');
                 try {
                     const result = await apiRequest('/api/local-model/test', { method: 'POST' });
                     const lines = [];
-                    lines.push(`${result.chat_ok ? '✓' : '✗'} Basic chat${result.tokens_per_sec ? ` (${result.tokens_per_sec} tok/s)` : ''}`);
-                    lines.push(`${result.tool_call_ok ? '✓' : '✗'} Tool calling`);
+                    lines.push(`${result.chat_ok ? '✓' : '✗'} ${tx('Basic chat')}${result.tokens_per_sec ? fmt(' ({speed} tok/s)', { speed: result.tokens_per_sec }) : ''}`);
+                    lines.push(`${result.tool_call_ok ? '✓' : '✗'} ${tx('Tool calling')}`);
                     if (result.details && !result.success) lines.push(result.details);
                     setLocalTestResult(lines.join('\n'), result.success ? 'ok' : 'warn');
                 } catch (error) {
-                    setLocalTestResult(`Test failed: ${error.message}`, 'error');
+                    setLocalTestResult(fmt('Test failed: {reason}', { reason: error.message }), 'error');
                 }
             });
         }
@@ -1183,6 +1284,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     }
 
     function bindModelsStep() {
+        if (hasLocalModel()) startLocalStatusPolling();
         discovery.accept();
         if (!supportsScopes()) void discovery.full();
         bindCompatibleModelLoader(draftSettings, (source, items) => {
@@ -1328,13 +1430,14 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         // persist, then supervisor start. ONE reader for every answer — typed
         // refusal, success envelope, a body that will not parse (unknown, never
         // `{}`), none at all — node-tested in onboarding_agents_step.js.
-        const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT, payload);
-        if (answer.failure) {
-            const error = new Error(answer.failure.message);
-            Object.assign(error, answer.failure);
-            throw error;
-        }
-        return answer.receipt;
+        // A Main on a server engine: what goes there is confirmed in the shared dialog (recipient_disclosure.js reads
+        // the refusal's own code and preview), and the same Start goes again with the answer; Cancel sends nothing.
+        return withRecipients(async (confirmation) => {
+            const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT,
+                confirmation ? { ...payload, [CONFIRMATION_FIELD]: confirmation } : payload);
+            if (answer.failure) throw Object.assign(new Error(answer.failure.message), answer.failure);
+            return answer.receipt;
+        });
     }
 
     // The summary step's Language control stages its choice (a write before completion would create settings.json ahead of the
@@ -1366,7 +1469,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
         state.error = ready ? '' : agentsStep?.previewError || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
-        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Use Main retry
+        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
             void agentsStep?.setSkipPresets(false);
         }
@@ -1385,7 +1488,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                 ? 'Available subagents are still updating from your latest setup choices. Try Finish again in a moment.'
                 : `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}`)
             : '';
-        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Use Main for reviewers to prepare the assignments before saving.' : '')
+        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
             || subagentsError || previewError;
         if (state.error) return syncCurrentStepActionState();
@@ -1400,13 +1503,22 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const attempt = completionAttemptId();
         const sent = completionPayload();
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, attempt_id: attempt };
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
         } catch (error) {
             await showCompletionFailure(error, { attempt, draft }, earlier);
         }
+    }
+
+    const assignmentsMoved = () => state.assignmentsMoved || agentsStep?.previewFailure?.code === 'settings_changed_elsewhere';
+    async function reloadSavedAgents() {  // the one press that drops the agent draft; Start then waits for the fresh read
+        const ready = await agentsStep?.reloadSavedAgents();
+        if (disposed) return;
+        Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewError || '' });
+        render();
     }
 
     // The wizard STAYS OPEN with the real reason. A typed preset refusal wrote nothing, so the offered escape is
@@ -1417,6 +1529,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (notice.saved) await applyStagedLanguage();   // the settings landed (a later step failed): the staged language goes with them
         state.saving = false;
         state.presetFailure = notice.canSkip ? { code: notice.code } : null;
+        if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
@@ -1450,6 +1563,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         });
         document.getElementById('skip-presets-btn')?.addEventListener('click', prepareMainReviewers);
         document.getElementById('check-save-btn')?.addEventListener('click', checkSaveStatus);
+        document.getElementById('reload-agents-btn')?.addEventListener('click', reloadSavedAgents);
         document.getElementById('quick-start-btn')?.addEventListener('click', reviewAndStart);
         document.getElementById('onboarding-access-retry')?.addEventListener('click', async () => {
             await Promise.allSettled([agentsStep?.refreshStatus(), discovery.sources({ force: true }), discovery.full(),

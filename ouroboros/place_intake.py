@@ -8,8 +8,8 @@ from pathlib import Path
 
 from ouroboros import presence_admission
 from ouroboros.dialogue_provenance import reaction_fact, reaction_words
-from ouroboros.places import (FACT_FROM_BOT, counted_owner_accounts, observed_facts, own_account_event,
-                              place_records, wake_matches)
+from ouroboros.places import (counted_owner_accounts, observed_facts, own_account_event, place_records,
+                              wake_matches)
 from ouroboros.places_migration import wake_import_declarations_pending
 
 # What ``offer_arrival`` did: the reason its settlement records, or the mind's choice to make.
@@ -145,9 +145,11 @@ def unattributed_change(event) -> bool:
     return observed_change(event.message) and not str(actor.get("platform_actor_id") or actor.get("id") or "").strip()
 
 
-def decide_attention(root: Path, admission, event, *, active_only: bool = False) -> tuple[str, dict]:
-    """Return silent / retry / focus, consulting current owner choices each time. ``active_only``: a call is speech,
-    so its door takes only a place Active in this read (a Silent place still wakes text)."""
+def decide_attention(root: Path, admission, event, *, active_only: bool = False, call: bool = False) -> tuple[str, dict]:
+    """Return silent / retry / focus, consulting current owner choices each time. A ``call`` is speech: a bot's event
+    needs the explicit ``from_bot`` item at its door and again where its turn rereads choices before it starts, while
+    ordinary text wakes on a bot as on a person. ``active_only``: the door takes only a place Active in this read
+    (a Silent place still wakes text)."""
     records = place_records(root)
     place = records.places.get(admission.place.place_id)
     if place is None:
@@ -166,18 +168,15 @@ def decide_attention(root: Path, admission, event, *, active_only: bool = False)
     reaction = reaction_fact(event.message)
     if reaction:
         # Context, whatever the wake list, owner or allowance says. A live author of the target's proven
-        # conversation may hear it in the background; a bot only under the existing from_bot selection.
-        bot = FACT_FROM_BOT in facts
+        # conversation may hear it in the background, a bot's reaction the same as a person's.
         resolved = (reaction.get("target") or {}).get("resolution") == "resolved"
-        heard = resolved and (not bot or bool(wake_matches(place, facts)))
-        return "silent", {"reason": "reaction_context_only", "background": heard}
+        return "silent", {"reason": "reaction_context_only", "background": resolved}
     if unattributed_change(event):  # before the wake list and the Host's route: never new work
-        # A live author may hear it in the background, a bot's change only under the existing from_bot selection.
-        bot = FACT_FROM_BOT in facts
-        return "silent", {"reason": CHANGE_ACTOR_UNKNOWN, "background": not bot or bool(wake_matches(place, facts))}
+        # A live author may hear it in the background, a bot's change the same as a person's.
+        return "silent", {"reason": CHANGE_ACTOR_UNKNOWN, "background": True}
     routed = isinstance(admission.allowance, dict) and admission.allowance.get(ROUTE_TO_MIND) is True
-    if not wake_matches(place, facts) and not routed:  # the Host's settled route travels by value to the carrier
-        if wake_import_declarations_pending(root, records, place, facts):
+    if not wake_matches(place, facts, require_bot_opt_in=call) and not routed:  # the Host's route travels by value
+        if wake_import_declarations_pending(root, records, place, facts, require_bot_opt_in=call):
             return "retry", {"reason": WAKE_IMPORT_PENDING, "retry_after": presence_admission.WakeImportPending.retry_after}
         return "silent", {"reason": "no_wake_match"}
     return allowance_attention(root)
@@ -240,19 +239,18 @@ def _followup_in_scope(event) -> bool:
 
 def author_hears(decision: str, details: dict, event) -> bool | None:
     """How a live author of this conversation may hear an arrival: True as a wake, False as
-    background context, None not at all. Neither needs the wake allowance; Paused, Off, a
-    disconnected place and a bot without its wake item stay heard-only. A reaction is never a wake, nor a change
-    whose initiator is unknown; an untagged follow-up in its own thread, topic or direct message is, and other room
-    chatter stays background."""
+    background context, None not at all — the same rules for a person and for a bot. Neither needs the wake
+    allowance; Paused, Off and a disconnected place stay heard-only. A reaction is never a wake, nor a change
+    whose initiator is unknown; an untagged follow-up in its own thread, topic or direct message is, and other
+    room chatter stays background."""
     if decision == "retry" and details.get("reason") == WAKE_IMPORT_PENDING:
         # Only the ongoing exchange already has a reason to hear this. A background offer would settle the retry.
-        return True if FACT_FROM_BOT not in observed_facts(event) and _followup_in_scope(event) else None
+        return True if _followup_in_scope(event) else None
     if decision in {"focus", "retry"}:
         return True
     if details.get("reason") in {"reaction_context_only", CHANGE_ACTOR_UNKNOWN}:
         return False if details.get("background") else None
-    bot = FACT_FROM_BOT in observed_facts(event)
-    if decision != "silent" or details.get("reason") != "no_wake_match" or bot:
+    if decision != "silent" or details.get("reason") != "no_wake_match":
         return None
     return _followup_in_scope(event)
 

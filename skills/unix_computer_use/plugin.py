@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import mac_input
-from .capture import CaptureMixin
+from .capture import CaptureMixin, display_capture_receipt
 from .place import PlaceMixin
 from .remote import (  # noqa: F401 - re-exported names the tests and the key/hold_key remote branches use
     _MAX_REMOTE_SHOT_BYTES,
@@ -100,29 +100,6 @@ def _png_intact(path: pathlib.Path) -> bool:
         return True
     except Exception:
         return False
-
-
-def _macos_logical_size() -> tuple[int, int]:
-    """Logical (point) DESKTOP size via AppleScript; (0, 0) on failure.
-
-    macOS input consumes logical points while ``screencapture`` writes physical
-    pixels; exposing both recovers the Retina scale. On a MULTI-DISPLAY Mac
-    this is the union of all displays while a no-argument ``screencapture``
-    captures only the main display — the derived scale is then approximate.
-    """
-    try:
-        rc, out, _ = _run([
-            "osascript", "-e",
-            'tell application "Finder" to get bounds of window of desktop',
-        ])
-        if rc == 0:
-            parts = [p.strip() for p in out.replace(",", " ").split()]
-            nums = [int(p) for p in parts if p.lstrip("-").isdigit()]
-            if len(nums) >= 4:
-                return nums[2] - nums[0], nums[3] - nums[1]
-    except Exception:
-        pass
-    return 0, 0
 
 
 def _helper_python() -> str:
@@ -507,8 +484,8 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 "ALL actions are for supervised, low-risk local workflows under human observation.",
                 "macOS requires Screen Recording for screenshot and Accessibility (post_events) for input; "
                 "input is posted as CoreGraphics events by the skill's own JavaScript for Automation program.",
-                "macOS grants are read by prompt-free preflights (see permissions); without one the tool refuses "
-                "before capturing or posting (refusal says which grant). Nothing here prompts for a grant.",
+                "Local macOS preflights for Accessibility, Screen Recording and input-event access do not prompt (see permissions). "
+                "This report does not check Automation; a targeted activation that needs System Events may ask for consent.",
                 "Linux X11 needs xdotool (input) + gnome-screenshot/scrot (capture).",
                 "Linux Wayland needs ydotool (input; ydotoold running) or wtype (typing only) "
                 "+ grim or gnome-screenshot (capture). xdotool does NOT work on Wayland.",
@@ -820,37 +797,14 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
         scale_note = ("Wayland bounds come from the capture; live input geometry is unverified. "
                       if session == "wayland" else "")
         approx = False
-        if plat == "macos":
-            from_display = bool(display.get("width"))
-            log_w, log_h = (int(display["width"]), int(display["height"])) if from_display else _macos_logical_size()
-            if log_w > 0 and log_h > 0:
-                input_w, input_h = log_w, log_h
-                scale = round(px_w / log_w, 4) if log_w else 0.0
-                if scale and abs(scale - round(scale)) > 0.02 and abs(scale * 2 - round(scale * 2)) > 0.02:
-                    approx = True
-                # A real device scale is >=1.0; a sub-1 ratio means the logical
-                # bounds span MULTIPLE displays while screencapture grabbed only
-                # the main one — the transform is wrong even if the ratio looks
-                # "clean" (e.g. two identical Retinas give exactly 0.5).
-                if scale and scale < 0.95:
-                    approx = True
-                if not from_display:
-                    # The Finder desktop size is the union of all displays, not the captured one: approximate by provenance.
-                    approx = True
-                scale_note = (
-                    "macOS input uses LOGICAL points; this transform already maps "
-                    "image pixels to logical points."
-                )
-            else:
-                # Logical size unavailable (e.g. Automation TCC denied): the pixel-based
-                # transform would be 2x off for logical-point input on Retina. Say so.
-                approx = True
-                scale_note = (
-                    "WARNING: macOS logical desktop size unavailable — the "
-                    "transform maps to PIXELS, but macOS input consumes LOGICAL "
-                    "points (2x off on Retina). Grant Automation access or "
-                    "prefer ax_tree marks with raw=true."
-                )
+        if plat == "macos" and display.get("index") is not None:
+            input_w, input_h = int(display.get("width") or 0), int(display.get("height") or 0)
+            scale = round(px_w / input_w, 4) if input_w > 0 else 0.0
+            # Sub-1 or unexpected fractional scale can signal uncertain geometry.
+            approx = bool(scale and (scale < 0.95 or (
+                abs(scale - round(scale)) > 0.02 and abs(scale * 2 - round(scale * 2)) > 0.02
+            )))
+            scale_note = "macOS input uses LOGICAL points; this transform already maps image pixels to logical points."
         result: dict[str, Any] = {
             "ok": True,
             "path": str(img_path),
@@ -870,7 +824,16 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                                  or (f"app= is not applied to {plat} captures" if plat != "macos" else "no display list from the native helper")}
         if img_path != out_path:
             result["full_resolution_path"] = str(out_path)
-        if img_w > 0 and img_h > 0 and input_w > 0 and input_h > 0:
+        if plat == "macos" and (display.get("index") is None or input_w <= 0 or input_h <= 0):
+            # No display list, or a listed display without a positive size: nothing to map the image against.
+            result.update(input_width=None, input_height=None, mapped_input_available=False,
+                          input_geometry_evidence="unavailable")
+            reason = ((display.get("display_unread") or "no indexed display") if display.get("index") is None
+                      else f"display {display['index']} has no positive size")
+            result["coordinate_note"] = (
+                f"Mapped input unavailable: no usable macOS display geometry ({reason}). Capture only."
+            )
+        elif img_w > 0 and img_h > 0 and input_w > 0 and input_h > 0:
             sx = round(input_w / img_w, 6)
             sy = round(input_h / img_h, 6)
             transform = {
@@ -887,17 +850,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 "observation_id": uuid.uuid4().hex,
                 "connection_identity": self._connection_identity(connection=connection), "backend": backend,
             }
-            if plat == "macos" and display.get("index") is None:
-                result["input_geometry_evidence"] = "finder_desktop_union" if log_w > 0 and log_h > 0 else "unavailable"
-                if result["input_geometry_evidence"] == "unavailable":
-                    result["input_width"] = result["input_height"] = None
-                result["mapped_input_available"] = False
-                result["coordinate_note"] = (
-                    "Mapped input unavailable: the macOS display geometry could not be read "
-                    f"({display.get('display_unread') or 'no indexed display'}); Finder bounds may span multiple displays. "
-                    "Capture only; use ax_tree marks or raw=true with verified native coordinates."
-                )
-            elif self._persist_transform(result, transform):
+            if self._persist_transform(result, transform):
                 result["coord_transform"] = transform
                 result["observation_id"] = transform["observation_id"]
                 result["coordinate_note"] = (
@@ -906,7 +859,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                     + scale_note
                     + (" Multi-display scale is approximate; prefer ax_tree marks." if approx else "")
                 )
-        return _json(mac_input.proved(result, "screen_recording") if display.get("screen_recording") == "granted" else result)
+        return _json(display_capture_receipt(result, display.get("screen_recording")) if plat == "macos" else result)
 
     # ------------------------------------------------------------------
     # pointer actions
@@ -1152,8 +1105,13 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
         return self._exec_input(cmd, timeout=18, app=app, raise_policy=raise_policy, connection=connection)
 
     @staticmethod
-    def _parse_combo(combo):
+    def _parse_combo(combo, *, macos=False):
+        if macos and combo == "+":
+            return [], "+"
         parts = [p.strip() for p in combo.split("+")]
+        if macos and combo.endswith("++"):
+            # The first trailing '+' is a separator; the second is the base key.
+            parts[-2:] = ["+"]
         if not all(parts):
             raise ValueError("keys requires non-empty tokens")
         mods = [p.lower() for p in parts[:-1]]
@@ -1192,7 +1150,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 raise ValueError("no supported key backend found")
         prepared, remote_tokens = [], []
         for combo in steps:
-            mods, base = self._parse_combo(combo)
+            mods, base = self._parse_combo(combo, macos=backend in ("macos", "ssh_macos"))
             low = base.lower()
             # A capital under a held modifier would add an unnamed Shift (cmd+S = cmd+s); OSWorld keeps its pyautogui letter.
             base = low if mods and len(low) == 1 and backend != "osworld_http" else base
@@ -1557,7 +1515,7 @@ def register(api: Any) -> None:
     api.register_tool("test_connection", impl.test_connection, description="Run a safe non-mutating health check for a configured connection (default: the active one).", schema={"type": "object", "properties": {"name": {"type": "string", "default": ""}}}, timeout_sec=30)
     api.register_tool("activate_connection", impl.activate_connection, description="Select a configured connection as the active target for screenshot/input tools.", schema={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, timeout_sec=5)
     api.register_tool("use_local", lambda: impl.use_local(), description="Return computer-use tools to the local desktop backend.", schema={"type": "object", "properties": {}}, timeout_sec=5)
-    api.register_tool("capabilities", lambda: impl.capabilities(), description="Who is in front, which OS grants this process holds (prompt-free preflights on macOS), whether app= targeting works here, and the installed backends.", schema={"type": "object", "properties": {}}, timeout_sec=45)
+    api.register_tool("capabilities", lambda: impl.capabilities(), description="Who is in front, OS grants measured by prompt-free macOS preflights (not Automation), whether app= targeting works here, and the installed backends.", schema={"type": "object", "properties": {}}, timeout_sec=45)
     api.register_tool("screenshot", impl.screenshot, description="Capture the main display (or, with app=, the display holding that app's window on macOS; display.selected_by says which was captured), downscale to <=WXGA. mapped_input_available=true supplies an observation_id for coordinate input; otherwise capture-only, without a mapping. window= with app= (local macOS 14+) captures that one window even when covered, capture-only, never a display. The image is attached automatically; an engine without vision gets its path.", schema={"type": "object", "properties": {"job_id": {"type": "string", "default": "manual"}, "max_width": {"type": "integer", "default": _MAX_IMAGE_W}, "max_height": {"type": "integer", "default": _MAX_IMAGE_H}, **_app, "window": {"type": ["integer", "string"], "description": "Positive integer window ID or exact title string. Omit for a display capture."}}}, timeout_sec=90)
     # y is deliberately NOT in `required` for click/move: models recurringly emit the
     # whole point inside x ("663, 500") with y omitted, and a required-field rejection
@@ -1575,8 +1533,9 @@ def register(api: Any) -> None:
     api.register_tool("mouse_up", impl.mouse_up, description="Release a held mouse button at the pointer without coordinates or observation_id. With screenshot-space coordinates, observation_id is required unless raw=true. Never changes which app is in front.", schema={"type": "object", "properties": {**_xy, "button": {"type": "string", "default": "left"}}}, timeout_sec=60)
     api.register_tool("cursor_position", lambda: impl.cursor_position(), description="Report the current pointer position in native input coordinates.", schema={"type": "object", "properties": {}}, timeout_sec=10)
     api.register_tool("type_text", impl.type_text, description="Type text into the focused field of the frontmost app, or of app=. raise_policy=never requires app already in front and never activates it. On a local or SSH Mac text goes as Unicode key events in any layout (method, chars_sent, override_only say how); via=paste writes the clipboard and pastes there instead (long text, or an app that ignores typed text; the clipboard is replaced); an OSWorld guest pastes such text through its clipboard by itself.", schema={"type": "object", "properties": {"text": {"type": "string"}, "interval_ms": {"type": "integer", "default": 0}, **_input_app, "via": {"type": "string", "default": ""}}, "required": ["text"]}, timeout_sec=180)
-    api.register_tool("key", impl.key, description="Press keys in the front app or app= (verified; else nothing sent). Result: who was in front, not that the app reacted. Combos with '+', sequences with spaces (cmd+s, ctrl+l, page-down, 'down down return'); on a Mac, Command plus one character presses the key giving it under Command (cmd+g, not a layout's own cmd+п), other combos the key giving the character alone or with Shift/Option, media names (play-pause, volume-up, mute, brightness-up, keys-light-up, ...) the system key; all steps are validated before activation/input, their characters after the switch in the target's layout and before the first key and a targeted sequence stops when its app leaves the front. raise_policy=never requires app already in front and never activates it. Scriptable apps are better driven by their own commands through run_command.", schema={"type": "object", "properties": {"keys": {"type": "string"}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
-    api.register_tool("hold_key", impl.hold_key, description="Hold a key or modifier combo for a duration (50-10000 ms). " + _targeted, schema={"type": "object", "properties": {"keys": {"type": "string"}, "duration_ms": {"type": "integer", "default": 500}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
+    _mac_plus = " On a local or SSH Mac, '+' and 'ctrl++' name the plus sign; 'num-plus' and 'num-multiply' name keypad keys."
+    api.register_tool("key", impl.key, description="Press keys in the front app or app= (verified; else nothing sent). Result: who was in front, not that the app reacted. Combos with '+', sequences with spaces (cmd+s, ctrl+l, page-down, 'down down return'); on a Mac, Command plus one character presses the key giving it under Command (cmd+g, not a layout's own cmd+п), other combos the key giving the character alone or with Shift/Option, media names (play-pause, volume-up, mute, brightness-up, keys-light-up, ...) the system key; all steps are validated before activation/input, their characters after the switch in the target's layout and before the first key and a targeted sequence stops when its app leaves the front. raise_policy=never requires app already in front and never activates it. Scriptable apps are better driven by their own commands through run_command." + _mac_plus, schema={"type": "object", "properties": {"keys": {"type": "string"}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
+    api.register_tool("hold_key", impl.hold_key, description="Hold a key or modifier combo for a duration (50-10000 ms). " + _targeted + _mac_plus, schema={"type": "object", "properties": {"keys": {"type": "string"}, "duration_ms": {"type": "integer", "default": 500}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
     api.register_tool("scroll", impl.scroll, description="Scroll 1-20 wheel steps; app= acts in that app (verified first, else nothing is sent). up/down/left/right (Wayland: up/down); on macOS the window under the pointer receives the wheel, app= only checks who is in front (move the pointer over the window first). The result names who was in front at dispatch.", schema={"type": "object", "properties": {"clicks": {"type": "integer", "default": 3}, "direction": {"type": "string", "default": "down"}, **_input_app}}, timeout_sec=90)
     api.register_tool("wait", impl.wait, description="Sleep up to 10s so the UI can settle before the next observation.", schema={"type": "object", "properties": {"ms": {"type": "integer", "default": 500}}}, timeout_sec=12)
     api.register_tool("activate_app", impl.activate_app, description="Bring a running application to the front (name, bundle id / WM_CLASS, or pid:<n> from window_list; resolved from the running list, never launched) and report who is in front afterwards. Inputs with app= do this themselves; use this to switch before several inputs or to check that a switch works.", schema={"type": "object", "properties": {"app": {"type": "string"}, "wait_ms": {"type": "integer", "default": 2000}}, "required": ["app"]}, timeout_sec=90)

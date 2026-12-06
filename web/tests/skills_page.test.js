@@ -10,6 +10,8 @@ import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
+import { countedFilterFaults } from './helpers/shared_parts.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 import {
     buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
@@ -597,6 +599,12 @@ test('Sources Publish one filters the retained Installed cards even while the re
         assert.equal(document.getElementById('skills-pane-installed').hidden, false);
         assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
             .getAttribute('aria-pressed'), 'true');
+        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
+            .querySelector('.filter-chip-label').textContent, 'Made here', 'a filter\'s words are its label, its count beside them');
+        const filters = document.getElementById('skills-installed-filters');
+        assert.deepEqual(countedFilterFaults(filters), [], 'each filter writes its words and its count in the shared parts');
+        assert.match(filters.querySelector('[data-installed-filter="made"]').querySelector('.filter-count')?.textContent || '', /^\d+$/,
+            'and Made here says its count');
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true, 'the retained cards already match Made here');
 
@@ -782,6 +790,10 @@ test('the tab shown again and the socket reopened are each read once, for the li
         emit('extension_lifecycle', { action: 'enable', skill: 'example' });
         await quiet();
         assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
+
+        emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+        await quiet();
+        assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
     } finally {
         env.document.hidden = false;
         controls.destroy();
@@ -1022,6 +1034,52 @@ test('a refreshed listing\'s new title rewrites the shown heading, which stays t
     assert.equal(heading.textContent.replace('›', '').trim(), 'Claudexor Quotas');
 });
 
+test('a verdict that changes under an open menu changes Publish, its reason and Open Settings in place', (t) => {
+    const { env } = world(t);
+    const create = env.document.createElement;  // this DOM double parses a template's markup into the node itself
+    env.document.createElement = (tag) => {
+        const node = create(tag);
+        if (tag === 'template') node.content = node;
+        return node;
+    };
+    const Element = Object.getPrototypeOf(env.document.createElement('div'));
+    Object.defineProperty(Element, 'attributes', { configurable: true,
+        get() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); } });
+    t.after(() => delete Element.attributes);
+    const locked = { visible: true, task_start_allowed: false, disabled: true, state: 'hard_block',
+        reason: 'Configure GITHUB_TOKEN in Settings → Accounts and keys', needs_key: 'GITHUB_TOKEN' };
+    const open = { visible: true, task_start_allowed: true, disabled: false, state: 'needs_attention',
+        reason: 'Open Publish to check the current bytes before publication', needs_key: '' };
+    const skill = (submit) => ({ name: 'demo', description: 'Demo.', source: 'external', submit_hub: submit });
+    const template = env.document.createElement('template');
+    template.innerHTML = renderInstalledSkillCard(skill(locked));
+    const card = template.content.firstElementChild;
+    const menu = card.querySelector('.skills-card-menu-dialog');
+    const publish = menu.querySelector('.skills-submit-hub');
+    menu.querySelector('[data-submit-remedy]').focus();
+    // A token saved meanwhile: the same Publish unlocks, and the reason and Open Settings leave with the caret on Publish.
+    patchInstalledSkillEnrichment(card, skill(open), new Set(), new Set(), {}, {}, menu);
+    assert.equal(menu.querySelector('.skills-submit-hub'), publish);
+    assert.equal(publish.getAttribute('aria-disabled'), 'false');
+    assert.equal(publish.getAttribute('aria-describedby'), null);
+    assert.equal(menu.querySelector('[data-submit-note]'), null);
+    assert.equal(menu.querySelector('[data-submit-remedy]'), null);
+    assert.equal(env.document.activeElement, publish);
+    // The token removed again: the reason and Open Settings come back right under the same Publish.
+    patchInstalledSkillEnrichment(card, skill(locked), new Set(), new Set(), {}, {}, menu);
+    const note = menu.querySelector('[data-submit-note]');
+    assert.equal(menu.querySelector('.skills-submit-hub'), publish);
+    assert.equal(publish.getAttribute('aria-disabled'), 'true');
+    assert.equal(publish.nextElementSibling, note);
+    assert.equal(note.textContent, locked.reason);
+    assert.equal(note.nextElementSibling, menu.querySelector('[data-submit-remedy]'));
+    assert.equal(publish.getAttribute('aria-describedby'), note.getAttribute('id'));
+    // Changed words keep their nodes: an open menu is patched, never rebuilt.
+    patchInstalledSkillEnrichment(card, skill({ ...locked, reason: 'Publishing needs a GitHub token.' }), new Set(), new Set(), {}, {}, menu);
+    assert.equal(menu.querySelector('[data-submit-note]'), note);
+    assert.equal(note.textContent, 'Publishing needs a GitHub token.');
+});
+
 test('Find an installed skill uses its listing aliases and qualified identifiers, never an unbound live tab', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
@@ -1180,6 +1238,8 @@ test('Compare… promises no review and no absence of one: the replacement insta
         assert.equal(note, 'Keeping yours changes nothing. Using the other one replaces yours and keeps a backup of it; '
             + 'its source’s setting in Sources decides whether it is reviewed first.');
         assert.doesNotMatch(dialog.textContent, /reviewed before it runs|without review/, 'the entry’s setting as read is no promise of the install');
+        // The dialog's head closes it with the shared ×, named, the name also its tooltip (#4373 item 7).
+        assert.deepEqual(wayOut(dialog.querySelector('.ui-modal-head').querySelector('[data-dialog-cancel]')), sharedClose('Close'));
         await press(dialog.querySelector('[data-dialog-cancel]'));
         assert.equal(document.body.querySelector('.skills-dialog'), null);
     } finally {

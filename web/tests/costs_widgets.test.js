@@ -187,6 +187,19 @@ test('a changed widget stops in order before its fresh card mounts; a vanished o
     assert.equal(card('quota'), null);
 });
 
+test('a place notice on the lifecycle socket reads no widget list: nothing of a skill changed', async (t) => {
+    const { state, ws, widgets } = stand(t, { tabs: [placed('quota')] });
+    widgets.show();
+    await flush();
+    const reads = state.reads;
+    ws.emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+    await flush();
+    assert.equal(state.reads, reads);
+    ws.emit('extension_lifecycle', { skill: 'quota' });
+    await flush();
+    assert.equal(state.reads, reads + 1, 'a skill\'s notice still reads');
+});
+
 test('lifecycle and reconnect read only while Costs is shown; the door opens the widget’s board card', async (t) => {
     const { state, ws, widgets, card } = stand(t, { tabs: [placed('quota')] });
     widgets.show();

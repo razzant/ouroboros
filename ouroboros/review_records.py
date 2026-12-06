@@ -246,8 +246,10 @@ def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_i
     remains native, and an agent-session row never becomes a raw model call.
     Settings and the original row are untouched; empty profile means Auto.
     """
+    from ouroboros.model_slots import reviewer_model_role
+
     identity = slot_id or str(getattr(slot, "slot_id", "") or "")
-    value = overrides.get(f"reviewer:{identity}")
+    value = overrides.get(reviewer_model_role(identity, getattr(slot, "subagent_id", "")))
     route = getattr(slot, "kind", getattr(slot, "route", ""))
     if not value or str(getattr(route, "value", route)) == "agent_session":
         return slot
@@ -301,6 +303,15 @@ class ReviewSlot:
     native_retrieval_override: Optional[bool] = None
     # Configured technical rights; absent historical seats preserve readonly.
     session_access: str = ""
+    # agent_session rows only: the catalog row's remote engine connection (``route.engine``, ``remote_engines``);
+    # '' = the owned engine (or the domain's). Execution starts the seat there, never locally in its place.
+    engine: str = ""
+
+    @property
+    def model_role(self) -> str:
+        from ouroboros.model_slots import reviewer_model_role
+
+        return reviewer_model_role(self.slot_id, self.subagent_id)
 
     @property
     def native_retrieval(self) -> bool:

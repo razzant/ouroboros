@@ -221,8 +221,8 @@ test('the measured fallback fits its text below the computed cap and scrolls at 
 test('the row around the measured field keeps its height while the field is measured, then gets its own back', (t) => {
     const engine = installEngine();
     t.after(engine.restore);
-    // Where the composer is in flow (the phone's keyboard is up), the field's one-row instant would lengthen the feed
-    // and WebKit clamps the feed's scroll to it: the newest message stays under the field (owner 20.10).
+    // Where the field lies in the feed's own flow (a question card's answer), its one-row instant would shorten the feed
+    // and WebKit clamps the feed's scroll to that length: the passage being read would move.
     const props = new Map([['min-height', '20px']]);
     const row = { offsetHeight: 57, style: { setProperty: (n, v) => props.set(n, v), removeProperty: (n) => props.delete(n),
         getPropertyValue: (n) => props.get(n) || '' } };

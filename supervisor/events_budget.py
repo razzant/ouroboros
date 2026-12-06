@@ -454,11 +454,11 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                                source: str = "worker_event",
                                defer_unknown_owner_fence: bool = False) -> Dict[str, Any]:
     """Park the saved attempt under Q, including direct turns. Publish after releasing Q.
-    The event can arrive after Resume. Match the pause, state and grant again when the queue
-    publication lands. A failed publication leaves the exact work pausing for assignment to retry.
+    The live publisher confirms a worker's park only from a capture carrying this exact
+    transition. A failed publication leaves the exact work pausing for the writer to retry.
     An unreadable owner fence defers reaping. A live park preserves the existing root latch."""
     from ouroboros.budget_pause import (
-        BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker, set_budget_pause,
+        BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker,
     )
     from ouroboros.model_detach import detached_fields, is_detach
     from ouroboros.task_carrier import INLINE_EXECUTORS
@@ -467,7 +467,7 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
 
     evt = evt or {}
     sort_pending = getattr(ctx, "sort_pending", None) or queue_mod.sort_pending
-    from supervisor.queue_publication import barrier_of, mark_dirty_locked
+    from supervisor.queue_publication import barrier_of, mark_dirty_locked, writer_alive
 
     persist_snapshot = barrier_of(ctx) or queue_mod.publish_queue_snapshot
     pause_id = str(checkpoint.get("pause_id") or "")
@@ -503,174 +503,75 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                    if marker["scope"] == "root" and row.get("reason") == "owner" else "")
     if owner_fence is None and defer_unknown_owner_fence:
         raise OwnerFenceUnknown(f"current owner fence of {marker['root_task_id']} is unreadable")
-    with _parking_lock() as revoked:
-        if ctx.RUNNING.get(task_id) is not (None if direct_turn else meta):
-            raise BudgetPauseSuperseded(f"parking attempt changed: {task_id}")
-        pending = next((item for item in ctx.PENDING if item.get("id") == task_id), None)
-        if pending is not None:
-            current = (pending.get("_budget_pause") or {}).get("checkpoint") or {}
-            if current.get("pause_id") != pause_id or pending.get("_budget_pause_resume"):
-                raise BudgetPauseSuperseded(f"queued pause changed: {task_id}")
-            paused_task = pending
-        fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
-        worker = ctx.WORKERS.get(meta.get("worker_id"))
-        owner = fence.get("pooled_owner")
-        inline = worker is not None and getattr(worker, "executor", "worker") in INLINE_EXECUTORS
-        lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
-        # Only the physical owner of this attempt can carry its paused continuation. The inline
-        # conversation executor owns its fence in this process, like a direct chat turn.
-        parked = ({"direct_owner": {"task_attempt": attempt}}
-                  if (direct_turn or inline) and "pooled_owner" not in fence else None)
-        if (not direct_turn and worker is not None and isinstance(owner, dict) and worker.busy_task_id == task_id
-                and type(owner.get("pid")) is int and owner["pid"] == worker.proc.pid
-                and type(owner.get("task_attempt")) is int and owner["task_attempt"] == attempt):
-            parked = {"pooled_owner": dict(owner)}
-        if parked and fence.get("status") == "active" and fence.get("task_id") == task_id:
-            fence["paused_continuation"] = {**parked,
-                **{key: row[key] for key in ("pause_id", "pause_generation", "source_ref")}}
-        if marker["scope"] == "root":
-            latch = queue_mod.BUDGET_ROOT_FENCES.get(marker["root_task_id"])
-            if owner_fence is not None:
-                if owner_fence:
-                    marker["fence_id"] = owner_fence
-                latch = _set_root_budget_pause_locked(marker["root_task_id"], marker, revoked=revoked)
-            if latch:
-                marker["fence_id"] = latch["fence_id"]
-        ctx.RUNNING.pop(task_id, None)
-        paused_task["_budget_pause"] = marker
-        paused_task["_park_confirmation"] = source
-        # The worker recorded detachment on the durable pause, after it received its task.
-        paused_task.update(detached_fields(paused_task, row))
-        if direct_turn or lane_turn:
-            counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
-            if isinstance(counter, dict) and "_queue_seq" not in paused_task:
-                counter["value"] = int(counter.get("value") or 0) + 1
-                paused_task["_queue_seq"] = counter["value"]
-            if "priority" not in paused_task:
-                paused_task["priority"] = queue_mod._task_priority(str(paused_task.get("type") or "task"))
-            paused_task.setdefault("queued_at", utc_now_iso())
-            paused_task["_attempt"] = attempt  # the attempt this pause row was just checked against
-            paused_task["_is_direct_chat"] = True
-        if pending is None:
-            if (not direct_turn and row.get("reason") == "sleep" and not is_detach(row.get("sleep"))
-                    and (paused_task.get("_budget_pause_resume") or {}).get("pause_id") != pause_id):
-                paused_task.pop("_budget_pause_resume", None)
-            ctx.PENDING.append(paused_task)
-            sort_pending()
-        worker_id = evt.get("worker_id") if evt else meta.get("worker_id")
-        if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-            ctx.WORKERS[worker_id].busy_task_id = None
-        mark_dirty_locked("budget_pause_exact_continuation")
-    grant_id = str((row.get("grant") or {}).get("grant_id") or "")
+    from supervisor.park_confirmation import ParkTicket, finish_exact_park, synchronous_park
 
-    def project_current(current, fields):
-        observed = current.get("budget_pause") or {}
-        if (observed.get("pause_id") != pause_id or observed.get("state") not in {STATE_PAUSING, STATE_PAUSED}
-                or str((observed.get("grant") or {}).get("grant_id") or "") != grant_id):
-            raise BudgetPauseSuperseded("park superseded")
-        return fields
-
-    persisted = persist_snapshot(reason="budget_pause_exact_continuation")
-    if persisted and task.get("_presence_turn"):  # its custody is durable: the waiting transport hears so now
-        from ouroboros.presence_carrier import answer_parked_turn
-        answer_parked_turn(result_root, task_id)
-    confirmed, superseded = False, ""
-    from ouroboros.owner_pause import SETTLEMENT_EXTERNAL_RUNNING
-
-    # An owner Pause whose sent delegated work still runs is saved but not
-    # cleanly Paused: its row stays ``pausing`` (never a false Paused) until
-    # a Resume's fresh observation finds that work settled.
-    unsettled = str(row.get("settlement") or "") == SETTLEMENT_EXTERNAL_RUNNING
-    if persisted and unsettled:
-        log.info("Owner pause of %s parked with sent work still running; row stays 'pausing'", task_id)
-    elif persisted:
-        try:
-            set_budget_pause(result_root, task_id, {**row, "state": STATE_PAUSED,
-                                                   "paused_confirmed_at": time.time(),
-                                                   "pause_source": row.get("pause_source") or source},
-                             expected_pause_id=pause_id,
-                             expected_state=(STATE_PAUSING, STATE_PAUSED), expected_grant_id=grant_id)
-            confirmed = True
-        except Exception:
-            log.warning("Exact budget pause row for %s was not confirmed 'paused'",
-                        task_id, exc_info=True)
-            # A newer pause or grant owns both the result projection and the notice.
-            try:
-                latest = budget_pause_row(result_root, task_id)
-            except Exception:
-                superseded = "pause_record_unreadable"
-            else:
-                latest_state = str(latest.get("state") or "")
-                if str(latest.get("pause_id") or "") != pause_id:
-                    superseded = "pause_identity_changed"
-                elif latest_state not in {STATE_PAUSING, STATE_PAUSED}:
-                    superseded = latest_state or "pause_record_missing"
-    else:
-        log.error("Exact budget pause for %s parked in memory but its snapshot was not persisted; "
-                  "the durable row stays 'pausing' until a later snapshot confirms it", task_id)
-    if confirmed or unsettled or superseded not in {"", "pause_record_unreadable"}:
-        with _queue_lock:
-            if paused_task.get("_budget_pause") is marker:
-                paused_task.pop("_park_confirmation", None)
-    if not superseded:
-        # A row this park no longer owns keeps whatever the newer writer
-        # projected. Spend and rounds come from the ledger.
-        try:
-            from supervisor.state import reconstruct_task_cost
-
-            reason = str(row.get("reason") or "")
-            cause = {"owner": "Pause", "sleep": "model sleep",
-                     "authority": str(row.get("cause") or row.get("rail") or "").replace("_", " ")}.get(reason, "budget")
-            cost_fields = reconstruct_task_cost(task_id, fields=True, drive_root=result_root)
-            write_task_result(
-                result_root, task_id, STATUS_SCHEDULED, resource_limit=marker, _field_projector=project_current,
-                reason_code={"owner": "owner_paused", "authority": "authority_paused", "sleep": "model_sleeping"}.get(reason, "budget_paused"),
-                result=(f"Task {'sleeping' if reason == 'sleep' else 'paused exactly'} at a completed boundary ({cause})"
-                        + ("; delegated work it had already sent is still running" if unsettled else "")
-                        + ". Cumulative spend, rounds and execution time are retained; "
-                        + ("the selected wake condition continues the same task." if reason == "sleep" else
-                           "the same task returns when the authority is readable." if row.get("auto_resume") else
-                           "an explicit Resume continues the same task.")),
-                **{**cost_fields, "cost_final": False},
-            )
-        except BudgetPauseSuperseded:
-            superseded = "pause_identity_changed"
-        except Exception:
-            log.warning("Failed to persist exact budget pause status for %s", task_id, exc_info=True)
-    event = {
-        "ts": (evt or {}).get("ts", utc_now_iso()),
-        "type": "budget_scope_paused",
-        "task_id": task_id,
-        "task_type": (evt or {}).get("task_type") or task.get("type"),
-        "pause_source": source,
-        "park_state": STATE_PAUSED if confirmed else STATE_PAUSING,
-        **({"pause_reason": str(row["reason"])} if row.get("reason") in {"owner", "authority", "sleep"} else {}),
-        **{key: value for key, value in marker.items() if key != "checkpoint"},
-        "pause_id": pause_id,
-        "external_runs": [
-            {k: run.get(k) for k in ("run_id", "state", "stop_outcome")}
-            for run in ((row.get("external_runs") or {}).get("runs") or []) if isinstance(run, dict)
-        ],
-    }
-    if superseded:
-        # Not an owner-visible pause: the durable row moved on (a grant, a
-        # newer pause, an abandoned row). The anomaly is recorded as itself.
-        event.update(type="budget_pause_park_superseded", park_state=superseded)
-    _address_task_event({task_id: meta} if isinstance(meta, dict) else None, ctx.DRIVE_ROOT, event)
-    append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", event)
-    try:
-        bridge = getattr(ctx, "bridge", None)
-        if bridge is not None:
-            bridge.push_log(event)
-    except Exception:
-        log.warning("Failed to forward exact budget pause to Activity", exc_info=True)
-    if str(row.get("reason") or "") == "owner":
-        from supervisor.owner_pause_control import refresh_owner_pause_tree
-
-        refresh_owner_pause_tree(str(task.get("root_task_id") or task_id))
-    elif confirmed and row.get("reason") == "authority" and row.get("cause"):
-        from supervisor.sleep_wake import wake_ready_sleepers
-        wake_ready_sleepers(queue_mod, only=task_id)
+    # The following carrier frame can retire the transport's waiter. For a
+    # moved Presence turn, publish its queue custody and envelope first.
+    deferred = source == "worker_event" and not task.get("_presence_turn") and writer_alive()
+    ticket = ParkTicket(source=source, grant_id=str((row.get("grant") or {}).get("grant_id") or ""),
+                        ts=evt.get("ts") or utc_now_iso())
+    with synchronous_park(ticket, enabled=not deferred):
+        with _parking_lock() as revoked:
+            if ctx.RUNNING.get(task_id) is not (None if direct_turn else meta):
+                raise BudgetPauseSuperseded(f"parking attempt changed: {task_id}")
+            pending = next((item for item in ctx.PENDING if item.get("id") == task_id), None)
+            if pending is not None:
+                current = (pending.get("_budget_pause") or {}).get("checkpoint") or {}
+                if current.get("pause_id") != pause_id or pending.get("_budget_pause_resume"):
+                    raise BudgetPauseSuperseded(f"queued pause changed: {task_id}")
+                paused_task = pending
+            fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
+            worker = ctx.WORKERS.get(meta.get("worker_id"))
+            owner = fence.get("pooled_owner")
+            inline = worker is not None and getattr(worker, "executor", "worker") in INLINE_EXECUTORS
+            lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
+            # Only the physical owner of this attempt can carry its paused continuation. The inline
+            # conversation executor owns its fence in this process, like a direct chat turn.
+            parked = ({"direct_owner": {"task_attempt": attempt}}
+                      if (direct_turn or inline) and "pooled_owner" not in fence else None)
+            if (not direct_turn and worker is not None and isinstance(owner, dict) and worker.busy_task_id == task_id
+                    and type(owner.get("pid")) is int and owner["pid"] == worker.proc.pid
+                    and type(owner.get("task_attempt")) is int and owner["task_attempt"] == attempt):
+                parked = {"pooled_owner": dict(owner)}
+            if parked and fence.get("status") == "active" and fence.get("task_id") == task_id:
+                fence["paused_continuation"] = {**parked,
+                    **{key: row[key] for key in ("pause_id", "pause_generation", "source_ref")}}
+            if marker["scope"] == "root":
+                latch = queue_mod.BUDGET_ROOT_FENCES.get(marker["root_task_id"])
+                if owner_fence is not None:
+                    if owner_fence:
+                        marker["fence_id"] = owner_fence
+                    latch = _set_root_budget_pause_locked(marker["root_task_id"], marker, revoked=revoked)
+                if latch:
+                    marker["fence_id"] = latch["fence_id"]
+            ctx.RUNNING.pop(task_id, None)
+            paused_task["_budget_pause"] = marker
+            paused_task["_park_confirmation"] = ticket
+            # The worker recorded detachment on the durable pause, after it received its task.
+            paused_task.update(detached_fields(paused_task, row))
+            if direct_turn or lane_turn:
+                counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
+                if isinstance(counter, dict) and "_queue_seq" not in paused_task:
+                    counter["value"] = int(counter.get("value") or 0) + 1
+                    paused_task["_queue_seq"] = counter["value"]
+                if "priority" not in paused_task:
+                    paused_task["priority"] = queue_mod._task_priority(str(paused_task.get("type") or "task"))
+                paused_task.setdefault("queued_at", utc_now_iso())
+                paused_task["_attempt"] = attempt  # the attempt this pause row was just checked against
+                paused_task["_is_direct_chat"] = True
+            if pending is None:
+                if (not direct_turn and row.get("reason") == "sleep" and not is_detach(row.get("sleep"))
+                        and (paused_task.get("_budget_pause_resume") or {}).get("pause_id") != pause_id):
+                    paused_task.pop("_budget_pause_resume", None)
+                ctx.PENDING.append(paused_task)
+                sort_pending()
+            worker_id = evt.get("worker_id") if evt else meta.get("worker_id")
+            if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
+                ctx.WORKERS[worker_id].busy_task_id = None
+            mark_dirty_locked("budget_pause_exact_continuation")
+        if not deferred:
+            finish_exact_park(ctx, paused_task, marker, ticket,
+                              persisted=persist_snapshot(reason="budget_pause_exact_continuation"), row=row)
     return marker
 
 
@@ -1164,11 +1065,12 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
 
 def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *, selected_by: str,
                            observation: Dict[str, Any], current: Optional[Dict[str, Any]] = None,
-                           locked_tree: Optional[tuple[pathlib.Path, str]] = None) -> Dict[str, Any]:
+                           locked_tree: Optional[tuple[pathlib.Path, str]] = None, locks: Any = None) -> Dict[str, Any]:
     """Record an explicit selection on a held or globally paused row (queue lock held).
 
     Release requires current saved-continuation or never-dispatched evidence. A model-issued
     selection also needs its root's live owner Resume grant (fence lift grants eligibility only).
+    ``locks``: the door's exit stack, which keeps what a release relies on locked until the door ends.
     """
     task_id = str(task.get("id") or "")
     result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
@@ -1205,18 +1107,24 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     # A Continue never releases over its predecessor's unsettled writers, whichever hold (its own, or a later
     # Restart's) is being released. An explicit Resume over writers that all observably run returns it to its own
     # writer hold once every check below passed (owner, 1 Nov); its reconciliation, a wait it is already in and a fact
-    # no wait settles (an unknown outcome, unreadable custody) keep the refusal.
+    # no wait settles (an unknown outcome, unreadable custody) keep the refusal, except the unknown starts its own
+    # addressed Resume names (``predecessor_starts``) or, once it has worked, already chose (``chosen_starts``).
     writers = list(observation["blockers"] or ()) if continuation.get("predecessor_task_id") else []
     carried = writers and not selected_by and observation.get("predecessor_starts")
-    if carried:  # its own choice over its predecessor's proven read-only starts; no fence is closed here
+    chosen = writers and not selected_by and observation.get("chosen_starts")  # money is its grant's fresh check
+    if carried or chosen:  # its choice, named now or kept, over proven read-only starts; no fence is closed here
         from supervisor.budget_resume_unstarted import accept_predecessor_starts
 
-        if refusal := accept_predecessor_starts(task, observation, writers, result_root, fence_id=""):
+        if refusal := accept_predecessor_starts(task, observation, writers, result_root, fence_id="", locks=locks):
             return refusal
         writers = []
     elif writers:
         from supervisor.continuation_admission import only_running_writers, writers_unsettled_refusal
 
+        if (not selected_by and hold.get("door") == "app_stop" and not observation["safe"]
+                and observation.get("refusal_basis") in {"saved_work_unverified", "resume_evidence_unavailable"}):
+            # The saved step itself did not verify. Report that before mentioning earlier work.
+            return unsafe_replay_response(observation)
         if selected_by == "reconciliation" or writer_wait(task) or not only_running_writers(writers):
             return writers_unsettled_refusal(writers)
     from ouroboros.delegate_resume import names_start
@@ -1370,7 +1278,7 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
         q.DRIVE_ROOT / "logs" / "events.jsonl",
         {"ts": utc_now_iso(), "type": "budget_hold_selected", "task_id": task_id,
          "root_task_id": root_task_id, "selected_by": selection["selected_by"],
-         "hold_reason": str(hold.get("reason") or "")},
+         "hold_reason": str(hold.get("reason") or ""), **({"chosen_starts": sorted(chosen)} if chosen else {})},
     )
     return {"ok": True, "task_id": task_id, "root_task_id": root_task_id,
             "selection": "budget_hold_released", "same_generation": True}

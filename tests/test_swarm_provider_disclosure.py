@@ -54,7 +54,7 @@ def test_host_admitted_swarm_root_has_one_live_and_rebuilt_provider_disclosure(h
 
     usage = {
         "_last_llm_error_kind": "provider_outcome_unknown",
-        loop_llm_call.TRANSPORT_DEATHS_KEY: {
+        loop_llm_call.RESTORED_UNKNOWN_ROUND_KEY: {
             "round_id": "managed-first-round", "count": 1,
             "error_kind": "provider_outcome_unknown",
         },

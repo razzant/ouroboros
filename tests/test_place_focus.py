@@ -107,7 +107,8 @@ def test_identity_conflict_and_legacy_facts(focus):
     assert decide_attention(root, admission, replace(event, facts=None))[0] == "silent"
     p.edit_place(root, place.place_id, "add_wake", author="owner", fact="legacy_addressed")
     assert decide_attention(root, admission, replace(event, facts=None))[0] == "focus"
-    assert decide_attention(root, admission, replace(event, actor={"is_bot": True}))[0] == "silent"
+    # The same addressed mention by a bot wakes exactly like a person's (the same attention rules).
+    assert decide_attention(root, admission, replace(event, actor={"is_bot": True}))[0] == "focus"
 
 
 def test_reply_guard_flag_reissue_silent_and_receipted(focus, monkeypatch):
@@ -1381,20 +1382,22 @@ def test_focus_model_inherits_the_admitted_scope(focus, monkeypatch, place_model
 @pytest.mark.parametrize("alias", ["main", "light"])
 @pytest.mark.parametrize("local", [False, True])
 def test_focus_aliases_remain_admission_snapshots(focus, monkeypatch, layer, alias, local):
+    from tests._shared import saved_settings
+
     root, place, _, event = focus
-    settings = {"main": "main/first", "light": "light/first", "local": local}
-    monkeypatch.setattr("ouroboros.model_slots._main_model", lambda: settings["main"])
-    from ouroboros.config import runtime_setting
-    monkeypatch.setattr("ouroboros.route_choice.runtime_setting", lambda key, default="": (
-        str(settings["local"]).lower() if key in {"USE_LOCAL_MAIN", "USE_LOCAL_LIGHT"}
-        else settings["light"] if key == "OUROBOROS_MODEL_LIGHT" else runtime_setting(key, default)))
+
+    def settings(folder, main, light, on_local):  # the saved settings a place alias resolves through, read live
+        saved_settings(monkeypatch, folder, OUROBOROS_MODEL=main, OUROBOROS_MODEL_LIGHT=light,
+                       USE_LOCAL_MAIN=on_local, USE_LOCAL_LIGHT=on_local)
+
+    settings(root, "main/first", "light/first", local)
     circle = p.create_circle(root, name="Team", model=alias if layer == "circle" else "circle/model", author="owner")
     p.edit_place(root, place.place_id, "set_circle", author="owner", circle_id=circle["circle_id"])
     if layer == "place":
         p.edit_place(root, place.place_id, "set_model", author="owner", model=alias)
     admission = admit_presence_turn(drive_root=root, authenticated_transport_skill="bridge", binding_id=place.place_id)
     frozen = task_for((root, admission.place, admission, event))["metadata"]
-    settings.update(main="main/next", light="light/next", local=not local)
+    settings(root / "later", "main/next", "light/next", not local)  # a new document: the live view reads it afresh
     current = task_for((root, admission.place, admission, event))["metadata"]
     assert frozen["lead"]["model"] == alias + "/first" and current["lead"]["model"] == alias + "/next"
     assert frozen["lead"]["source"] == current["lead"]["source"] == layer

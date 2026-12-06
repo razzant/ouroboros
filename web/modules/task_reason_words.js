@@ -56,7 +56,7 @@ export const TASK_CAUSE_PHRASES = {
     finalization_grace: "The task hit a time limit and had to wrap up before it could finish cleanly",
     deadline_local: "The task reached its deadline before it could finish cleanly",
     context_overflow: "The task outgrew its context before it could finish cleanly",
-    context_capacity: "This model's window is too small for this work",
+    context_capacity: "The next request did not fit this model's context window; the work saved so far is kept",
     required_reference_unavailable: "The handbook this task requires could not be read",
     output_recovery_exhausted: "Incomplete model replies exhausted recovery; saved work remains available",
     children_unabsorbed: "Some sub-task results were never folded in, so the task had to wrap up",
@@ -71,6 +71,8 @@ export const TASK_CAUSE_PHRASES = {
     deep_self_review_error: "The deep self-review stopped on an error",
     // A helper the host could not start (agent_dispatch.executor_blocked_outcome): it never ran and spent nothing.
     subagent_executor_unavailable: "This subagent could not start because its route was unavailable; it spent nothing",
+    subagent_workspace_unprepared: "No start sent: working folder not prepared; nothing was spent",
+    subagent_inputs_unprepared: "No start sent: input files not prepared; nothing was spent",
     delegate_tools_invisible: "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
@@ -129,7 +131,8 @@ export const TASK_CAUSE_PHRASES = {
 // Warnings that are details for the owner and never raise the headline (9 Nov 2026): nothing checked the result,
 // a red check no later run passed, finished children without a decision. Twin: outcomes.DETAIL_ONLY_WARNINGS.
 export const DETAIL_ONLY_WARNINGS = ['receipt_absent', 'verification_red_unreconciled', 'children_undecided'];
-export const UNSTARTED_REASONS = new Set(['subagent_executor_unavailable', 'delegate_tools_invisible', 'delegate_visibility_unverified']);
+export const UNSTARTED_REASONS = new Set(['subagent_executor_unavailable', 'subagent_workspace_unprepared',
+    'subagent_inputs_unprepared', 'delegate_tools_invisible', 'delegate_visibility_unverified']);
 
 // Twin of working_checkpoint.delivered_answer_cause: the model's own final answer, proven delivered before its
 // task's finalization was cut, reads Done with this cause; '' for every other record.
@@ -218,6 +221,8 @@ const TOOL_NOUNS = {
 const LISTED = 20;  // outcomes keeps at most this many errors per list
 const HELD_STATUSES = ['safety_returned', 'safety_unavailable'];  // twin: _outcome_tool_errors.SAFETY_HELD_STATUSES
 const toolNoun = (tool) => tr(`task.tool_noun.${Object.hasOwn(TOOL_NOUNS, tool) ? tool : 'other'}`, TOOL_NOUNS[tool] || 'A tool step');
+export const toolStartFailurePhrase = evt => evt.status === 'host_error' && evt.invocation_not_started === true
+    ? fmt('{noun} could not start', { noun: toolNoun(evt.tool) }) : '';
 
 /** What happened to a call Safety returned or could not read, in the words of its step row and of the open Done card
  *  alike, or '' for any other status. */
@@ -283,6 +288,8 @@ export function handledRefusalHeadline(evt) {
 export function failedStepHeadline(evt = {}) {
     const tool = evt.tool ? ` · ${evt.tool}` : '';
     if (evt.status === 'interrupted') return `${interruptedBy(evt.control_reason)}${tool}`;
+    const startFailure = toolStartFailurePhrase(evt);
+    if (startFailure) return startFailure + tool;
     return (evt.status === 'blocked' && refusedStepPhrase(evt)) || handledRefusalHeadline(evt) || heldCallPhrase(evt.tool, evt.status) || (evt.status === 'non_zero_exit'
         ? `A command returned ${Number.isInteger(evt.exit_code) ? `exit code ${evt.exit_code}` : 'a non-zero exit code'}`
         : `One of the steps failed${tool}`);
@@ -317,7 +324,7 @@ export function residualToolErrorsPhrase(execution = {}) {
                 : fmt('{noun} returned a non-zero exit code', { noun }))
                 : status.endsWith('timeout') ? fmt('{noun} timed out', { noun })
                     : status === 'argument_error' ? fmt('{noun} was called with invalid arguments', { noun })
-                        : fmt('{noun} failed', { noun });
+                        : toolStartFailurePhrase(first) || fmt('{noun} failed', { noun });
     const tail = capped ? tr('task.tool_error.more_capped', ', plus more tool errors')
         : more === 1 ? tr('task.tool_error.more_one', ', plus 1 more tool error')
             : more ? fmt(', plus {n} more tool errors', { n: more }) : '';

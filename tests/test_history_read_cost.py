@@ -220,7 +220,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
     status, first = request(tmp_path, n_human="2")  # imports the rows; its cursor reads the older page below them
     assert status == 200 and first["has_more"]
 
-    asked, resolved, parsed = [], [], []
+    asked, resolved, parsed, parsed_all = [], [], [], []
     index, sources, lines, whole = (chat_annotations._annotation_index, dialogue_store.annotation_sources,
                                     chat_annotations.iter_jsonl_objects, chat_annotations.addressed_chat_annotations)
 
@@ -234,6 +234,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
 
     def parsing(path, *args, **kwargs):
         parsed.append(path)
+        parsed_all.append(path)
         return lines(path, *args, **kwargs)
 
     monkeypatch.setattr(chat_annotations, "_annotation_index", asking)
@@ -252,6 +253,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
         assert response.status_code == 200
         return response.body, list(asked), set().union(*resolved), len(parsed)
 
+    chat_annotations._JOURNALS.clear()  # the pages below read the journal once between them
     main, alpha_ids, beta_ids = ({entry["client_message_id"] for entry in owners[room]} for room in ("main", "alpha", "beta"))
     pages = {"main": {}, "main older": {"cursor": first["next_cursor"]}, "alpha": {"chat_id": str(alpha)},
              "gamma": {"chat_id": str(gamma)}, "delta": {"chat_id": str(delta)}}
@@ -259,7 +261,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
         body, page_asked, page_resolved, page_parsed = read(params)
         old_body, old_asked, old_resolved, old_parsed = read(params, unscoped=True)
         assert body == old_body, name  # the same receipts on the same rows, byte for byte
-        assert (old_asked, old_parsed) == ([None], 1) and beta_ids <= old_resolved, name  # the whole journal, resolved
+        assert old_asked == [None] and beta_ids <= old_resolved, name  # the whole journal, resolved
         shown = {message["client_message_id"]: message.get("chat_annotation", {}).get("status")
                  for message in json.loads(body)["messages"] if message["role"] == "user"}
         if name == "gamma":  # an answer and an agent's note carry ids and receipts, yet neither wears one; an owner
@@ -267,7 +269,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
             assert (page_asked, page_parsed, page_resolved) == ([set()], 0, set()), "no owner row: no journal read"
             continue
         [ids] = page_asked  # one question per page, about its own owner messages only
-        assert ids is not None and page_parsed == 1, f"{name}: the page read every receipt of the install"
+        assert ids is not None, f"{name}: the page asked about its own owner messages"
         assert shown and set(shown.values()) == {"delivered"} and set(shown) <= ids, name
         assert not ids & beta_ids and page_resolved == ids - {"origin-gone", str(number)}, name  # addressed: not placed
         if name == "main older":
@@ -276,6 +278,9 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
         else:
             assert ids == {"main": main, "alpha": alpha_ids | {"origin-gone"}, "delta": {str(number)}}[name], name
         assert name != "alpha" or "origin-gone" in shown, "the retained origin copy wears its receipt"
+
+    # The pages read the journal once between them: an unchanged journal is not read again.
+    assert len(parsed_all) == 1, "the journal was parsed once for every page"
 
     # The Project's delta with nothing new renders no origin: it asks about nobody and opens no journal.
     after = json.loads(read({"chat_id": str(alpha)})[0])["after_cursor"]
@@ -293,7 +298,7 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
         shown = {message["client_message_id"]: message.get("chat_annotation", {}).get("status")
                  for message in json.loads(body)["messages"] if message["role"] == "user"}
         assert shown.get("origin-gone") == "delivered", f"{name}: the retained copy lost its receipt"
-        assert (page_asked, page_parsed) == ([alpha_ids, {"origin-gone"}], 2), name
+        assert page_asked == [alpha_ids, {"origin-gone"}], name
 
     # Astra w4 3: an older partial origin ref (a room, a time and a checksum) on a newest page showing no owner id. Its
     # copy looks a number 0 up as "", so the page asks nothing and opens no journal; one naming an id asks that id.
@@ -305,4 +310,4 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
 
         body, page_asked, _resolved, page_parsed = read({"chat_id": str(gamma)}, refs=refs)
         assert body == read({"chat_id": str(gamma)}, unscoped=True, refs=refs)[0], client_id
-        assert (page_asked, page_parsed) == ([ids], len(ids)), f"an origin ref naming {client_id!r}"
+        assert page_asked == [ids], f"an origin ref naming {client_id!r}"

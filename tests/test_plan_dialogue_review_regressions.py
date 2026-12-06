@@ -206,8 +206,10 @@ def test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went(
         refused = outcome == 'refused late'
         assert ('definitively refused' if refused else 'no run was ever bound') in str(
             seat.get('not_dispatched_reason' if refused else 'error')), seat
-    mind = next(line for line in text.splitlines() if 's1 (m/a)' in line)
-    assert {'answered': ': answered', 'refused': ': not sent — ', 'unknown': ': pending — outcome unknown ('}[outcome.split()[0]] in mind, mind
+    [mind] = [line for line in text.splitlines() if line.startswith('- ask a1 on revision 1:')]
+    expected_status = {'answered': 's1 (m/a): answered', 'refused': 's1 (requested m/a): not sent — ',
+                       'unknown': 's1 (requested m/a): pending — outcome unknown ('}[outcome.split()[0]]
+    assert mind.startswith(f'- ask a1 on revision 1: {expected_status}'), mind
     readers = {'mind': re.findall(r'\[room: [^\]]*\]', mind),
                'owner': [line for line in _record_facts_lines(harness.drive, 'task-1') if line.startswith('Participant s1 room: ')]}
     rows, maybe = '2 of 2 conversation rows inline', 'counted for a delivery that may not have been sent'

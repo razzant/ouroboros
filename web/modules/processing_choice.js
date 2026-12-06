@@ -63,7 +63,7 @@ export function tierSupport(index, route, tier, { account = '', detail = null } 
     const said = index?.tiers?.(route);
     if (!said) return 'unknown';
     if (said.ceiling && !said.ceiling.includes(tier)) return 'unlisted';
-    const declared = said.lane === 'subscription' ? accountsSay(said, tier, account) : endpointsSay(detail, tier);
+    const declared = pinDecides(index, route) ? accountsSay(said, tier, account) : endpointsSay(detail, tier);
     // Ultrafast needs both words: the transport's normalized tier and the model's; a native mode id is neither.
     return tier === 'ultrafast' && !said.ceiling && declared !== 'unlisted' ? 'unknown' : declared;
 }
@@ -72,7 +72,7 @@ export function tierSupport(index, route, tier, { account = '', detail = null } 
 export const tierCarried = (index, route, tier) => Boolean(index?.tiers?.(route)?.ceiling?.includes(tier));
 
 /** A subscription sheet names its binding even when no account has published tiers for this model. */
-export const pinDecides = (index, route) => index?.tiers?.(route)?.lane === 'subscription';
+export const pinDecides = (index, route) => ['subscription', 'remote'].includes(index?.tiers?.(route)?.lane);
 
 /**
  * What a question about a route was asked for, as one string: the route, the account it is pinned to ('' Auto, null
@@ -80,7 +80,16 @@ export const pinDecides = (index, route) => index?.tiers?.(route)?.lane === 'sub
  * one binding is never used for another.
  */
 export function tierBinding(index, route, account = '', general = null) {
-    const pin = route && routeSource(route).startsWith('subscription:') ? account : '';
+    const source = route ? routeSource(route) : '';
+    if (source.startsWith('remote:')) {
+        if (!account) return JSON.stringify([route.model, false, account ?? null, '', '']);
+        const said = index?.tiers?.(route);
+        const matches = (said?.accounts || []).filter((entry) => entry.id === account);
+        if (!said?.storeId || !said.ceiling?.includes('ultrafast') || matches.length !== 1 || !matches[0].fingerprint) return '';
+        return JSON.stringify([route.model, false, account, said.storeId, matches[0].fingerprint,
+            matches[0].modes?.has('ultrafast') ? 'listed' : 'unknown']);
+    }
+    const pin = source.startsWith('subscription:') ? account : '';
     const evidence = [index, general].filter((read) => pin && read?.storeId && (!index?.storeId || index.storeId === read.storeId))
         .map((read) => [read.storeId, read.tiers?.(route)?.accounts.find((entry) => entry.id === pin)?.fingerprint])
         .find(([, fingerprint]) => fingerprint);
@@ -172,12 +181,13 @@ export function routeTiers({ index = null, route = null, account = '', detail = 
     const supportOf = (tier) => tierSupport(index, route, tier, { account, detail });
     const priceOf = (tier) => (lane === 'api'
         ? tierPriceWords(detail, tier) || `${translateString(PRICE_UNKNOWN)}.` : '');
-    const accountLabel = lane !== 'subscription' ? '' : account == null ? tr('processing.account.unknown', 'Account not known')
+    const subscription = pinDecides(index, route);
+    const accountLabel = !subscription ? '' : account == null ? tr('processing.account.unknown', 'Account not known')
         : account ? fmt('Pinned account {account}', { account }) : tr('processing.account.auto', 'Account: Auto');
     // The host's own transport (a key's, the local model's) decides what is sent; an engine's list does not.
-    const unsent = (tier) => lane !== 'subscription' && Boolean(ceiling) && !ceiling.includes(tier);
+    const unsent = (tier) => !subscription && Boolean(ceiling) && !ceiling.includes(tier);
     // An ordinary-only host adapter has no tier field; a subscription or a model's endpoint list is not that proof.
-    const ordinaryDefault = lane !== 'subscription' && ceiling?.length === 1 && ceiling[0] === 'standard';
+    const ordinaryDefault = !subscription && ceiling?.length === 1 && ceiling[0] === 'standard';
     return { supportOf, priceOf, accountLabel, ordinaryDefault, unsent, carries: (tier) => tierCarried(index, route, tier),
         explain: (tier) => tierExplanation(tier, { support: supportOf(tier), route, sourceLabel, price: priceOf(tier), unsent: unsent(tier) }) };
 }

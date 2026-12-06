@@ -151,14 +151,20 @@ def test_a_routing_notice_borrows_nothing_from_the_task_it_refused(room, target,
 
 
 def test_the_client_mirrors_the_hosts_origin_addressed_notices():
-    """The client places rows by the same declared kinds the host keeps in the issuing chat."""
+    """The client places rows by the same declared kinds the host keeps in the issuing chat, reads the same rows as
+    only naming their task (a Stop's receipt too) and the same deliveries as standing alone (no card evidence, #4549)."""
     import re
 
-    from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
+    from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
+    from ouroboros.subagent_messages import DELIVERY_KINDS
 
     source = (REPO / "web" / "modules" / "chat_row_placement.js").read_text(encoding="utf-8")
-    (members,) = re.findall(r"^export const ORIGIN_ADDRESSED_NOTICE_TYPES = new Set\(\[([^\]]*)\]\);$", source, re.MULTILINE)
-    assert set(re.findall(r"'([a-z_]+)'", members)) == set(ORIGIN_ADDRESSED_NOTICE_TYPES)
+    for name, kinds in (("export const ORIGIN_ADDRESSED_NOTICE_TYPES", ORIGIN_ADDRESSED_NOTICE_TYPES),
+                        ("const SUBJECT_ROWS", SUBJECT_ROW_TYPES - ORIGIN_ADDRESSED_NOTICE_TYPES),
+                        ("const DELIVERY_KINDS", DELIVERY_KINDS)):
+        (members,) = re.findall(rf"^{name} = new Set\(\[([^\]]*)\]\);$", source, re.MULTILINE)
+        assert set(re.findall(r"'([a-z_]+)'", members)) == set(kinds), name
+        assert ("...ORIGIN_ADDRESSED_NOTICE_TYPES" in members) is (name == "const SUBJECT_ROWS"), name
 
 
 def test_only_cyber_pro_lets_a_child_speak_to_the_owner(room, monkeypatch):

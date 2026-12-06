@@ -62,7 +62,11 @@ function englishReadings() {
     };
 }
 
-test('in English every catalog reading is the source text and matches the twin fixture', () => {
+// The time words read the clock, and a day of another calendar year carries its year: one fixed moment of 2026.
+const IN_2026 = { apis: ['Date'], now: Date.parse('2026-11-29T12:00:00') };
+
+test('in English every catalog reading is the source text and matches the twin fixture', (t) => {
+    t.mock.timers.enable(IN_2026);
     applyPayload(EN);
     const en = englishReadings();
     assert.deepEqual(en.headlines, ENGLISH_HEADLINES);
@@ -84,7 +88,8 @@ test('in English every catalog reading is the source text and matches the twin f
     assert.equal(en.older.exact, 'Jan 5, 2026 at 10:00:00', 'the full form to the second (a Logs time\'s tooltip)');
 });
 
-test('an install language reads the same tables by code; what the memory lacks stays English', () => {
+test('an install language reads the same tables by code; what the memory lacks stays English', (t) => {
+    t.mock.timers.enable(IN_2026);
     applyPayload(EN);
     const before = JSON.stringify(englishReadings());
     applyPayload(RU);
@@ -108,9 +113,11 @@ test('an install language reads the same tables by code; what the memory lacks s
         'the control word inside the clause stays English by decision 5=A; the clause itself reads by code');
     assert.equal(ru.option, 'Новая задача в Docs');
     assert.equal(ru.yesterday.short, 'Вчера, 10:05');
-    assert.equal(ru.older.short, `${new Intl.DateTimeFormat('ru', { month: 'short' }).format(new Date('2026-01-05T10:00:00'))} 5, 10:00`);
-    assert.ok(ru.older.full.includes(' 2026 в 10:00'));
-    assert.ok(ru.older.exact.endsWith(' 2026 в 10:00:00'));
+    // The language names and orders its own day (owner 28.11, T2); the clock stays the 24-hour one.
+    const day = (options) => new Intl.DateTimeFormat('ru', options).format(new Date('2026-01-05T10:00:00'));
+    assert.equal(ru.older.short, `${day({ day: 'numeric', month: 'short' })}, 10:00`);
+    assert.equal(ru.older.full, `${day({ day: 'numeric', month: 'short', year: 'numeric' })} в 10:00`);
+    assert.equal(ru.older.exact, `${ru.older.full}:00`);
     // Switching back restores every reading byte for byte.
     applyPayload(EN);
     assert.equal(JSON.stringify(englishReadings()), before);

@@ -11,6 +11,7 @@ from ouroboros import consciousness_standing as standing
 from ouroboros import consciousness_wake as wake
 from ouroboros.owner_continue import OWNER_STOP_SOURCES
 from ouroboros.terminal_time import task_attempt_witness
+from tests._bindings import save_bindings
 from tests._store_shared import read_result, seed_result
 
 T0 = 1_800_000_000.0
@@ -261,11 +262,11 @@ def test_an_answer_that_reached_the_chat_reads_done_and_does_not_stand(tmp_path)
 
 
 def _bind(root, **projects_by_task):
-    """``state/project_task_bindings.json`` as "Turn into project" leaves it: the binding names a work's project."""
-    (root / "state").mkdir(exist_ok=True)
+    """The task bindings (rows of the current store) as "Turn into project" leaves them: the binding names a work's
+    project; every earlier row replaced."""
     rows = {task_id: {"task_id": task_id, "project_id": project_id, "project_chat_id": 0, "bound_at": _iso(T0 - 900)}
             for task_id, project_id in projects_by_task.items()}
-    (root / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": rows}), encoding="utf-8")
+    save_bindings(root, {"bindings": rows})
 
 
 @pytest.mark.parametrize("copy", ["", "other"])
@@ -294,10 +295,14 @@ def test_a_root_bound_to_the_project_later_retires_its_earlier_failure(tmp_path)
 
 @pytest.mark.parametrize("damage", ["malformed", "unreadable", "null_row", "bad_project_id"])
 def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_started_with(tmp_path, damage):
-    """The binding names a converted root's project, so the store is read strictly: one that cannot be read, or a row
-    the strict per-task reader refuses (not an object, or no valid ``project_id``), is the section's named gap, as an
-    unreadable registry is, never "no bindings" with the root back in its old project. A readable store places it by
-    its binding, and an absent one (nothing converted yet) by its copy, with no gap."""
+    """The binding names a converted root's project, so the store is read strictly: bindings it cannot answer now (an
+    older body's torn file the boot import refused, or any import recorded failed), or a row the strict per-task
+    reader refuses (not an object, or no valid ``project_id``), is the section's named gap, as an unreadable registry
+    is, never "no bindings" with the root back in its old project. A readable store places it by its binding, and an
+    empty one (nothing converted yet) by its copy, with no gap."""
+    from ouroboros import store_bindings
+    from tests._bindings import break_bindings, heal_bindings
+
     projects = [*PROJECTS, {"id": "other", "name": "Other", "lifecycle": "active"}]
     _registry(tmp_path, *projects)
     _root(tmp_path, "earlier", ts=T0 - 9000, project="other", ended=T0 - 8000)
@@ -307,18 +312,23 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     assert [line.split(",")[0] for line in placed.standing[0].lines] == [
         "- task converted Failed in project Audit", "- task earlier Failed in project Other"]
     assert not [gap for gap in placed.gaps if gap.startswith("fallen_work")]
-    store = tmp_path / "state" / "project_task_bindings.json"
+    legacy = store_bindings.legacy_path(tmp_path)
     rows = {"null_row": None, "bad_project_id": {"task_id": "converted", "project_id": "Not a project"}}
-    if damage == "unreadable":  # a directory where the store is: opening it fails with the platform's OSError
-        store.unlink()
-        store.mkdir()
+    if damage == "malformed":  # an older body's torn file met by the boot import: refused, and recorded failed
+        legacy.write_text("{ not json", encoding="utf-8")
+        assert store_bindings.import_legacy(tmp_path)["state"] == "failed" and legacy.exists()
+    elif damage == "unreadable":
+        break_bindings(tmp_path)
     else:
-        body = "{ not json" if damage == "malformed" else json.dumps({"bindings": {"converted": rows[damage]}})
-        store.write_text(body, encoding="utf-8")
+        save_bindings(tmp_path, {"bindings": {"converted": rows[damage]}})
     unread = _observe(tmp_path)
     [gap] = [gap for gap in unread.gaps if gap.startswith("fallen_work unreadable: ")]
-    assert unread.standing == () and (damage == "unreadable" or gap == "fallen_work unreadable: ValueError")
-    store.rmdir() if damage == "unreadable" else store.unlink()
+    assert unread.standing == () and gap == "fallen_work unreadable: " + (
+        "ValueError" if damage in rows else "StoreMigrating"), gap
+    if damage == "malformed":
+        legacy.unlink()
+    heal_bindings(tmp_path)
+    save_bindings(tmp_path, {"bindings": {}})
     absent = _observe(tmp_path)
     assert [line.split(",")[0] for line in absent.standing[0].lines] == ["- task converted Failed in project Other"]
     assert not [gap for gap in absent.gaps if gap.startswith("fallen_work")]

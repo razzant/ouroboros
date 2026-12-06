@@ -164,7 +164,7 @@ def build_review_history_section(
         return ""
     lines = [f"{title}\n"]
     for entry in history or []:
-        lines.append(f"### Round {entry.get('attempt', '?')}")
+        lines.append(f"### Round {entry.get('attempt') or entry.get('review_record_id') or '?'}")  # a record, by its id
         if include_commit_message and entry.get("commit_message"):
             lines.append(f"Commit message: \"{entry['commit_message']}\"")
         for key, label, default in (("critical", "CRITICAL", "critical"), ("advisory", "Advisory", "advisory")):

@@ -305,11 +305,13 @@ def test_a_malformed_unrelated_room_does_not_block_a_healthy_home(tmp_path):
 
 
 def test_a_malformed_binding_row_neither_hides_origins_nor_blocks_exact_reads(tmp_path):
-    from ouroboros.projects_registry import _bindings_path
+    from tests._bindings import load_bindings, save_bindings
     project = create_project(tmp_path, "origin-room")
     row, address = _save(tmp_path, client_message_id="origin-owner")
     bind_task_to_project(tmp_path, "origin-task", project["id"], origin={"ref": _origin(row), "text": row["text"]})
-    _rewrite(_bindings_path(tmp_path), lambda data: data["bindings"].update({"torn-binding": "not a binding row"}))
+    data = load_bindings(tmp_path)
+    data["bindings"]["torn-binding"] = "not a binding row"
+    save_bindings(tmp_path, data)
     status, page = _read(tmp_path, chat_id=project["chat_id"])
     canonical = [message for message in page["messages"]
                  if message.get("row_address") == address and not message.get("origin_projected")]

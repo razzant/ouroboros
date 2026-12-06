@@ -106,18 +106,21 @@ export function headerSubmission(server) {
 /**
  * That Save landed and its entry was read back while other rows changed. A row whose value was not edited since
  * now keeps what the Save stored, under the name it was stored with: a later Save sends the mask, never the old
- * literal again, so it cannot overwrite a value changed elsewhere meanwhile. A row edited since keeps its draft.
+ * literal again, so it cannot overwrite a value changed elsewhere meanwhile. A row edited since keeps its draft
+ * value, but a header the read-back lists under its name is a saved one all the same: its Remove deletes it.
  */
 export function settleHeaderRows(server, sent, entry) {
     const state = rowsFor(server);
     const stored = isMap(entry.headers) ? entry.headers : {};
     for (const { row, edits, name, legacy } of sent.rows) {
-        if (row.edits !== edits || !state.rows.includes(row)) continue;
+        if (!state.rows.includes(row)) continue;
         const savedName = legacy ? String(entry.auth_header || 'Authorization')
             : Object.keys(stored).find((key) => folded(key) === folded(name)) ?? name;
         const raw = legacy ? entry.auth_token : stored[savedName];
         const savedValue = typeof raw === 'string' ? raw : HEADER_PLACEHOLDER;
-        Object.assign(row, { source: legacy ? 'legacy' : 'map', savedName, savedValue, value: savedValue, valueEdited: false });
+        const saved = { source: legacy ? 'legacy' : 'map', savedName, savedValue };
+        if (row.edits === edits) Object.assign(row, saved, { value: savedValue, valueEdited: false });
+        else if (typeof raw === 'string') Object.assign(row, saved);
     }
 }
 
@@ -200,6 +203,8 @@ export function headerImportFacts(server) {
 
 export function renderHeaderFields(server, index) {
     const state = rowsFor(server);
+    // A row added here and not saved yet is discarded (Discard row, neutral); a saved header is removed (Remove deletes it,
+    // in the danger tone every Remove of a saved thing wears).
     const rows = state.rows.map((row, number) => `
         <div class="mcp-header-row" data-mcp-header-row="${number}">
             <div class="form-field ui-field">
@@ -216,7 +221,8 @@ export function renderHeaderFields(server, index) {
                     <button type="button" class="btn btn-default" data-mcp-header-clear>Clear</button>
                 </div>
             </div>
-            <button type="button" class="btn btn-default" data-mcp-header-remove aria-label="Remove header ${number + 1}">Remove</button>
+            ${row.source === 'new' ? `<button type="button" class="btn btn-default" data-mcp-header-remove aria-label="Discard row: header ${number + 1}">Discard row</button>`
+        : `<button type="button" class="btn btn-danger" data-mcp-header-remove aria-label="Remove header ${number + 1}">Remove</button>`}
         </div>`).join('');
     return `<section class="mcp-headers-fields">
         <div class="settings-section-head"><h4>HTTP headers</h4><button type="button" class="btn btn-default" data-mcp-header-add ${state.unreadable ? 'disabled' : ''}>Add header</button></div>
@@ -226,7 +232,7 @@ export function renderHeaderFields(server, index) {
         ? 'SSE sets Accept and Cache-Control on its event stream; message requests send every row as written, so a Content-Type row replaces application/json and the server may refuse it.'
         : 'Streamable HTTP sets Accept and Content-Type on every request, and its session headers once known; those replace a row with the same name.'}</p>
         ${state.unreadable ? '<p class="ui-field-help">Saved headers are malformed. They are retained until you remove them; remove them before adding new headers.</p><button type="button" class="btn btn-default" data-mcp-header-reset>Remove malformed headers</button>' : ''}
-        ${rows}
+        ${rows ? `<div class="mcp-header-rows">${rows}</div>` : ''}
     </section>`;
 }
 

@@ -434,11 +434,38 @@ def test_every_line_a_body_seat_is_handed_is_in_its_contract(tmp_path, monkeypat
     _assert_counted(written, contract, names)
 
 
+def _marks_in_force(ctx, tag: str) -> tuple:
+    """One global reading of the mind and one host late review in force in the work's room (Main): the values their
+    lines carry (text, author, target, days, the late review's id and its stored lines), set aside as a run's own."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.chronicle_store import ChronicleStore, draft_signer
+    from ouroboros.late_review_marks import publish_late_review
+    from ouroboros.memory_inventory import minute
+
+    store = ChronicleStore(ctx.drive_root)
+    assert store.ensure_activated()["kind"] == "activation"
+    author = {"kind": "mind", "task_id": f"m-{tag}", "focus": {"role": "root", "task_id": f"m-{tag}"}}
+    mark = store.mark({"kind": "task", "task_id": f"t-{tag}"}, f"Read the {tag} rule", author, room_id="1", scope="global")
+    ref = store_actor_source_bytes(ctx.drive_root, f"done-{tag}", category="context_checkpoints", source_id=f"late-{tag}",
+                                   data=b'{"review": "a gap"}', extension="json")
+    late = publish_late_review(ctx.drive_root, {
+        "surface": "task_acceptance", "task_id": f"done-{tag}", "publication_id": f"acceptance-late:{tag}", "room_id": "1",
+        "settled_at": "2026-10-14T05:00:00+00:00", "subject": {"reviewed_revision": "delivered"}, "source_ref": ref,
+        "lines": [f"Reviewers later found a gap in {tag}."]})
+    assert mark.ok and late.status == "saved", late
+    kept = next(item for item in store.active_marks("1") if item["id"] == late.mark_id)
+    return (f"Read the {tag} rule", draft_signer(author), f"task t-{tag}", str(mark.record["ts"])[:10], late.mark_id,
+            minute(kept["ts"]).split(" ")[0], f"task_results/artifacts/done-{tag}/{kept['target_ref']['path']}",
+            *kept["text"].split("\n"))
+
+
 def test_every_line_a_result_seat_is_handed_is_in_its_contract(tmp_path, monkeypatch):
-    """A task reply reviewed by every delivery, twice over other replies, goals and scopes."""
+    """A task reply reviewed by every delivery, twice over other replies, goals and scopes, with a reading and a late
+    review in force (the result ask's own lines for them are the contract's too)."""
     runs = []
     for tag in ("alpha", "beta"):
         ctx, project = _foreign_project(tmp_path / tag, monkeypatch)
+        marked = _marks_in_force(ctx, tag)
         monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "unlimited")
         requests: dict = {}
 
@@ -451,7 +478,9 @@ def test_every_line_a_result_seat_is_handed_is_in_its_contract(tmp_path, monkeyp
         ask = {**RESULT_ASK, "answer": f"Bumped VALUE for {tag}.", "goal": f"Check the {tag} bump",
                "scope": f"the {tag} reply"}
         assert run_review_change(ctx, **ask)["aggregate"] == "PASS"
-        values = (ask["answer"], ask["goal"], ask["scope"], *_roots(tmp_path / tag), tag)
+        values = (ask["answer"], ask["goal"], ask["scope"], *_roots(tmp_path / tag), tag, *marked)
+        assert any("Late review feedback (host)" in _text(message.get("content")) for sends in requests.values()
+                   for messages in sends for message in messages)  # the lines this test counts were really sent
         runs.append((requests, (Path(ctx.system_repo_dir), project), values))
     from ouroboros.tools.review_result import result_contract_words
 

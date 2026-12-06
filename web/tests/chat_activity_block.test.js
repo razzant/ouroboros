@@ -444,7 +444,7 @@ test('a direct turn with two successful tools is the task card: ONE evidence row
             frame('tool_call_finished', TASK, { ...c2, duration_sec: 1.2 }).toolCall);
         assert.deepEqual([row.headline, row.phase, row.body, row.fullBody, row.receipt],
             ['2 tool calls', 'result', '', 'read_file · web_search', false],
-            'the closed row counts; the tool names wait behind Expand');
+            'the closed row counts; the tool names wait behind its Details');
         f.emit('chat', { ...final, tool_calls: 2 });
         assert.equal(f.card().dataset.finished, '1');
         assert.match(f.meta(), /2 tool calls/);

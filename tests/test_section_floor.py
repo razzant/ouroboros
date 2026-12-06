@@ -33,6 +33,68 @@ def test_host_ladder_lists_live_producers_and_keeps_only_the_actual_protected_co
     assert "shared_understanding" not in memory_floor.HOST_STEPS
 
 
+def _changing_block(head, *, resumed=None, room="This room"):
+    """The changing block of a start with these head sections; ``resumed``: the held capture of a restored work."""
+    from ouroboros.context_fit import ContextCore
+
+    core = ContextCore(base_prompt="Guide", bible_md="", body_map="", development_md="", semi_stable_text="",
+                       dynamic_text="", user_content_json="null", held_note_resume=resumed,
+                       semi_stable_sections=(HostSection("identity", "Identity"),),
+                       dynamic_head_sections=tuple(HostSection(name, name.title()) for name in head))
+    return section_floor._system_blocks(core, ("Guide",), "My story", room, story_whole=False)[-1]
+
+
+def _opening(block):
+    from ouroboros.llm_messages import COMMON_HEAD_KEY
+
+    return block["text"][:block[COMMON_HEAD_KEY]["chars"]] if COMMON_HEAD_KEY in block else None
+
+
+@pytest.mark.parametrize("head,opening", [
+    (("shared_understanding", "knowledge_index", "project_knowledge_index", "project_journal"),
+     "Shared_Understanding\n\nKnowledge_Index\n\n"),
+    (("knowledge_outline", "project_knowledge_outline"), "Knowledge_Outline\n\n"),  # a helper's start
+    (("shared_understanding", "project_journal"), None),  # no global navigation: nothing to end at
+])
+def test_the_changing_block_declares_the_opening_every_work_of_its_kind_repeats(head, opening):
+    """My overview and the global navigation lead the changing block and are the same for every work of that kind; what
+    follows them (a project's own knowledge, journal and workpad, the room) is this work's. The text itself is one."""
+    block = _changing_block(head)
+    assert _opening(block) == opening
+    assert block["text"] == "\n\n".join([*(name.title() for name in head), "This room"])
+    assert _opening(_changing_block(head[:1] if opening is None else head, room="")) == (
+        opening if len(head) > 2 or opening == "Knowledge_Outline\n\n" else None)
+    if opening is not None:  # nothing after it: nothing for a send to move
+        assert _opening(_changing_block(("knowledge_index",), room="")) is None
+
+
+def test_a_restored_work_keeps_the_declaration_its_saved_view_was_sent_with():
+    """The declaration is the work's from its start. A checkpoint of a build that declared no opening goes on in the
+    order its cache entries were written in; one whose view declared it goes on declaring it."""
+    from ouroboros.held_notes import restored_capture
+
+    head = ("shared_understanding", "knowledge_index", "project_journal")
+    first = _changing_block(head)
+    earlier = {key: value for key, value in first.items() if key != "_common_head"}
+    for shown, declared in ((first, True), (earlier, False)):
+        saved = {"messages": [{"role": "system", "content": [{"type": "text", "text": "Guide"}, shown]}]}
+        capture = restored_capture(json.loads(json.dumps(saved)))
+        assert capture["common_head"] is declared
+        again = _changing_block(head, resumed=capture)
+        assert again == (first if declared else earlier)
+
+
+def test_a_narrowed_head_keeps_the_declared_opening_only_while_its_own_bytes_stay():
+    """A later step inside the head (a book map at its parts) moves nothing before it, so the opening stays declared; a
+    step that changes the opening itself takes the declaration away with the bytes it described."""
+    block = _changing_block(("shared_understanding", "knowledge_index", "design_bible"))
+    head = "Shared_Understanding\n\nKnowledge_Index\n\nDesign_Bible"
+    later = section_floor.reheaded(block, head, head.replace("Design_Bible", "Map"))
+    assert _opening(later) == "Shared_Understanding\n\nKnowledge_Index\n\n"
+    assert _opening(section_floor.reheaded(block, head, head.replace("Knowledge_Index", "Outline"))) is None
+    assert _opening(section_floor.reheaded(block, head, "")) is None
+
+
 @pytest.mark.parametrize("missing", ["window", "measure", "eligible"])
 def test_host_steps_do_not_measure_when_no_section_can_step(missing):
     calls = []
@@ -140,6 +202,37 @@ def test_unselected_projections_are_byte_identical_and_write_nothing(tmp_path, p
         assert selected.messages_for(mode) == baseline.messages_for(mode)
         assert selected.projection(mode).memory_facts == baseline.projection(mode).memory_facts
     assert not (tmp_path / "task_results/artifacts").exists()
+
+
+@pytest.mark.parametrize("start,back", [(18_500, 16_500), (16_500, 18_500)], ids=["room then window", "window then room"])
+def test_a_cold_return_says_why_it_shortens_a_section_now(tmp_path, start, back):
+    """The line beside a shortened section is the host's word about this very view. A start can pay its own room and its
+    return the window beside a longer transcript: rendered again, the section names the return's own cause, though the
+    earlier words would have kept a cached beginning. Only a start sent again whole keeps them (``start_lease``)."""
+    from ouroboros.held_notes import restored_capture
+
+    core = _core(tmp_path, [_service(size=2_000), "## Contract\n\nOne comparison."])
+    sent = _plan(core, start, "low")
+    [shown] = _host_facts(sent)
+    words = {True: "omitted for this start's room, not for the physical window", False: "omitted for the physical window"}
+    said = shown.get("start_room", False)
+    assert words[said] in _text(sent) and words[not said] not in _text(sent)
+    saved = json.loads(json.dumps({"messages": sent.messages_for(sent.initial_mode), "context_observations": {
+        "_last_context_observation": {"memory_mode": sent.initial_mode, "memory_facts": {"host_sections_addressed": [shown]}}}}))
+
+    def returned(window):
+        return _plan(dataclasses.replace(core, held_note_resume=restored_capture(saved)), window, "low")
+
+    again = returned(back)
+    [row] = _host_facts(again)
+    assert row.get("start_room", False) is not said
+    assert words[not said] in _text(again) and words[said] not in _text(again)
+    # A transcript the return adds can make the section yield only then: the cause is the window's.
+    roomy = returned(60_000)
+    tail = [*roomy.messages_for("low"), {"role": "assistant", "content": "read " * 35_000}]
+    pressed = roomy.reproject_for_route(window_tokens=60_000, known_window=True, ratio=1.0, output_reserve=RESERVE,
+                                        tool_schemas=[], start_mode="low", current_messages=tail)
+    assert not _host_facts(roomy) and words[False] in _text(pressed, "low") and words[True] not in _text(pressed, "low")
 
 
 def test_host_sections_share_the_start_target_and_working_margin(tmp_path):
@@ -811,6 +904,35 @@ def test_a_reader_of_the_manuals_alone_keeps_the_excerpt_whole_where_the_maps_pa
     assert not (tmp_path / "task_results/artifacts").exists()  # nothing is retained for an actor that cannot read it back
 
 
+def test_a_numberless_first_pass_lets_an_optional_excerpt_go_before_any_of_the_map(tmp_path, preferred="low"):
+    """#4321 (review r1): where the first pass after a numberless refusal asks more than my tellings can pay beside an
+    optional excerpt, the excerpt takes its map and the Body Map stays whole while every telling stands, though the
+    Map's own test passed and ``map_first`` would yield it first. A measured pass at the same ask keeps that order, so
+    the Map's parts remain the next step's to take."""
+    excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
+    memory = _mature_memory(30, 60, 6)
+    core = booked(_core(tmp_path, head=[excerpt], snapshot=memory), tmp_path, body="Its mechanism. " * 12)
+    shown = _plan(core, 2_000_000, preferred)
+    assert not _host_facts(shown) and _map_form(shown) == "whole" and excerpt.full_text in _text(shown)
+
+    def size(level):
+        return sum(memory_floor.tokens_of(chars(memory, level)) for chars in (memory_view.story_chars, memory_view.room_chars))
+
+    tellings = size(memory_view.FULL_VIEW) - size(memory_floor.telling_level(memory))  # what my tellings can pay
+    assert tellings > 2_000
+
+    def first_pass(**order):  # the window holds every form whole: only the refusal's own ask presses
+        return shown.reproject_for_route(window_tokens=2_000_000, known_window=True, ratio=1.0, output_reserve=RESERVE,
+            tool_schemas=[], start_mode=preferred, current_messages=shown.messages_for(preferred),
+            refused_tokens=tellings + 1_000, admitted=True, **order)
+
+    told = first_pass(tellings_only=True)
+    assert told.initial_mode == preferred and [row["section_id"] for row in _host_facts(told)] == ["design_bible"]
+    assert _map_form(told) == "whole" and excerpt.full_text not in _text(told) and _below_a_telling(told, preferred) == 0
+    measured = first_pass(telling_floor=True)
+    assert "body_map" in [row["section_id"] for row in _host_facts(measured)] and _map_form(measured) == "parts"
+
+
 @pytest.mark.parametrize("focus", ["root-max", "child-max", "root-low", "child-low", "root-nano"])
 def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_below_a_telling(tmp_path, focus):
     """A refusal or a re-count in the middle of a work, in every focus and mode (BIBLE P1): my tellings pay first and
@@ -846,6 +968,18 @@ def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_b
     assert stepped.initial_mode == lowered and _map_form(stepped) == "parts" and _below_a_telling(stepped, lowered) == 0
     deeper = recount(tellings + saving + 1_000)
     assert deeper.initial_mode == lowered and _map_form(deeper) == "parts" and _below_a_telling(deeper, lowered) > 0
+    # A numberless refusal's first pass asks everything and takes my tellings alone (#4321): the Map whole, no mode left.
+    # So it does on a known window too small for my tellings beside the whole Map (16,000: review r1 saw Max leave for
+    # Low and the Map's parts there; 32,000 is the control that held); what still overflows is the next refusal's books
+    # rung to step, never this pass. The measured floor above keeps its own order.
+    for window, asked in ((0, {"refused_tokens": 1, "slack_tokens": 2**31}), (0, {"refused_tokens": tellings + saving + 1_000}),
+                          (16_000, {"refused_tokens": 0, "slack_tokens": 2_000}),
+                          (32_000, {"refused_tokens": 0, "slack_tokens": 4_000})):
+        told = shown.reproject_for_route(window_tokens=window, known_window=bool(window), ratio=1.0, output_reserve=RESERVE,
+            tool_schemas=[], start_mode=preferred, current_messages=shown.messages_for(preferred), tellings_only=True,
+            admitted=True, **asked)
+        assert told.initial_mode == preferred and _map_form(told) == "whole" and _below_a_telling(told, preferred) == 0
+        assert any(told.projection(preferred).memory_facts["floor"]["steps"].values())
 
 
 def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_path):

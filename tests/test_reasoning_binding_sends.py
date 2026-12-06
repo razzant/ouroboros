@@ -218,6 +218,34 @@ def test_wrapup_retires_before_send_projection_measurement_and_pricing(tmp_path,
     assert ctx.accumulated_usage.get("reasoning_retired", 0) == int(changed)
 
 
+@pytest.mark.parametrize("use_local", [False, True])
+def test_waiting_main_refreshes_the_schema_reader_for_the_new_send(tmp_path, monkeypatch, use_local):
+    from ouroboros import loop_llm_call, loop_messages, loop_model_call
+    from ouroboros.tools import tool_discovery
+
+    ctx = _prepared_context(tmp_path, changed=False)
+    ctx.context_fit_plan, ctx.active_context_mode = None, "max"
+    old, new = object(), object()
+    resident = copy.deepcopy(TOOLS[:1])
+
+    def rebind(*_args, **_kwargs):
+        ctx.tool_schemas[:] = resident
+        return None, "max"
+
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)
+    monkeypatch.setattr(loop, "_retire_main_reasoning", lambda _ctx: None)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_args, **_kw: None)
+    monkeypatch.setattr(loop_model_call, "_fit_route_tool_ceiling", lambda _ctx: False)
+    monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda _ctx: None)
+    monkeypatch.setattr(loop_messages, "append_context_facts", lambda _ctx: None)
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", lambda rows, **_kw: rows)
+    monkeypatch.setattr(tool_discovery, "schema_reader_for", lambda schemas: new if schemas == resident else old)
+    kwargs = {"model": "openai::test", "model_role": "main", "use_local": use_local}
+    if use_local:
+        kwargs["schema_reader"] = old
+    prepared = loop_model_call._reprepare_waiting_main(ctx, kwargs)
+    assert prepared.kwargs.get("schema_reader") is (None if use_local else new)
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_waiting_main_retires_before_refreshing_facts_and_measuring(tmp_path, monkeypatch, changed):
     from ouroboros import loop_messages, loop_model_call

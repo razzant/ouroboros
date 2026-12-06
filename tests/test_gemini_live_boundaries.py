@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
 import socket
 from pathlib import Path
 
@@ -95,6 +96,71 @@ def test_native_activity_and_late_transcript_hold_renewal(gemini):
             assert session.renewal_ready
         finally:
             await session.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("handle", ["", "previous"], ids=["fresh", "resumed"])
+def test_vad_offsets_follow_each_input(gemini, handle):
+    async def run():
+        session, wire = make_session(gemini, LiveOptions(resume_handle=handle))
+        try:
+            await session.open()
+            await session.receive()
+            await receive(session, wire, {"sessionResumptionUpdate": {"resumable": True, "newHandle": "next"}})
+            for start, end, start_ms, end_ms in (
+                ({}, {}, None, None),
+                ({"audioOffset": "0.446812500s"}, {"audioOffset": "0.665s"}, 446.8125, 665),
+                ({"audioOffset": "1.080s"}, {"audioOffset": "1.101s"}, 1080, 1101),
+                ({"audioOffset": "-1s"}, {}, None, None),
+            ):
+                await session.send(Audio(b"\x00\x00" * 6400, 16000))  # 400 ms of PCM per input
+                opened = await receive(session, wire, {"voiceActivity": {"type": "ACTIVITY_START", **start}})
+                assert [(e.kind, e.data) for e in opened] == [
+                    ("input_started", {"audio_ms": start_ms} if not handle and start_ms is not None else {})]
+                assert await receive(session, wire, {"voiceActivity": {"type": "ACTIVITY_END", **end}}) == []
+                await receive(session, wire, {"serverContent": {"inputTranscription": {"text": "Hello"}}})
+                closed = await receive(session, wire, {"serverContent": {"turnComplete": True}})
+                assert [e.kind for e in closed] == ["caption", "input_done"]
+                assert closed[0].data["final"]
+                assert closed[1].data == ({"audio_ms": end_ms} if not handle and end_ms is not None else {})
+                assert closed[0].data.get("audio_ms") == closed[1].data.get("audio_ms")
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", [
+    pytest.param({"serverContent": {"inputTranscription": {"finished": True}}}, id="finished"),
+    pytest.param({"serverContent": {"turnComplete": True}}, id="turn-complete"),
+    pytest.param({"voiceActivity": {"type": "ACTIVITY_START"}}, id="next-start"),
+    pytest.param(None, id="teardown"),
+])
+def test_final_input_caption_uses_the_reported_recording_end(gemini, ending):
+    from ouroboros import call_protocol as cp
+    from skills.live_conversation.driver import _Call
+    from tests._live_conversation_host import Host
+
+    async def run():
+        session, _ = make_session(gemini)
+        call = _Call(Host())
+        start, = await session.convert({"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "0s"}})
+        call.words_begun = 1
+        call.inputs.start(start.data.get("item_id"), start.data["audio_ms"])
+        pcm = b"\0\0" * 320  # 20 ms each. Only the first frame is inside the recording.
+        call.inputs.audio(cp.PeerAudio("meeting", cp.PEER_MEETING, pcm, frozenset({("Mira", 1)})), 16000)
+        call.inputs.audio(cp.PeerAudio("mic", cp.PEER_OWNER, pcm), 16000)
+        await session.convert({"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "0.020s"}})
+        part, = await session.convert({"serverContent": {"inputTranscription": {"text": "Blue."}}})
+        await call.caption(part.data)
+        events = session.final_captions() if ending is None else await session.convert(ending)
+        final, = [e for e in events if e.kind == "caption" and e.data["final"]]
+        assert final.data["audio_ms"] == 20
+        if ending is not None:
+            assert events.index(final) < [e.kind for e in events].index("input_done")
+        await call.caption(final.data)
+        assert call.rows.get_nowait() == dict(speaker="owner", item_id=part.data["item_id"], heard=True,
+            speaker_label="Mira", text="[Partial transcript] Blue." if ending is None else "Blue.")
+
     asyncio.run(run())
 
 
@@ -225,6 +291,62 @@ def test_a_live_update_carries_images_as_inline_parts_not_base64_text(gemini):
         assert turn["parts"][1] == {"inlineData": {"mimeType": "image/png", "data": data}}
         assert data not in turn["parts"][0]["text"] and "[Attached image 1 follows]" in turn["parts"][0]["text"]
         await session.send(ContextUpdate(({"role": "user", "content": "Plain words"},)))
+        await session.close()
+    asyncio.run(scenario())
+
+
+def test_a_live_update_carries_the_models_answer_as_its_own_turn_in_order(gemini):
+    """Paid run EM3 (E3): an answer written after a successor's seal reached it inside the user-role "Host context
+    update" text, and Gemini said it again as if the person had asked (the paid A/B: REPORT_E3_MODEL_ROLE). The model's
+    answer now goes as a model-role turn with its exact words; the owner's words and a host fact keep today's labelled
+    user-role text, an image stays an inline part of its own turn, everything in one frame in order, no turn asked."""
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    labelled = "Host context update; preserve each original role and trust boundary:\n"
+    async def scenario():
+        session, wire = make_session(gemini)
+        await session.open()
+        data = base64.b64encode(b"\x89PNG fake").decode()
+        fact = "[Host fact; not owner words]\nThe owner started showing the screen."
+        await session.send(ContextUpdate((
+            {"role": "user", "content": "Owner: when is the meeting?"},
+            {"role": "assistant", "content": "On Thursday at 14:10."},
+            {"role": "user", "content": fact, "_canonical": True},
+            {"role": "user", "content": [{"type": "text", "text": "[image: shot.png]"},
+                                         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}]},
+            {"role": "assistant", "content": "I see the screen."}), respond=False))
+        frame = wire.sent[-1]["clientContent"]
+        assert frame["turnComplete"] is False
+        assert [turn["role"] for turn in frame["turns"]] == ["user", "model", "user", "model"]
+        assert frame["turns"][1] == {"role": "model", "parts": [{"text": "On Thursday at 14:10."}]}
+        assert frame["turns"][3] == {"role": "model", "parts": [{"text": "I see the screen."}]}
+        owner, later = frame["turns"][0]["parts"], frame["turns"][2]["parts"]
+        assert len(owner) == 1 and owner[0]["text"].startswith(labelled)
+        assert json.loads(owner[0]["text"][len(labelled):]) == [{"role": "user", "content": "Owner: when is the meeting?"}]
+        assert later[0]["text"].startswith(labelled) and later[1] == {"inlineData": {"mimeType": "image/png", "data": data}}
+        records = json.loads(later[0]["text"][len(labelled):])
+        assert [r["role"] for r in records] == ["user", "user"] and records[0]["content"] == fact
+        assert "[Attached image 1 follows]" in json.dumps(records[1]) and "assistant" not in later[0]["text"]
+        await session.close()
+    asyncio.run(scenario())
+
+
+def test_an_answer_the_host_labelled_not_completed_stays_a_labelled_record(gemini):
+    """E3REV2 Opus F5a: an answer not completed carries the host's own label ("[Generated speech; interrupted] ...");
+    as a model-role turn that label would become the model's own words, so such a row stays today's labelled user-role
+    record, while a completed answer beside it still goes as the model's turn."""
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    from ouroboros.contracts.realtime import canonical_json
+    from ouroboros.live_conversation import GENERATED_SPEECH
+    labelled = "Host context update; preserve each original role and trust boundary:\n"
+    cut = GENERATED_SPEECH + "interrupted] On Thursday at"
+    async def scenario():
+        session, wire = make_session(gemini)
+        await session.open()
+        await session.send(ContextUpdate(({"role": "assistant", "content": cut},
+                                          {"role": "assistant", "content": "On Thursday at 14:10."}), respond=False))
+        assert wire.sent[-1]["clientContent"] == {"turnComplete": False, "turns": [
+            {"role": "user", "parts": [{"text": labelled + canonical_json([{"content": cut, "role": "assistant"}])}]},
+            {"role": "model", "parts": [{"text": "On Thursday at 14:10."}]}]}
         await session.close()
     asyncio.run(scenario())
 

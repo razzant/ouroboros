@@ -71,9 +71,9 @@ def test_route_health_same_subject_absence_cannot_mask_a_dated_block():
         def quota_state(self, **_scope):
             self.reads += 1
             return {
-                "snapshots": [_spent("proton4")],
+                "snapshots": [_spent("pool-4")],
                 "absences": [{
-                    "subject": {"harness": "claude", "subject_id": "proton4"},
+                    "subject": {"harness": "claude", "subject_id": "pool-4"},
                     "reason": "refresh_failed",
                 }],
                 "refreshed_at": "2026-08-30T00:00:00Z",
@@ -87,7 +87,7 @@ def test_route_health_same_subject_absence_cannot_mask_a_dated_block():
             raise AssertionError("route health must not perform a second quota read")
 
     gateway = Gateway()
-    assert _exhausted_window(gateway, "claude", pinned_profile="proton4") == (True, "2099-01-01T00:00:00Z")
+    assert _exhausted_window(gateway, "claude", pinned_profile="pool-4") == (True, "2099-01-01T00:00:00Z")
     assert gateway.reads == 1
 
 
@@ -95,9 +95,9 @@ def test_route_health_gap_for_another_subject_keeps_unpinned_route_unknown():
     class Gateway:
         def quota_state(self, **_scope):
             return {
-                "snapshots": [_spent("proton4")],
+                "snapshots": [_spent("pool-4")],
                 "absences": [{
-                    "subject": {"harness": "claude", "subject_id": "proton3"},
+                    "subject": {"harness": "claude", "subject_id": "pool-3"},
                     "reason": "refresh_failed",
                 }],
                 "availability_scope": {"model": None, "requestKind": "text", "basis": "quota_block"},
@@ -112,9 +112,9 @@ def test_real_gateway_route_health_performs_one_physical_quota_get():
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(f"{request.method} {request.url.path}")
         return httpx.Response(200, json={
-            "snapshots": [_spent("proton4")],
+            "snapshots": [_spent("pool-4")],
             "absences": [{
-                "subject": {"harness": "claude", "subject_id": "proton4"},
+                "subject": {"harness": "claude", "subject_id": "pool-4"},
                 "reason": "refresh_failed",
             }],
             "refreshed_at": "2026-08-30T00:00:00Z",
@@ -128,7 +128,7 @@ def test_real_gateway_route_health_performs_one_physical_quota_get():
             transport=httpx.MockTransport(handler),
         )
         assert _exhausted_window(
-            gateway, "claude", pinned_profile="proton4") == (True, "2099-01-01T00:00:00Z")
+            gateway, "claude", pinned_profile="pool-4") == (True, "2099-01-01T00:00:00Z")
 
     assert requests == ["GET /v2/quota"]
 
@@ -141,11 +141,11 @@ def test_same_envelope_sentinel_cannot_mix_with_a_later_quota_epoch():
             self.reads += 1
             if self.reads > 1:
                 raise AssertionError("a second epoch was read")
-            return {"snapshots": [_spent("proton4")], "absences": [],
+            return {"snapshots": [_spent("pool-4")], "absences": [],
                     "availability_scope": {"model": None, "requestKind": "text", "basis": "quota_block"}}
 
     gateway = Gateway()
-    assert _exhausted_window(gateway, "claude", pinned_profile="proton4") == (
+    assert _exhausted_window(gateway, "claude", pinned_profile="pool-4") == (
         True, "2099-01-01T00:00:00Z")
     assert gateway.reads == 1
 
@@ -161,24 +161,24 @@ def test_route_health_normalizes_malformed_quota_envelope_collections():
 
     for absences in (None, 42, "bad", {}):
         assert _exhausted_window(
-            Gateway({"snapshots": [_spent("proton4")], "absences": absences}),
+            Gateway({"snapshots": [_spent("pool-4")], "absences": absences}),
             "claude",
-            pinned_profile="proton4",
+            pinned_profile="pool-4",
         ) == (False, "")
 
     # Absences may be omitted by old engines; this remains a positive scoped view.
-    assert _exhausted_window(Gateway({"snapshots": [_spent("proton4")]}),
-                             "claude", pinned_profile="proton4") == (True, "2099-01-01T00:00:00Z")
+    assert _exhausted_window(Gateway({"snapshots": [_spent("pool-4")]}),
+                             "claude", pinned_profile="pool-4") == (True, "2099-01-01T00:00:00Z")
 
     for snapshots in (None, 42, "bad", {}):
         assert _exhausted_window(
             Gateway({"snapshots": snapshots, "absences": []}),
             "claude",
-            pinned_profile="proton4",
+            pinned_profile="pool-4",
         ) == (False, "")
 
     assert _exhausted_window(
-        Gateway({"absences": []}), "claude", pinned_profile="proton4"
+        Gateway({"absences": []}), "claude", pinned_profile="pool-4"
     ) == (False, "")
 
 
@@ -222,9 +222,9 @@ def test_status_projects_snapshots_and_absences_from_its_single_read(monkeypatch
         def quota_state(self, **_scope):
             type(self).quota_reads += 1
             return {
-                "snapshots": [_spent("proton4")],
+                "snapshots": [_spent("pool-4")],
                 "absences": [{
-                    "subject": {"harness": "claude", "subject_id": "proton3"},
+                    "subject": {"harness": "claude", "subject_id": "pool-3"},
                     "reason": "poll_paced",
                 }],
                 # POST-refresh response metadata is not part of the ordinary
@@ -246,7 +246,7 @@ def test_status_projects_snapshots_and_absences_from_its_single_read(monkeypatch
 
     payload = _status_payload(False)
     assert Gateway.quota_reads == 1
-    assert payload["quota"][0]["subject"]["subject_id"] == "proton4"
+    assert payload["quota"][0]["subject"]["subject_id"] == "pool-4"
     assert payload["quota_absences"][0]["reason"] == "poll_paced"
     assert "quota_refreshed_at" not in payload
     assert "quota_refresh_skipped" not in payload

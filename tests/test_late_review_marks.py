@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -815,8 +816,6 @@ PLAN_TASK = "task-1"
 
 
 def _until(predicate, timeout=20.0):
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -852,19 +851,39 @@ class _Council:
 @pytest.fixture
 def council(harness, monkeypatch):  # noqa: F811
     """An ask to the whole council (s1/m-a, s2/m-b, s3/m-c) still pending at the dispatch barrier."""
+    from ouroboros import review_custody
+
     rooms = shared.projects(harness.drive)  # Main and two Projects: the room a mark lands in is a proven one
     replies = {"m/a": _reply("The rollback path is missing.", objections=[("o1", "Add the rollback step.")]),
                "m/b": _reply("Looks sound to me."), "m/c": CLEAN}
     transport = _Council(replies)
     monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
     ctx = harness.make_ctx()
+    workers = []
+    make_thread = review_custody.threading.Thread
+
+    def owned_worker(*args, **kwargs):
+        worker = make_thread(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
     try:
-        _write(ctx, ask="council")
+        # Capture this dispatch's real workers, not other tests' threads or a pending-seat projection.
+        with monkeypatch.context() as dispatch:
+            dispatch.setattr(review_custody, "threading", SimpleNamespace(Thread=owned_worker))
+            _write(ctx, ask="council")
         record = plan_record_now(harness)
         assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending"] * 3, record["asks"][0]
+        assert len(workers) == len(replies) and all(worker.ident is not None for worker in workers)
         yield SimpleNamespace(h=harness, ctx=ctx, transport=transport, rooms=rooms)
     finally:
+        # A reply in the plan record can precede the worker's final publication and bookkeeping.
         transport.release()
+        deadline = time.monotonic() + 20.0
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(max(0.0, deadline - time.monotonic()))
+        assert not (live := [worker.name for worker in workers if worker.is_alive()]), live
 
 
 def plan_record_now(h):
@@ -902,14 +921,15 @@ def test_an_ended_authors_late_plan_replies_become_one_mark_each_on_their_own_le
     raw = json.loads(read_actor_source_bytes(h.drive, s1["reply_ref"]["task_id"], s1["reply_ref"]["ref"]))
     assert raw["objections"] == [{"id": "o1", "text": "Add the rollback step."}], "the ledger's exact reply"
     text = first["text"]
-    assert "Plan council reply from m/a (seat s1) to ask a1 on plan revision 1" in text
+    assert "Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1" in text
     assert "advice for whoever continues this work, not a verdict; it holds nothing." in text
     assert "Prose: The rollback path is missing." in text and "- objection o1: Add the rollback step." in text
     assert "PASS" not in text and "FAIL" not in text
     transport.release("m/b")
     _until(lambda: len(_plan_marks(h.drive)) == 2)
     second = next(mark for mark in _plan_marks(h.drive) if mark["id"] != first["id"])
-    assert "(seat s2)" in second["text"] and "objection" not in second["text"]
+    assert "Plan council reply from s2 (model not reported; requested m/b) to ask a1 on plan revision 1" in second["text"]
+    assert "objection" not in second["text"]
     before = plan_record_now(h)
     record = plan_ask.collect_pending(None, before, state_root=h.drive, task_id=PLAN_TASK)  # a repeat
     assert len(_plan_marks(h.drive)) == 2 and [m["id"] for m in _plan_marks(h.drive)].count(first["id"]) == 1
@@ -947,8 +967,8 @@ def test_a_late_reply_reaches_its_rooms_next_view_and_consciousness_and_no_other
     transport.release("m/a")
     [mark] = _until(lambda: _plan_marks(h.drive))
     room = room_text(h.drive)
-    assert SECTION in room and "Plan council reply from m/a (seat s1)" in room and f"release_ids=['{mark['id']}']" in room
-    assert "Plan council reply from m/a" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
+    assert SECTION in room and "Plan council reply from s1 (model not reported; requested m/a)" in room and f"release_ids=['{mark['id']}']" in room
+    assert "Plan council reply from s1 (model not reported; requested m/a)" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
     other = room_text(h.drive, {"id": "alpha-turn", "chat_id": council.rooms["alpha"]})
     assert "Plan council reply" not in other
 
@@ -1079,7 +1099,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     store_head, reviewed, head, *rest = mark["text"].splitlines()
     assert store_head.startswith(f"Late plan review of task {PLAN_TASK}") and reviewed.startswith("Reviewed: ask_id=a1;")
     assert reviewed.endswith("seat_id=s1") and "plan_revision=1" in reviewed
-    assert head.startswith("Plan council reply from m/a (seat s1) to ask a1 on plan revision 1, recorded after its task ended")
+    assert head.startswith("Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1, recorded after its task ended")
     assert "not a verdict; it holds nothing." in head and rest == lines
     assert all(word not in mark["text"] for word in ("PASS", "FAIL", "approved", "rejected"))
     # The list and the waiting count tell it in the same terms: advice, never an unperformed review with no findings.
@@ -1088,7 +1108,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     listed = _memory_read(_ctx(harness.drive, "reader"), room_id="late_reviews")
     assert listed.startswith("late reviews: 1 in 1 room; 0 PASS with no findings")
     assert f"plan review of task {PLAN_TASK}; advice, not a verdict; memory_read(node_id='{mark['id']}')" in listed
-    counted = memory_waiting.measure([mark], {}, [])["late_reviews"]
+    counted = memory_waiting.measure([mark], {})["late_reviews"]
     assert (counted["count"], counted["clean_pass"], counted["unrecorded"]) == (1, 0, 0)
 
 

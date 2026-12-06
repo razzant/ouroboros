@@ -38,6 +38,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     model_cap_notice: ['⚙️ "Requests at once per model" held 3 '],
     subagent_cap_notice: ['⚙️ "At once, for one task" held 6 '],
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
+    subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     budget_notice: ['🚫 Model budget reached. '],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
     initialization_notice: ['⚠️ System is still initializing.', '⚠️ The data store is still being prepared ',
@@ -126,9 +127,13 @@ export function hostSentenceText(text) {
     return fmt(`${head}{words}${source.slice(end)}`, { words: source.slice(head.length, end) });
 }
 
+// The task that sent a mailbox message, '' when none did: the mailbox writes "unknown" for a message without a sending
+// task (owner_mailbox.deliver_task_message), never a task's id.
+const sendingTask = (evt) => (evt?.source_task_id && evt.source_task_id !== 'unknown' ? String(evt.source_task_id) : '');
+
 /** A task-mailbox message the host wrote (a silence fact, a control receipt): system provenance and no sending
  *  task, so its row says who wrote it instead of «Message from task unknown». */
-export const hostTaskMessage = (evt) => evt?.provenance === 'system' && (!evt.source_task_id || evt.source_task_id === 'unknown');
+export const hostTaskMessage = (evt) => evt?.provenance === 'system' && !sendingTask(evt);
 
 // owner_mailbox stamps agent_note={author,row_address}. The program's signature is data, never the owner's words.
 export function agentNoteSignature(evt) {
@@ -139,16 +144,20 @@ export function agentNoteSignature(evt) {
     return fmt('Agent note from {author}', { author: who });
 }
 
-/** The receiver's mailbox delivery names its program, host or task source by value on both surfaces.
- * The Logs tab keeps its ordinary labels in English; the live block localizes them. */
+/** The receiver's mailbox delivery names its program, host or task source. The live block names a task source by
+ * value and localizes its labels; the Logs tab says "another task" and leaves the sending task's id (`task`) to its
+ * opened row (owner 27.11.2026: ids leave the collapsed line), and says a place's event (`place_event` provenance: an
+ * arrival the task that took it hands on, or a peer's answer to a letter, which no task sent) came from a place. */
 export function taskMessagePresentation(evt, { localized = false } = {}) {
     const source = evt.source_task_id ? String(evt.source_task_id)
         : localized ? tr('task.progress.another_task', 'another task') : 'another task';
-    const note = agentNoteSignature(evt);
-    const headline = note || (hostTaskMessage(evt)
+    const note = agentNoteSignature(evt), host = hostTaskMessage(evt), place = evt?.provenance === 'place_event';
+    const headline = note || (host
         ? (localized ? tr('task.progress.system_message', 'System message') : 'System message')
-        : (localized ? fmt('Message from task {source}', { source }) : `Message from task ${source}`));
-    return { headline, senderKey: note || source };
+        : localized ? fmt('Message from task {source}', { source })
+            : place ? tr('logs.message.from_place', 'Message received from a place')
+                : tr('logs.message.from_another_task', 'Message from another task'));
+    return { headline, senderKey: note || source, task: note || host ? '' : sendingTask(evt) };
 }
 
 /** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */

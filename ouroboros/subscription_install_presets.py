@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.configured_subagents import (
     ALTERNATIVE_RECOMMENDATION,
@@ -43,6 +43,7 @@ from ouroboros.configured_subagents import (
 from ouroboros.provider_models import (
     OPENAI_DIRECT_DEFAULTS,
     OPENAI_RESPONSES_DIRECT_DEFAULTS,
+    claudexor_engine,
     image_input_from_modalities,
     model_has_credentials_in_settings,
     parse_model_route,
@@ -517,6 +518,27 @@ def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[
     return {"route": route, **({"processing_preference": processing} if processing in PROCESSING_PREFERENCES else {})}
 
 
+def _row_binding(settings: Mapping[str, Any], role: str) -> Dict[str, Any]:
+    """``role_route_binding`` as a minted catalog row may carry it: ``{}`` for a role on another computer. An agent's
+    computer is its own setting (``remote_placement.remote_route_error``), so no factory or wizard row follows a role
+    there: an empty pool reviews on Main's own route, and a catalog without rows offers Main itself."""
+    binding = role_route_binding(settings, role)
+    return {} if binding and claudexor_engine(binding["route"]["target_id"]) else binding
+
+
+def main_without_row(doc: Mapping[str, Any]) -> bool:
+    """Whether ``doc``'s Main runs, its access reaching it, on a route no catalog row can hold: a network id that itself
+    ends in `` (local)`` (``model_slots.own_lane_text``) or another computer's engine (``_row_binding``). The factory
+    then mints no reviewer, and the empty pool reviews on Main's own route (``reviewer_slot_config.main_review_row``)."""
+    from ouroboros.model_slots import own_lane_text
+    from ouroboros.route_choice import following_route
+
+    settings = _factory_settings(doc)
+    main, local = _runtime_main(settings), following_route("main", read=settings.get)[1]
+    return bool(main) and model_has_credentials_in_settings(main, settings, use_local=local) and (
+        not own_lane_text(main, local) or bool(claudexor_engine(main, use_local=local)))
+
+
 def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The factory review pool for THIS settings document, as catalog rows (pure).
 
@@ -550,7 +572,7 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     settings = _factory_settings(doc)
     main, light = settings["OUROBOROS_MODEL"], str(settings.get("OUROBOROS_MODEL_LIGHT") or "")
     router_panel = list(OPENROUTER_REVIEW_DEFAULTS["triad"])
-    bindings = {role: role_route_binding(settings, role) for role in ("main", "light")}
+    bindings = {role: _row_binding(settings, role) for role in ("main", "light")}
     main = bindings["main"]["route"]["target_id"] if bindings["main"] else main
     router_main = provider_for_model(main) == "openrouter"
     # The router panel runs on Main's connection: a named OpenRouter Main's key and routing pay for it.
@@ -598,35 +620,18 @@ def connected_preset_harnesses(discoveries: Sequence[HarnessDiscovery]) -> Tuple
     return tuple(h for h in PRESET_HARNESSES if h in seen)
 
 
-def _local_model(settings: Mapping[str, Any], slot: str, model: str) -> str:
-    flag = str(settings.get(f"USE_LOCAL_{slot}") or "").strip().lower()
-    return _on_lane(settings, model, flag in {"1", "true", "yes", "on"})
-
-
-def _on_lane(settings: Mapping[str, Any], model: str, local: bool) -> str:
-    if not local:
-        return model
-    if not str(settings.get("LOCAL_MODEL_SOURCE") or "").strip():
-        return ""
-    return model if model.endswith(" (local)") else f"{model} (local)"
-
-
 def _effective_api_models(settings: Mapping[str, Any]) -> Tuple[str, str]:
-    main = _runtime_main(settings)
-    light_raw = str(settings.get("OUROBOROS_MODEL_LIGHT") or "").strip()
-    light = light_raw or main
-    main = _local_model(settings, "MAIN", main) if main else ""
-    if light_raw:
-        light = _local_model(settings, "LIGHT", light)
-    elif light:  # an empty Light is Main's model on the lane the one rule gives it (its own box under a cloud Main)
-        from ouroboros.route_choice import following_route
+    """Main and Light as an agent row names them (``own_lane_text``, on the lane the one rule gives each: an empty Light
+    is Main's model, local by its own box under a cloud Main), "" for one no row can hold or this setup cannot reach."""
+    from ouroboros.model_slots import own_lane_text
+    from ouroboros.route_choice import following_route
 
-        light = _on_lane(settings, light, following_route("light", read=settings.get)[1])
-    if main and not model_has_credentials_in_settings(main, dict(settings)):
-        main = ""
-    if light and not model_has_credentials_in_settings(light, dict(settings)):
-        light = ""
-    return main, light
+    main = _runtime_main(settings)
+    light = str(settings.get("OUROBOROS_MODEL_LIGHT") or "").strip() or main
+    main, light = (own_lane_text(model, following_route(role, read=settings.get)[1])
+                   for role, model in (("main", main), ("light", light)))
+    return (main if main and model_has_credentials_in_settings(main, dict(settings)) else "",
+            light if light and model_has_credentials_in_settings(light, dict(settings)) else "")
 
 
 def _actor(
@@ -720,7 +725,9 @@ def compile_available_subagents(
         seen.add(identity)
 
     def api_actor(row_id: str, recommendation: str, role: str) -> bool:
-        binding = role_route_binding(settings, role)
+        binding = _row_binding(settings, role)
+        if not binding:
+            return False
         route = RouteSpec(ROUTE_KIND_API_MODEL, binding["route"]["target_id"],
                           binding["route"].get("credential_profile_id", ""))
         processing = binding.get("processing_preference", "")
@@ -846,6 +853,7 @@ def compile_install_preset(
     source: str = SOURCE_ONBOARDING_DEFAULT,
     capability: Optional[Mapping[str, Any]] = None,
     model_catalog: Sequence[Mapping[str, Any]] = (),
+    select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
 ) -> SubscriptionInstallPreset:
     """Compile the install-time preset for the connected harnesses.
 
@@ -855,9 +863,13 @@ def compile_install_preset(
     notes); it is recorded in the receipt for disclosure and never gates a
     seat — an engine that answers a discovery list is the authority on what it
     can route.
+    ``select_model_settings`` limits the catalog's proposals before anything is
+    compiled with them; the preset's ``model_settings`` are the ones that remain.
     """
     settings = settings or {}
     model_settings = compile_model_settings(model_catalog, settings)
+    if select_model_settings is not None:
+        model_settings = select_model_settings(model_settings)
     settings = {**settings, **model_settings}
     connected = connected_preset_harnesses(discoveries)
     discovery = {str(d.harness_id): d for d in discoveries}
@@ -976,5 +988,6 @@ __all__ = [
     "connected_preset_harnesses",
     "factory_actor_rows",
     "factory_review_rows",
+    "main_without_row",
     "role_route_binding",
 ]

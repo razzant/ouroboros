@@ -48,13 +48,21 @@ def _heartbeat_source_time(evt: Dict[str, Any], meta: Dict[str, Any]) -> float |
 def _handle_task_heartbeat(evt: Dict[str, Any], ctx: Any) -> None:
     """Liveness stamp and live frame for one running task; a no-op once it left RUNNING.
 
-    Reads no store (cost law L4): ``last_heartbeat_at`` advances to the beat's own source
+    Reads no store but its room rule's bindings revision, once (cost law L4, ``store_bindings.one_read``):
+    ``last_heartbeat_at`` advances to the beat's own source
     time when that is newer (``_heartbeat_source_time``: a drained backlog never makes a task
     look freshly alive, and a late earlier beat never moves the stamp back), and a root's cost
     figure is the one ``LIVE_ROOT_COSTS`` holds, read again only when the root's money moved.
     Mutates the RUNNING entry IN PLACE (the ``_handle_llm_usage`` rule): a write-back would
     resurrect a task a cross-thread cancel popped between the get and the write.
     """
+    from ouroboros.store_bindings import one_read
+
+    with one_read():
+        _beat(evt, ctx)
+
+
+def _beat(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = str(evt.get("task_id") or "")
     if task_id and task_id in ctx.RUNNING:
         meta = ctx.RUNNING.get(task_id)
@@ -66,14 +74,25 @@ def _handle_task_heartbeat(evt: Dict[str, Any], ctx: Any) -> None:
         except (TypeError, ValueError):
             stamped = 0.0
         phase = str(evt.get("phase") or "")
-        if spoken is not None and spoken > stamped:
+        newest = spoken is not None and spoken > stamped
+        if newest:
             meta["last_heartbeat_at"] = spoken
             if phase:
                 meta["heartbeat_phase"] = phase
-            if evt.get("_carrier_rss"):  # a lane carrier's own size on its newest beat: the lane's vitals
-                from supervisor.conversation_lane import note_carrier_rss
+        size = evt.get("_carrier_rss")  # the worker's own size: the lane's vitals and memory admission's sizes
+        if size:
+            from supervisor.conversation_lane import note_carrier_rss
 
-                note_carrier_rss(getattr(ctx, "WORKERS", {}).get(meta.get("worker_id")), evt["_carrier_rss"])
+            if isinstance(size, dict) and "pid" in size:  # macOS sizes also arrive behind liveness
+                from supervisor.queue import _queue_lock
+
+                with _queue_lock:  # resolve the physical handoff and record the reading together
+                    current = ctx.RUNNING.get(task_id)
+                    if isinstance(current, dict):
+                        slot = getattr(ctx, "WORKERS", {}).get(current.get("worker_id"))
+                        note_carrier_rss(slot, size, task_id, spoken, current.get("phase_generation"))
+            elif newest:
+                note_carrier_rss(getattr(ctx, "WORKERS", {}).get(meta.get("worker_id")), size, task_id, spoken)
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         started_at = float(meta.get("started_at") or 0.0)
         runtime_sec = round(max(0.0, time.time() - started_at), 1) if started_at > 0 else None
@@ -192,11 +211,20 @@ def _handle_task_focus_updated(evt: Dict[str, Any], ctx: Any) -> None:
 def _handle_ui_i18n_updated(evt: Dict[str, Any], ctx: Any) -> None:
     """A turn wrote the translation memory (``pin_ui_translation``); this process holds the
     windows, so it tells them to read the memory again. The file is the truth: the frame
-    carries only which revision now exists."""
+    carries only which revision now exists. It goes through ``ui_translation.announce`` with the
+    bridge as its seam, so only a frame the bridge's loop took settles a quiet panel write, and a
+    pin that waited in the queue behind a newer taken frame is not sent again."""
     language, revision = evt.get("language"), evt.get("revision")
     if not isinstance(language, str) or not language.strip() or type(revision) is not int or revision < 0:
         return
-    ctx.bridge.broadcast({"type": "ui_i18n_updated", "language": language.strip(), "revision": revision})
+    frame = {"type": "ui_i18n_updated", "language": language.strip(), "revision": revision}
+    try:
+        from ouroboros.ui_translation import announce
+    except Exception:
+        log.debug("ui translation generator unavailable; frame relayed alone", exc_info=True)
+        ctx.bridge.broadcast(frame)
+        return
+    announce(getattr(ctx, "DRIVE_ROOT", None), frame["language"], revision, send=ctx.bridge.broadcast)
 
 
 def _handle_mcp_signed_in(evt: Dict[str, Any], ctx: Any) -> None:

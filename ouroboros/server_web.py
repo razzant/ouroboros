@@ -299,7 +299,7 @@ class UiSelection(NamedTuple):
     error: str = ""  # why a requested directory was not applied (the builtin interface serves)
 
     def state(self) -> dict[str, str]:
-        """``StateResponse.served_ui``: the applied source, not the request or an asset digest."""
+        """``StateResponse.served_ui`` but the builtin revision: the applied source, not the request or a digest."""
         return {"source": self.source, **({"error": self.error} if self.error else {})}
 
 

@@ -1,8 +1,8 @@
-"""OpenRouter dispatch endpoint, public identity and application attribution."""
+"""OpenRouter dispatch endpoint, public identity, application attribution and its public Chat request policy."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
 PUBLIC_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -10,6 +10,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"  # Editable for the built-i
 OPENROUTER_APP_URL = "https://ouroboros-agent.ai/"
 OPENROUTER_APP_TITLE = "Ouroboros"
 OPENROUTER_APP_CATEGORIES = ("personal-agent", "programming-app")
+CONTEXT_COMPRESSION_OFF = ({"id": "context-compression", "enabled": False},)
 INVALID_OPENROUTER_API_BASE = "invalid-openrouter-api-base"
 OPENROUTER_APP_HEADERS = {
     "HTTP-Referer": OPENROUTER_APP_URL,
@@ -50,6 +51,38 @@ def is_public_openrouter_api(base_url: Any) -> bool:
     text = str(base_url or "").strip()
     return (is_openrouter_endpoint(text) and "?" not in text and "#" not in text
             and urlsplit(text).path in {"/api/v1", "/api/v1/"})
+
+
+def context_compression_fields(base_url: Any, body: Any) -> Dict[str, Any]:
+    """Fields to merge into a public OpenRouter Chat body (#3578).
+
+    https://openrouter.ai/docs/guides/features/message-transforms (read 2026-11-29) documented default
+    compression on endpoints of 8,192 tokens or less and the plugin opt-out below. Without the opt-out the
+    gateway can silently shorten the input. A change to the plugin contract could make the gateway reject
+    the request. Wire tests check the body only; recheck with a synthetic over-window request if the
+    contract changes or silent shortening recurs.
+    """
+    if not is_public_openrouter_api(base_url) or not isinstance(body, dict):
+        return {}
+    plugins = body.get("plugins") or []
+    if isinstance(plugins, list) and not any(isinstance(plugin, dict) and plugin.get("id") == "context-compression"
+                                             for plugin in plugins):
+        return {"plugins": [*plugins, *(dict(plugin) for plugin in CONTEXT_COMPRESSION_OFF)]}
+    return {}
+
+
+def disable_context_compression(target: Mapping[str, Any], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the provider selection of the readiness probe and dedicated web-search call."""
+    if target.get("provider") in ("openrouter", "openai-compatible"):
+        apply_chat_compression_policy(target.get("base_url"), kwargs)
+    return kwargs
+
+
+def apply_chat_compression_policy(base_url: Any, kwargs: Dict[str, Any]) -> None:
+    """The ordinary SDK Chat sends the public gateway's opt-out to that API namespace."""
+    fields = context_compression_fields(base_url, kwargs.get("extra_body", {}))
+    if fields:
+        kwargs.setdefault("extra_body", {}).update(fields)
 
 
 def openrouter_capability_base_url(base_url: str) -> str:

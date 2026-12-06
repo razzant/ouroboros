@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 
 
-from ouroboros import preflight_runner
+from ouroboros import preflight_runner, test_parallelism
 from tests import stack_samples
 import json
 import pytest
@@ -64,15 +64,19 @@ def test_preflight_diagnostics_preserve_exit_and_timeout(tmp_path, monkeypatch, 
         encoding="utf-8",
     )
     (tests / "test_probe.py").write_text("def test_probe():\n    assert True\n", encoding="utf-8")
-    monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
-    monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "2")  # nested slots: the probe expects two real workers
-    module = preflight_runner.install_worker_probe(root)
-    # Own the nested pytest temporary tree. Otherwise its controller may spend
-    # teardown cleaning unrelated numbered runs instead of reaching hold_exit.
-    code, output, containment = preflight_runner._execute_pytest_pass(
-        sys.executable, repo, root,
-        ["tests", "-q", "-n", "2", "-p", module, "--basetemp", str(root / "pytest")], 20,
-    )
+    # Exercise real xdist within this run's allocation; the trace must account for every admitted worker.
+    monkeypatch.setenv(test_parallelism.NESTED_WORKERS_ENV, "2")
+    monkeypatch.setenv(test_parallelism.WORKERS_ENV, str(min(2, test_parallelism.requested_workers())))
+    admitted, lease = test_parallelism.reserve("nested preflight diagnostics")
+    with lease:
+        module = preflight_runner.install_worker_probe(root, admitted)
+        expected_workers = {"controller"} | {f"gw{i}" for i in range(admitted.workers)}
+        # Keep unrelated temp cleanup and pytest-cache writes out of the observed exit.
+        code, output, containment = preflight_runner._execute_pytest_pass(
+            sys.executable, repo, root,
+            ["tests", "-q", "-n", str(admitted.workers), "-p", module, "-p", "no:cacheprovider",
+             "--basetemp", str(root / "pytest")], 20,
+        )
     assert code == (None if hang else 0)
     assert not containment
     logs = {path.name: path.read_text(encoding="utf-8") for path in trace_dir.glob("*.log")}
@@ -80,7 +84,7 @@ def test_preflight_diagnostics_preserve_exit_and_timeout(tmp_path, monkeypatch, 
     # A process's log holds whole event lines only; its stack samples have their own file.
     events = [json.loads(line) for name, text in logs.items() for line in text.splitlines()
               if name != "parent.log" or line.startswith('{"event":')]
-    assert {row["worker"] for row in events if row["event"] == "probe_import"} == {"controller", "gw0", "gw1"}
+    assert {row["worker"] for row in events if row["event"] == "probe_import"} == expected_workers
     assert "Fatal Python error" not in output + "".join(samples)  # the observer never kills what it observes
     assert not any(line.startswith("Timeout") for text in samples for line in text.splitlines())
     if hang:
@@ -89,4 +93,4 @@ def test_preflight_diagnostics_preserve_exit_and_timeout(tmp_path, monkeypatch, 
         assert any("Stack sample" in text and "hold_exit" in text for text in samples)
     else:
         assert not any(row["event"] == "before_kill" for row in events)
-        assert {row["worker"] for row in events if row["event"] == "atexit"} == {"controller", "gw0", "gw1"}
+        assert {row["worker"] for row in events if row["event"] == "atexit"} == expected_workers

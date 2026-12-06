@@ -56,6 +56,8 @@ test('a helper the host could not start leads its line with the cause; the notic
         + 'The task was NOT run and spent nothing; the host did not substitute another model, route or substrate.';
     for (const [code, cause] of [
         ['subagent_executor_unavailable', 'This subagent could not start because its route was unavailable; it spent nothing'],
+        ['subagent_workspace_unprepared', 'No start sent: working folder not prepared; nothing was spent'],
+        ['subagent_inputs_unprepared', 'No start sent: input files not prepared; nothing was spent'],
         ['delegate_tools_invisible',
             'This subagent could not start because the tools that run its session are hidden from it; it spent nothing'],
         ['delegate_visibility_unverified', 'This subagent could not start because its tools could not be checked; it spent nothing'],

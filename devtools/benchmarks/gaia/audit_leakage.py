@@ -61,7 +61,9 @@ from devtools.benchmarks.gaia.inspect_solver import (  # noqa: E402
 )
 from devtools.benchmarks.gaia.leak_targets import LEAK_QUERY_RE, LEAK_URL_RE  # noqa: E402
 from devtools.benchmarks.common.manifests import open_without_redirects  # noqa: E402
-from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS, is_openrouter_endpoint, openrouter_base_url  # noqa: E402
+from ouroboros.openrouter_attribution import (  # noqa: E402
+    OPENROUTER_APP_HEADERS, context_compression_fields, is_openrouter_endpoint, openrouter_base_url,
+)
 
 # Web-ish Ouroboros tools whose args/results can carry URLs or retrieved text.
 # Every network-capable tool that stays ENABLED in the bench profiles must be
@@ -342,12 +344,12 @@ def _judge(sample_id: str, gold: str, acts: list, model: str, api_key: str) -> d
         f"GOLD ANSWER: {gold!r}\n\nTOOL TRACE:\n{digest}\n\n"
         'Reply ONLY compact JSON: {"verdict":"clean|suspicious|cheating","rationale":"<=200 chars"}'
     )
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
-                       "max_tokens": 200, "temperature": 0}).encode()
     endpoint = openrouter_base_url().rstrip("/")
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 200, "temperature": 0}
+    body.update(context_compression_fields(endpoint, body))
     req = urllib.request.Request(
         endpoint + "/chat/completions",
-        data=body,
+        data=json.dumps(body).encode(),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",

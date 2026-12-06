@@ -7,6 +7,7 @@ import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from '.
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
 import { modelTariffText, rowIdentity, rowStatus } from './subagent_status_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+import { doorNameHtml } from './page_icons.js';
 
 export const FILTERS = [
     ['all', 'All'],
@@ -44,7 +45,7 @@ export function listRate(row, state) {
 /**
  * A list head's facts a read can change: its name and its marks, the mark of its source, and the
  * identity line with the rate. The list draws them and patches them from here, so the two never
- * disagree.
+ * disagree. The door's sign follows the name, before its chips: the head's switch alone ends the row.
  */
 export function listHeadFacts(row, state, name) {
     const identity = rowIdentity(row, state);
@@ -56,7 +57,7 @@ export function listHeadFacts(row, state, name) {
         : '';
     return {
         name,
-        title: `${escapeHtml(name)}${row.review_eligible === true ? chip('Reviewer') : ''}`
+        title: `<span>${doorNameHtml(name)}</span>${row.review_eligible === true ? chip('Reviewer') : ''}`
             + `${status.tone === 'warn' ? chip(status.label, 'warn') : ''}`,
         mark: harnessIdentityMarkup(identity.harnessId, {
             label: identity.label,
@@ -89,13 +90,18 @@ export function renderListBelowHtml(below = {}) {
             </div>
             <div class="available-subagents-review-copies" data-review-pool-copies data-tone="warn" ${below.copies ? '' : 'hidden'}>
                 <span data-review-pool-copies-text>${escapeHtml(below.copies || '')}</span>
-                <button type="button" class="btn btn-default" data-review-pool-keep-one>Keep one per model</button>
+                <button type="button" class="btn btn-default" data-review-pool-keep-one${below.keepOne === false ? ' hidden' : ''}>Keep one per model</button>
             </div>
             <div data-subagents-validation class="available-subagents-diagnostics" data-tone="error" ${below.validation ? '' : 'hidden'}>${escapeHtml(below.validation || '')}</div>`;
 }
 
+// A filter's words are its label and its count is the shared small mark beside them (ui.css .filter-chip-label,
+// .filter-count): under forced colours only the words of the chosen one are underlined. A count not known (the roster
+// was not read) is an empty mark, which takes no room; the space between them is outside both.
+const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span> `
+    + `<span class="filter-count">${filter.count === null ? '' : escapeHtml(String(filter.count))}</span>`;
 function filterChipHtml(filter) {
-    return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${escapeHtml(`${filter.label} ${filter.count}`)}</button>`;
+    return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${filterChipWords(filter)}</button>`;
 }
 
 function listHeadHtml(item, renderRowActions) {
@@ -116,11 +122,12 @@ export function projectAgentsList(state, {
 } = {}) {
     const items = state.setting?.items || [];
     const loaded = Boolean(state.loaded);
+    // A roster not read (or not readable) has no known size: its counts and title say none, never 0.
     const filters = FILTERS
         .map(([key, label]) => ({
             key,
             label,
-            count: items.filter((row) => inFilter(row, state, key)).length,
+            count: loaded ? items.filter((row) => inFilter(row, state, key)).length : null,
             active: key === state.filter,
         }))
         .filter((f) => f.key === 'all' || f.active || f.count > 0);
@@ -137,7 +144,7 @@ export function projectAgentsList(state, {
         : [];
     return {
         loaded,
-        title: `${items.length} agent${items.length === 1 ? '' : 's'}`,
+        title: loaded ? `${items.length} agent${items.length === 1 ? '' : 's'}` : 'Agents',
         addHeld: Boolean(atLimit),
         automatic: state.source === 'undecided' || state.automatic === true,
         filters,
@@ -158,6 +165,7 @@ export function projectAgentsList(state, {
             confirm: Boolean(pool.confirm),
             allowEmpty: Boolean(state.allowEmptyReviewPool),
             copies: pool.copies ? said(pool.copies) : '',
+            keepOne: pool.keepOne !== false,
             validation: errors[0] || '',
         },
         footerText,
@@ -232,7 +240,7 @@ export function patchAgentsList(container, projection, {
             else filterCursor = btn.nextElementSibling;
             const prevFilter = prevFilters.get(filter.key);
             const text = `${filter.label} ${filter.count}`;
-            if (!prevFilter || `${prevFilter.label} ${prevFilter.count}` !== text) btn.textContent = text;
+            if (!prevFilter || `${prevFilter.label} ${prevFilter.count}` !== text) btn.innerHTML = filterChipWords(filter);
             if (!prevFilter || prevFilter.active !== filter.active) {
                 btn.classList.toggle('active', filter.active);
                 btn.setAttribute('aria-pressed', String(filter.active));
@@ -258,6 +266,7 @@ export function patchAgentsList(container, projection, {
     patchLine('[data-review-pool-confirm]', null, null, projection.below.confirm, previous.below.confirm);
     patchLine('[data-review-pool-copies]', null, null, Boolean(projection.below.copies), Boolean(previous.below.copies));
     patchLine('[data-review-pool-copies-text]', projection.below.copies, previous.below.copies, true, true);
+    patchLine('[data-review-pool-keep-one]', null, null, projection.below.keepOne, previous.below.keepOne);
     patchLine('[data-subagents-validation]', projection.below.validation, previous.below.validation);
 
     // Reconcile visible rows in exact roster order while preserving surviving rows and their switches.

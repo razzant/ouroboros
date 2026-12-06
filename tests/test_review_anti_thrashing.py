@@ -122,7 +122,7 @@ def test_the_next_wave_reads_earlier_rounds_as_written_without_an_obligation_lay
     under the verdict and verification-only rules, and carry neither the stored obligation, its id nor the
     item-name rule; with no earlier round neither renders a history."""
     from ouroboros.tools import review_brief_coupling as brief_mod
-    from ouroboros.tools.review_helpers import review_history_brief
+    from ouroboros.review_history_brief import render_review_history as review_history_brief
 
     drive_root, repo_dir = tmp_path / "data", tmp_path / "repo"
     (drive_root / "state").mkdir(parents=True)

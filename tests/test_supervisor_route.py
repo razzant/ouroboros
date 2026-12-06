@@ -240,3 +240,23 @@ def test_nanny_of_fallback_parent_inherits_primary_or_live_followed_role(monkeyp
     assert route["processing_preference"] == ("standard" if own_primary else "fast")
     assert route["follows_role"] == ("" if own_primary else "main")
     assert route["chosen_by"] == ("parent_switch" if own_primary else "inherited")
+
+
+def test_a_second_level_supervisor_inherits_the_ordinary_role_its_parent_supervisor_is_judged_in():
+    from ouroboros import route_choice
+    from ouroboros.supervisor_route import _inherited_cognition
+
+    settings = _settings(_session_row())
+    leaf = _snapshot(settings, "session-builder")
+    model = "claudexor::codex=gpt-5.6-sol"
+    own = {"schema": 2, "model": model, "effort": "xhigh", "use_local_model": False, "source_role": "lead",
+           "credential_profile_id": "", "processing_preference": "", "chosen_by": "parent_switch", "follows_role": ""}
+    ctx = parent(task_metadata={"configured_subagent": leaf, "parent_cognitive_route": own},
+                 context_fit_plan=SimpleNamespace(model_role="subagent:session-builder"),
+                 route_choice=route_choice.explicit("switch_model"))
+    route = _inherited_cognition(ctx, settings)
+    assert (route["source_role"], route["chosen_by"], route["model"]) == ("lead", "parent_switch", model)
+    task = selected_task()  # a supervisor its delegator chose keeps its own row: its engine trust is never handed down
+    ctx = parent(task_metadata=task, context_fit_plan=SimpleNamespace(model_role="subagent:cognition"),
+                 route_choice=route_choice.explicit("configured_row"))
+    assert _inherited_cognition(ctx, settings)["source_role"] == "subagent:cognition"

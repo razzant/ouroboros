@@ -11,15 +11,15 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
-    continuableReview, fillFindingsOnOpen, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, patchInstalledSkillEnrichment,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, observePurposeFolds, patchInstalledSkillEnrichment,
     renderInstalledSkillCard,
-    renderRequirementNotice,
+    renderRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
 import { readSignInStatus, SIGN_IN_STATUS_EVENT } from './skill_sign_in.js';
-import { getContributions } from './contributions.js';
+import { getContributions, isPlaceChange } from './contributions.js';
 import { getHostModules } from './host_modules.js';
 import {
     connectSkillTools, openCompareDialog, openOfficialExplanation, openPublishDestinationDialog, openSkipReviewDialog, openUpdateDialog,
@@ -29,7 +29,9 @@ import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLab
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import {
     blockingGrantItems, boundedText, emitSkillLifecycle, escapeHtmlAttr as escapeHtml, grantBlocks, renderSkillRepairPrompt,
     reviewTone, reviewReady,
@@ -56,7 +58,7 @@ export const SKILLS_ACTIONS = '<button id="skills-update-all" class="btn btn-def
 export function skillsViewsTemplate() {
     return `
             <div class="skills-search-chrome" data-chrome-pane="installed">
-                <input type="search" class="ui-control skills-search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off">
+                <label class="ui-search skills-search">${SHELL_ICONS.search}<input type="search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off"></label>
                 <div class="skills-filter-strip scroll-fade-x" id="skills-installed-filters" role="group" aria-label="Show" data-scroll-x></div>
             </div>
             <div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome" hidden></div>
@@ -588,7 +590,7 @@ export function initSkills(ctx = {}) {
         filtersEl.innerHTML = INSTALLED_FILTERS.map(([key, label]) => {
             const count = counts ? counts[key] : null;
             const hide = key !== 'all' && count === 0 && filter !== key;
-            return hide ? '' : `<button type="button" class="filter-chip skills-category${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}">${escapeHtml(label)}${count === null ? '' : `<span class="skills-category-count">${count}</span>`}</button>`;
+            return hide ? '' : `<button type="button" class="filter-chip${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="filter-count">${count}</span>`}</button>`;
         }).join('');
     }
 
@@ -611,6 +613,7 @@ export function initSkills(ctx = {}) {
         const sentence = filter === 'needs' && !members ? NOTHING_NEEDS_YOU : FILTER_EMPTY;
         if (sentence !== filterEmptySentence) filterEmpty.textContent = filterEmptySentence = sentence;
         filterEmpty.hidden = !(total && !shown);
+        foldInstalledPurposes(container);  // shown cards measured as painted and filtered
     }
 
     function paintChrome() {
@@ -655,6 +658,7 @@ export function initSkills(ctx = {}) {
                     } else {
                         patchInstalledSkillEnrichment(card, skill, reviewingSkills, repairingSkills, snapshot.live, options(),
                             activeMenu?.card === card ? activeMenu.popover : card);
+                        if (activeMenu?.card === card) activeMenu.binding.reposition();  // a reason that came or went
                     }
                     cards.delete(key);
                 } else {
@@ -679,6 +683,7 @@ export function initSkills(ctx = {}) {
         }
         retirePendingSheet(skills);
         browse?.repaintStates();
+        if (visible && activeTab === 'sources') sourcesView.repaintInstalledCounts();  // Built in counts the installed list
         schedulePoll();
     }
 
@@ -754,7 +759,7 @@ export function initSkills(ctx = {}) {
             if (snapshot === next) paintInstalled();
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
-        // Skills' service sign-ins (the card's meta line and tray); an unread status shows none and keeps the last one.
+        // Skills' service sign-ins; unread statuses keep the last known values.
         void reloadSignIn({ signal: controller.signal }).catch(() => {});
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
@@ -1184,8 +1189,10 @@ export function initSkills(ctx = {}) {
             return false;
         }
         if (action === 'open_secrets') {
-            // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name).
-            void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim() });
+            // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
+            // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
+            const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
+            void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim(), opener });
             return false;
         }
         // The skill's own form stays with the skill: a level over Skills; Back returns to its card, to the pressed control
@@ -1284,6 +1291,8 @@ export function initSkills(ctx = {}) {
     // ---- event wiring ---------------------------------------------------------------------------
     const onClick = async (event) => {
         if (routeExternalLink(event)) return;
+        // A locked row (Publish…) is read, not run: the menu stays open and brings the reason under it into view.
+        if (event.target.closest('.skills-menu-item[aria-disabled="true"]')) return void revealPublishReason(event.target);
         if (event.target.closest('.skills-menu-item')) closeMenus({ restoreFocus: true });
         const mark = event.target.closest('[data-official-mark]');
         if (mark) {
@@ -1306,10 +1315,6 @@ export function initSkills(ctx = {}) {
         if (!actionTarget || actionTarget.disabled || actionTarget.closest('#skills-pane-browse, #skills-pane-sources')) return;
         const name = actionTarget.dataset.skill;
         const action = actionTarget.dataset.skillAction;
-        if (action === 'submit_hub' && actionTarget.dataset.submitDisabled === 'true') {
-            showToast(`${name}: ${actionTarget.dataset.submitReason || 'publishing is not available now'}`, 'warn');
-            return;
-        }
         // Disabling a focused button drops focus to the page in Chromium; the keyboard owner gets it back below.
         const hadFocus = document.activeElement === actionTarget;
         actionTarget.disabled = true;
@@ -1336,6 +1341,10 @@ export function initSkills(ctx = {}) {
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
         const target = event.target;
+        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, {
+            onSaved: (res) => { applyStandingSnapshot(snapshot, res); paintInstalled(); },
+            onConflict: () => void readInstalled(), showToast,
+        });
         if (!target?.classList?.contains('skills-toggle')) return;
         const name = target.dataset.skill;
         if (!name) return;
@@ -1500,8 +1509,8 @@ export function initSkills(ctx = {}) {
         refreshBtn.textContent = 'Refreshing';
         try {
             if (activeTab === 'installed') await readInstalled({ quiet: true });
-            else if (activeTab === 'browse') await Promise.all([browse.refresh(), readInstalled({ quiet: true })]);
-            else await sourcesView.refresh();
+            // Browse and Sources say facts of the installed list too (an entry's installed state, Built in's count).
+            else await Promise.all([activeTab === 'browse' ? browse.refresh() : sourcesView.refresh(), readInstalled({ quiet: true })]);
         } catch (err) {
             if (!destroyed) showToast(`Skills view failed: ${err.message || err}`, 'danger');
         } finally {
@@ -1523,6 +1532,7 @@ export function initSkills(ctx = {}) {
     const offLifecycle = contributions.onLifecycle(invalidateInstalled);
     const stopSync = typeof ctx.ws?.on === 'function' ? [
         ctx.ws.on('extension_lifecycle', (event) => {
+            if (isPlaceChange(event)) return;
             if (event?.action === 'connect_mcp') readConnectedServers();
             invalidateInstalled();
         }),
@@ -1542,6 +1552,7 @@ export function initSkills(ctx = {}) {
     container.addEventListener('change', onChange);
     container.addEventListener('toggle', onToggle, true);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    const stopFolds = observePurposeFolds(container);
 
     // Another surface asks for one installed skill's entry ({skill}), a Browse search ({query}) or a Browse category
     // ({category}): the dictation chooser's engines (dictation_chooser.js), a place's connector (place_sheet.js). The
@@ -1583,5 +1594,6 @@ export function initSkills(ctx = {}) {
         container.removeEventListener('toggle', onToggle, true);
         document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('ouro:open-skills', onOpenSkills);
+        stopFolds();
     } };
 }

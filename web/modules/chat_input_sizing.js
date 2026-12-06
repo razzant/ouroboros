@@ -150,9 +150,9 @@ export function attachChatInputSizing(input, { followCaret = false } = {}) {
         const scrollTop = input.scrollTop;
         // Measured at its natural one-row height without a scrollbar, which would
         // narrow the text it measures. The row around it keeps its height meanwhile:
-        // where the composer is in flow (keyboard up outside Telegram), a one-row field
-        // for that instant would lengthen the feed, and WebKit clamps the feed's
-        // scroll to that length, leaving the newest message under the field.
+        // where the field lies in the feed's own flow (a question card's answer), a
+        // one-row field for that instant would shorten the feed, and WebKit clamps
+        // the feed's scroll to that length, moving the passage being read.
         const holder = input.parentElement;
         const held = holder?.style.getPropertyValue('min-height') ?? '';
         if (holder) holder.style.setProperty('min-height', `${holder.offsetHeight}px`);

@@ -46,7 +46,7 @@ def _one_api_actor(monkeypatch):
 
 def _settings(monkeypatch, mode, availability="available"):
     values = mode_settings(mode, availability)
-    monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+    monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))  # a new room reads it with strict=True
     return values
 
 
@@ -266,7 +266,7 @@ def _catalog_settings(monkeypatch, mode):
     from tests.test_available_subagents_runtime import _api_row, _settings as actor_settings
 
     values = {**actor_settings(_api_row()), "OUROBOROS_SUBAGENTS_MODE": mode}
-    monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+    monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))
     return values
 
 

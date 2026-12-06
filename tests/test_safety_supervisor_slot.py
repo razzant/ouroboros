@@ -66,10 +66,37 @@ def test_inherited_checker_options_follow_its_model_chain(key, light, main, chos
     assert model_role_option(key, "safety", settings=values) == main
 
 
+@pytest.mark.parametrize("key,main", [
+    ("OUROBOROS_MODEL_ACCOUNTS", "main-account"),
+    ("OUROBOROS_MODEL_CONTEXT_WINDOWS", 64000),
+    ("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "economy"),
+])
+def test_a_blank_inherited_light_hides_neither_mains_options_from_the_running_checker_nor_the_guard(monkeypatch, key, main):
+    """Light blank (a proposal with no router to serve the shipped one) is absent from the live view, which leaves a
+    blank slot out. The running checker then reads the options of the Main it follows, as the owner guard does from
+    the same effective values, so the account and tier the guard approved are the ones the check runs with."""
+    from ouroboros import model_slots
+    from ouroboros.model_slots import model_role_option
+
+    guard_values = {"OUROBOROS_MODEL_SAFETY": "", "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL": "main-model",
+                    key: {"main": main}}
+    live = {"OUROBOROS_MODEL": "main-model", key: {"main": main}}  # no Light, no Safety slot: blank, so absent
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda name, default="": live.get(name, default))
+    assert model_role_option(key, "safety", settings=guard_values) == main
+    assert model_role_option(key, "safety") == main
+    live["OUROBOROS_MODEL_LIGHT"] = "light-model"  # a Light that names its model owns the options, as before
+    assert model_role_option(key, "safety") == model_role_option(key, "safety", settings={**guard_values, "OUROBOROS_MODEL_LIGHT": "light-model"})
+
+
 @pytest.mark.parametrize("key,value", [("OUROBOROS_MODEL_ACCOUNTS", "other-account"),
     ("OUROBOROS_MODEL_CONTEXT_WINDOWS", 32000), ("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "economy")])
 def test_inherited_options_are_owner_guarded_but_unrelated_light_options_are_not(settings_root, key, value):
+    """A Supervisor that follows Light runs with Light's options, so changing one changes the checker and needs the
+    owner's write; once Safety names its own model they are Light's alone. Only a subscription route carries an
+    account (a key or this computer's runtime has none), so the account case follows a subscription Light."""
     config, path = settings_root
+    if key == "OUROBOROS_MODEL_ACCOUNTS":
+        path.write_text(json.dumps({**json.loads(path.read_text()), "OUROBOROS_MODEL_LIGHT": "claudexor::codex=light"}))
     before = path.read_bytes()
     with pytest.raises(PermissionError):
         config.save_settings({**config.load_settings(), key: {"light": value}})
@@ -81,9 +108,18 @@ def test_inherited_options_are_owner_guarded_but_unrelated_light_options_are_not
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_path, explicit):
+@pytest.mark.parametrize("source, label, local, pinned", [
+    ("claudexor::codex=", "", False, True), ("claudexor::codex=", " (local)", False, True),
+    ("vendor/", "", False, False), ("claudexor::codex=", "", True, False),
+], ids=["subscription", "labelled-network-id", "key", "local"])
+def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_path, explicit, source, label, local, pinned):
+    """The check carries the tier of the slot it runs and the account of the binding it sends: Light's pin when the
+    Supervisor follows it on that subscription, a network id ending in `` (local)`` included; none on a key or on this
+    computer's runtime, which have no accounts."""
     from ouroboros import safety, model_slots, llm_observability
-    values = {"OUROBOROS_MODEL_SAFETY": "checker" if explicit else "", "OUROBOROS_MODEL_LIGHT": "light",
+    light, checker = (f"{source}{name}{label}" for name in ("light", "checker"))
+    values = {"OUROBOROS_MODEL_SAFETY": checker if explicit else "", "OUROBOROS_MODEL_LIGHT": light,
+              "USE_LOCAL_LIGHT": str(local),
               "OUROBOROS_MODEL_ACCOUNTS": {"light": "light-account"},
               "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "economy"},
               "OUROBOROS_PROCESSING_PREFERENCE": "standard"}
@@ -96,10 +132,10 @@ def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_
         return {"content": '{"status":"SAFE","reason":"Fixture"}'}, {}
     monkeypatch.setattr(llm_observability, "chat_observed", capture)
     safety._safety_model_call(client=object(), ctx=SimpleNamespace(task_id="fixture", drive_root=tmp_path),
-        tool_name="fixture", light_model="checker" if explicit else "light", use_local=False,
+        tool_name="fixture", light_model=checker if explicit else light, use_local=local,
         call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _usage: None)
     assert calls[0]["model_role"] == "safety"
-    assert calls[0]["model_account_override"] == ("" if explicit else "light-account")
+    assert calls[0]["model_account_override"] == ("light-account" if pinned and not explicit else "")
     assert calls[0]["processing_preference"] == ("standard" if explicit else "economy")
 
 

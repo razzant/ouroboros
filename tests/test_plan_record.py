@@ -611,7 +611,7 @@ def test_a_saved_group_of_withdrawn_objections_stays_a_gap_once_they_are_raised_
     assert [r["history_role"] for r in reopened["decision_rows"]] == ["open", "open"]
     assert shown["review_groups"] == [] and [gap["selection"] for gap in shown["unapplied_review_groups"]] == [note]
     messages = [{"role": "user", "content": "assignment"},
-                *view.review_context_updates(ctx, families={"plan": ""}, messages=[])[0]]
+                *view.review_context_updates(ctx, families={"plan": ""}, messages=[])]
     row = next(m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m)
     assert json.loads(row["content"].partition("\n")[2])["current"]["unapplied_review_groups"] == shown["unapplied_review_groups"]
     before = [*messages, {"role": "assistant", "content": "The mind's note."}]

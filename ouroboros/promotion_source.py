@@ -16,7 +16,7 @@ def _source_project_id(source: str, is_git: bool) -> str:
 
 def resolve_promote_source(
     ctx: Any, source: str, project_id: str, *, project_name: str = "",
-    admission_basis_out: dict | None = None,
+    admission_basis_out: dict | None = None, initial_choice: dict | None = None,
 ) -> Tuple[str, str, str, str, bool]:
     """Attach/clone only after the supervisor has admitted an executor.
 
@@ -31,7 +31,8 @@ def resolve_promote_source(
     promote flow). ``project_name`` is the display name the model gave: this
     half registers the row FIRST, and a later named ``create_project`` returns
     the existing row untouched, so a name withheld here is lost for good and
-    the Project shows its id (``proj_<digest>`` for a non-Latin name).
+    the Project shows its id (``proj_<digest>`` for a non-Latin name). The same
+    holds for ``initial_choice``, the model the start was allowed to name for it.
     """
     from ouroboros.config import DATA_DIR
     from ouroboros.project_sources import clone_project_repo, valid_git_url, validate_attach_path
@@ -53,6 +54,15 @@ def resolve_promote_source(
     lifecycle = str((existing or {}).get("lifecycle") or "active")
     if existing is not None and lifecycle != "active":
         return "", "", f"project_routing_fence: {pid!r} is {lifecycle}", pid, False
+    settings = None  # a new row's one settings read comes before its clone, which a refusal would leave behind
+    if existing is None:
+        from ouroboros import config
+        from ouroboros.settings_integrity import SettingsDocumentUnknown
+
+        try:
+            settings = config.load_settings(strict=True)
+        except SettingsDocumentUnknown as exc:
+            return "", "", f"register: {type(exc).__name__}: {exc}", pid, False
     if is_git:
         if str((existing or {}).get("working_dir") or "").strip():
             return "", "", (
@@ -97,7 +107,8 @@ def resolve_promote_source(
         name = str(project_name or "").strip()
         if len(name) > PROJECT_NAME_MAX:
             name = ""  # never refuse a finished clone over a long title; the row keeps its id
-        chosen = create_project(drive_root, pid, name=name, origin="promote_chat_to_task", admission_basis=basis)
+        chosen = create_project(drive_root, pid, name=name, origin="promote_chat_to_task", admission_basis=basis,
+                                initial_choice=initial_choice, settings=settings)
         created = bool(chosen.get("created"))
         if existing is None:
             if not created:

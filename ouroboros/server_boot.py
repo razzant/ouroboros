@@ -28,6 +28,24 @@ from ouroboros.server_liveness import BOOT, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
 
 
+def prepare_process_scope(root: pathlib.Path) -> None:
+    """Finish the local Panic fallback before any new connection can be opened by this server."""
+    from ouroboros import process_scope
+    from ouroboros.installation_stop import installation_panic
+
+    process_scope.initialize_installation_scope(root)
+    try:
+        if installation_panic(root, strict=True):
+            from ouroboros.remote_stops import close_forwards
+
+            result = close_forwards(root)
+            if result.get("error") or any(row["unconfirmed"] or row.get("publication_cleanup")
+                                          for row in result.get("tunnels", {}).values()):
+                log.warning("Local remote-engine cleanup after Panic is not confirmed: %s", result)
+    except Exception:
+        log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
+
+
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
     """The skills part of startup: the built-in source's work on this data root, then the starter
     installer for a new install that skips onboarding (``skill_starter.skills_startup``)."""
@@ -65,6 +83,12 @@ def resume_peer_replies(root: pathlib.Path) -> None:
         announce_existing_channels_at_start(root)
     except Exception:  # noqa: BLE001
         log.warning("peer channels were not announced at startup", exc_info=True)
+    try:
+        from ouroboros.peer_ssh_manager import sync_all as sync_peer_ssh
+
+        sync_peer_ssh(root)
+    except Exception:  # noqa: BLE001
+        log.warning("peer SSH channel holders did not start at boot", exc_info=True)
 
 
 def remember_log_listings(root: pathlib.Path) -> threading.Thread:
@@ -222,8 +246,13 @@ async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_eve
 
 
 async def stop_embedded_services(boot: Any) -> None:
-    """Shut down embedded ASGI listeners (Host Service and peer letters door) and close their bound sockets."""
+    """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
+
+    with suppress(Exception):
+        from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+
+        await asyncio.to_thread(stop_all_for_shutdown, 3.0)
 
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)
@@ -283,7 +312,7 @@ def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
 
     if reset_status(root)["status"] != "interrupted":
         return False
-    reason = "Reset was interrupted. Open Settings → This computer → About and confirm Reset all data again."
+    reason = "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again."
     document.step_ended("reset", error=reason)
     document.fail(reason)
     threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
@@ -324,6 +353,95 @@ def wait_supervisor_outcome(ready: threading.Event, error: Callable[[], Optional
         pass
     if error():
         raise RuntimeError(error())
+
+
+def colab_boot_source(server_file: str, configured: pathlib.Path, capture: Callable[..., str]) -> tuple[pathlib.Path, str]:
+    """The entry witness, imported server, configured checkout and post-import HEAD must agree.
+
+    ``capture`` owns this generation's source baseline; on Colab it publishes only that agreed SHA (else unknown),
+    so Updates never shows a later checkout as running. Other checkouts keep their plain baseline."""
+    from ouroboros import _SERVER_ENTRY_SOURCE, _git_head
+    from supervisor.git_ops_updates import colab_checkout_kind
+
+    repo, served = pathlib.Path(server_file).resolve().parent, [""]
+
+    def confirm(after: str) -> str:
+        after = after or _git_head(configured / ".git")  # a ref store the file reader cannot read (reftable)
+        served[0] = after if repo == configured.resolve() and _SERVER_ENTRY_SOURCE == (str(repo), after) else ""
+        return served[0]
+
+    capture(configured, confirm=confirm if colab_checkout_kind(configured) else None)
+    return repo, served[0]
+
+
+def colab_update_bootstrap(ready: threading.Event, done: threading.Event, error: Callable[[], Optional[str]],
+                           stop: threading.Event, bootstrap_ok: Callable[[], Optional[bool]], repo: pathlib.Path,
+                           data: pathlib.Path, branches: Callable[[], tuple[str, str]], *, smoke: bool = True,
+                           halted: Callable[[], bool] = lambda: False) -> Optional[bool]:
+    """Store failure or interruption leaves Update alone; a completed supervisor failure spends a boot attempt.
+    Without a provider, Update can use the checkout smoke after the boot steps finish (``smoke``); adoption cannot.
+    A supervisor that onboarding starts meanwhile clears ``done``: its own outcome decides, over the smoke. The smoke
+    runs once; one that could not run leaves Update alone unless that supervisor's outcome decides."""
+    smoked: Optional[bool] = None
+    tried = False
+    while True:
+        while (phase := BOOT.phase(supervisor_done=done.is_set())) not in ("ready", "failed"):
+            if stop.wait(0.1) or halted():
+                return None
+        if stop.is_set() or halted() or phase == "failed":
+            return None
+        ok = bootstrap_ok()
+        if ok is False or error():
+            return False
+        if not ready.is_set():
+            return None
+        if ok is not None or tried or not smoke:
+            return bool(ok) if ok is not None else (smoked if smoke else False)
+        from supervisor import git_ops
+
+        tried = True
+        try:
+            git_ops.init(repo, data, "", *branches())
+            smoked = bool(git_ops.import_test()["ok"])
+        except Exception:
+            log.warning("Colab bootstrap could not smoke the providerless checkout", exc_info=True)
+
+
+def colab_boot_gate(server: Any, finalize: Callable[..., dict]) -> Optional[tuple]:
+    """``(ready, bootstrap_ok, finalize, supervisor_ready)`` for a Colab boot, ``None`` when Update stays alone.
+
+    Finalization is bound to this generation's entry witness; without one the finalizer reports a mismatch and the
+    pending update waits for a generation that can prove its source. Either way the gate waits for this generation's
+    real supervisor outcome, which the adoption settlement judges with its own loaded-tree attestation. Supervisor
+    startup alone does not prove the newly adopted tree passed its bootstrap, and a providerless smoke never makes
+    adoption ready."""
+    source = server._COLAB_BOOT_SOURCE
+    stops = (server._supervisor_stop, server._restart_requested, server._exit_signalled)
+    ready = colab_update_bootstrap(server._supervisor_ready, server._supervisor_init_done, lambda: server._supervisor_error,
+                                   server._supervisor_stop, lambda: server._bootstrap_ok, server.REPO_DIR, server.DATA_DIR,
+                                   server._runtime_branch_defaults, smoke=bool(source[1]),
+                                   halted=lambda: any(e.is_set() for e in stops))
+    if ready is None or any(e.is_set() for e in stops):
+        return None
+    ready = ready and bool(source[1])
+    supervisor_ready = (server._supervisor_ready.is_set() and server._supervisor_init_done.is_set()
+                        and not server._supervisor_error)
+    from functools import partial
+
+    return ready, ready, partial(finalize, boot_source=source), supervisor_ready
+
+
+def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[[dict], Any]) -> None:
+    """The boot's update verdict: the letter's check record, then the one event a restarting Updates panel settles on
+    (``web/modules/updates.js`` ``restartStatusCanSettle``)."""
+    try:
+        from ouroboros.update_letter import refresh_after_check, runtime_status
+
+        refresh_after_check(runtime_status(update_status))
+    except Exception:
+        log.debug("boot update letter refresh failed", exc_info=True)
+    broadcast_ws_sync({"type": "update_status_ready", "available": bool(update_status.get("available")),
+                       "check_ok": update_status.get("check_ok")})
 
 
 _head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert

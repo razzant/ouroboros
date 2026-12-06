@@ -15,28 +15,29 @@ def _build_registry() -> ToolRegistry:
     return ToolRegistry(repo_dir=tmp, drive_root=tmp)
 
 
-def test_core_surface_includes_user_message_and_media():
-    assert "send_photo" in CORE_TOOL_NAMES
-    assert "send_video" in CORE_TOOL_NAMES
+def test_core_surface_includes_user_message_and_gateway():
     assert "send_user_message" in CORE_TOOL_NAMES
-    assert "send_links" in CORE_TOOL_NAMES
+    assert "call_tool" in CORE_TOOL_NAMES
+    assert "send_photo" not in CORE_TOOL_NAMES  # cold built-in, callable via call_tool
 
 
-def test_initial_tool_schemas_include_media_and_meta_tools():
+def test_initial_tool_schemas_include_standing_and_meta_tools():
     registry = _build_registry()
     names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-    assert "send_photo" in names
-    assert "send_links" in names
+    all_names = {schema["function"]["name"] for schema in registry.schemas()}
+    assert "send_user_message" in names
+    assert "call_tool" in names
     assert "list_available_tools" in names
     assert "enable_tools" in names
+    assert {"send_photo", "send_links"} <= all_names  # still permitted & callable via call_tool
 
 
-def test_non_core_listing_excludes_core_media_tools():
+def test_non_core_listing_excludes_standing_and_lists_cold_tools():
     registry = _build_registry()
     names = {entry["name"] for entry in list_non_core_tools(registry)}
-    assert "send_photo" not in names
-    assert "send_links" not in names
-    assert "plan_task" not in names
+    assert "send_user_message" not in names
+    assert "read_file" not in names
+    assert {"send_photo", "send_links", "plan_task"} <= names
 
 
 def test_loop_bootstraps_from_tool_policy():
@@ -44,33 +45,22 @@ def test_loop_bootstraps_from_tool_policy():
     assert "initial_tool_schemas(tools, context_mode=active_context_mode)" in source
 
 
-def test_advisory_tools_in_core_tool_names():
-    """preflight_review (and its callable advisory_review alias) and
-    review_status must be core tools."""
-    assert "preflight_review" in CORE_TOOL_NAMES
-    assert "advisory_review" in CORE_TOOL_NAMES  # compat alias stays core-callable
-    assert "review_status" in CORE_TOOL_NAMES
-
-
-def test_advisory_tools_in_initial_schemas():
-    """preflight_review and review_status must appear in initial tool schemas;
+def test_advisory_tools_are_callable_on_demand():
+    """preflight_review and review_status are permitted catalog tools (on-demand via call_tool);
     the advisory_review compat alias is callable but never advertised."""
     registry = _build_registry()
-    names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-    assert "preflight_review" in names
-    assert "advisory_review" not in names
-    assert "review_status" in names
+    all_names = {schema["function"]["name"] for schema in registry.schemas()}
+    assert "preflight_review" in all_names
+    assert "advisory_review" not in all_names
+    assert "review_status" in all_names
 
 
-def test_heal_skill_tools_are_core_visible_in_initial_schemas():
-    """Repair prompts must be able to call skill_review and
-    skill_preflight without enable_tools: both are core and in the initial array."""
-    assert "skill_review" in CORE_TOOL_NAMES
-    assert "skill_preflight" in CORE_TOOL_NAMES
+def test_heal_skill_tools_are_permitted_in_catalog():
+    """skill_review and skill_preflight remain permitted in registry.schemas() (callable via call_tool)."""
     registry = _build_registry()
-    names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
-    assert "skill_review" in names
-    assert "skill_preflight" in names
+    all_names = {schema["function"]["name"] for schema in registry.schemas()}
+    assert "skill_review" in all_names
+    assert "skill_preflight" in all_names
 
 
 def test_enable_tools_does_not_duplicate_active_tool_schemas():
@@ -78,19 +68,20 @@ def test_enable_tools_does_not_duplicate_active_tool_schemas():
     tool_schemas = initial_tool_schemas(registry)
     registry._capability_omissions = [{"surface": "mcp", "reason": "resource_blocked", "resource": "network=false"}]
     messages = []
-    tool_schemas, _enabled_extra = loop_mod._setup_dynamic_tools(registry, tool_schemas, messages)
+    # Voice-style binding (gateway=False) loads schemas into tool_schemas without duplicating.
+    tool_schemas, _enabled_extra = loop_mod._setup_dynamic_tools(registry, tool_schemas, messages, gateway=False)
     assert any("[CAPABILITY_OMISSION_MANIFEST]" in str(message.get("content") or "") for message in messages)
     assert all(message.get("role") != "system" for message in messages)
 
-    core_result = registry.execute("enable_tools", {"tools": "preflight_review"})
-    names_after_core = [schema["function"]["name"] for schema in tool_schemas]
-    assert names_after_core.count("preflight_review") == 1
-    assert "Already loaded: preflight_review" in core_result
+    standing_result = registry.execute("enable_tools", {"tools": "read_file"})
+    names_after_standing = [schema["function"]["name"] for schema in tool_schemas]
+    assert names_after_standing.count("read_file") == 1
+    assert "Already loaded: read_file" in standing_result
 
     extra_result = registry.execute("enable_tools", {"tools": "plan_task"})
     names_after_extra = [schema["function"]["name"] for schema in tool_schemas]
     assert names_after_extra.count("plan_task") == 1
-    assert "Already loaded: plan_task" in extra_result
+    assert "Call schemas loaded" in extra_result
 
     extra_again_result = registry.execute("enable_tools", {"tools": "plan_task"})
     names_after_extra_again = [schema["function"]["name"] for schema in tool_schemas]
@@ -110,25 +101,18 @@ def test_nano_initial_view_uses_compact_schema_selection():
     assert len(nano_names) < len(max_names)
 
 
-def test_list_available_tools_lists_names_when_everything_is_resident():
-    """#1262: residency is an attribute of a row, never the answer. A Max task
-    whose whole catalog is loaded still gets the callable names back."""
+def test_list_available_tools_marks_standing_loaded_and_cold_not_loaded():
+    """#1262 + #4736: residency is an attribute of a row, never availability. Standing built-ins
+    are [loaded] and cold built-ins are [not loaded] in Low/Max; voice enable_tools loads them."""
     registry = _build_registry()
     tool_schemas = initial_tool_schemas(registry)
     messages = []
-    loop_mod._setup_dynamic_tools(registry, tool_schemas, messages)
+    loop_mod._setup_dynamic_tools(registry, tool_schemas, messages, gateway=False)
 
     before = registry.execute("list_available_tools", {})
     assert "All tools are already" not in before
-    assert "- builtin:" in before and "Built-in, loaded:" in before
+    assert "- builtin:" in before and "Built-in, loaded:" in before and "Built-in, not loaded:" in before
     assert "plan_task" in before and "read_file" in before
-    assert "not loaded" not in before.split("Namespaces")[1]
-
-    # A schema dropped from the resident list is listed as not loaded (with its
-    # purpose once the namespace is selected); enabling it makes it resident
-    # again without duplicating it.
-    tool_schemas[:] = [s for s in tool_schemas if s["function"]["name"] != "plan_task"]
-    assert "Built-in, not loaded: plan_task" in registry.execute("list_available_tools", {})
     assert "- plan_task [not loaded]: " in registry.execute("list_available_tools", {"namespace": "builtin"})
     assert "Call schemas loaded" in registry.execute("enable_tools", {"tools": "plan_task"})
     after = registry.execute("list_available_tools", {"namespace": "builtin"})
@@ -136,7 +120,7 @@ def test_list_available_tools_lists_names_when_everything_is_resident():
     assert [s["function"]["name"] for s in tool_schemas].count("plan_task") == 1
 
 
-def test_live_extension_tools_are_initial_not_non_core(monkeypatch):
+def test_live_extension_tools_default_on_demand_and_pin_via_setting(monkeypatch):
     from ouroboros import extension_loader
 
     registry = _build_registry()
@@ -154,18 +138,19 @@ def test_live_extension_tools_are_initial_not_non_core(monkeypatch):
     try:
         initial_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
         non_core_names = {entry["name"] for entry in list_non_core_tools(registry)}
-        assert tool_name in initial_names
-        assert tool_name not in non_core_names
+        assert tool_name not in initial_names
+        assert tool_name in non_core_names
+        monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "weather")
+        pinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
+        assert tool_name in pinned_names
     finally:
         with extension_loader._lock:
             extension_loader._tools.pop(tool_name, None)
 
 
-def test_list_skills_is_core_visible_for_repair(tmp_path):
-    """Repair finds list_skills in the catalog, and as a core tool it keeps its place first when a route's schema
-    ceiling cuts the request (``fit_tool_schemas_to_limit`` ranks core names first)."""
+def test_list_skills_is_visible_in_catalog_for_repair(tmp_path):
+    """Repair finds list_skills in the catalog (callable via call_tool)."""
     from ouroboros.tools.registry import ToolRegistry
-    assert "list_skills" in CORE_TOOL_NAMES
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     names = {schema.get("name") or schema.get("function", {}).get("name") for schema in registry.schemas()}
     assert "list_skills" in names

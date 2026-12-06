@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from tests.test_tool_api_v2_public_surface import _registry_under_fake_home
+from tests._fake_home_registry import _registry_under_fake_home
 
 
 @pytest.mark.parametrize("tool", ["run_command", "run_script"])

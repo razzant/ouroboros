@@ -25,12 +25,15 @@ def test_setup_contract_exposes_cyber_pro_as_fourth_access_level():
     assert "nothing blocks" not in cyber["copy"] and "owner-controlled" not in cyber["copy"]
 
 
-def test_policy_projection_distinguishes_restart_and_next_task(monkeypatch):
+def test_policy_projection_distinguishes_restart_and_next_task(tmp_path, monkeypatch):
     import ouroboros.config as config
     import ouroboros.gateway.settings as gateway
 
     config.initialize_runtime_mode_baseline("advanced")
-    monkeypatch.setattr(config, "get_safety_mode", lambda kind="owner": "full")
+    path = tmp_path / "settings.json"
+    path.write_text('{"OUROBOROS_SAFETY_MODE": "light"}', encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "full")
     monkeypatch.setattr(config, "normalize_safety_mode", lambda value: str(value or "full"))
     monkeypatch.setattr(gateway, "_has_started_agent_tasks", lambda: True)
 
@@ -38,7 +41,7 @@ def test_policy_projection_distinguishes_restart_and_next_task(monkeypatch):
         "OUROBOROS_RUNTIME_MODE": "cyber_pro",
         "OUROBOROS_SAFETY_MODE": "light",
         "OUROBOROS_REVIEW_ENFORCEMENT": "blocking",
-    })
+    }, raw={"OUROBOROS_SAFETY_MODE": "light"}, unreadable=False)
 
     assert state["access"] == {
         "configured": "cyber_pro",
@@ -64,13 +67,13 @@ def test_settings_get_exposes_policy_state_in_existing_meta(monkeypatch):
         "OUROBOROS_RUNTIME_MODE": "cyber_pro",
         "OUROBOROS_SAFETY_MODE": "full",
     }
-    monkeypatch.setattr(gateway, "settings_read_view", lambda: (dict(settings), {}))
+    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (dict(settings), {}))
     monkeypatch.setattr(gateway, "apply_runtime_provider_defaults", lambda value: (value, False, []))
     monkeypatch.setattr(gateway, "_build_network_meta", lambda *_args: {})
     monkeypatch.setattr(gateway, "_port_file", lambda _request: SimpleNamespace(exists=lambda: False))
     monkeypatch.setattr(gateway, "_default_port", lambda _request: 8765)
     monkeypatch.setattr(gateway, "_has_started_agent_tasks", lambda: False)
-    monkeypatch.setattr(gateway, "_build_policy_state", lambda _value: {
+    monkeypatch.setattr(gateway, "_build_policy_state", lambda _value, **_: {
         "access": {"configured": "cyber_pro", "effective": "advanced", "current_process": "advanced", "next_task": "cyber_pro", "restart_required": True, "applies": "restart"},
         "supervisor": {"configured": "full", "effective": "full", "current_process": "full", "next_task": "full", "pending": False, "applies": "next_task", "active_task_snapshot": False},
         "running_task_snapshot": False,
@@ -102,10 +105,10 @@ def test_a_managed_deployment_projects_what_its_policy_fixes_and_no_secret(tmp_p
     config.reset_runtime_mode_baseline_for_tests()
     deployment_policy.reset_for_tests()
     try:
-        unmanaged = gateway._build_policy_state({"OUROBOROS_RUNTIME_MODE": "cyber_pro"})
+        unmanaged = gateway._build_policy_state({"OUROBOROS_RUNTIME_MODE": "cyber_pro"}, raw=None, unreadable=False)
         monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
         deployment_policy.reset_for_tests()
-        managed = gateway._build_policy_state({"OUROBOROS_RUNTIME_MODE": "cyber_pro"})
+        managed = gateway._build_policy_state({"OUROBOROS_RUNTIME_MODE": "cyber_pro"}, raw=None, unreadable=True)
     finally:
         deployment_policy.reset_for_tests()
     assert "deployment" not in unmanaged and unmanaged["access"]["effective"] == "cyber_pro"
@@ -119,4 +122,7 @@ def test_a_managed_deployment_projects_what_its_policy_fixes_and_no_secret(tmp_p
         "organization_rules": True, "extensions": None,
     }
     assert (managed["access"]["effective"], managed["supervisor"]["effective"]) == ("advanced", "full")
+    for name in ("supervisor", "consciousness_supervisor"):
+        assert managed[name]["source"] == "deployment_policy"
+        assert managed[name]["next_task"] == "full" and "configured" not in managed[name]
     assert "sk-ant" not in json.dumps(managed) and "Keep customer records" not in json.dumps(managed)

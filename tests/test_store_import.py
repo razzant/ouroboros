@@ -570,7 +570,7 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
     store_import.upgrade_current_schema(tmp_path)
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.conn.execute(index, names).fetchone()[0] == pages
-        assert published == [store_hot_facts.CUSTODY_START_VERSION]
+        assert published == [store.SCHEMA_VERSION] and store.SCHEMA_VERSION >= store_hot_facts.CUSTODY_START_VERSION
 
 
 def test_fresh_import_applies_registration_closures_only_to_the_addressed_store(tmp_path):

@@ -9,7 +9,12 @@ handed off and is checked out as before, the dev branch untouched.
 """
 from __future__ import annotations
 
+import json
+import os
+import pathlib
 import subprocess
+import sys
+import threading
 
 import pytest
 
@@ -34,6 +39,629 @@ def managed(bootstrap, monkeypatch):  # noqa: F811
 
 def _stable(repo) -> str:
     return _git(repo, "rev-parse", "ouroboros-stable")
+
+
+@pytest.fixture
+def colab_boot(managed, monkeypatch):
+    import server
+    from supervisor import git_ops_updates
+
+    repo, drive, _calls, first = managed
+    monkeypatch.delenv("OUROBOROS_MANAGED_BY_LAUNCHER")
+    monkeypatch.delenv("OUROBOROS_MANAGED_REPO_DIR")
+    monkeypatch.setattr(git_ops_updates, "LEGACY_COLAB_REPO_DIR", repo.resolve())
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(server, "DATA_DIR", drive)
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", False)
+    monkeypatch.setattr(git_ops, "BRANCH_STABLE", "ouroboros-stable")
+    meta = repo / ".git" / git_ops.MANAGED_REPO_META_NAME
+    meta.write_text(json.dumps({
+        "schema_version": 1, "colab_source_mode": True, "source_sha": first, "source_branch": "main",
+        "managed_remote_name": "managed", "managed_remote_url": "https://example.test/official.git",
+        "managed_remote_branch": "main", "managed_local_branch": "ouroboros",
+        "managed_local_stable_branch": "ouroboros-stable", "managed_remote_stable_branch": "ouroboros-stable",
+    }), encoding="utf-8")
+    return server, meta, managed
+
+
+def _arm_colab_server_phase(server, monkeypatch, repo, drive, served_sha, ready, bootstrap_ok, *, error=None,
+                           steps_complete=True):
+    from contextlib import nullcontext
+
+    from ouroboros.gateway import update_progress
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import update_merge
+
+    observed = []
+    real_observe = update_progress.observe_boot
+
+    def observe(*args, **kwargs):
+        result = real_observe(*args, **kwargs)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(server, "DATA_DIR", drive)
+    monkeypatch.setattr(server, "_COLAB_BOOT_SOURCE", (repo.resolve(), served_sha))
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", False)
+    monkeypatch.setattr(server, "_bootstrap_ok", bootstrap_ok)
+    monkeypatch.setattr(server, "_supervisor_ready", ready)
+    done = threading.Event()
+    done.set()
+    monkeypatch.setattr(server, "_supervisor_init_done", done)
+    monkeypatch.setattr(server, "_supervisor_stop", threading.Event())
+    monkeypatch.setattr(server, "_supervisor_error", error)
+    monkeypatch.setattr(server, "_restart_requested", threading.Event())
+    monkeypatch.setattr(server, "_exit_signalled", threading.Event())
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
+    document = BootDocument()
+    document.serving()
+    if steps_complete:
+        document.steps_done()
+    monkeypatch.setattr(server.server_boot, "BOOT", document)
+    monkeypatch.setattr(server.store_switch, "capture_history_handoff", nullcontext)
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_progress, "_boot_settled", threading.Event())
+    monkeypatch.setattr(update_progress, "_boot_deferred", [], raising=False)  # absent before the #4742 follow-up
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
+    monkeypatch.setattr(update_progress, "observe_boot", observe)
+    monkeypatch.setattr(update_merge, "external_host_restart_smoke", lambda: {"ok": True})
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_: {})
+    monkeypatch.setattr(server, "broadcast_ws_sync", lambda *_: None)
+    monkeypatch.setattr("ouroboros.update_letter.runtime_status", lambda _: {})
+    monkeypatch.setattr("ouroboros.update_letter.refresh_after_check", lambda _: None)
+    return observed
+
+
+@pytest.mark.parametrize("case", ["legacy_idle", "bound_idle", "applied_legacy_tx", "providerless", "unready", "failed_import",
+                                  "moved_legacy", "ordinary_source", "wrong_source_snapshot", "wrong_executing_repo",
+                                  "not_applied", "pending_store_switch"])
+def test_colab_recovery_point_follows_only_a_ready_smoked_generation(colab_boot, monkeypatch, case):
+    from supervisor import git_ops_updates, update_merge
+
+    server, meta, (repo, drive, calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    assert head != first and not git_ops._is_launcher_managed_repo()
+    if case in {"bound_idle", "pending_store_switch"}:
+        meta.write_text(json.dumps({**json.loads(meta.read_bytes()), "managed_repo_dir": str(repo.resolve())}), encoding="utf-8")
+    elif case == "ordinary_source":
+        meta.unlink()
+    if case in {"bound_idle", "moved_legacy"}:
+        monkeypatch.setattr(git_ops_updates, "LEGACY_COLAB_REPO_DIR", repo / "elsewhere")
+    wrong_boot = case in {"wrong_source_snapshot", "wrong_executing_repo"}
+    if case in {"applied_legacy_tx", "providerless", "unready", "failed_import"} or wrong_boot:
+        stash = {}
+        if wrong_boot:
+            (repo / "owner.txt").write_text("local work, not restored yet\n", encoding="utf-8")
+            status, sha, _error = update_merge.stash_local_changes_for_update("wrong-colab-boot")
+            assert status == "ok" and sha and not (repo / "owner.txt").exists()
+            stash = {"stash_sha": sha}
+            git_ops._write_update_intent({"target_sha": head, "branch": "ouroboros"})
+        update_merge.write_update_tx({
+            "phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first, "merge_commit": head,
+            "target_sha": head, "pre_update_branch": "ouroboros", "pre_restart_smoke": "passed",
+            **stash,
+        })
+        if wrong_boot:
+            markers = [repo / ".git" / name for name in
+                       (update_merge.UPDATE_TX_MARKER_NAME, git_ops.UPDATE_INTENT_MARKER_NAME)]
+            original_markers = [p.read_bytes() for p in markers]
+    if case == "legacy_idle":
+        assert git_ops.import_test()["ok"]
+        monkeypatch.setattr(git_ops_reset, "_SMOKED", {})  # exact durable cache hit on the next generation
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *_: None)
+    if case == "failed_import":
+        _failing_dev_smoke(monkeypatch, repo, head)
+    ok = None
+    if case != "providerless":
+        ok, detail = server._bootstrap_supervisor_repo({})
+        assert ok is (case != "failed_import"), detail
+    if case == "legacy_idle":
+        assert calls == ["smoke"]
+
+    supervisor_ready = threading.Event()
+    if case not in {"unready", "providerless"}:
+        supervisor_ready.set()
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive,
+        first if case == "wrong_source_snapshot" else head, supervisor_ready, ok,
+        error="startup failed" if case == "unready" else None, steps_complete=case != "providerless")
+    if case == "wrong_executing_repo":
+        monkeypatch.setattr(server, "_COLAB_BOOT_SOURCE", ((repo / "other").resolve(), head))
+    settled, sent = [], []
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: settled.append(True))
+    monkeypatch.setattr(server, "broadcast_ws_sync", sent.append)
+    if case == "providerless":
+        initialized = threading.Event()
+        initialized.set()
+        monkeypatch.setattr(server, "_supervisor_init_done", initialized)
+
+        def publish_after_init(_timeout):
+            assert initialized.is_set() and not observed and calls == []
+            supervisor_ready.set()  # _after_extensions publishes readiness later
+            server.server_boot.BOOT.steps_done()
+            return False
+
+        monkeypatch.setattr(server._supervisor_stop, "wait", publish_after_init)
+    if case == "not_applied":
+        monkeypatch.setattr(update_merge, "_finalize_managed_update_locked", lambda _ready: {
+            "finalized": True, "observed": {"outcome": "not_applied", "commit": head},
+        })
+    if case == "pending_store_switch":
+        # A ready generation with independent smoke may still observe an open store transition.
+        # It may settle its local Git boot but must not change the intent or endorse a recovery point.
+        store_switch = server.store_switch
+        store_switch.record_switch_intent(drive, target_sha=first, target_ref=first, reason="test", door="update_replace")
+        switch_intent = drive / store_switch.INTENT_REL
+        pending = switch_intent.read_bytes()
+    server._boot_managed_update_tasks()
+    assert len(observed) == 1
+    if case == "pending_store_switch":
+        assert observed[0] == {"finalized": False, "reason": "no pending update"}
+        assert calls == ["smoke"] and switch_intent.read_bytes() == pending
+    if case == "providerless":
+        assert observed[0].get("finalized") is True and calls == ["smoke"]
+    if wrong_boot:
+        assert observed[0] == {"finalized": False, "reason": "colab_boot_source_mismatch"}
+        assert [p.read_bytes() for p in markers] == original_markers
+        assert not (repo / "owner.txt").exists() and sha in _git(repo, "stash", "list", "--format=%H")
+        # Unproven source: nothing settles, yet the panel's wait for this boot's status is released.
+        assert not settled and [m["type"] for m in sent] == ["update_status_ready"]
+    promotes = case in {"legacy_idle", "bound_idle", "applied_legacy_tx", "providerless"}
+    assert _stable(repo) == (head if promotes else first)
+    assert _git(repo, "rev-parse", "HEAD") == head and "reset" not in calls
+    tx = update_merge.read_update_tx()
+    assert bool(tx) is (wrong_boot or case in {"unready", "failed_import"})
+    if case in {"unready", "failed_import"}:
+        assert tx.get("boot_attempts", 0) == 1
+
+
+@pytest.mark.parametrize("outcome", ["ready", "stopped", "store_failed_twice", "smoke_failed_twice", "supervisor_failed_twice"])
+def test_colab_landed_update_waits_for_the_document_and_counts_confirmed_boot_failures(colab_boot, monkeypatch, outcome):
+    from ouroboros import server_boot, server_liveness
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    git_ops._write_update_intent({"target_sha": head, "branch": "ouroboros"})
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first,
+        "merge_commit": head, "target_sha": head, "pre_update_branch": "ouroboros", "pre_restart_smoke": "passed",
+    })
+    tx = update_merge._update_tx_marker_path()
+    intent = repo / ".git" / git_ops.UPDATE_INTENT_MARKER_NAME
+    files = (repo / "value.txt", tx, intent)
+    original = [path.read_bytes() for path in files]
+    rollback = []
+
+    def rollback_probe(_tx, reason):
+        rollback.append(reason)
+        return False, "rollback selected", {}
+
+    monkeypatch.setattr(update_merge, "_boot_smoke_rollback", rollback_probe)
+    if outcome == "smoke_failed_twice":
+        _failing_dev_smoke(monkeypatch, repo, head)
+
+    for boot_number in range(2 if outcome.endswith("_twice") else 1):
+        ready = threading.Event()
+        if outcome not in {"store_failed_twice", "supervisor_failed_twice"}:
+            ready.set()
+        error = "supervisor initialization failed" if outcome == "supervisor_failed_twice" else None
+        observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, head, ready, None, error=error, steps_complete=False)
+        document = server_boot.BOOT
+        stop = server._supervisor_stop
+        completed = []
+        before_boot = [path.read_bytes() for path in files]
+
+        def complete_boot(_timeout):
+            assert [path.read_bytes() for path in files] == before_boot
+            assert _stable(repo) == first and not observed
+            assert document.phase(supervisor_done=server._supervisor_init_done.is_set()) == "serving"
+            completed.append(True)
+            if outcome == "stopped":
+                stop.set()
+                return True
+
+            def optional_step():
+                raise RuntimeError("optional MCP is unavailable")
+
+            server_liveness.run_boot_steps([
+                ("mcp", optional_step),
+                ("store", lambda: server_boot.wait_store_published(drive, stop, document)),
+                ("supervisor_outcome", lambda: server_boot.wait_supervisor_outcome(ready, lambda: error, stop, document)),
+            ], stop=stop, document=document)
+            return False
+
+        status = "error" if outcome == "store_failed_twice" else "published"
+        monkeypatch.setattr(server.store_switch, "wait_ready", lambda *_a, **_kw: {"status": status})
+        monkeypatch.setattr(stop, "wait", complete_boot)
+        if not ready.is_set():
+            # The existing coordinator's wait short-circuits on the failed document.
+            monkeypatch.setattr(ready, "wait", lambda _seconds: False)
+        server._boot_managed_update_tasks()
+        assert completed == [True]  # a task-ready flag alone did not reach the finalizer
+        if outcome != "stopped":
+            assert document.snapshot(jobs=False)["steps"][0]["state"] == "failed"  # optional failure did not fail the phase
+        if outcome in {"stopped", "store_failed_twice"}:
+            assert not observed and not rollback and not calls
+            assert [path.read_bytes() for path in files] == original and _stable(repo) == first
+        elif outcome == "ready":
+            assert len(observed) == 1 and observed[0]["finalized"] is True
+            assert not tx.exists() and not intent.exists() and _stable(repo) == head
+        elif boot_number == 0:
+            assert len(observed) == 1 and update_merge.read_update_tx()["boot_attempts"] == 1 and not rollback
+        else:
+            assert len(observed) == 1 and rollback == ["post_boot_smoke_failed"] and _stable(repo) == first
+
+
+@pytest.mark.parametrize("entry", ["module", "module_url", "script", "web", "stale_script", "worker"])
+def test_colab_server_attests_before_other_body_imports(colab_boot, monkeypatch, tmp_path, entry):
+    """Real interpreter entries, inert CLI/server. A local ref moves in the very first imported body module.
+
+    ``server.py`` and ``ouroboros-web`` compile ``server.py`` before the package: that loaded code must be the
+    witnessed commit's ``server.py``, or there is no witness."""
+    import ouroboros
+    from ouroboros import server_process
+
+    server, _meta, (repo, _drive, _calls, _first) = colab_boot
+    script = repo / "server.py"
+    script.write_text("import json, ouroboros\nprint(json.dumps(ouroboros._SERVER_ENTRY_SOURCE))\n", encoding="utf-8")
+    _git(repo, "add", "server.py")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "server entry")
+    if entry == "stale_script":  # the bytes that run are not the commit HEAD names
+        script.write_text(script.read_text(encoding="utf-8") + "STALE = True\n", encoding="utf-8")
+    before = _git(repo, "rev-parse", "HEAD")
+    after = _git(repo, "commit-tree", "HEAD^{tree}", "-p", before, "-m", "next checkout")
+    package = repo / "ouroboros"
+    package.mkdir(exist_ok=True)
+    (package / "__init__.py").write_bytes(pathlib.Path(ouroboros.__file__).read_bytes())
+    (package / "version.py").write_text("import subprocess\n"
+        f"subprocess.run(['git', 'update-ref', 'HEAD', '{after}', '{before}'], check=True)\n"
+        "def get_version(): return 'fixture'\n", encoding="utf-8")
+    (package / "cli.py").write_text("import server\n", encoding="utf-8")
+    web = tmp_path / "bin" / "ouroboros-web"  # the console script pip writes for server:executable_main
+    web.parent.mkdir()
+    web.write_text("import server\n", encoding="utf-8")
+    args = {"module": ["-m", "ouroboros.cli", "server", "--no-ui"],
+            "module_url": ["-m", "ouroboros.cli", "--url", "http://127.0.0.1:1", "server"],
+            "script": [str(script)], "stale_script": [str(script)], "web": [str(web)],
+            "worker": ["-c", "import runpy,sys; sys.argv=['server.py']; runpy.run_path('server.py')"]}[entry]
+    fact = json.loads(subprocess.check_output([sys.executable, "-S", *args], cwd=repo,
+                      env={**os.environ, "PYTHONPATH": str(repo), "PYTHONDONTWRITEBYTECODE": "1"}, text=True))
+    assert fact == (None if entry in {"worker", "stale_script"} else [str(repo.resolve()), before])
+    assert _git(repo, "rev-parse", "HEAD") == after
+    monkeypatch.setattr(ouroboros, "_SERVER_ENTRY_SOURCE", tuple(fact) if fact else None)
+
+    def capture(read):  # the generation-baseline owner's post-import read, then this boot's confirmation
+        return lambda _repo, confirm=None: confirm(read)
+
+    served = before if fact else ""
+    assert server.server_boot.colab_boot_source(str(script), repo, capture(after)) == (repo.resolve(), "")
+    assert server.server_boot.colab_boot_source(str(script), repo, capture(before)) == (repo.resolve(), served)
+    monkeypatch.setattr(ouroboros, "_SERVER_ENTRY_SOURCE", (str(repo.resolve()), after))
+    # An unreadable ref store (reftable) gets one bounded rev-parse, not a guess.
+    assert server.server_boot.colab_boot_source(str(script), repo, capture("")) == (repo.resolve(), after)
+    # The running SHA the panel and update facts read is the confirmed one, published by the baseline owner.
+    monkeypatch.setattr(server_process, "_source_baseline", None)
+    monkeypatch.setattr(ouroboros, "_SERVER_ENTRY_SOURCE", tuple(fact) if fact else None)
+    confirmed = server.server_boot.colab_boot_source(str(script), repo, server_process.capture_server_source_baseline)
+    assert confirmed == (repo.resolve(), "") and server_process.server_source_baseline() == ""
+
+
+@pytest.mark.parametrize("providerless", [False, True])
+def test_colab_adoption_requires_supervisor_bootstrap(colab_boot, monkeypatch, providerless):
+    server, _meta, (repo, drive, calls, _first) = colab_boot
+    ready = threading.Event()
+    ready.set()  # the providerless store also raises this latch
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, _git(repo, "rev-parse", "HEAD"), ready,
+                                       None if providerless else True)
+    settlements = []
+    monkeypatch.setattr(server.body_adoption, "read", lambda _: {"phase": "switched"})
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, supervisor_ready: settlements.append(supervisor_ready))
+    server._boot_managed_update_tasks()
+    assert observed and settlements == [not providerless]
+    assert calls == (["smoke"] if providerless else [])
+
+
+@pytest.mark.parametrize("generation", ["succeeds_after_a_failed_smoke", "succeeds_after_an_unrun_smoke", "bootstrap_fails",
+                                        "bootstrap_fails_during_an_unrun_smoke", "fails_before_ready", "stops"])
+def test_colab_providerless_smoke_defers_to_a_supervisor_onboarding_starts(colab_boot, monkeypatch, generation):
+    """#4742 follow-up: setup saves a provider while the providerless boot smokes its checkout, and starts a supervisor
+    (``_start_supervisor_if_needed`` clears its latches). That generation's real outcome decides the pending update:
+    a bootstrap that passes over a failed smoke, a failed bootstrap, an init error before ready; a stop hands over.
+    A smoke that could not even start its subprocess ("unrun") hides neither a supervisor still starting nor one that
+    finished meanwhile."""
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, _calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    update_merge.write_update_tx({"phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first,
+        "pre_update_branch": "ouroboros", "merge_commit": head, "target_sha": head, "pre_restart_smoke": "passed"})
+    tx = update_merge._update_tx_marker_path().read_bytes()
+    ready = threading.Event()
+    ready.set()  # the providerless store raised it
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, head, ready, None)
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *_: None)
+    real_smoke, started = git_ops.import_test, []
+
+    def smoke_while_setup_starts_a_supervisor(*args, **kwargs):
+        if started:
+            return real_smoke(*args, **kwargs)
+        started.append(True)
+        monkeypatch.setattr(server, "_bootstrap_ok", None)
+        server._supervisor_ready.clear()
+        server._supervisor_init_done.clear()
+        if generation == "bootstrap_fails_during_an_unrun_smoke":  # that supervisor finished before the smoke failed
+            monkeypatch.setattr(server, "_bootstrap_ok", False)
+            server._supervisor_ready.set()
+            server._supervisor_init_done.set()
+        if "unrun" in generation:
+            raise OSError("test: the import subprocess could not start")
+        return {"ok": generation != "succeeds_after_a_failed_smoke"}
+
+    def generation_outcome(_timeout):  # the gate's wait while that generation initializes
+        assert started and not observed
+        if generation == "stops":
+            server._restart_requested.set()
+            return False
+        if generation == "fails_before_ready":
+            monkeypatch.setattr(server, "_supervisor_error", "Supervisor init failed: store")
+        else:  # _run_supervisor: its real bootstrap of this tree; a failed one still reaches the loop
+            ok = generation.startswith("succeeds")
+            if ok:
+                ok, detail = server._bootstrap_supervisor_repo({})
+                assert ok, detail
+            monkeypatch.setattr(server, "_bootstrap_ok", ok)
+            server._supervisor_ready.set()
+        server._supervisor_init_done.set()
+        return False
+
+    monkeypatch.setattr(git_ops, "import_test", smoke_while_setup_starts_a_supervisor)
+    monkeypatch.setattr(server._supervisor_stop, "wait", generation_outcome)
+    server._boot_managed_update_tasks()
+    if generation == "stops":
+        assert not observed and update_merge._update_tx_marker_path().read_bytes() == tx and _stable(repo) == first
+        return
+    succeeded = generation.startswith("succeeds")
+    assert len(observed) == 1 and observed[0].get("finalized") is succeeded
+    assert _stable(repo) == (head if succeeded else first)
+    assert (update_merge.read_update_tx() or {}).get("boot_attempts", 0) == (0 if succeeded else 1)
+
+
+def test_colab_providerless_smoke_that_cannot_run_leaves_update_alone_once(colab_boot, monkeypatch):
+    """#4742 follow-up: no supervisor, and the providerless smoke could not start its subprocess. That is an unknown
+    outcome, not a failed boot: Update stays alone (no finalize, no spent attempt), the smoke is not repeated, and
+    the serving generation's status reports the deferral for a restarting panel."""
+    from ouroboros.gateway import update_progress
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, _calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    update_merge.write_update_tx({"phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first,
+        "pre_update_branch": "ouroboros", "merge_commit": head, "target_sha": head, "pre_restart_smoke": "passed"})
+    tx = update_merge._update_tx_marker_path().read_bytes()
+    ready = threading.Event()
+    ready.set()  # the providerless store raised it
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, head, ready, None)
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *_: None)
+    attempts = []
+
+    def unrunnable():
+        attempts.append(True)
+        raise OSError("test: the import subprocess could not start")
+
+    monkeypatch.setattr(git_ops, "import_test", unrunnable)
+    server._boot_managed_update_tasks()
+    assert attempts == [True] and not observed and update_merge._update_tx_marker_path().read_bytes() == tx
+    assert _stable(repo) == first and update_progress.boot_deferred() is True
+
+
+@pytest.mark.parametrize("generation", ["store_failed", "stopping"])
+def test_colab_store_failure_releases_a_restarting_panel_without_reading_it(colab_boot, monkeypatch, generation):
+    """#4742 follow-up: the store never published while the server keeps serving. Update stays alone (no finalize,
+    no spent attempt, the stash kept) and nothing reads Git, the letter or its record. The serving generation's
+    status then reports the deferral, behind the ordinary invalidation cue, for a panel holding "Restarting…" that
+    reads it now or after a later reconnect; once it stops, it reports nothing. A stopping generation hands over."""
+    from ouroboros import update_letter
+    from ouroboros.gateway import update_progress
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, _calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "owner.txt").write_text("local work\n", encoding="utf-8")
+    status, sha, _error = update_merge.stash_local_changes_for_update("store-failed-boot")
+    assert status == "ok" and sha
+    update_merge.write_update_tx({"phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first,
+        "pre_update_branch": "ouroboros", "merge_commit": head, "target_sha": head, "pre_restart_smoke": "passed",
+        "stash_sha": sha})
+    tx = update_merge._update_tx_marker_path().read_bytes()
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, head, threading.Event(), None)
+    server.server_boot.BOOT.fail("current-facts store not published: import_failed")
+    if generation == "stopping":
+        server._restart_requested.set()
+    sent, touched, settled, cues = [], [], [], []
+    monkeypatch.setattr(server, "broadcast_ws_sync", sent.append)
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: cues.append(update_progress.boot_deferred()))
+    for owner, name in ((git_ops, "compute_managed_update_status"), (update_letter, "refresh_after_check"),
+                        (update_letter, "runtime_status"), (update_letter, "read_record")):
+        monkeypatch.setattr(owner, name, lambda *_a, _name=name, **_kw: touched.append(_name))
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: settled.append(True))
+    server._boot_managed_update_tasks()
+    assert not observed and not settled and not touched and update_merge._update_tx_marker_path().read_bytes() == tx
+    assert sha in _git(repo, "stash", "list", "--format=%H") and _stable(repo) == first
+    assert sent == [] and cues == ([] if generation == "stopping" else [True])
+    assert update_progress.boot_deferred() is (generation != "stopping")
+    server._exit_signalled.set()
+    assert update_progress.boot_deferred() is False  # a stopping generation supplies no result
+
+
+def _switched_adoption(monkeypatch, repo, drive, *, attested):
+    """A ``switched`` handoff on this checkout (the candidate is HEAD) whose kept later edit is a server-side file, and,
+    when ``attested``, what the package-init hook records in the process the switch helper handed it to
+    (``body_switch._attest_loaded``, the real one). A direct start no helper handed over records nothing."""
+    from ouroboros import body_adoption, body_switch
+
+    head = _git(repo, "rev-parse", "HEAD")
+    row = {"path": "value.txt", "old_sha": _git(repo, "rev-parse", "HEAD~1:value.txt"), "old_mode": "100644",
+           "new_sha": _git(repo, "rev-parse", "HEAD:value.txt"), "new_mode": "100644"}
+    helper = body_adoption.helper_dir(drive)
+    helper.mkdir(parents=True, exist_ok=True)
+    body_switch.write_handoff(str(helper), {
+        "id": "adoption-1", "phase": "switched", "cand": head, "old": _git(repo, "rev-parse", "HEAD~1"),
+        "repo_dir": str(repo.resolve()), "branch": "ouroboros", "switch": [row], "tests": {"tier": "focused"},
+        "events": []})
+    (repo / "value.txt").write_text("the owner's later edit\n", encoding="utf-8")  # kept by the switch: no witness
+    monkeypatch.setattr(sys, "_ouroboros_body_generation", None, raising=False)
+    if attested:
+        body_switch._attest_loaded(str(repo), body_adoption.read(drive))
+        assert sys._ouroboros_body_generation == {"adoption_id": "adoption-1", "sha": head, "later_edits": ["value.txt"]}
+    return head
+
+
+@pytest.mark.parametrize("case", ["adopted", "unattested", "no_provider", "supervisor_failed", "store_failed"])
+def test_colab_adoption_without_a_source_witness_waits_for_its_generation_and_its_own_attestation(
+        colab_boot, monkeypatch, case):
+    """An adoption whose kept later edit leaves the entry unwitnessed is settled after the REAL supervisor outcome (the
+    boot's services come first; nothing reaches the settlement unready) and by adoption's own loaded-generation check.
+    The managed Update keeps its source check: the switched handoff refuses its lock, and a source mismatch never
+    settles. A direct start no helper handed over, a providerless generation, a failed one and an unpublished store
+    adopt nothing."""
+    from ouroboros import body_adoption
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, calls, first) = colab_boot
+    _switched_adoption(monkeypatch, repo, drive, attested=case != "unattested")
+    ready = threading.Event()
+    real_settle = body_adoption.settle_on_boot
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, "", ready,
+                                       None if case == "no_provider" else True)
+    settled = []
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot",
+                        lambda *a, **kw: settled.append((kw["supervisor_ready"], real_settle(*a, **kw))))
+    monkeypatch.setattr("ouroboros.review_overrides.landed_line", lambda *_a, **_kw: "")
+    if case == "no_provider":
+        ready.set()  # the providerless recovery raised it
+    elif case == "store_failed":
+        server.server_boot.BOOT.fail("current-facts store not published: import_failed")
+    else:
+        server._supervisor_init_done.clear()  # the services run first; the supervisor is still initializing
+
+        def generation_outcome(_timeout):
+            assert not settled and not observed
+            if case == "supervisor_failed":
+                monkeypatch.setattr(server, "_supervisor_error", "Supervisor init failed: bootstrap")
+            else:
+                ready.set()
+            server._supervisor_init_done.set()
+            return False
+
+        monkeypatch.setattr(server._supervisor_stop, "wait", generation_outcome)
+    server._boot_managed_update_tasks()
+    assert not update_merge.read_update_tx() and calls == [] and _stable(repo) == first
+    if case == "store_failed":
+        assert not observed and not settled and body_adoption.read(drive)["phase"] == "switched"
+        return
+    # The switched handoff owns the checkout: the update lock refuses before the source check, so no Update rides this
+    # unwitnessed boot, and only that refusal (never a source mismatch) reaches the adoption's own settlement.
+    assert observed == [{"finalized": False, "reason": "managed update lock unavailable"}]
+    [(supervisor_ready, result)] = settled
+    if case == "adopted":
+        assert supervisor_ready is True and result["outcome"] == "adopted" and body_adoption.read(drive) == {}
+        assert "Later local edits were kept at: value.txt" in result["note"]
+        return
+    assert supervisor_ready is (case == "unattested") and result.get("outcome") != "adopted"
+    assert body_adoption.read(drive)["phase"] == "switched"
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_colab_recovery_point_settles_before_the_next_apply(colab_boot, monkeypatch, pending):
+    from supervisor import update_merge
+
+    server, _meta, (repo, drive, _calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    if pending:
+        update_merge.write_update_tx({"phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": first,
+            "pre_update_branch": "ouroboros", "merge_commit": head, "target_sha": head, "pre_restart_smoke": "passed"})
+    ready = threading.Event()
+    ready.set()
+    observed = _arm_colab_server_phase(server, monkeypatch, repo, drive, head, ready, None)
+    original_release, released = update_merge.release_update_lock, []
+
+    def next_writer(fh):
+        original_release(fh)
+        released.append(_stable(repo))
+        git_ops._write_update_intent({"branch": "ouroboros", "target_sha": first})
+
+    monkeypatch.setattr(update_merge, "release_update_lock", next_writer)
+    server._boot_managed_update_tasks()
+    assert len(observed) == 1 and observed[0]["finalized"] is pending
+    assert released == [head] and _stable(repo) == head and git_ops._read_update_intent()["target_sha"] == first
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_colab_owner_restart_does_not_replay_a_landed_replace(colab_boot, bound):
+    from ouroboros.server_restart import _safe_restart_serialized
+    from supervisor import update_merge
+
+    _server, meta, (repo, _drive, calls, first) = colab_boot
+    if bound:
+        meta.write_text(json.dumps({**json.loads(meta.read_bytes()), "managed_repo_dir": str(repo.resolve())}), encoding="utf-8")
+    head = _git(repo, "rev-parse", "HEAD")
+    update_merge.write_update_tx({"phase": "pending_boot_smoke", "strategy": "replace",
+                                  "pre_update_sha": first, "pre_update_branch": "ouroboros",
+                                  "target_sha": head, "merge_commit": head, "pre_restart_smoke": "passed"})
+    git_ops._write_update_intent({"target_sha": head, "target_ref": "managed/ouroboros", "branch": "ouroboros"})
+    tracked, untracked = repo / "value.txt", repo / "new.txt"
+    tracked.write_bytes(b"index edit\n")
+    _git(repo, "add", "value.txt")
+    tracked.write_bytes(b"working edit after Apply\n")
+    untracked.write_bytes(b"new work after Apply\n")
+    tracked_files = (tracked, untracked, update_merge._update_tx_marker_path(),
+                     repo / ".git" / git_ops.UPDATE_INTENT_MARKER_NAME)
+    original = [path.read_bytes() for path in tracked_files]
+    index = _git(repo, "ls-files", "--stage")
+
+    assert _safe_restart_serialized(git_ops.safe_restart, reason="owner_restart", unsynced_policy="rescue_and_reset")[0]
+
+    assert "reset" not in calls and _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "symbolic-ref", "--short", "HEAD") == "ouroboros"
+    assert [path.read_bytes() for path in tracked_files] == original
+    # An observation can refresh the stat cache; compare the indexed content itself.
+    assert _git(repo, "ls-files", "--stage") == index and _git(repo, "show", ":value.txt") == "index edit"
+
+
+def test_direct_colab_restart_keeps_work_and_foreign_record_keeps_pending_evidence(colab_boot):
+    from ouroboros.server_restart import _safe_restart_serialized
+    from supervisor import update_merge
+
+    _server, meta, (repo, _drive, calls, first) = colab_boot
+    head = _git(repo, "rev-parse", "HEAD")
+    tracked, untracked = repo / "value.txt", repo / "new.txt"
+    tracked.write_bytes(b"staged\n")
+    _git(repo, "add", "value.txt")
+    tracked.write_bytes(b"unstaged\n")
+    untracked.write_bytes(b"untracked\n")
+    index = _git(repo, "ls-files", "--stage")
+    assert _safe_restart_serialized(git_ops.safe_restart, reason="owner_restart", unsynced_policy="rescue_and_reset")[0]
+    assert tracked.read_bytes() == b"unstaged\n" and untracked.read_bytes() == b"untracked\n"
+    assert _git(repo, "ls-files", "--stage") == index and "reset" not in calls
+    assert _git(repo, "rev-parse", "HEAD") == head and _stable(repo) == first
+
+    meta.write_text(json.dumps({**json.loads(meta.read_bytes()), "managed_repo_dir": str(repo / "other")}), encoding="utf-8")
+    tx = repo / ".git" / update_merge.UPDATE_TX_MARKER_NAME
+    tx.write_text("{", encoding="utf-8")
+    armed = repo / ".git" / git_ops.UPDATE_INTENT_MARKER_NAME
+    armed.write_text(json.dumps({"target_sha": first, "branch": "ouroboros"}), encoding="utf-8")
+    original = armed.read_bytes()
+    assert update_merge.active_update_tx() == {} and git_ops._read_update_intent() == {}
+    assert git_ops._clear_update_intent() is False and update_merge.clear_update_tx() is False
+    assert not git_ops.checkout_and_reset("ouroboros", reason="ui_update_apply")[0]
+    assert _safe_restart_serialized(git_ops.safe_restart, reason="owner_restart", unsynced_policy="rescue_and_reset")[0]
+    assert tx.read_text(encoding="utf-8") == "{" and armed.read_bytes() == original
+    assert _git(repo, "rev-parse", "HEAD") == head and _git(repo, "ls-files", "--stage") == index and "reset" not in calls
+    assert not git_ops.compute_managed_update_status(fetch=True)["managed"]
+    assert not update_merge.plan_managed_update_merge(fetch=True)["available"]
+    assert git_ops.prepare_managed_update(expected_base_sha=head, expected_target_sha=first)[1]["reason"] == "foreign_colab_checkout"
+    assert update_merge.finalize_managed_update_on_boot()["reason"] == "foreign_colab_checkout"
 
 
 def test_a_ready_boot_moves_the_recovery_point_to_the_commit_its_smoke_proved(managed):

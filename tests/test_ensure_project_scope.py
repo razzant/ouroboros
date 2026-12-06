@@ -37,23 +37,27 @@ def test_invalid_id_is_refused(tmp_path, value):
     assert not ctx.pending_events
 
 
-def test_unreadable_binding_is_unknown_not_permission_to_move(tmp_path):
-    """The binding store itself is damaged (torn, or a file that cannot be opened), whichever reader placement uses:
-    refused, nothing emitted. The same move over a store that reads and names no binding for this work proceeds to
-    its routing event."""
-    from ouroboros.projects_registry import _bindings_path, create_project
+def test_unreadable_binding_is_unknown_not_permission_to_move(tmp_path, monkeypatch):
+    """The bindings cannot be read now (their import recorded failed, or the store that holds them cannot answer),
+    whichever reader placement uses: refused, nothing emitted. The same move over bindings that read and name no
+    binding for this work proceeds to its routing event."""
+    from ouroboros import store
+    from ouroboros.projects_registry import create_project
+    from tests._bindings import break_bindings, heal_bindings
 
-    create_project(tmp_path, "room")  # a registry that reads: only the binding store differs between the moves
+    create_project(tmp_path, "room")  # a registry that reads: only the bindings differ between the moves
     ctx = context(tmp_path)
-    store = _bindings_path(tmp_path)
-    store.write_text("{torn", encoding="utf-8")
+    break_bindings(tmp_path)
     assert "SCOPE_REJECTED" in _move_to_project(ctx, project_name="Room")
-    store.unlink()
-    store.mkdir()  # a directory where the store belongs: opening it fails with an OSError on every platform
-    assert "SCOPE_REJECTED" in _move_to_project(ctx, project_name="Room")
+    heal_bindings(tmp_path)
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("test: the store that holds the bindings cannot answer now")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "open_store", busy)
+        assert "SCOPE_REJECTED" in _move_to_project(ctx, project_name="Room")
     assert not ctx.pending_events and ctx.project_id == "old"
-    store.rmdir()
-    store.write_text('{"bindings": {}}', encoding="utf-8")
     assert _move_to_project(ctx, project_name="Room").startswith("SCOPE_UNCONFIRMED")
     assert [event["type"] for event in ctx.pending_events] == ["ensure_project_scope"] and ctx.project_id == "old"
 

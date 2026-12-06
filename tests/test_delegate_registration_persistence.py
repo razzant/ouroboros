@@ -82,6 +82,101 @@ def test_directory_copy_apply_key_survives_replay_and_duplicate_started(tmp_path
     assert custody.undisposed_patches(tmp_path, {restored.run_id: restored}) == []
 
 
+def test_directory_copy_refusals_keep_receipts_written_paths_and_spent_key(tmp_path):
+    """Confirmed refusals resolve their intents with the engine's receipts; the paths they wrote and the count of
+    keys they spent accumulate in custody and survive replay and a duplicate STARTED. An older host's refusal row
+    names no key, so it spends none, and nothing it wrote is named, so what remains becomes unknown."""
+    row = custody.RunCustody(run_id="copy-refused", task_id="t", route_id="r", model="m",
+                            resource_ref={"workspace_kind": "directory", "strategy": "copy"})
+    custody.record_started(tmp_path, row)
+    receipts = []
+    for key, written in (("apply-1", ["b.txt"]), ("apply-1:1", ["a.txt", "b.txt"])):
+        assert custody.record_patch_apply_started(tmp_path, row, apply_idempotency_key=key)
+        receipts.append({"mode": "apply", "applied": False, "refused": True, "appliedPaths": written})
+        assert custody.record_patch_apply_resolved(tmp_path, row, reason="engine_refused", engine_receipt=receipts[-1],
+                                                   apply_idempotency_key=key, applied_paths=written)
+    assert custody.record_patch_apply_started(tmp_path, row, apply_idempotency_key="apply-1:2")
+    assert custody.record_patch_apply_resolved(tmp_path, row, reason="engine_refused")  # an older host's row
+    assert row.patch_applied_paths == ["a.txt", "b.txt"] and row.patch_apply_refusals == 2 and row.patch_apply_unknown
+    custody.record_started(tmp_path, custody.RunCustody(
+        run_id="copy-refused", task_id="t", route_id="r", model="m"))
+    restored = custody.replay(tmp_path)["copy-refused"]
+    assert not restored.patch_apply_pending and restored.patch_apply_key == "apply-1:2"
+    assert restored.patch_applied_paths == ["a.txt", "b.txt"] and restored.patch_apply_refusals == 2
+    assert restored.patch_apply_unknown
+    resolved = [item for item in custody.custody_rows(tmp_path) if item["type"] == custody.PATCH_APPLY_RESOLVED]
+    assert [item.get("engine_receipt") for item in resolved] == [*receipts, None]
+
+
+def test_a_folder_copy_keeps_its_open_request_unfinished_paths_and_spent_discard_keys(tmp_path):
+    """A folder copy's open intent keeps its exact request and selection; a refusal keeps what it may have left
+    unfinished and that what it found in place only the engine's record names; each discard key the engine answered
+    for good is spent once, a replayed row spending nothing more. All of it survives replay, a duplicate STARTED and a
+    fresh decode of the stored row."""
+    from ouroboros.delegate_custody_current import _decode
+
+    row = custody.RunCustody(run_id="copy-facts", task_id="t", route_id="r", model="m",
+                            resource_ref={"workspace_kind": "directory", "strategy": "copy"})
+    custody.record_started(tmp_path, row)
+    request = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["box/notes", "created.txt"]}
+    assert custody.record_patch_apply_started(tmp_path, row, apply_idempotency_key="k:0", apply_request=request,
+                                              apply_selection=["box/notes", "created.txt"])
+    assert row.patch_apply_pending and row.patch_delivery == {"request": request, "selection": ["box/notes", "created.txt"]}
+    assert custody.record_patch_apply_resolved(tmp_path, row, reason="engine_refused", apply_idempotency_key="k:0",
+                                               applied_paths=["created.txt"], uncertain_paths=["box/notes"],
+                                               engine_receipt={"applied": False, "refused": True})
+    for attempt in (0, 0, 1):  # the second row replays the first and spends nothing more
+        assert custody._record(tmp_path, row, custody.PATCH_DISCARD_REFUSED, discard_attempt=attempt, engine_answer={})
+    custody.record_started(tmp_path, custody.RunCustody(run_id="copy-facts", task_id="t", route_id="r", model="m"))
+    restored = custody.replay(tmp_path)["copy-facts"]
+    assert restored.patch_delivery == {"request": request, "selection": ["box/notes", "created.txt"],
+                                       "uncertain": ["box/notes"], "made": [], "unread": True, "discards": 2}
+    assert restored.patch_applied_paths == ["created.txt"] and restored.patch_apply_refusals == 1
+    assert not restored.patch_apply_pending and _decode(vars(restored)).patch_delivery == restored.patch_delivery
+
+
+def test_what_older_folder_copy_applies_delivered_is_never_known_from_their_writes_alone(tmp_path):
+    """An older host's partial delivery names what it wrote in its receipt, never what its selection found already
+    holding the run's result: it keeps its writes and its intent's key, which alone can prove its request. A row an
+    older reducer kept (only its last key) names nothing, and that unknown is for good: a later list does not clear
+    it. This host's partial delivery names every change it covered (``delivered_paths``). The stored facts survive a
+    fresh decode; a copy with no apply attempted, or disposed, owes nothing."""
+    from ouroboros.delegate_custody_current import _decode
+
+    current = custody.RunCustody(run_id="copy-current", task_id="t", route_id="r", model="m",
+                                resource_ref={"workspace_kind": "directory", "strategy": "copy"})
+    custody.record_started(tmp_path, current)
+    assert custody.record_patch_apply_started(tmp_path, current, apply_idempotency_key="this:0")
+    assert custody.record_patch_apply_resolved(tmp_path, current, reason="engine_partial_delivery", applied_paths=[],
+                                               delivered_paths=["held.txt"], engine_receipt={"applied": True})
+    restored = custody.replay(tmp_path)["copy-current"]
+    assert restored.patch_applied_paths == ["held.txt"] and not restored.patch_apply_unknown
+    row = custody.RunCustody(run_id="copy-older", task_id="t", route_id="r", model="m",
+                            resource_ref={"workspace_kind": "directory", "strategy": "copy"})
+    custody.record_started(tmp_path, row)
+    for key, receipt in (("older-1", {"applied": True, "appliedPaths": ["a.txt"]}), ("older-2", {"applied": True})):
+        assert custody.record_patch_apply_started(tmp_path, row, apply_idempotency_key=key)
+        assert custody.record_patch_apply_resolved(tmp_path, row, reason="engine_partial_delivery", engine_receipt=receipt)
+        restored = custody.replay(tmp_path)["copy-older"]
+        assert restored.patch_applied_paths == ["a.txt"] and not restored.patch_apply_unknown
+    assert restored.patch_delivery["older"] == [{"key": "older-1", "written": ["a.txt"]}, {"key": "older-2", "written": []}]
+    assert custody.record_patch_apply_started(tmp_path, row, apply_idempotency_key="later:0")
+    assert custody.record_patch_apply_resolved(tmp_path, row, reason="engine_partial_delivery", applied_paths=["b.txt"],
+                                               delivered_paths=["b.txt"],
+                                               engine_receipt={"applied": True, "appliedPaths": ["b.txt"]})
+    restored = custody.replay(tmp_path)["copy-older"]
+    assert len(restored.patch_delivery["older"]) == 2 and restored.patch_applied_paths == ["a.txt", "b.txt"]
+    assert _decode(vars(restored)).patch_delivery == restored.patch_delivery  # the stored facts, decoded again
+    older = {name: value for name, value in vars(custody.RunCustody(
+        run_id="copy-reduced", task_id="t", route_id="r", model="m", patch_apply_key="older-3",
+        resource_ref={"workspace_kind": "directory", "strategy": "copy"})).items()
+        if name not in ("patch_applied_paths", "patch_apply_refusals", "patch_apply_unknown")}
+    assert _decode(older).patch_apply_unknown and _decode({**older, "patch_apply_pending": True}).patch_apply_unknown
+    assert not _decode({**older, "patch_apply_key": ""}).patch_apply_unknown
+    assert not _decode({**older, "patch_disposed": "rejected"}).patch_apply_unknown
+    assert not _decode({**older, "patch_apply_unknown": False}).patch_apply_unknown  # this host's own row
+
+
 def test_failed_apply_intent_does_not_replace_existing_rejoin_key(tmp_path, monkeypatch):
     row = custody.RunCustody(run_id="copy-denied", task_id="t", route_id="r", model="m",
                             patch_apply_key="old-intent")

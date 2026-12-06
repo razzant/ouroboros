@@ -373,7 +373,7 @@ _LOGS_ENTRY = r'''(label => {
   };
 })'''
 
-# The sidebar's Dashboard row, pressed once; Logs is the page the Dashboard opens on.
+# The sidebar's Dashboard row, pressed once; Logs is then chosen from its list.
 _OPEN_DASHBOARD = r'''(() => {
   const page = document.querySelector('.page.active')?.id ?? null;
   const row = document.querySelector('[data-nav-page="dashboard"]');

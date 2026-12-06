@@ -138,7 +138,7 @@ export function registerReadAloud({ speech = getSpeech(), registry = getMessageA
         }
         if (!voices.length) {
             const note = doc.createElement('div');
-            note.className = 'voice-menu-note';
+            note.className = 'ui-menu-note';
             note.textContent = provider?.available ? tr('read_aloud.no_voices', 'No voices are available yet. Try again in a moment.')
                 : (provider?.reason || tr('read_aloud.none', 'No voice is available on this device.'));
             menu.append(note);

@@ -177,7 +177,7 @@ def _api_route_model(row: ConfiguredReviewerSlot) -> Tuple[str, Optional[str]]:
     from ouroboros.provider_models import model_has_credentials
 
     configured = str(row.target_id)
-    if row.use_local is True or model_has_credentials(configured):
+    if model_has_credentials(configured, use_local=row.use_local):
         return "", configured
     if configured.startswith("openai/"):
         if provider_has_credentials("openai") and not legacy_openai_base():
@@ -187,7 +187,7 @@ def _api_route_model(row: ConfiguredReviewerSlot) -> Tuple[str, Optional[str]]:
             return "", (direct_provider_defaults("openai")["deep_self_review"] if slug.endswith("-pro")
                         else "openai::" + slug)
         return f"no OpenRouter or direct OpenAI credentials for {configured}", None
-    return f"no {provider_for_model(configured)} credentials for {configured}", None
+    return f"no {provider_for_model(configured, use_local=row.use_local)} credentials for {configured}", None
 
 
 def _session_route_reason(row: ConfiguredReviewerSlot) -> str:
@@ -201,7 +201,8 @@ def _session_route_reason(row: ConfiguredReviewerSlot) -> str:
     try:
         from ouroboros.execution_domain import native_gateway
 
-        gateway = native_gateway(admission_wait_sec=0)  # where its seat runs: the domain's work engine, else owned
+        # Where its seat runs: the row's remote engine, else the domain's work engine, else the owned one.
+        gateway = native_gateway(engine=row.engine, admission_wait_sec=0)
     except Exception as exc:
         return f"agent_service_unavailable: {type(exc).__name__}: {exc}"
     try:
@@ -260,15 +261,15 @@ def deep_review_error(exc: BaseException, usage: Optional[Dict[str, Any]] = None
 # ---------------------------------------------------------------------------
 
 
-def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: str = "") -> None:
-    """«Выполняется как» (D22) for the deep-review row — disclosure, best-effort."""
+def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: str = "", keep_on: Any = None) -> None:
+    """«Выполняется как» (D22) for the deep-review row — disclosure, best-effort; ``keep_on`` holds it for a record."""
     try:
         from ouroboros.review_substrate import ReviewActorRecord
         from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
         actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status=status,
                                   usage=dict(usage or {}), error=error)
-        record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot})
+        record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot}, keep_on=keep_on)
     except Exception:
         log.debug("deep self-review last-execution write failed", exc_info=True)
 
@@ -667,6 +668,7 @@ def _run_retrieving_review(
     from ouroboros.observability import persist_call
     from ouroboros.review_execution import ReviewAssignment, _review_route_executor
     from ouroboros.review_native_episode import review_native_transcript_bound
+    from ouroboros.review_session_preparation import review_first_start_window
     from ouroboros.review_substrate import ReviewRequest
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
@@ -716,7 +718,7 @@ def _run_retrieving_review(
         use_local=row.use_local if row.use_local is not None else review_model_uses_local(sendable),
         route=ReviewRouteKind.AGENT_SESSION if row.is_session else ReviewRouteKind.API_CHAT,
         session_target=row.session_target, session_profile=row.profile_id,
-        session_access=row.access if row.is_session else "",
+        session_access=row.access if row.is_session else "", engine=row.engine if row.is_session else "",
         subagent_id=row.subagent_id, processing_preference=row.processing_preference,
     )
     from ouroboros.review_checking import wave_checking_source
@@ -736,7 +738,8 @@ def _run_retrieving_review(
         from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
 
         executor = NativeToolRoundReviewExecutor(assignment, llm=llm)
-    executor._logical_deadline_monotonic = None if window is None else time.monotonic() + window
+    opened_at = time.monotonic()
+    executor._logical_deadline_monotonic = None if window is None else opened_at + window
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
     emit_progress(
         f"Deep self-review via {delivery} on {sendable}: {_memory_line(task_facts['memory'])}, "
@@ -765,7 +768,9 @@ def _run_retrieving_review(
     emit_cognitive_operation_event(events, phase="started", **lease)
     settled = "failed"
     try:
-        with usage_scope(scope):
+        # Start and project the wire window on the same clock; the host's
+        # existing execution, polling and cancellation clocks are unchanged.
+        with usage_scope(scope), review_first_start_window(window, opened_at, time.monotonic):
             attempt = executor.execute()
         settled = "finished"
     except Exception as exc:
@@ -775,7 +780,7 @@ def _run_retrieving_review(
         # execution stays visible). BudgetExceeded is recorded, then propagates
         # to the agent's budget rail like every other budget refusal.
         custody = {**executor.failure_custody(), "deep_review_memory": memory}
-        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}")
+        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}", keep_on=usage_ctx)
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, exc, usage=custody, prompt_ref=prompt_ref)  # #1578
@@ -819,7 +824,7 @@ def _run_retrieving_review(
         # engine never served whole keeps its earlier report addressable as evidence, never as the report.
         gap = str(earlier.get("official_final_unavailable") or "")
         error = f"the report could not be read whole ({gap})" if gap else "empty response"
-        _record_execution(slot, usage, status="error", error=error)
+        _record_execution(slot, usage, status="error", error=error, keep_on=usage_ctx)
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
@@ -855,7 +860,7 @@ def _run_retrieving_review(
     else:
         coverage = {source["path"]: ("delivered_inline" if source.get("coverage_basis") == "delivered_inline"
                                     else "unobserved") for source in task_facts["required_sources"]}
-    _record_execution(slot, usage, status="responded")
+    _record_execution(slot, usage, status="responded", keep_on=usage_ctx)
     response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure

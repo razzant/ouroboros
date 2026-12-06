@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Tuple
 from urllib.parse import urlsplit
 
 try:
@@ -40,9 +40,7 @@ from ouroboros.tools.tool_result import (
 
 log = logging.getLogger(__name__)
 
-_playwright_ready = False
-_playwright_ready_engines: set[tuple[str, str]] = set()
-_playwright_browsers_path_managed = False
+_playwright_managed_path: str | None = None
 _SUPPORTED_BROWSER_ENGINES = frozenset({"chromium", "webkit"})
 
 
@@ -98,84 +96,191 @@ def _normalize_browser_engine(engine: str = "") -> str:
 from ouroboros.tools.core import is_restricted_subagent_profile as _readonly_subagent  # noqa: E402
 
 
-def _has_platform_browser(local_browsers_dir: pathlib.Path, engine: str = "chromium") -> bool:
-    """Return True when this root holds a usable browser: WebKit for this platform, or the
-    exact pinned Chromium (never Playwright's own Chromium build)."""
-    engine = _normalize_browser_engine(engine)
-    if not local_browsers_dir.is_dir():
-        return False
-    if engine == "webkit":
-        for webkit_dir in local_browsers_dir.iterdir():
-            if not webkit_dir.name.startswith("webkit-"):
-                continue
-            for executable_name in (
-                "pw_run.sh",
-                "MiniBrowser",
-                "MiniBrowser.exe",
-                "Playwright.exe",
-                "WebKitWebProcess",
-                "WebKitWebProcess.exe",
-            ):
-                if any(candidate.is_file() for candidate in webkit_dir.rglob(executable_name)):
-                    return True
-        return False
+def _has_platform_chromium(local_browsers_dir: pathlib.Path) -> bool:
     try:
         return chromium_runtime.installed_executable(local_browsers_dir, chromium_runtime.host_pin()) is not None
     except chromium_runtime.ChromiumRefusal:
         return False
 
 
-def _has_platform_chromium(local_browsers_dir: pathlib.Path) -> bool:
-    return _has_platform_browser(local_browsers_dir, "chromium")
-
-
-def _has_platform_webkit(local_browsers_dir: pathlib.Path) -> bool:
-    return _has_platform_browser(local_browsers_dir, "webkit")
+def _set_managed_browser_path(value: str) -> None:
+    global _playwright_managed_path
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = value
+    _playwright_managed_path = value
 
 
 def _set_playwright_browsers_path_if_bundled() -> None:
-    """Use bundled Playwright browsers in packaged builds; respect explicit env override."""
-    global _playwright_browsers_path_managed, _playwright_ready
-    if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
-        return
-    try:
-        import playwright as _pw_pkg
-        pkg_root = pathlib.Path(_pw_pkg.__file__).parent
-        local_browsers = pkg_root / "driver" / "package" / ".local-browsers"
-        bundled = [
-            engine for engine in sorted(_SUPPORTED_BROWSER_ENGINES)
-            if _has_platform_browser(local_browsers, engine)
-        ]
-        if bundled:
-            if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") != "0":
-                _playwright_ready_engines.clear()
-                _playwright_ready = False
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
-            _playwright_browsers_path_managed = True
-            log.debug("Bundled Playwright browsers detected (%s) — set PLAYWRIGHT_BROWSERS_PATH=0", ", ".join(bundled))
-    except Exception:
-        pass  # non-fatal; fall through to standard cache lookup
+    """Preserve bundled Chromium's default for existing consumers; never probe a driver at import."""
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+        local = chromium_runtime.browsers_root("0")
+        if local is not None and _has_platform_chromium(local):
+            _set_managed_browser_path("0")
 
 
 _set_playwright_browsers_path_if_bundled()
+
+
+def _playwright_install_requirement(lock: pathlib.Path) -> str:
+    """One active Playwright requirement from the runtime lock, else installed wheel metadata."""
+    from importlib.metadata import PackageNotFoundError, requires
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    try:
+        lines = lock.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        try:
+            lines = requires("ouroboros") or []
+        except PackageNotFoundError:
+            lines = []
+    active = set()
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        req = Requirement(line)
+        if canonicalize_name(req.name) == "playwright" and (
+            req.marker is None or req.marker.evaluate({"extra": "browser"})
+        ):
+            active.add(f"playwright{req.specifier}")
+    if len(active) != 1 or "playwright" in active:
+        raise RuntimeError("Cannot determine the supported Playwright SDK for this platform; install Ouroboros's browser extra.")
+    return active.pop()
+
+
+def _default_browsers_cache() -> pathlib.Path:
+    home = pathlib.Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Caches" / "ms-playwright"
+    if os.name == "nt":
+        return pathlib.Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local") / "ms-playwright"
+    return pathlib.Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache") / "ms-playwright"
+
+
+def _sdk_webkit_executable() -> pathlib.Path:
+    from playwright.sync_api import sync_playwright
+    from ouroboros.browser_output import driver_diagnostics
+
+    with driver_diagnostics(), sync_playwright() as pw:
+        return pathlib.Path(pw.webkit.executable_path)
+
+
+def _configured_browsers_root(path: str) -> pathlib.Path:
+    """A directory setting as the SDK reads it: the default cache when unset, a relative one from its own base."""
+    root = pathlib.Path(path) if path else _default_browsers_cache()
+    if not root.is_absolute():
+        root = pathlib.Path(os.environ.get("INIT_CWD") or os.getcwd()) / root
+    return pathlib.Path(os.path.abspath(root))
+
+
+def _sdk_browsers_root(executable: pathlib.Path) -> pathlib.Path:
+    """The SDK's own root in a path it answered under `0`: Node names it through a bundle's links, Python does not."""
+    return next(parent for parent in executable.parents if parent.name == ".local-browsers")
+
+
+def _webkit_relative() -> pathlib.Path:
+    path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    executable = pathlib.Path(os.path.abspath(_sdk_webkit_executable()))
+    if path == "0" or not path and getattr(sys, "frozen", False):
+        return executable.relative_to(_sdk_browsers_root(executable))
+    return executable.relative_to(_configured_browsers_root(path))
+
+
+@functools.lru_cache(maxsize=4)
+def _webkit_sdk_layout(_local: pathlib.Path, _manifest: bytes, _host_override: str) -> pathlib.Path:
+    """Cache the SDK's relative layout, not whether an executable is still present."""
+    return _webkit_relative()
+
+
+def _driver_browsers_root(local: pathlib.Path | None) -> pathlib.Path | None:
+    """The directory `0` means to the driver: beside its real cli.js, which a macOS bundle keeps in Resources."""
+    return (local.parent / "cli.js").resolve().parent / local.name if local is not None else None
+
+
+def _webkit_roots(data_dir: pathlib.Path, *, default: bool = True) -> Iterator[pathlib.Path]:
+    """Where an automatic WebKit may already be; only the SDK's exact build in one of them counts."""
+    local = chromium_runtime.browsers_root("0")
+    yield from (root for root in (_driver_browsers_root(local), local) if root is not None)
+    yield data_dir / "playwright-browsers"
+    if default:
+        yield _default_browsers_cache()
+    if (embedded := _embedded_windows_browsers_root()) is not None:
+        yield embedded
+
+
+def _webkit_location(data_dir: pathlib.Path) -> tuple[pathlib.Path | None, pathlib.Path, pathlib.Path]:
+    """Read the active SDK's exact platform/revision path; return existing root, install root and relative path."""
+    path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    operator = path and path != "0" and path != _playwright_managed_path
+    local = chromium_runtime.browsers_root("0")
+    default = _default_browsers_cache()
+    cache = data_dir / "playwright-browsers"
+    try:
+        manifest = (local.parent / "browsers.json").read_bytes() if local is not None else None
+    except OSError:
+        manifest = None
+    relative = (_webkit_sdk_layout(local, manifest, os.environ.get("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE", ""))
+                if local is not None and manifest else _webkit_relative())
+    if operator:
+        current = _configured_browsers_root(path)
+        return (current if (current / relative).is_file() else None), current, relative
+    # `0` never installs into site-packages: the embedded/signed SDK may be read-only.
+    automatic_default = not path or path == _playwright_managed_path
+    found = next((root for root in _webkit_roots(data_dir, default=automatic_default)
+                  if (root / relative).is_file()), None)
+    return found, (default if not path and not getattr(sys, "frozen", False) else cache), relative
+
+
+def _prepare_webkit(allow_install: bool) -> None:
+    from ouroboros.config import resolve_data_dir
+
+    found, target, relative = _webkit_location(resolve_data_dir())
+    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    managed = not configured or configured == "0" or configured == _playwright_managed_path
+    if found is None or f"webkit:{found}" in _installs:
+        if not allow_install:
+            state = "not already installed" if found is None else "still being installed"
+            raise RuntimeError(f"Browser tools are unavailable in local_readonly_subagent mode because webkit is {state}.")
+        target = found or target
+        install_python = _playwright_python()
+        install_env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(target)}
+
+        def install(_progress: Dict[str, Any]) -> None:
+            log.info("Installing this SDK's WebKit into %s", target)
+            _repair_host_dependencies("webkit", install_python, env=install_env)
+            _diagnostic_install([install_python, "-m", "playwright", "install", "webkit"], env=install_env)
+
+        _install_beside_calls(f"webkit:{target}", "Playwright webkit", install)
+        if not (target / relative).is_file():
+            raise RuntimeError(f"Playwright webkit binary not found at {target / relative} after installation")
+        found = target
+    if managed:
+        if found == _driver_browsers_root(chromium_runtime.browsers_root("0")):
+            if configured != "0":
+                _set_managed_browser_path("0")
+        elif configured or getattr(sys, "frozen", False) or found != _default_browsers_cache():
+            _set_managed_browser_path(str(found))  # unset in a frozen app means `0` to its SDK, not the cache
 
 
 def _ensure_playwright_installed(*, engine: str = "chromium", allow_install: bool = True):
     """Install Playwright and make the engine launchable: Chromium returns the pinned
     headless shell's executable path (``_pinned_chromium``); WebKit stays Playwright's
     own build and returns None."""
-    global _playwright_browsers_path_managed, _playwright_ready
     engine = _normalize_browser_engine(engine)
 
     try:
-        import playwright  # noqa: F401
+        import playwright
+        if getattr(playwright, "__file__", None) is None:  # the folder a removed SDK left imports as a namespace
+            del sys.modules["playwright"]  # so the package installed below is what the next import finds
+            raise ImportError("only the folder of a removed Playwright is left")
     except ImportError:
         if not allow_install:
             raise RuntimeError("Browser tools are unavailable in local_readonly_subagent mode because Playwright is not already installed.")
         if getattr(sys, 'frozen', False):
             raise RuntimeError(
                 "Browser tools require Playwright, which is not bundled. "
-                f"Install manually: pip3 install playwright && python3 -m playwright install {engine}"
+                "Reinstall Ouroboros from a package containing its browser dependencies."
             )
         from ouroboros.deployment_policy import body_replacement_refusal
 
@@ -184,8 +289,10 @@ def _ensure_playwright_installed(*, engine: str = "chromium", allow_install: boo
         log.info("Playwright not found, installing...")
         from ouroboros.platform_layer import pip_install_target_args
 
+        requirements = pathlib.Path(__file__).resolve().parents[2] / "requirements-runtime.lock"
+        requirement = _playwright_install_requirement(requirements)
         _install_beside_calls("playwright-package", "the Playwright package", lambda _progress: _diagnostic_install(
-            [sys.executable, "-m", "pip", "install", *pip_install_target_args(sys.executable), "playwright"]))
+            [sys.executable, "-m", "pip", "install", *pip_install_target_args(sys.executable), requirement]))
 
     # Before every SDK start and installer subprocess, either engine: the driver runs on the pinned Node,
     # never silently on the SDK's own copy (an older signed bundle or a pip-installed SDK carries one). A local
@@ -213,79 +320,7 @@ def _ensure_playwright_installed(*, engine: str = "chromium", allow_install: boo
     if engine == "chromium":
         return _pinned_chromium(allow_install=allow_install)
 
-    current_browser_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-    if not (current_browser_path and current_browser_path != "0" and not _playwright_browsers_path_managed):
-        try:
-            import playwright as _pw_pkg
-            local_browsers = pathlib.Path(_pw_pkg.__file__).parent / "driver" / "package" / ".local-browsers"
-        except Exception:
-            local_browsers = None
-        if local_browsers is not None and _has_platform_browser(local_browsers, engine):
-            if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") != "0":
-                _playwright_ready_engines.clear()
-                _playwright_ready = False
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
-            _playwright_browsers_path_managed = True
-        elif current_browser_path == "0" or _playwright_browsers_path_managed:
-            from ouroboros.config import resolve_data_dir
-
-            data_dir = resolve_data_dir()  # the configured data root, APP_ROOT's when only it is set
-            target = data_dir / "playwright-browsers"
-            if target.exists() and _has_platform_browser(target, engine):
-                target_str = str(target)
-                if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") != target_str:
-                    _playwright_ready_engines.clear()
-                    _playwright_ready = False
-                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = target_str
-                _playwright_browsers_path_managed = True
-            if allow_install:
-                target.mkdir(parents=True, exist_ok=True)
-                target_str = str(target)
-                if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") != target_str:
-                    _playwright_ready_engines.clear()
-                    _playwright_ready = False
-                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = target_str
-                _playwright_browsers_path_managed = True
-                log.warning("Bundled %s is unavailable; using Playwright browser cache %s", engine, target)
-
-    key = (engine, str(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or ""))
-    if _playwright_ready and key in _playwright_ready_engines:
-        return
-    install_key = ":".join(key)
-
-    try:
-        from playwright.sync_api import sync_playwright
-        from ouroboros.browser_output import driver_diagnostics
-        with driver_diagnostics(), sync_playwright() as pw:
-            executable_path = pathlib.Path(str(getattr(pw, engine).executable_path))
-        if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == "0":
-            try:
-                import playwright as _pw_pkg
-                local_browsers = pathlib.Path(_pw_pkg.__file__).parent / "driver" / "package" / ".local-browsers"
-            except Exception:
-                local_browsers = None
-            if local_browsers is None or not _has_platform_browser(local_browsers, engine):
-                raise RuntimeError(f"bundled Playwright {engine} is missing")
-        elif not executable_path.exists() or install_key in _installs:  # still being installed: join it
-            raise RuntimeError(f"Playwright {engine} binary not found at {executable_path}")
-        log.info("Playwright %s binary found", engine)
-    except Exception:
-        if not allow_install:
-            raise RuntimeError(
-                f"Browser tools are unavailable in local_readonly_subagent mode because {engine} is not already installed."
-            )
-        install_python = _playwright_python()
-
-        def install(_progress: Dict[str, Any]) -> None:  # Playwright's own installer locks its browsers root
-            log.info("Installing Playwright %s dependencies and binary...", engine)
-            _repair_host_dependencies(engine, install_python)
-            _diagnostic_install([install_python, "-m", "playwright", "install", engine])
-
-        _install_beside_calls(install_key, f"Playwright {engine}", install)
-
-    _playwright_ready_engines.add((engine, str(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "")))
-    _playwright_ready = True
-
+    _prepare_webkit(allow_install)
 
 def _playwright_python() -> str:
     """The interpreter that runs Playwright's CLI: this one, or a packaged app's embedded one."""
@@ -311,18 +346,22 @@ def _playwright_python() -> str:
     )
 
 
-def _diagnostic_install(command: list[str]) -> None:
+def _diagnostic_install(command: list[str], *, env: dict | None = None) -> None:
     """Installer progress is diagnostics, unlike the browser driver's protocol."""
     from ouroboros.process_logging import relayed_child_output
 
     with relayed_child_output() as output:
-        subprocess.check_call(command, **({"stdout": output, "stderr": output} if output is not None else {}))
+        kwargs = {"stdout": output, "stderr": output} if output is not None else {}
+        if env is not None:
+            kwargs["env"] = env
+        subprocess.check_call(command, **kwargs)
 
 
-def _repair_host_dependencies(engine: str, install_python: str = "") -> None:
+def _repair_host_dependencies(engine: str, install_python: str = "", *, env: dict | None = None) -> None:
     """Best effort: Playwright installs the engine's host libraries where it can."""
     try:
-        _diagnostic_install([install_python or _playwright_python(), "-m", "playwright", "install-deps", engine])
+        command = [install_python or _playwright_python(), "-m", "playwright", "install-deps", engine]
+        _diagnostic_install(command, **({"env": env} if env is not None else {}))
     except Exception as exc:
         log.warning("Playwright system dependency repair failed; continuing with browser download: %s", exc)
 
@@ -432,21 +471,35 @@ def _machine_lock(path: pathlib.Path, progress: Dict[str, Any]):
                 file_unlock(handle.fileno())
 
 
+def _embedded_windows_browsers_root() -> pathlib.Path | None:
+    """The Windows payload's assets outlive a --user SDK overlay; the old SDK itself is never imported."""
+    from ouroboros.platform_layer import interpreter_is_embedded
+
+    if sys.platform == "win32":
+        interpreter = _playwright_python()
+        if interpreter_is_embedded(interpreter):
+            return (pathlib.Path(interpreter).parent / "Lib" / "site-packages" / "playwright"
+                    / "driver" / "package" / ".local-browsers")
+    return None
+
+
 def _pinned_chromium(*, allow_install: bool) -> str:
     """The pinned headless shell's executable: found, else installed and verified, else refused.
 
     The exact pin is looked up under an operator's ``PLAYWRIGHT_BROWSERS_PATH`` directory, the
-    Playwright package's bundled ``.local-browsers`` and the data root's ``playwright-browsers``;
+    active SDK, data root and original Windows embedded browser directories;
     a missing pin installs into the operator's directory, else that cache, never the package."""
     from ouroboros.config import resolve_data_dir
 
     pin = chromium_runtime.host_pin()
     chromium_runtime.require_supported_host(pin)
-    configured = "" if _playwright_browsers_path_managed else os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
-    operator = pathlib.Path(configured) if configured not in ("", "0") else None
+    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    operator = pathlib.Path(configured) if configured not in ("", "0", _playwright_managed_path) else None
     cache = resolve_data_dir() / "playwright-browsers"
-    roots = [root for root in (operator, chromium_runtime.browsers_root("0"), cache) if root is not None]
-    found = chromium_runtime.find_installed(roots, pin)
+    roots = (operator, chromium_runtime.browsers_root("0"), cache)
+    found = chromium_runtime.find_installed((root for root in roots if root is not None), pin)
+    if found is None and (embedded := _embedded_windows_browsers_root()) is not None:
+        found = chromium_runtime.installed_executable(embedded, pin)
     if found is not None:
         return str(found)
     if not allow_install:

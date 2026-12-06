@@ -361,6 +361,14 @@ def test_contributor_packet_is_the_pre_move_packet(tmp_path, monkeypatch):
     for receipt in [*old["review_execution"]["receipts"], *new["review_execution"]["receipts"]]:
         if receipt["configured"].get("route", {}).get("kind") == "agent_session":
             receipt["configured"].pop("delivery", None)
+    # Declared (#4896): an API seat's observed model is the name its reply gives itself. The request and
+    # pricing target the pre-move packet showed there stays in the packet as ``api_response_target``.
+    # The golden's replies name no model, so those seats read ``not_reported``: not a mismatch.
+    for receipt in old["review_execution"]["receipts"]:
+        if receipt["configured"]["route"]["kind"] == "api_chat":
+            assert receipt["model_verification"] == "exact", receipt["slot_id"]
+            receipt.update(api_response_target=receipt["observed"]["model"], model_verification="not_reported")
+            receipt["observed"]["model"] = None
     assert new == old
 
     # The review ran the installed body's rules, not the proposal's relaxed
@@ -1338,7 +1346,9 @@ def _persist_review_response(
     )
 
 
-def test_contributor_receipts_bind_session_and_api_execution(tmp_path):
+@pytest.mark.parametrize("named,verification", [(None, "not_reported"), ("openai/gpt-5.6-sol", "exact"),
+                                               ("gpt-5.6-sol", "reported_different"), ("gpt-5.6-other", "reported_different")])
+def test_contributor_receipts_bind_session_and_api_execution(tmp_path, named, verification):
     config = {
         "pool_slots": [{"slot_id": "t1", "route": {
             "kind": "agent_session", "target_id": "codex=gpt-5.6-sol",
@@ -1371,7 +1381,7 @@ def test_contributor_receipts_bind_session_and_api_execution(tmp_path):
     })
     api_ref = _persist_review_response(
         tmp_path, call_id="api", usage={
-            "provider": "openrouter", "resolved_model": "openai/gpt-5.6-sol"},
+            "provider": "openrouter", "resolved_model": "openai/gpt-5.6-sol", "reported_model": named},
     )
     actors = _actors([{
         "slot_id": "t1", "model_id": "gpt-5.6-sol", "status": "responded",
@@ -1386,7 +1396,9 @@ def test_contributor_receipts_bind_session_and_api_execution(tmp_path):
     )
     assert "session_custody_settlement_absent:pool:t1:run-1" in unbound_mismatches
     assert unbound_receipts[0]["observed"]["settlement"] is None
-    assert unbound_receipts[1]["observed"]["route_kind"] == "api_chat"
+    api = unbound_receipts[1]
+    assert (api["observed"]["route_kind"], api["observed"]["model"], api["model_verification"], api["api_response_target"]) == (
+        "api_chat", named, verification, "openai/gpt-5.6-sol")
 
     from ouroboros import delegate_custody as custody
 
@@ -1440,7 +1452,7 @@ def test_contributor_receipts_fail_closed_on_blob_provider_model_and_status_drif
     })
     api_response = _persist_review_response(
         tmp_path, call_id="api_bad", usage={
-            "provider": "openrouter", "resolved_model": "openai/gpt-5.5"},
+            "provider": "openrouter", "resolved_model": "openai/gpt-5.5", "reported_model": "claude-fable-5"},
     )
     session_prompt = _persist_review_prompt(tmp_path, call_id="session_prompt_bad", slot={
         "slot_id": "s1", "model": "codex=gpt-5.6-sol", "effort": "high",

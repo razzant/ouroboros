@@ -65,7 +65,7 @@ def _receipt_state(drive_root, task_id: str, *, source_ref=None) -> str:
     from supervisor import terminal_delivery as outbox
 
     try:
-        binding = project_binding_for_task(drive_root, task_id) or {}
+        binding = project_binding_for_task(drive_root, task_id, strict=True) or {}  # unreadable: RECEIPT_UNAVAILABLE
         pid = str(binding.get("project_id") or "")
         if not pid:
             return RECEIPT_UNBOUND

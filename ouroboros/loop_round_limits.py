@@ -19,7 +19,7 @@ from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
-from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_messages import _append_addressed_reply_context, _append_reply_context
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
@@ -34,13 +34,7 @@ if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never
 
 
 def _loop():
-    """The parent loop module, read at call time.
-
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
-    """
+    """Resolve the historical ``ouroboros.loop`` bindings at call time so tests can rebind them on the facade."""
     from ouroboros import loop
 
     return loop
@@ -331,11 +325,14 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import card_input
+            from ouroboros.answer_facts import OWNER_CARD_INPUT, card_input, submission_evidence_lines
             from ouroboros.owner_words import OWNER_PRESS
             from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
+                if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
+                    dmsg = "\n".join(["[Card input] " + living["content"],
+                                      *submission_evidence_lines(living, opening=True)])
                 _loop()._record_owner_directive(
                     owner_ctx, source=living.get("source", "owner_mailbox"), content=living.get("content", dmsg),
                     origin={**_arrival(received=entry.get("ts")), "source_task_id": living.get("source_task_id"),
@@ -397,7 +394,8 @@ def _drain_incoming_messages(
             owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
                                            attachment_facts=attachment_facts)
             from ouroboros.answer_facts import row_source
-            from ouroboros.owner_words import OWNER_PRESS, answered_card_reply, answered_card_source, reply_target
+            from ouroboros.delegated_owner_projection import copy_fields
+            from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
 
             held = _stamp_row(owner_ctx, entry)  # the chat row is held first: its corpus row names the same room and time
             source = living.get("source") or row_source(entry, "owner_mailbox", chats)
@@ -414,16 +412,15 @@ def _drain_incoming_messages(
 
             fact = "" if card_files else attachment_delivery_block(entry.get("attachment_manifest"))  # its frame names them
             _loop()._record_owner_directive(
-                owner_ctx,
-                source=source,
+                owner_ctx, source=source,
                 content=living["content"] if living else dmsg if fact else _owner_content(entry, drive_root, task_id),
                 words=None if living else dmsg,
                 msg_id=str(entry.get("msg_id") or ""),
                 # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
                 origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
                         "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
-                        "mail_kind": mailbox_mail_kind(entry, living, source=source)},
-                reply_to=target or None,
+                        "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
+                reply_to=target or (None if held else accepted_work_card(entry.get("reply_reference"))) or None,  # no row: its card
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
@@ -492,7 +489,7 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
 
 def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     """Record the live answer and its card before delivery; return its input type and held source, if any."""
-    from ouroboros.answer_facts import answer_source
+    from ouroboros.answer_facts import answer_source, bound_card_facts
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import retain_owner_message
     from ouroboros.owner_words import answered_card_reply
@@ -506,8 +503,8 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     source = answer_source(answer)
     _loop()._record_owner_directive(
         ctx, source=source, content=text, msg_id=str(entry.get("msg_id") or ""),
-        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),
-                **_arrival(held, entry.get("ts"), held=True)},
+        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),  # no held row: its snapshot's facts
+                **_arrival(held, entry.get("ts"), held=True), **({} if held else bound_card_facts(answer, delivery.get("task_id")))},
         reply_to=answered_card_reply(answer, delivery.get("task_id")),
         attachments=answer.get("attachments") if isinstance(answer, dict) else None,  # a Reply's file, words or none
     )
@@ -550,7 +547,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     # also covers a typed producer notification published outside a tool batch.
     if getattr(ctx.tools._ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import review_context_updates
-        updates, _ = review_context_updates(ctx.tools._ctx, messages=messages)
+        updates = review_context_updates(ctx.tools._ctx, messages=messages)
         messages = [*messages, *updates]
         ctx.tools._ctx._pending_review_context = {}
     if not authored:  # an authored view retires host rows in its own checkpointed fold
@@ -595,7 +592,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
     stored receipt carries; when that receipt could not be stored, the row carries them itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
     from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
-    from ouroboros.tool_policy import request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tool_policy import remember_nano_selection, request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tools.tool_discovery import restore_text_schema_source
 
     tool_ctx = ctx.tools._ctx
     mode = getattr(tool_ctx, "active_context_mode", "") or "max"
@@ -617,8 +615,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
                                                   context_mode=mode, current_schemas=current_tools)
         selected_names = requested.selection.chosen if mode == "nano" else None
     from ouroboros.tool_policy import nano_standing
-    schemas = (list(select_tool_schemas(registry.schemas(), context_mode=mode, schema_names=selected_names,
-                                        standing=nano_standing(tool_ctx), observation_slot=tool_ctx).schemas)
+    schemas = (list(restore_text_schema_source(current_tools, select_tool_schemas(registry.schemas(), context_mode=mode,
+                   schema_names=selected_names, standing=nano_standing(tool_ctx), observation_slot=tool_ctx).schemas))
                if selected_names is not None else list(current_tools))
     fit_candidate = ctx.fit_candidate
     if fit_candidate is None:
@@ -631,19 +629,19 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
     memory_plan, memory_price = None, None
     addresses = proposal.get("view_address") or ()
     if addresses:
-        from ouroboros.memory_floor import select_view, view_tokens
+        from ouroboros import memory_floor, section_floor
         plan = getattr(tool_ctx, "context_fit_plan", None)
         observed_core = proposal["observed"].get("memory_core_sha256")
         try:
-            if plan is None or not observed_core or plan.core_sha256 != observed_core:
+            if plan is None or not observed_core or section_floor.shown_core(plan, mode) != observed_core:
                 raise ValueError("memory snapshot changed; inspect the current view")
-            memory_plan = select_view(plan, mode, addresses, owner_note=bool(proposal.get("working_note", "").strip()),
-                                      tool_names=[schema["function"]["name"] for schema in schemas])
+            memory_plan = memory_floor.select_view(plan, mode, addresses, owner_note=bool(proposal.get("working_note", "").strip()),
+                                                   tool_names=[schema["function"]["name"] for schema in schemas])
         except ValueError as exc:
             tool_ctx._pending_compaction = None
             tool_ctx._context_view_receipt = {"status": "selection_failed", "reason": str(exc)}
             return messages
-        memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": view_tokens(json.dumps(
+        memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": memory_floor.view_tokens(json.dumps(
             messages, ensure_ascii=False)), "basis": "system prefix changes; later cached input may be re-read"}
         original_fit = fit_candidate
         fit_candidate = lambda candidate, selected: original_fit(memory_plan.reproject_transcript(candidate, mode), selected)
@@ -821,6 +819,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             invalidate_task_cache_splits(ctx.task_id)
             prune_reclaim_trace_refs(tool_ctx, candidate)
             sanction_rewrite(tool_ctx, "compaction")
+    if mode == "nano" and selected_names is not None and receipt["status"] in {"applied", "no_op"}:
+        remember_nano_selection(tool_ctx, schemas)
     tool_ctx._pending_compaction = None
     tool_ctx._pending_tool_schema_names = None
     tool_ctx._context_view_receipt = receipt
@@ -1048,7 +1048,7 @@ def _handle_model_wait_control(
     # catches a hold's interruption raised outside the model call, must not
     # hand the same error back here.
     error.control_rails_seen = True
-    if reason in {"owner_model", OWNER_WORDS_WAITING}:
+    if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
     if reason == "owner_launch_authority_unavailable":
         # Only the positively unsent handoff waits, and only on positive lock contention;
@@ -1163,7 +1163,7 @@ def _handle_model_wait_control(
         # Older transport episodes and unresolved wire attempts keep their no-call rails.
         no_call_source, _ = _loop().provider_no_call_source(ctx.accumulated_usage, False)
         if (no_call_source == "provider_outcome_unknown_no_resend"
-                and not isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+                and not isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
             # Only OPEN custody may deny the owner's graceful stop its one bounded
             # turn. A SETTLED earlier attempt leaves the mutable error-kind
             # projection behind; the latch is the round's unresolved-attempt record.
@@ -1337,7 +1337,7 @@ def _publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compact
     prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
 
 
-def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False) -> Any:
+def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
     """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched."""
     from ouroboros.loop_messages import append_context_facts
 
@@ -1352,10 +1352,8 @@ def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost
         trial.context_fit_plan, trial.active_context_mode, trial.tool_schemas = frame
         trial.tools._ctx.context_fit_plan = trial.context_fit_plan
         trial.tools._ctx.active_context_mode = trial.active_context_mode
-    # The baseline is the current refused transcript, not a hypothetical
-    # reprepare with another facts line. Only replacements earn new send facts.
     before = None
-    if messages is not ctx.messages:
+    if refresh_facts or messages is not ctx.messages:
         _loop().seal_task_transcript(trial.messages)
         if facts_cost:
             before = _loop()._measure_round_main_fit(trial, automatic_pass_used=True)
@@ -1369,12 +1367,9 @@ def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost
 
 def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_tokens: Optional[int] = None,
                                 cause: str = "context_size") -> Any:
-    """Publish a model-free source view, measuring the sealed candidate with its next facts line.
+    """Publish a source view, pricing its next facts once across successive replacements.
 
-    ``goal_tokens`` is the refusal's measured target (``loop_model_call._refusal_target``); without
-    one the pass takes its whole category, never one unit sized by a missing number. A size refusal's
-    pass (``refusal_policy``) frees a shown chosen read only after a provider's refusal (an estimate
-    never cuts a chosen read)."""
+    An unknown goal takes the category. Only a provider-started pass may release a shown chosen read."""
     from ouroboros.context_budget import ContextReclaimRequest
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_source_view import emergency_address_view
@@ -1387,9 +1382,13 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     if first:
         setattr(tool_ctx, SIZE_PASS_ROWS_ATTR, size_pass_host_rows(ctx))
 
-    def measure_candidate(messages: list) -> int:
-        return _measure_trial_candidate(ctx, messages).measurement.estimated_input_tokens
+    policy = getattr(ctx, "refusal_policy", None) if cause == "context_size" else None
 
+    def measure_candidate(messages: list) -> int:
+        trial = _measure_trial_candidate(ctx, messages, refresh_facts=bool(policy and policy.get("facts_priced")))
+        return trial.measurement.estimated_input_tokens
+
+    from ouroboros.review_history_view import materialize_change_parts  # host_copies: old review rows hand over
     request = ContextReclaimRequest(
         route_fp=measurement.route_fp, round_id=measurement.round_id,
         transcript_sha256=context_reclaim_transcript_sha256(ctx.messages),
@@ -1397,7 +1396,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         reclaim_goal_tokens=int(goal_tokens) if goal_tokens else WHOLE_CATEGORY, allow_partial_shrink=True,
     )
     rebuilt, receipt = emergency_address_view(
-        ctx.messages, request, rung=rung, cause=cause,
+        ctx.messages, request, rung=rung, cause=cause, hand_over=lambda rows: materialize_change_parts(tool_ctx, rows),
         observation=getattr(tool_ctx, "_last_context_observation", {}) or {},
         measure_candidate=measure_candidate,
         trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
@@ -1405,10 +1404,12 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         usable_input=(measurement.capacity_total_tokens - measurement.response_reserve_tokens
                       if measurement.capacity_total_tokens is not None else None),
         **({"release_shown_chosen": bool(policy.get("provider_refused"))}
-           if (policy := getattr(ctx, "refusal_policy", None)) and cause == "context_size" and rung == "bodies" else {}),
+           if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
         _publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        if policy is not None:
+            policy["facts_priced"] = True
     elif first:
         setattr(tool_ctx, SIZE_PASS_ROWS_ATTR, None)  # a pass that changed nothing names nothing
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
@@ -1416,19 +1417,17 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         "round": ctx.round_idx, "route_fp": measurement.route_fp, "round_id": measurement.round_id,
         "status": receipt.status, "reclaimed_tokens": receipt.reclaimed_tokens,
         "checkpoint_ref": receipt.checkpoint_ref, "selected_unit_ids": list(receipt.selected_unit_ids),
+        **({"fit": fit_info} if (fit_info := getattr(receipt, "fit", None)) else {}),
     })
     return receipt
 
 
-def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False) -> bool:
+def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
+                         tellings_only: bool = False, measured: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
-    The view saves the measured ``saving`` (else the capacity
-    deficit, else at least one element) from the level it shows (no target or working margin
-    reapplied, nothing addressed unfolds). ``slack`` asks the return-after-fold room beyond it, which only
-    memory detail and ordinary host forms pay (``ContextFitPlan.reproject_for_route``): a zero ``saving``
-    beside it is no excess, so no whole-or-outline section pays. A measured first pass tries my tellings, then the
-    Body Map's parts (from Max: the Low frame), in every mode and focus; a further or unmeasured refusal keeps its order."""
+    Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
+    The first measured pass tries tellings before the Map's parts; ``tellings_only`` keeps the Map whole."""
     plan = ctx.context_fit_plan
     measurement = fit.measurement
     if plan is None or getattr(plan, "core", None) is None:
@@ -1437,7 +1436,6 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     before = plan.projection(mode)
     capacity = measurement.capacity_total_tokens
     from ouroboros.window_learning import route_schema_trials
-
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, mode, plan.model, plan.provider == "local")
               if capacity is not None else None)
     unread = start_unread(ctx.tools._ctx, getattr(ctx, "accumulated_usage", None))
@@ -1448,28 +1446,34 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             output_reserve=int(plan.output_reserve_tokens), tool_schemas=ctx.tool_schemas, start_mode=mode,
             tool_frames=(lambda selected: trials(selected).price()) if trials else None,
             current_messages=ctx.messages, measured_input_tokens=measurement.reprojection_input_tokens,
-            reasoning_effort=str(getattr(ctx, "active_effort", "") or ""),
+            reasoning_effort=str(getattr(ctx, "active_effort", "") or ""), input_anchor=getattr(measurement, "reprojection_anchor", None),
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            **({"telling_floor": True} if telling_floor else {}), unsent_start=unread,
+            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
         )
-
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")
 
     rebound = project(slack)
-    if slack and capacity is not None and (rebound.initial_mode != mode or
+    raw_goal = measurement.estimated_input_tokens - (saving or 0) - slack
+    ceiling = raw_goal if measured or saving else None
+    if measured:
+        ceiling = (getattr(ctx, "refusal_policy", None) or {}).get("input_ceiling", raw_goal)
+    if (slack or measured) and (capacity is not None or ceiling is not None) and (rebound.initial_mode != mode or
             carried(rebound.projection(mode)) != carried(before)):
         selected = rebound.initial_mode
         schemas, note = trials(selected).price() if trials else (ctx.tool_schemas, [])
         rows = [*rebound.reproject_transcript(ctx.messages, selected), *note]
+        from ouroboros.send_clock import pending_clock_row_tokens
         priced, charge = _measure_trial_candidate(ctx, rows, frame=(rebound, selected, schemas), facts_cost=True)
-        if charge and (measured := priced.measurement).capacity_total_tokens is not None:
-            free = (measured.capacity_total_tokens - measured.response_reserve_tokens
-                    - measured.estimated_input_tokens + measured.required_book_tokens)
-            if free < slack:
-                rebound = project(slack + min(charge, slack - free))
+        clock = pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=getattr(ctx, "task_type", ""))
+        if charge or clock:
+            retry = priced.measurement
+            bound = min(WHOLE_CATEGORY if ceiling is None else ceiling, WHOLE_CATEGORY if retry.capacity_total_tokens is None
+                        else retry.capacity_total_tokens - retry.response_reserve_tokens + retry.required_book_tokens - slack)
+            if retry.estimated_input_tokens + clock > bound:
+                rebound = project(slack + max(retry.estimated_input_tokens + clock, raw_goal + charge + clock) - bound)
     selected_mode = rebound.initial_mode
     after = rebound.projection(selected_mode)
     trial = trials(selected_mode) if trials else None
@@ -1545,7 +1549,7 @@ def pre_admission_size_refusal(
     no unresolved transport attempt exists, and a fresh ``REFUSED_CANDIDATE_KEY`` record was stamped."""
     refused = usage.get(REFUSED_CANDIDATE_KEY)
     return (not admitted and current_capture is prior_capture and refused is not None and refused is not prior_refused
-            and not isinstance(usage.get(TRANSPORT_DEATHS_KEY), dict))
+            and not isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict))
 
 
 def book_yield_due(ctx: Any) -> bool:

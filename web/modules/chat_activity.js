@@ -21,13 +21,30 @@ import { rawTimestampEpoch } from './chat_timeline_order.js';
 export { rawTimestampEpoch, stampNodeTimestamp } from './chat_timeline_order.js';
 export { bootPhase, startingStatus, supervisorReady } from './host_starting_status.js';
 import {
-    projectMarkdownLines, MARKDOWN_FENCED_CODE, accountedUpperBound,
+    plainActivityText, accountedUpperBound,
     accountedUpperBoundWithChildren, formatMsgTime, formatUsdKnown,
     escapeHtmlAttr,
     escapeHtmlText as escapeHtml,
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { renderSkillIcon } from './page_icons.js';
+import { syncLiveCardToggle } from './chat_render_batch.js';
+
+// The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
+// after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
+export const LIVE_CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
+
+// A dictionary that arrives or changes later (ouro:language-changed; chat.js handleHistoryLanguage) says a mounted card's
+// disclosure words again in place, through the seam they were drawn with: the card's Details and each line's Details,
+// or Show full where the full text still waits (that label holds no chevron). Nothing is rebuilt.
+export function resayLiveCard(record) {
+    syncLiveCardToggle(record);
+    for (const label of record?.timelineEl?.querySelectorAll?.('.chat-live-line-expand-label') || []) {
+        const word = label.querySelector('.chat-live-chevron') ? tr('chat.live.details', 'Details') : tr('chat.live.show_full', 'Show full');
+        if (label.firstChild?.nodeType === 3) label.firstChild.nodeValue = word;
+    }
+}
 
 export function withTaskCostMeta(summary, payload, { replace = false, rawTs = '' } = {}) {
     const projection = taskCostProjection(payload, rawTs);
@@ -153,6 +170,10 @@ export function buildTimelineItemHtml(item, record) {
         && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
         ? item.outputPreview.slice(0, 200) : '';
     const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
+    // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
+    // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
+    // through the seam (the overlay skips the card), and Details is the card's own code.
+    const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
@@ -175,7 +196,8 @@ export function buildTimelineItemHtml(item, record) {
                 ${displayBody ? `aria-controls="${escapeHtmlAttr(bodyId)}"` : ''}
             >
                 <span class="chat-live-line-head">${headContent}</span>
-                <span class="chat-live-line-expand-label">${expanded ? 'Collapse' : ((item.truncated && item.fullRef) ? 'Show full' : 'Expand')}</span>
+                <span class="chat-live-line-expand-label">${readOwed ? escapeHtml(tr('chat.live.show_full', 'Show full'))
+                    : `${escapeHtml(tr('chat.live.details', 'Details'))}${LIVE_CHEVRON}`}</span>
             </div>
         `
         : `<div class="chat-live-line-head">${headContent}</div>`;
@@ -183,6 +205,7 @@ export function buildTimelineItemHtml(item, record) {
         <div
             class="chat-live-line ${item.phase || 'working'}${expandable ? ' expandable' : ''}${item.serviceStop ? ' service-stop-result' : ''}"
             data-live-line-key="${escapeHtmlAttr(item.lineKey || '')}"
+            ${delegated ? `data-run-id="${escapeHtmlAttr(String(item.activity.run_id))}"` : ''}
             ${item.historyId ? `data-history-id="${escapeHtmlAttr(item.historyId)}"`
         : item.sourceHistoryId ? `data-source-history-id="${escapeHtmlAttr(item.sourceHistoryId)}"` : ''}
             data-expanded="${expanded ? '1' : '0'}"
@@ -228,9 +251,15 @@ export function noteToolCall(record, observation) {
     };
     if (fact === 'settled') {
         const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
+        // A replayed settlement names the provisional host error it superseded, as the live rows showed it.
+        if (observation.hostError || observation.hadHostError === true) next.hadHostError = true;
         if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
-            next.settlement = { status: observation.status, hostError: Boolean(observation.hostError) };
+            next.settlement = { status: observation.status, hostError: Boolean(observation.hostError),
+                ...(observation.notStarted === true ? {notStarted: true} : {}) };
             next.receipt = Boolean(observation.receipt);
+        } else if (observation.notStarted === true && observation.status === next.settlement.status
+            && Boolean(observation.hostError) === next.settlement.hostError) {
+            next.settlement = { ...next.settlement, notStarted: true };
         }
     } else if (fact === 'wait_ended') next.waitEnded = true;
     else next.started = true;
@@ -310,7 +339,8 @@ export function toolEvidenceIncomplete(coverage) {
 export function toolEvidenceView(fold = null) {
     const live = fold?.calls instanceof Map ? [...fold.calls.values()] : [];
     const host = fold?.host || null;
-    const observed = live.length + (fold?.legacy?.calls || 0);
+    const executions = live.filter(call => !call.settlement?.notStarted);
+    const observed = executions.length + (fold?.legacy?.calls || 0);
     const calls = Math.max(Number.isInteger(host?.calls) ? host.calls : 0, observed);
     const coverage = fold?.coverage;
     // Frozen totals count model wait errors. Canonical evidence reports operation outcomes; a read names
@@ -318,15 +348,15 @@ export function toolEvidenceView(fold = null) {
     const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
         || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
     const partial = toolReadFailed(coverage) || Boolean(coverage) && observed < calls && !bounded;
-    // Only settled, individually identified calls can supersede an aggregate
-    // host error. Partial replay and legacy start-only rows have no such proof.
-    const outcomesKnown = calls > 0 && live.length === calls && !(fold?.legacy?.calls)
-        && live.every(call => call.settlement);
+    // A settled execution can retire its own wait or provisional error. A separate admission error
+    // can exist even when every counted execution succeeded.
+    const outcomesKnown = calls > 0 && executions.length === calls && !(fold?.legacy?.calls)
+        && executions.every(call => call.settlement);
     const observedErrors = live.filter(call => call.status === 'error').length + (fold?.legacy?.errors || 0);
-    const errors = outcomesKnown ? observedErrors
-        : Math.max(Number.isInteger(host?.errors) ? host.errors : 0, observedErrors);
+    const retired = outcomesKnown ? executions.filter(call => call.status !== 'error' && (call.waitEnded || call.hadHostError)).length : 0;
+    const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
     const liveCounts = new Map();
-    for (const call of live) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
+    for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
     const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete')
         : fmt(calls === 1 ? '{n} tool call' : '{n} tool calls', { n: calls });
     return {
@@ -346,7 +376,7 @@ export function toolEvidenceView(fold = null) {
         // Host-stamped routing/completion acts are receipts, never work. Missing
         // aggregate fields do not erase complete per-invocation receipt evidence.
         receipt: calls > 0 && errors <= 0 && (Number(host?.routing || 0) + Number(host?.completion || 0) >= calls
-            || !toolEvidenceIncomplete(coverage) && live.length >= calls && live.every((call) => call.receipt)),
+            || !toolEvidenceIncomplete(coverage) && executions.length >= calls && executions.every((call) => call.receipt)),
         calls,
         errors,
     };
@@ -898,33 +928,6 @@ export function clearStickyCardState(record) {
  */
 export const COLLAPSED_ACTIVITY_MAX = 240;
 
-/**
- * The collapsed activity line is plain text: the expanded timeline renders the
- * same headline through `renderMarkdown`, so the compact projection strips that
- * renderer's marker inventory (utils.js) — fences, inline code, bold, emphasis,
- * strikethrough, headings, bullets, links, table pipes. It strips line by line
- * without the renderer's block context, so a stray pipe row or list marker the
- * timeline would show literally is dropped here too: over-stripping is the
- * accepted side of that trade, a leaked marker is not. The line-anchored markers
- * (headings with ` — ` before the text under a real heading, bullets, table rows)
- * go through `projectMarkdownLines`, the one projection `describeText` also runs
- * before a preview loses its newlines. A headline that is nothing but markers keeps
- * its source text: an empty projection would flip the reserved activity band's
- * `:empty` rules.
- */
-export function plainActivityText(text = '') {
-    const source = String(text || '');
-    const plain = projectMarkdownLines(source)
-        .replace(MARKDOWN_FENCED_CODE, '$1')
-        .replace(/(``|`)(.+?)\1/g, '$2')
-        .replace(/\*\*(.+?)\*\*/g, '$1')
-        .replace(/\*(.+?)\*/g, '$1')
-        .replace(/~~(.+?)~~/g, '$1')
-        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1');
-    const trimmed = plain.trim();
-    return trimmed || source;
-}
-
 /** An authored line's whole normalized text: the preview's own projection, never cut. */
 export function wholeActivityText(value = '') {
     return plainActivityText(value).replace(/\s+/g, ' ').trim();
@@ -1061,28 +1064,6 @@ export function positiveTaskTerminalFact(row) {
  */
 export function unkeyedFrameEndsTurn(row) {
     return String(row?.role || '') !== 'system';
-}
-
-/**
- * Local-echo continuity: split the bounded journal of locally-sent owner rows
- * against ONE fetched history response. Entries whose client_message_id
- * appears in the response are CONFIRMED durable (server history is the
- * authority; the local copy retires). The rest are UNCONFIRMED and must
- * survive a full feed rebuild: a stale history snapshot — fetched before the
- * send was logged — has no authority to erase a message the owner just sent.
- * Pure over its inputs for dependency-free node tests.
- */
-export function partitionLocalEchoJournal(journal, serverClientMessageIds) {
-    const confirmed = [];
-    const unconfirmed = [];
-    const entries = journal instanceof Map ? journal.values() : (journal || []);
-    for (const entry of entries) {
-        const cmid = String(entry?.clientMessageId || '');
-        if (!cmid) continue;
-        if (serverClientMessageIds && serverClientMessageIds.has(cmid)) confirmed.push(entry);
-        else unconfirmed.push(entry);
-    }
-    return { confirmed, unconfirmed };
 }
 
 // Only a reload onto changed code earns a feed notice; any other reload reason or reconnect is silent.
@@ -1281,7 +1262,20 @@ export function readCandidateRemainder(item, detail, ok = true) {
     item.fullReadError = body !== null ? '' : ok
         ? 'The saved file list is unavailable for this observation. Close and reopen this detail to retry.'
         : 'The saved file list could not be loaded. Close and reopen this detail to retry.';
+    if (body !== null) item.body = item.fullBody = remainderPreview(item.remainderFact, item.fullRef, true);
     return body;
+}
+
+// The closed line of a list read on demand: its count and, until the list is read, that opening the line reads it (no
+// control named: the line's own word is the install's); once read (kept on the item), the count alone, the paths behind
+// the line's Details.
+function remainderPreview(fact, fullRef, read) {
+    const omitted = fact.paths_omitted;
+    const count = omitted > 0 ? `${omitted} recorded file path${omitted === 1 ? '' : 's'}` : '';
+    return [fact.state === 'unknown' ? 'The uncommitted remainder could not be checked.' : '',
+        count && (read ? `${count}.` : `${count} ${omitted === 1 ? 'is' : 'are'} not loaded.`),
+        read ? '' : fullRef ? 'Opening this line reads the saved file list.' : 'The saved file list is unavailable.']
+        .filter(Boolean).join('\n\n');
 }
 
 export function candidateRemainderBody(detail, fact) {
@@ -1309,12 +1303,11 @@ export function syncCandidateRemainderItem(record, detail) {
     const same = previous && JSON.stringify(previous.remainderFact) === JSON.stringify(fact);
     const full = candidateRemainderBody(detail, fact);
     const fullRef = fact.snapshot_at ? String(fact.task_id || detail.task_id || record.groupId) : '';
-    const body = fact.state === 'known' && fact.count === 0 ? '' : full
-        ?? (same && !previous.truncated ? previous.body : null)
-        ?? [fact.state === 'unknown' ? 'The uncommitted remainder could not be checked.' : '',
-        fact.paths_omitted > 0 ? `${fact.paths_omitted} recorded file path${fact.paths_omitted === 1 ? ' is' : 's are'} not loaded.` : '',
-        fullRef ? 'Expand to read the saved file list.' : 'The saved file list is unavailable.']
-        .filter(Boolean).join('\n\n');
+    // Read on demand once, the list stays a line its reader opens: a later detail of the same observation, compact or
+    // full, keeps the count as the closed line's words and leaves the line open or closed as it was.
+    const read = Boolean(same && previous.fetchedFull);
+    const body = fact.state === 'known' && fact.count === 0 ? '' : read ? remainderPreview(fact, fullRef, true)
+        : full ?? (same && !previous.truncated ? previous.body : null) ?? remainderPreview(fact, fullRef, false);
     if (!body) {
         if (index < 0) return false;
         record.items.splice(index, 1);
@@ -1325,7 +1318,7 @@ export function syncCandidateRemainderItem(record, detail) {
         body, fullBody: body, bodyFormat: 'text', receipt: true, count: 1, ts: '', sourceTs: String(detail.ts || ''),
         dedupeKey: key, lineKey: `candidate-remainder-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
         remainderFact: fact, fullField: 'candidate_remainder', fullRef,
-        truncated: full === null && Boolean(fullRef) && !(same && !previous.truncated),
+        truncated: read || (full === null && Boolean(fullRef) && !(same && !previous.truncated)),
         fetchedFull: same ? previous.fetchedFull : '', fullReadError: same ? previous.fullReadError : '' };
     if (index < 0) record.items.push(item);
     else Object.assign(record.items[index], item);

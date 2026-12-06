@@ -39,6 +39,7 @@ import hashlib
 import json
 import pathlib
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -52,7 +53,6 @@ from ouroboros.tools.review_helpers import (
     format_prompt_code_block,
     format_review_history_entry,
     load_checklist_section,
-    review_history_brief,
 )
 from ouroboros.tools.review_synthesis import build_coupling_part
 
@@ -159,6 +159,9 @@ class BriefInputs:
     # store lives under (`policy["native_data_root"]`).
     task_id: str = ""
     source_root: str = ""
+    # The subject's own checkout (``frozen.spec.root``): the prior-rounds section's "own checkout", never the
+    # disposable checking directory ``repo_dir`` the frozen trees are read in (Astra RA2).
+    history_root: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +188,121 @@ def first_send_bound(brief: BriefInputs) -> int:
     output_reserve, _margin = window_scaled_reserves(
         window, output_reserve=_review_output_budget(), tokenizer_margin=50_000)
     return review_native_transcript_bound(brief.model, output_reserve=output_reserve, **binding)
+
+
+def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
+    """The reader of each retained review letter this seat can call (Fable F2/F3, Carbon RA3-F3): the letter's exact
+    bytes, read by its ledger reference from its owner's task (a Continue root's too), stored where this seat's own
+    reader reaches (``_store_review_source``: the artifact store a native episode reads, and the project's
+    ``.review-drive`` copy a delegated harness reads with its own file tools). Without a store it is said not readable
+    by this seat. ``stored`` lists what it wrote, so a native seat's data root is pinned. Only a copy that opened is
+    kept by its bytes' digest: an address that fails is tried no further, and another address of the same bytes may
+    still open (Astra RA4D)."""
+    from ouroboros.review_history_brief import _HISTORY_WORDS
+    from ouroboros.review_ledger import read_source
+
+    held: Dict[str, Any] = {}
+
+    def reader(source: Dict[str, Any]) -> Any:
+        ref = source.get("ref") if isinstance(source.get("ref"), dict) else {}
+        key = str(ref.get("sha256") or "")
+        if key not in held:
+            stored: Dict[str, Any] = {}
+            try:
+                raw = read_source(brief.drive_root, str(source.get("task_id") or brief.task_id), source)
+                name = pathlib.PurePosixPath(str(ref.get("path") or "")).name
+                stored = _store_review_source(repo_dir, brief, raw, name.rsplit("-", 1)[0] or "review-letter")
+                if stored.get("session_relative_path"):  # this reader holds the project copy until its wave releases it
+                    holders = repo_dir / (stored["session_relative_path"] + ".holders")
+                    holders.mkdir(parents=True, exist_ok=True)
+                    (holders / reader.token).touch()
+            except (OSError, ValueError, TypeError, KeyError) as exc:  # one letter unreadable, never the wave (O1)
+                release_history_views(history_views(repo_dir, [stored], reader.token))  # a copy without its mark goes
+                stored = {"error": type(exc).__name__}
+            if not stored.get("path"):
+                return _HISTORY_WORDS["not_readable"]
+            reader.stored.append(stored)
+            held[key] = ({"path": stored["session_relative_path"], "read_with": "your own file tools"}
+                         if stored.get("session_relative_path") else stored["read"])
+        return held[key]
+    reader.stored, reader.token = [], uuid.uuid4().hex
+    return reader
+
+
+def history_views(repo_dir: pathlib.Path, stored: Sequence[dict], holder: str = "") -> list:
+    """The project copies of history letters a delegated seat reads (``_history_reader``), each with the reader that
+    holds it: disposable, released by its wave (``release_history_views``), so none is left in the author's checkout
+    (Astra RA4D advisory, RA5F F7)."""
+    return [{"session_source_status": "ready", "session_path": str(pathlib.Path(repo_dir) / item["session_relative_path"]),
+             "source_ref": {"sha256": item["sha256"]}, "holder": holder} for item in stored
+            if item.get("session_relative_path")]
+
+
+def release_wave_copies(manifests: Sequence[dict]) -> None:
+    """Every delegated history copy a wave's retrieving manifests name, let go (``release_history_views``)."""
+    for manifest in manifests or ():
+        release_history_views((manifest or {}).get("history_views"))
+
+
+def release_history_views(views: Sequence[dict]) -> None:
+    """A wave's settlement (or its failed preparation) lets go of its project copies: each copy leaves only with its
+    last holder, so an operation still reading the same letter keeps it (Astra RA5F F10)."""
+    from ouroboros.review_evidence import release_commit_review_session_view
+
+    for view in views or ():
+        holders = pathlib.Path(str(view.get("session_path") or "") + ".holders")
+        try:
+            (holders / str(view.get("holder") or "")).unlink(missing_ok=True) if view.get("holder") else None
+            if holders.is_dir() and any(holders.iterdir()):
+                continue  # another reader of this copy is still in flight
+            holders.rmdir() if holders.is_dir() else None
+        except OSError:
+            continue
+        release_commit_review_session_view(view)
+
+
+def _diff_page_preview(brief: BriefInputs, body: str, tree_sha: str) -> Dict[str, Any]:
+    """The source and required-source row the diff's page would get (``_store_review_source``), computed without
+    writing it, so a fit is priced on the address and manifest the seat would receive."""
+    from ouroboros.artifacts import actor_source_reference
+    from ouroboros.tools.scope_required_sources import source_text_identity
+
+    raw = body.encode("utf-8")
+    ref = actor_source_reference(category="context_checkpoints", source_id=DIFF_SOURCE_ID, data=raw, extension="txt")
+    relative = f".review-drive/{brief.task_id}/{ref['sha256']}.txt"
+    row = {"root": "session_root" if brief.delegated else "artifact_store",
+           "path": relative if brief.delegated else ref["path"], **source_text_identity(raw),
+           "coverage_basis": "candidate_blob", "disposition": "review_subject", **({"candidate_tree": tree_sha} if tree_sha else {})}
+    return {**ref, "session_relative_path": relative, "required_row": row}
+
+
+def _usable_input(brief: BriefInputs) -> Optional[int]:
+    """This seat's usable input in estimated tokens, read through the canonical resolver the seat is sized with
+    (``scope_window``, a delegated route's own acknowledgment included; ``reviewer_input_limit`` charges the reply
+    reserve to a total window only); ``None`` only where no number exists (BIBLE P1: absent evidence is unknown)."""
+    from ouroboros.reviewer_window import reviewer_input_limit, window_scaled_reserves
+    from ouroboros.tools.review_multi_model import _review_output_budget
+    from ouroboros.tools.scope_window import scope_window
+
+    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
+               "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local}
+    sized = scope_window(brief.model, session=brief.delegated, **binding).sizing_window(0)
+    if not int(sized):
+        return None
+    # The typed window and the route binding keep a route-confirmed reply maximum in the reserve (Astra RA6D D12).
+    reserve, margin = window_scaled_reserves(sized, output_reserve=_review_output_budget(), tokenizer_margin=50_000,
+                                             model_id=brief.model, binding=binding)
+    return max(0, reviewer_input_limit(sized, reserve) - margin)
+
+
+def _history_unfit(brief: BriefInputs, complete: str, usable: Any = ...) -> str:
+    """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
+    as delivered (its diff paged where the builder pages it) within the seat's usable input (``_usable_input``).
+    "Unknown" only where no number exists."""
+    usable = _usable_input(brief) if usable is ... else usable
+    if usable is None:
+        return "shortened_unknown"
+    return "" if len(complete) // _CHARS_PER_ESTIMATED_TOKEN <= usable else "shortened_unfit"
 
 
 def _first_send_chars(repo_dir: pathlib.Path, brief: BriefInputs, brief_text: str,
@@ -259,7 +377,8 @@ def _store_review_source(
     ``read_file(root="artifact_store", …)`` resolves under its data root. A
     delegated harness has no artifact store, only the project, so its brief
     additionally materializes the byte-exact copy inside the review's
-    git-ignored ``.review-drive`` view (locally excluded in an external project).
+    ``.review-drive`` view, a tree that ignores itself whatever the project's own
+    rules (its own ``.gitignore``: the copies and their holder marks included).
     A store the host cannot write is not a
     refusal: the caller keeps the inline diff or the unavailable-preimage
     diagnostic, with the reason stated in either case.
@@ -280,28 +399,18 @@ def _store_review_source(
     source: Dict[str, Any] = {**ref, "data_root": root}
     if brief.delegated:
         from ouroboros.review_evidence import materialize_commit_review_session_view
+        from ouroboros.utils import write_bytes_atomic
 
+        try:  # nothing of ours can enter a contributor's index, whatever the project ignores (Astra RA6D D5)
+            if not (ignore := repo_dir / ".review-drive" / ".gitignore").is_file():
+                write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
+        except OSError as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
         view = materialize_commit_review_session_view(
             {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-        if view.get("session_source_status") != "ready" and (repo_dir / ".git").exists():
-            # External projects need not carry Ouroboros's .gitignore. Keep the
-            # generated input out of their candidate without editing tracked files.
-            from ouroboros.utils import run_cmd
-
-            try:
-                exclude = repo_dir / run_cmd(["git", "rev-parse", "--git-path", "info/exclude"], cwd=repo_dir).strip()
-                exclude.parent.mkdir(parents=True, exist_ok=True)
-                with exclude.open("a", encoding="utf-8") as stream:
-                    stream.write("\n/.review-drive/\n")
-                view = materialize_commit_review_session_view(
-                    {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-            except (OSError, RuntimeError) as exc:
-                return {"error": f"{type(exc).__name__}: {exc}"}
         if view.get("session_source_status") != "ready" and not (repo_dir / ".git").exists():
             # Project-scoped review also supports ordinary non-Git workspaces;
             # no Git ignore check is meaningful there.
-            from ouroboros.utils import write_bytes_atomic
-
             relative = pathlib.Path(".review-drive") / task_id / (ref["sha256"] + ".txt")
             try:
                 write_bytes_atomic(repo_dir / relative, raw)
@@ -357,6 +466,33 @@ def paged_review_text(text: str, source: dict, *, label: str, delegated: bool) -
             f"{reader}, in ranges (start_line/max_lines or start_char for long lines), "
             "until you have read the complete source. It contains the review assignment and "
             "evidence; follow its instructions and output contract before judging.\n")
+
+
+COMPLETE_BRIEF_SOURCE = "review-complete-brief"  # the stored name of a seat's whole brief when its landing pages it
+
+
+def paged_brief_page(landing: str) -> Optional[Dict[str, Any]]:
+    """The complete brief a paged landing (``paged_review_text`` over the whole brief) promises, as the
+    content-addressed artifact handle both transports stored it under (a delegated seat read a project copy of the
+    same bytes); ``None`` for a brief that was delivered whole, ValueError for a landing whose page is no stored brief."""
+    import re
+
+    from ouroboros.artifacts import actor_source_reference
+
+    head = re.match(r"The complete review brief is not inlined because of the initial delivery size\. Nothing was "
+                    r"truncated: (\d+) characters, sha256 `([0-9a-f]{64})`\.\n", landing)
+    if head is None:
+        return None
+    reader = landing[head.end():]
+    native = re.match(r'Read with read_file\(root="artifact_store", path="(source_handles/context_checkpoints/[\w.-]+)"\)',
+                      reader)
+    if native is None and not reader.startswith("Read project-relative file `"):
+        raise ValueError("a paged landing that names no stored brief")  # never taken for a brief delivered whole
+    path = native.group(1) if native else actor_source_reference(
+        category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE, data=b"", extension="txt",
+        measured={"sha256": head.group(2), "size": 0})["path"]
+    return {"kind": "task_source", "root": "artifact_store", "path": path, "sha256": head.group(2),
+            "chars": int(head.group(1))}
 
 
 # The managed subject keeps its authority wording on both deliveries: a reviewer
@@ -539,6 +675,20 @@ def build_retrieving_brief(
     repo_dir: pathlib.Path, brief: BriefInputs,
 ) -> Tuple[str, Dict[str, Any]]:
     """The two-part brief for ONE retrieving seat, plus the manifest of what it
+    delivered (``_retrieving_brief``). A brief that fails to build lets go of the
+    history copies its reader took: no manifest names them (Astra RA6D D10)."""
+    reader = _history_reader(pathlib.Path(repo_dir), brief)
+    try:
+        return _retrieving_brief(pathlib.Path(repo_dir), brief, reader)
+    except BaseException:
+        release_history_views(history_views(pathlib.Path(repo_dir), reader.stored, reader.token))
+        raise
+
+
+def _retrieving_brief(
+    repo_dir: pathlib.Path, brief: BriefInputs, reader: Any,
+) -> Tuple[str, Dict[str, Any]]:
+    """The two-part brief for ONE retrieving seat, plus the manifest of what it
     delivered.
 
     Same role, checklist, output contract, calibration and intent context for
@@ -572,8 +722,11 @@ def build_retrieving_brief(
                                       intent.preflight_execution, intent.diff_pulse)
     scope_section = build_scope_section(intent.scope)
     rebuttal_section = build_rebuttal_section(intent.review_rebuttal)
-    history_section = review_history_brief(intent.review_history, drive_root=brief.drive_root,
-                                           repo_root=repo_dir, task_id=brief.task_id)
+    from ouroboros.review_history_brief import history_choice, shortened
+
+    choice = history_choice(intent.review_history, drive_root=brief.drive_root,
+                            repo_root=brief.history_root or repo_dir, task_id=brief.task_id, reader=reader)
+    history_section = choice["whole"]  # every round whole unless this seat cannot hold them (A2_REWORK 12)
     coupling_history_section = build_coupling_history_section(intent.coupling_history)
 
     bound = first_send_bound(brief)
@@ -646,20 +799,41 @@ def build_retrieving_brief(
         return "\n\n".join(p for p in (part1, part2, answer_format) if p.strip()), part1, part2
 
     delivery: Dict[str, Any] = {"diff_chars": len(body)}
+    from ouroboros.review_native_episode import native_landing_at
+
+    ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
+    first_send = lambda slot: _first_send_chars(  # noqa: E731 -- the seat's first send with this diff slot
+        repo_dir, brief, _assemble(slot)[0], required_ref if required_rows is not None else None)
+    usable = _usable_input(brief)
+    over = lambda text: usable is not None and len(text) // _CHARS_PER_ESTIMATED_TOKEN > usable  # noqa: E731
+    diff_slot = _retrieval_slot(brief, unavailable) if unavailable else _diff_slot(brief, header, body, "")
+    paged_slot, paged_rows = None, required_rows
+    if not unavailable and str(brief.source_root or "").strip() and str(brief.task_id or "").strip():
+        # The page the diff would be, priced as delivered (its address and its required-source row), unwritten.
+        preview = _diff_page_preview(brief, body, tree_sha)
+        paged_slot = _diff_slot(brief, header, body, _paged_diff_pointer(brief, body, preview))
+        paged_rows = [*(required_rows or []), preview["required_row"]]
+    pages = lambda slot: paged_slot is not None and (first_send(slot) >= ceiling  # noqa: E731
+                                                     or over(_assemble(slot)[0]))
+    if choice["choice"]:
+        # The history first, on the delivery the whole reading would get: its diff paged where that send pages it
+        # (the layout ceiling or this seat's own capacity), priced with the page's real address and manifest row
+        # (Astra RA5F F5); then the diff's own delivery against the history the seat receives (Carbon RA4D-F3).
+        section, required_section = required_section, (_required_sources_section(
+            paged_rows, required_sources_ref(paged_rows, staged_tree_sha=tree_sha), layer=layer)
+            if pages(diff_slot) else required_section)
+        fit_slot = paged_slot if pages(diff_slot) else diff_slot
+        if reason := _history_unfit(brief, _assemble(fit_slot)[0], usable):
+            history_section = shortened(choice, reason)
+        required_section = section
     if unavailable:
-        diff_slot = _retrieval_slot(brief, unavailable)
         delivery.update(diff_delivery="retrieved_by_reviewer", diff_reason=unavailable)
     else:
-        diff_slot = _diff_slot(brief, header, body, "")
-        measured = _first_send_chars(repo_dir, brief, _assemble(diff_slot)[0],
-                                     required_ref if required_rows is not None else None)
-        # Choose inline versus paged delivery using the initial layout hint;
+        measured = first_send(diff_slot)
+        # Choose inline versus paged delivery using the initial layout hint and this seat's capacity;
         # a delegated session keeps its own conservative inline ceiling.
-        from ouroboros.review_native_episode import native_landing_at
-
-        ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
         delivery.update(diff_delivery="inline", first_send_chars=measured, first_send_ceiling=ceiling)
-        if measured >= ceiling:
+        if measured >= ceiling or over(_assemble(diff_slot)[0]):
             source = _store_review_source(repo_dir, brief, body.encode("utf-8"), DIFF_SOURCE_ID)
             if source.get("path"):
                 diff_row = {**source["required_row"], "disposition": "review_subject"}
@@ -676,14 +850,12 @@ def build_retrieving_brief(
                 delivery.update(diff_paging="unavailable",
                                 diff_paging_reason=str(source.get("error") or "no_source_root"))
     task_text, part1, part2 = _assemble(diff_slot)
+    delivery["history"] = "shortened" if choice["choice"] and history_section != choice["whole"] else "whole"
     measured = _first_send_chars(repo_dir, brief, task_text, required_ref if required_rows is not None else None)
-    from ouroboros.review_native_episode import native_landing_at
-
-    ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
-    if measured >= ceiling:
+    if measured >= ceiling or over(task_text):  # the layout's ceiling or this seat's own capacity
         # History, manifests and task evidence can exceed the layout even after
         # the diff was paged. Keep the complete assembled brief as another source.
-        source = _store_review_source(repo_dir, brief, task_text.encode("utf-8"), "review-complete-brief")
+        source = _store_review_source(repo_dir, brief, task_text.encode("utf-8"), COMPLETE_BRIEF_SOURCE)
         if source.get("path"):
             required_rows = [{**row, "coverage_basis": "candidate_blob"}
                              if row.get("coverage_basis") == "delivered_inline" else row
@@ -718,7 +890,8 @@ def build_retrieving_brief(
         "governance_manifest": governance.manifest,
         "governance_tokens_estimate": governance.tokens_estimate,
         "preimage_sources": preimage_sources,
-        "native_data_root": (str(brief.source_root or "") if preimage_sources
+        "history_views": history_views(repo_dir, reader.stored, reader.token),
+        "native_data_root": (str(brief.source_root or "") if preimage_sources or reader.stored
                              or delivery.get("diff_delivery") == "paged" or delivery.get("brief_delivery") == "paged" else ""),
         "first_send_bound": bound,
         "brief_chars": len(task_text),

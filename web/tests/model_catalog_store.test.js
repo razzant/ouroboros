@@ -43,6 +43,25 @@ test('one read serves every reader until it is stale; a failed read keeps the ea
     assert.equal(seen.length, heard, 'an unsubscribed reader hears nothing');
 });
 
+test('the connected computers\' own catalog is read with the sheet\'s, and again only after half a minute', async () => {
+    let clock = 1000;
+    let reads = 0;
+    const store = createModelCatalogStore({ now: () => clock, readCatalog: async () => ({ items: [item('a/one')] }),
+        readRemote: async () => { reads += 1; return [{ name: 'vps', label: 'vps', state: 'connected', sources: [] }]; } });
+    await store.read();
+    await flush();
+    assert.deepEqual([reads, store.remoteEngines().map((entry) => entry.name)], [1, ['vps']]);
+    clock += 29 * 1000;
+    await store.read();
+    await store.readRemoteSources();
+    assert.equal(reads, 1, 'within half a minute the last answer stands');
+    clock += 2 * 1000;
+    await store.readRemoteSources();
+    assert.equal(reads, 2, 'a tunnel opens and closes: after half a minute it is read again');
+    await store.readRemoteSources({ force: true });
+    assert.equal(reads, 3, 'a forced read always asks');
+});
+
 test('recent models come from the preferences, newest first; a body without them is none, never an error', async () => {
     const bodies = [{ model_recents: [{ model: 'a/one', use_local: false }, { model: ' ' }, null, { model: 'q.gguf', use_local: true }] },
         {}, null];
@@ -534,7 +553,9 @@ test('a settings document\'s connections say which source a route is shown on', 
     const doc = { OUROBOROS_MODEL: 'openai@work::gpt-6', _meta: { connections: [{ id: 'openai@work', revision: 'openai@work#w1' }] } };
     assert.deepEqual([revisionIn(doc, route('openai@work::gpt-6')), revisionIn(doc, route('openai::gpt-6')), revisionIn(doc, route('qwen3', true))],
         ['openai@work#w1', null, ''], 'the named key\'s own revision; another key the read does not name; the local model none');
-    assert.deepEqual([apiConnectionOf(route('z-ai/glm-5.3')), apiConnectionOf(route('claudexor::codex=gpt-6-astra'))], ['openrouter', '']);
+    assert.deepEqual([apiConnectionOf(route('z-ai/glm-5.3')), apiConnectionOf(route('claudexor::codex=gpt-6-astra')),
+        apiConnectionOf(route('claudexor@vps::codex=gpt-6-astra')), revisionIn(doc, route('claudexor@vps::codex=gpt-6-astra'))],
+        ['openrouter', '', '', ''], 'a server engine\'s subscription is paid by that engine\'s accounts: no key here binds it');
     const catalog = { items: [{ value: 'openai@work::gpt-6', processing_transport: ['standard'] }, { value: 'qwen3', use_local: true, processing_transport: ['standard'] }] };
     assert.deepEqual(dropTransport(catalog, new Set(['openai@work'])).items.map((row) => 'processing_transport' in row), [false, true],
         'the local adapter is no API connection that changed');

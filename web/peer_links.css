@@ -61,7 +61,8 @@ details.ui-disclosure.own-link > .own-body {
 
 /* ---- Introduce an Ouroboros: the shared dialog with its strips, fields and the owner's words ---------------------- */
 .ui-modal.peer-intro { max-width: 560px; width: min(560px, 94vw); }
-.peer-intro .ui-modal-body { gap: var(--space-4); }
+/* An SSH name is one word as long as a host name (up to 255 characters): it breaks where the line ends, never past it. */
+.peer-intro .ui-modal-body { gap: var(--space-4); overflow-wrap: anywhere; }
 .peer-intro .ui-segment-group { align-self: flex-start; }
 .peer-rule-field.ui-control { height: var(--peer-rule-height, auto); resize: vertical; line-height: var(--line-body); }
 .peer-from { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
@@ -71,7 +72,7 @@ details.ui-disclosure.own-link > .own-body {
 .peer-from-label { font-weight: 600; }
 /* An invitation in the code face. The one to paste is a field; the one shown is one read-only line beside its Copy, its
    start ellipsized and its last characters kept, the value whole in the page (selecting it takes all of it). */
-.peer-invite-field.ui-control { font-family: 'SF Mono', 'Fira Code', Consolas, monospace; }
+.peer-invite-field.ui-control { font-family: var(--font-mono); }
 .peer-invite-row { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 /* Inline parts, never boxes of their own: a box between them would be a line break in the copied text. The start takes
    whole characters, so the ellipsis meets the kept end. */
@@ -88,13 +89,14 @@ details.ui-disclosure.own-link > .own-body {
 }
 .peer-pairline { display: flex; align-items: center; gap: var(--space-2); color: var(--text-meta); }
 .peer-pair-link { display: inline-flex; }
+.peer-codes-pair { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-5); }
 .peer-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .peer-code {
     padding: var(--space-2) var(--space-4);
     border-radius: var(--radius-inner);
     background: var(--surface-tray);
     color: var(--text-primary);
-    font-family: 'SF Mono', 'Fira Code', Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-page);
     font-weight: 600;
     line-height: var(--line-title);

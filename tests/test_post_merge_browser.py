@@ -1185,6 +1185,23 @@ def test_an_issue_keeps_each_tests_own_notes_as_tests_join_and_leave_it():
     assert rest["ids"] == ["b", "c"] and set(rest["candidates"]) == set(rest["at_base"]) == {"b", "c"}
 
 
+def test_a_browser_full_close_recovers_the_exact_id_from_the_machine_block():
+    head = DATA["head"]
+    nodeid = "tests/test_a_browser.py::test_x[with`backtick]"
+    github = FakeGitHub(issues=[tracking_issue(9, {"os": "browser", "kind": "unattributed", "ids": [nodeid]},
+                                              head=DATA["base"])], label=True)
+    pages = github.pages
+    github.pages = lambda path: (list(github.issues.values()) if "state=all" in path else
+                                 [{"body": text} for number, text in github.comments if number == 9]
+                                 if path == "issues/9/comments" else pages(path))
+    record = routing.route(github, classification={"failed": []}, attribution={"verdicts": []}, head=head,
+                           run_url="run", recheck=lambda ids: dict.fromkeys(ids, "passed"), system="browser",
+                           ancestor=lambda older, newer: True)
+    assert record["closed"] == [9]
+    assert pmb.dispositions(github) == {nodeid: [(DATA["base"], "red"), (head, "green")]}
+    assert "\n- " not in github.comments[0][1]
+
+
 def test_a_browser_issue_is_read_again_right_before_each_write():
     """Finding 16: route writers take turns (one concurrency group), and each reads the issue again right before it
     writes: an update merges against the issue as it is now, a narrowing of an issue changed since its read waits."""
@@ -1296,6 +1313,24 @@ class History(Tip):
             self._check("GET", path)
             return [{"body": body} for number, body in self.comments if number == int(path.split("/")[1])]
         return super().pages(path)
+
+
+def test_a_saved_browser_xfailed_answer_does_not_retire_a_red(tmp_path, monkeypatch):
+    # The old routing-input can say xfailed without proving that the exact test ran and failed as its marker expects.
+    passed, old_xfail = DATA["red"]
+    head = DATA["head"]
+    issue = tracking_issue(5, {"os": "browser", "kind": "unattributed", "ids": [passed, old_xfail]}, head=head)
+    github = History(head, issues=[issue], label=True)
+    saved = {**DATA, "format": 1, "red": [], "verdicts": [], "rechecked": {passed: "passed", old_xfail: "xfailed"}}
+
+    code, _, result = route(tmp_path, monkeypatch, github, saved)
+
+    assert code == 0 and result["record"]["closed"] == []
+    assert result["record"]["narrowed"] == [{"issue": 5, "ids": [passed]}]
+    assert github.issues[5]["state"] == "open"
+    assert routing.parse_machine_block(github.issues[5]["body"])["ids"] == [old_xfail]
+    history = pmb.dispositions(github)  # the next browser route still recognizes the real PASS as green
+    assert (head, "green") in history[passed] and (head, "green") not in history[old_xfail]
 
 
 def test_an_older_red_routed_after_a_newer_green_files_and_comments_nothing(tmp_path, monkeypatch):

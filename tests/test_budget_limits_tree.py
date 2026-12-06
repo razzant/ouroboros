@@ -815,8 +815,12 @@ class TestResumedWakeCeilingEnforcement:
                                                               task_id=task_id, own_cost=0.5))
         assert stopped is not None and stopped[1]["reason_code"] == "budget_exhausted"
         assert stopped[1]["cost_stop_spend_basis"] == task_pacing.SPEND_BASIS_TREE
-        assert pauses and pauses[-1]["rail"] == budget_pause.RAIL_GRACEFUL_CEILING
-        assert pauses[-1]["scope"] == "root"
+        if role == "root":
+            # Owner 2026-12-03 Q3=A: own-clock wake root stops cleanly at its 24h allowance instead of parking.
+            assert not pauses and stopped[1]["execution_status"] == "cancelled"
+        else:
+            assert pauses and pauses[-1]["rail"] == budget_pause.RAIL_GRACEFUL_CEILING
+            assert pauses[-1]["scope"] == "root"
 
     def test_other_producer_without_hard_cap_keeps_global_scope_and_exact_gte(self, tmp_path, monkeypatch):
         from ouroboros import budget_pause, usage_accounting

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "reads": [
+    "placement_default",
+    "placement_agent",
+    "remote_main",
+    "remote_room_model",
+    "remote_sessions"
+  ],
+  "note": "Which remote bindings this body reads (ouroboros.remote_engines). Changing it is a change of the contract between generations."
+}

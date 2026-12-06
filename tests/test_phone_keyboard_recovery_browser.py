@@ -10,6 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -164,9 +165,21 @@ def loaded_telegram_room(ui, project_room, fullscreen, texts, *, width=390, heig
     return page, field, field_id
 
 
-def loaded_browser_room(ui, project_room, texts, *, width=390, height=844):
+def room_history(texts, url, addressed):
+    """The room's page; ``addressed`` gives each row its physical address in the room the request reads (Main without
+    ``chat_id``), as saved rows carry it, so a row offers Reply (chat_reply.js needs an address)."""
+    data = history(texts)
+    if addressed:
+        chat = int(parse_qs(urlparse(url).query).get('chat_id', ['1'])[0])
+        for n, row in enumerate(data['messages']):
+            row['row_address'] = f"row:{chat}@{row['ts']}#{n:012x}"
+    return data
+
+
+def loaded_browser_room(ui, project_room, texts, *, width=390, height=844, addressed=False):
     page = phone(ui, telegram=False, width=width, height=height)
-    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    page.route('**/api/chat/history**',
+               lambda route: route.fulfill(json=room_history(texts, route.request.url, addressed)))
     page.goto(ui['url'])
     page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
     field, field_id = room_field(page, project_room)
@@ -487,6 +500,42 @@ def test_paired_keyboard_rotation_keeps_keyboard_open_and_last_line_visible(shel
     assert restored['room'] == 360 and restored['focused'] and not restored['keyboard'], restored
 
 
+TURNED_ROOM = """() => ({room: Math.round(document.getElementById('page-chat').getBoundingClientRect().height),
+    window: innerHeight, vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+    layout: document.documentElement.dataset.layout, keyboard: document.body.classList.contains('keyboard-open'),
+    focused: document.activeElement !== document.body})"""
+
+
+def test_a_late_keyboard_short_viewport_after_a_rotation_leaves_an_unfocused_room_the_whole_window(shell_ui):
+    """The device check (iOS 26.5, iPhone 17, Safari): a long draft typed in portrait with the keyboard up, turned to
+    landscape where the shell docks and Done closes the keyboard, turned back; WebKit then resized the visual viewport
+    late to the keyboard's old 340 px with nothing focused, and the room stayed that short over an empty lower half.
+    Nothing focused holds no keyboard: the room takes the whole window. The visual viewport is the emulation's."""
+    page, field, _ = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=402, height=714)
+    field.fill('\n'.join(['A long draft written in portrait.'] * 6))
+    field.focus()
+    page.evaluate('window.__viewport(340)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.set_viewport_size({'width': 874, 'height': 292})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(150); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'docked'")
+    field.blur()  # Done in the docked landscape
+    page.evaluate('window.__viewport(292)')
+    still(page)
+    page.set_viewport_size({'width': 402, 'height': 714})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(714); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    still(page)
+    page.evaluate('window.__viewport(340)')  # the late resize to the keyboard's old height
+    still(page)
+    turned = page.evaluate(TURNED_ROOM)
+    facts(f'turned-back-unfocused-{shell_ui["engine"]}', turned)
+    shot(page, f'turned-back-unfocused-{shell_ui["engine"]}')
+    assert turned == {'room': 714, 'window': 714, 'vvh': '714px', 'layout': 'stack', 'keyboard': False,
+                      'focused': False}, turned
+
+
 # ---- Scenario 5: Pinch zoom while the keyboard is up ----
 
 def test_pinch_zoom_while_keyboard_is_up_and_silent_restore_after_unpinch(shell_ui):
@@ -645,6 +694,623 @@ def test_desktop_and_tablet_window_resize_with_focused_field(shell_ui, surface):
         page.set_viewport_size({'width': 600, 'height': 500})
         still(page)
         assert_contract(read_state(), vvh=500, reading_y=target_y, keyboard=False)
+
+
+# ---- Scenario 9: Docked under a finger (a phone held sideways, a tablet) and with a mouse ----
+
+def docked_room(ui, project_room, *, width, height, touch, theme='light', texts=None, addressed=False):
+    """A docked window of saved rows; ``touch`` is a finger's (a coarse primary pointer), else a mouse's; ``addressed``
+    rows offer Reply (room_history)."""
+    page = seed_page({**ui, 'new_page': lambda **options: ui['new_page'](is_mobile=touch, **options)}, width, height,
+                     touch=touch)
+    page.add_init_script(VIEWPORT)
+    page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
+    texts = texts or [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
+    page.route('**/api/chat/history**',
+               lambda route: route.fulfill(json=room_history(texts, route.request.url, addressed)))
+    page.goto(ui['url'])
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+    field, field_id = room_field(page, project_room)
+    page.locator(f'#{field_id.replace("input", "messages")} [data-history-id="chat:{len(texts) - 1}"]').wait_for()
+    page.evaluate('h => window.__viewport(h)', height)
+    still(page)
+    return page, field, field_id
+
+
+DOCKED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const room = feed.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar');
+    const sidebar = document.getElementById('primary-sidebar');
+    const box = el => { const r = el.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height}; };
+    const shown = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const bubble = [...feed.querySelectorAll('.chat-bubble')].filter(shown).at(-1);
+    const time = bubble?.querySelector('.msg-time');
+    // Each of the sidebar's controls: where its middle lies and whether a press there reaches it.
+    const visible = visualViewport.height;
+    const middle = el => { const r = el.getBoundingClientRect(); return [(r.left + r.right) / 2, (r.top + r.bottom) / 2]; };
+    const controls = [...sidebar.querySelectorAll('button, a[href], input')].map((el, i) => {
+        const hit = shown(el) && middle(el)[1] < innerHeight ? document.elementFromPoint(...middle(el)) : null;
+        return [i, middle(el)[1], Boolean(hit && el.contains(hit))];
+    });
+    return {layout: document.documentElement.dataset.layout, pointer: document.documentElement.dataset.pointer,
+        vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+        keyboard: document.body.classList.contains('keyboard-open'), visible, window: innerHeight, scrollY: window.scrollY,
+        room: box(room), bar: box(bar), composer: box(area), sidebar: box(sidebar),
+        foot: time?.textContent.trim() ? box(time) : null, controls,
+        folded: 'folded' in area.querySelector('.chat-input-wrap').dataset,
+        short: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null};
+}"""
+
+# Where a real device's keyboard would stand: a plain band over the window's lower part, for the frames only.
+KEYBOARD_BAND = """on => {
+    document.getElementById('test-keyboard-band')?.remove();
+    if (!on) return;
+    const band = document.createElement('div');
+    band.id = 'test-keyboard-band';
+    band.style.cssText = `position:fixed;left:0;right:0;top:${visualViewport.height}px;bottom:0;z-index:2147483647;`
+        + 'pointer-events:none;background:repeating-linear-gradient(45deg,#8a8f98 0 10px,#9aa0a8 10px 20px);';
+    document.documentElement.appendChild(band);
+}"""
+
+
+def docked_frame(page, name):
+    page.evaluate(KEYBOARD_BAND, True)
+    shot(page, name)
+    page.evaluate(KEYBOARD_BAND, False)
+
+
+@pytest.mark.parametrize('theme', ['light', 'dark'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
+                         ids=['sideways-150', 'sideways-292', 'tablet-420'])
+def test_a_finger_s_docked_room_takes_the_visible_height_and_the_sidebar_stays_beside_it(shell_ui, size, project_room, theme):
+    """DESIGN "The primary input": docked under a finger (a phone held sideways, a tablet) the content column is the room
+    a soft keyboard shortens, as the phone's is: the bar keeps the column's top, the composer rests on the keyboard, the
+    newest message's foot just above it, and the sidebar stays beside it, its box unchanged and live. The visual viewport is
+    the emulation's (no native keyboard pans this page)."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, project_room, width=width, height=height, touch=True, theme=theme)
+    rest_state = page.evaluate(DOCKED, field_id)
+    field.fill('A draft written with the phone held sideways.')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    typing = page.evaluate(DOCKED, field_id)
+    name = f'docked-finger-{width}x{height}-{visible}-{"project" if project_room else "main"}-{theme}-{shell_ui["engine"]}'
+    facts(name, {'rest': rest_state, 'typing': typing})
+    docked_frame(page, name)
+    assert (typing['layout'], typing['pointer']) == ('docked', 'coarse'), typing
+    # The column is the room and takes the visible height; the composer rests on the keyboard, the bar at the top.
+    assert round(typing['room']['height']) == visible and typing['vvh'] == f'{visible}px', typing
+    assert abs(typing['composer']['bottom'] - visible) <= 1 and typing['scrollY'] == 0, typing
+    assert abs(typing['bar']['top'] - typing['room']['top']) <= 1 and typing['room']['top'] == rest_state['room']['top'], typing
+    # The newest message's foot rests above the composer, clear of the bar.
+    foot = typing['foot']
+    assert foot and foot['bottom'] <= typing['composer']['top'] + 1 and foot['top'] >= typing['bar']['bottom'] - 1, typing
+    # Under the keyboard the sidebar beside it is the same box; a shorter view without one (292 px) it follows, its top in
+    # place. Either way it stands on its own side of the room (either writing direction), and every control a finger
+    # reached at rest whose resting middle lies in the visible part it still reaches there.
+    if typing['keyboard']:
+        assert typing['sidebar'] == rest_state['sidebar'], (rest_state['sidebar'], typing['sidebar'])
+    else:
+        assert round(typing['sidebar']['height']) == visible and typing['sidebar']['top'] == rest_state['sidebar']['top'], typing
+    side, column = typing['sidebar'], typing['room']
+    assert column['left'] >= side['right'] - 1 or column['right'] <= side['left'] + 1, ('beside, not over', typing)
+    expected = {i for i, y, hit in rest_state['controls'] if hit and y < visible}
+    assert expected and expected <= {i for i, _, hit in typing['controls'] if hit}, (rest_state['controls'], typing['controls'])
+    # A keyboard-sized shrink is typed in the phone's form; 110 of 402 px is less than a keyboard's, so the room follows
+    # it as a phone's does without that form.
+    assert typing['keyboard'] is (visible != 292), typing
+    if visible == 150:
+        assert typing['short'] == '' and typing['folded'], typing
+    field.blur()
+    page.evaluate('h => window.__viewport(h)', height)
+    still(page)
+    after = page.evaluate(DOCKED, field_id)
+    assert round(after['room']['height']) == height and not after['keyboard'] and after['sidebar'] == rest_state['sidebar'], after
+
+
+# The field's caret line (the draft's last row, as the field scrolls it) and the part of the window the page paints (the
+# body clips everything to its box: the window's height, or the visible height while the keyboard room is fixed).
+CARET_LINE = """id => {
+    const f = document.getElementById(id), s = getComputedStyle(f), line = parseFloat(s.lineHeight);
+    f.setSelectionRange(f.value.length, f.value.length);
+    const start = parseFloat(s.paddingTop), end = parseFloat(s.paddingBottom);
+    const rows = Math.round((f.scrollHeight - start - end) / line);
+    const r = f.getBoundingClientRect(), top = r.top + parseFloat(s.borderTopWidth) + start + line * (rows - 1) - f.scrollTop;
+    const body = document.body.getBoundingClientRect(), hit = document.elementFromPoint((r.left + r.right) / 2, top + line / 2);
+    return {top, bottom: top + line, painted: [Math.max(0, body.top), Math.min(innerHeight, body.bottom)],
+        visible: visualViewport.height, hit: Boolean(hit && (hit === f || f.contains(hit))),
+        vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+        keyboard: document.body.classList.contains('keyboard-open'),
+        room: (f.closest('.project-panel') || document.getElementById('page-chat')).getBoundingClientRect().height};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('visible', [16, 150])
+def test_a_finger_s_docked_room_too_short_for_its_bar_and_a_line_leaves_the_caret_to_the_browser(shell_ui, visible, project_room):
+    """Safari with several tabs leaves 16 px over a sideways phone's keyboard (review A1): the 64 px bar alone is taller,
+    so a room there would put the draft's caret line outside the page. Where the visible height cannot hold the room's
+    bar and one line of its field, the docked page does not follow the keyboard: it stays as tall as the window with the
+    caret line laid out whole in it, and the browser pans its visual viewport to that line (headless engines do not
+    pan; the line is read where the page paints it). 150 px holds them: the keyboard room, the caret line in view."""
+    page, field, field_id = docked_room(shell_ui, project_room, width=874, height=402, touch=True)
+    field.fill('A line above\nAnother saved line\nThe current caret line')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    caret = page.evaluate(CARET_LINE, field_id)
+    facts(f'docked-caret-874x402-{visible}-{"project" if project_room else "main"}-{shell_ui["engine"]}', caret)
+    painted_top, painted_bottom = caret['painted']
+    assert caret['hit'] and painted_top - 0.5 <= caret['top'] and caret['bottom'] <= painted_bottom + 0.5, caret
+    if visible == 16:
+        assert (caret['vvh'], caret['keyboard'], round(caret['room'])) == ('100dvh', False, 402), caret
+    else:
+        assert (caret['vvh'], caret['keyboard']) == ('150px', True) and caret['bottom'] <= visible + 0.5, caret
+
+
+def test_a_finger_s_docked_room_takes_over_only_where_the_typed_line_fits_whole(shell_ui):
+    """The switch between the browser's pan and the docked keyboard room (review D3): swept up from 16 px and back down,
+    each visible height shows the draft's caret line whole: below the switch the page stays the window's and the line
+    is painted whole in it; above it the keyboard room holds the line between its bar and the keyboard. Where the room
+    takes over counts what lies between the bar's bottom and the field's first line (the composer's air, the text row's
+    and the field's padding), so 98 px, which cut the line's last 1.6 px, is the browser's."""
+    page, field, field_id = docked_room(shell_ui, False, width=874, height=402, touch=True)
+    field.fill('A line above\nAnother saved line\nThe current caret line')
+    field.focus()
+    rows = []
+    for visible in (16, 96, 97, 98, 100, 101, 102, 108, 114, 120, 124, 126, 150, 126, 120, 114, 108, 102, 101, 100, 98, 97, 96, 16):
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+        caret = page.evaluate(CARET_LINE, field_id)
+        caret['bar'] = page.evaluate("() => document.querySelector('#page-chat .chat-page-header').getBoundingClientRect().bottom")
+        rows.append(caret)
+    facts(f'docked-switch-sweep-{shell_ui["engine"]}', {'rows': rows})
+    for row in rows:
+        if row['keyboard']:
+            assert row['hit'] and row['bar'] - 0.5 <= row['top'] and row['bottom'] <= row['visible'] + 0.5, row
+        else:
+            painted_top, painted_bottom = row['painted']
+            assert row['vvh'] == '100dvh' and row['hit'] and painted_top - 0.5 <= row['top'] and row['bottom'] <= painted_bottom + 0.5, row
+    assert {row['keyboard'] for row in rows} == {True, False}, 'the sweep crosses the switch'
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_hardware_keyboard_tablet_s_shorter_window_is_no_keyboard(shell_ui, project_room):
+    """A tablet with a hardware keyboard (review A3): its window made shorter as a whole, 1180x820 to 1180x420, with the
+    field focused and the engine's own visual viewport following the window (no emulation). Docked under a finger a
+    keyboard is a visual viewport shorter than the layout one; a window that shrinks as a whole is none: the room takes
+    the window's height without the keyboard room. A visual viewport alone at 420 px opens it (the docked guard above)."""
+    page = seed_page({**shell_ui, 'new_page': lambda **options: shell_ui['new_page'](is_mobile=True, **options)}, 1180, 820,
+                     touch=True)
+    texts = [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    page.goto(shell_ui['url'])
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+    field, field_id = room_field(page, project_room)
+    field.fill('A draft typed on a hardware keyboard.')
+    field.focus()
+    still(page)
+    page.set_viewport_size({'width': 1180, 'height': 420})
+    still(page)
+    state = page.evaluate(DOCKED, field_id)
+    facts(f'docked-hardware-1180x420-{"project" if project_room else "main"}-{shell_ui["engine"]}', state)
+    assert (state['layout'], state['pointer'], state['window'], state['visible']) == ('docked', 'coarse', 420, 420), state
+    assert not state['keyboard'] and state['vvh'] == '420px' and round(state['room']['height']) == 420, state
+
+
+MENU_BESIDE_PLUS = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const menu = area.querySelector('.composer-menu'), plus = area.querySelector('.chat-plus-btn');
+    const m = menu.getBoundingClientRect(), p = plus.getBoundingClientRect();
+    const hit = document.elementFromPoint((m.left + m.right) / 2, (m.top + m.bottom) / 2);
+    return {layout: document.documentElement.dataset.layout, folded: 'folded' in wrap.dataset,
+        dy: wrap.style.getPropertyValue('--fold-menu-dy'), off: Math.abs((m.top + m.bottom - p.top - p.bottom) / 2),
+        top: m.top, bottom: m.bottom, visible: visualViewport.height, reached: Boolean(hit && menu.contains(hit))};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_short_docked_room_turned_upright_folds_with_its_menu_beside_plus(shell_ui, project_room):
+    """A short docked room under a finger folds its capsule row with no ☰ drawn (review N1). Turned upright at once, within
+    the fold's settle, the phone's short room folds again: ☰ lies beside "+" on the field's line above the keyboard and
+    takes its press, measured in the new layout, not carried over from the docked one where it had no box."""
+    page, field, field_id = docked_room(shell_ui, project_room, width=874, height=402, touch=True)
+    field.fill('A draft written sideways.')
+    field.focus()
+    page.evaluate('window.__viewport(150)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    sideways = page.evaluate(MENU_BESIDE_PLUS, field_id)
+    page.set_viewport_size({'width': 402, 'height': 874})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(150); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    still(page)
+    turned = page.evaluate(MENU_BESIDE_PLUS, field_id)
+    facts(f'docked-turned-menu-{"project" if project_room else "main"}-{shell_ui["engine"]}', {'sideways': sideways, 'turned': turned})
+    assert sideways['layout'] == 'docked' and sideways['folded'] and sideways['dy'] == '', sideways
+    assert turned['layout'] == 'stack' and turned['folded'], turned
+    assert turned['off'] <= 1 and turned['top'] >= 0 and turned['bottom'] <= turned['visible'] + 0.5 and turned['reached'], turned
+
+
+# One control that floats above a typing composer, ↓ as reading back shows it, Back to reading as a navigation shows it or
+# a dictation's offer as voice_controls.js shows it (each on its own: the others are not shown): its box, whether it is
+# drawn, whole (a press inset at each of its sides meets it or what lies over it: nothing clips it there), over the part
+# of the staged files' strip their scroller shows, and what a press at its centre meets (for the offer, its Insert too);
+# and what a press at the bar's Panic meets.
+FLOATS = """({id, control}) => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), back = wrap.querySelector('.rw-back');
+    const strip = area.querySelector('.chat-attachment-preview'), room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar'), panic = bar.querySelector('[data-chat-command="panic"]');
+    const box = el => el.getBoundingClientRect(), height = visualViewport.height;
+    const top = (x, y) => (y >= 0 && y < height ? document.elementFromPoint(x, y) : null);
+    const answers = (el, x, y) => y >= 0 && y < height && document.elementsFromPoint(x, y).some(n => el.contains(n));
+    let s = box(strip), files = {top: s.top, bottom: s.bottom, left: s.left, right: s.right};
+    for (let a = strip.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+        const st = getComputedStyle(a);
+        if (st.overflowX === 'visible' && st.overflowY === 'visible') continue;
+        const v = box(a);
+        files = {top: Math.max(files.top, v.top), bottom: Math.min(files.bottom, v.bottom), left: Math.max(files.left, v.left),
+            right: Math.min(files.right, v.right)};
+    }
+    const sight = el => {
+        const r = box(el), st = getComputedStyle(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hit = top(x, y);
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+            drawn: r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0,
+            whole: [[x, r.top + 2], [x, r.bottom - 2], [r.left + 2, y], [r.right - 2, y]].every(([px, py]) => answers(el, px, py)),
+            overFiles: Math.min(r.right, files.right) > Math.max(r.left, files.left) + 0.5
+                && Math.min(r.bottom, files.bottom) > Math.max(r.top, files.top) + 0.5,
+            reached: Boolean(hit && el.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.title || hit.className) : null};
+    };
+    const hidden = back.hidden, visible = down.classList.contains('visible');
+    back.hidden = control !== 'back';
+    down.classList.toggle('visible', control === 'down');
+    // A dictation's offer as voice_controls.js shows it: a group in the wrap, its note, its words and Insert, Copy and ×.
+    let offer = wrap.querySelector(':scope > .voice-offer'), made = false;
+    if (control === 'voice' && !offer) {
+        made = true;
+        offer = document.createElement('div');
+        offer.className = 'voice-offer';
+        offer.setAttribute('role', 'group');
+        offer.innerHTML = '<p class="voice-offer-note">The draft changed while this was transcribed.</p><div class="scroll-fade-focus-frame">'
+            + '<p class="voice-offer-text scroll-fade-y">Dictated words waiting for the owner.</p></div><div class="voice-offer-actions">'
+            + '<button class="btn btn-sm btn-primary" type="button">Insert</button><button class="btn btn-sm btn-default" type="button">Copy</button>'
+            + '<button class="voice-offer-close" type="button" aria-label="Discard dictated text">×</button></div>';
+        wrap.append(offer);
+    }
+    const p = box(panic), atPanic = top((p.left + p.right) / 2, (p.top + p.bottom) / 2);
+    const out = {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        layout: document.documentElement.dataset.layout, dir: getComputedStyle(area).direction,
+        keyboard: document.body.classList.contains('keyboard-open'), barBottom: box(bar).bottom, areaTop: box(area).top,
+        place: sight(control === 'down' ? down : control === 'back' ? back : offer),
+        insert: control === 'voice' ? sight(offer.querySelector('.btn-primary')) : null,
+        panic: Boolean(atPanic && panic.contains(atPanic))};
+    if (made) offer.remove();
+    back.hidden = hidden;
+    down.classList.toggle('visible', visible);
+    return out;
+}"""
+
+
+# (layout, width, height, visible px, a staged reply too, direction, whether ↓ and Back to reading have a clear band)
+FLOAT_CASES = [(layout, width, height, visible, reply, direction, band)
+               for layout, width, height, visible, band, replies in [
+                   ('docked', 874, 402, 150, False, (False, True)), ('stack', 667, 375, 180, False, (False, True)),
+                   ('docked', 1180, 820, 295, True, (True,)), ('stack', 390, 844, 508, True, (False, True))]
+               for reply in replies for direction in ('ltr', 'rtl')]
+
+
+@pytest.mark.parametrize('case', FLOAT_CASES, ids=[f'{c[0]}-{c[1]}x{c[3]}{"-reply" if c[4] else ""}-{c[5]}' for c in FLOAT_CASES])
+def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the_bar_holds_it(shell_ui, case):
+    """↓, Back to reading and a dictation's offer float above a typing composer that holds staged files (and a staged
+    reply), in either layout (review D1; the offer, round 3). Where the band between the bar's bottom and the composer cannot
+    hold ↓ (a sideways phone at 150 px, docked; a phone held sideways at 180 px, stacked: the composer reaches the bar)
+    they would stand in the bar's band, where a press meets Panic: there none is drawn, and Panic is the top at its own
+    centre. Where the room has the band (a tablet at 295 px, a phone at 508 px) ↓ and Back to reading stand above the
+    composer, whole, clear of the files and the bar, and take their press, and the offer, a taller sheet, is shown with
+    its Insert taking its press; once the keyboard goes down, they are shown again. Left to right and right to left."""
+    layout, width, height, visible, reply, direction, band = case
+    if layout == 'docked':
+        page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
+                                            addressed=reply)
+    else:
+        page, field, field_id = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=width, height=height,
+                                                    addressed=reply)
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+    still(page)  # ↓'s own fade in
+    name = f'floats-{layout}-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
+    floats = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'back', 'voice')}
+    facts(name, floats)
+    docked_frame(page, name)
+    for control, seen in floats.items():
+        place = seen['place']
+        assert seen['layout'] == layout and seen['keyboard'] and seen['panic'], (control, seen)
+        if not band:
+            assert not place['drawn'] and not place['reached'], (control, seen)
+        elif control == 'voice':  # a sheet taller than ↓: shown where ↓ is, its Insert taking its press
+            assert place['drawn'] and seen['insert']['drawn'] and seen['insert']['reached'], (control, seen)
+        else:
+            assert place['drawn'] and place['whole'] and not place['overFiles'], (control, seen)
+            assert place['top'] >= seen['barBottom'] - 0.5 and place['reached'], (control, seen)
+    if not band:  # the keyboard down: no short room, and ↓ and the offer are drawn again
+        field.blur()
+        page.evaluate('h => window.__viewport(h)', height)
+        still(page)
+        area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+        still(page)
+        rested = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'voice')}
+        facts(f'{name}-keyboard-down', rested)
+        for control, seen in rested.items():
+            assert not seen['keyboard'] and seen['kind'] is None and seen['place']['drawn'], (control, seen)
+
+
+# ↓ and Back to reading shown together (a navigation left a passage and the feed is off its newest row): each one's box
+# and what a press at its centre meets.
+BOTH = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), back = wrap.querySelector('.rw-back');
+    const hidden = back.hidden, visible = down.classList.contains('visible');
+    back.hidden = false;
+    down.classList.add('visible');
+    const press = el => { const r = el.getBoundingClientRect(), hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, own: Boolean(hit && el.contains(hit)),
+            hitBy: hit ? (hit.getAttribute('aria-label') || hit.className) : null}; };
+    const out = {dir: getComputedStyle(area).direction, kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        down: press(down), back: press(back)};
+    back.hidden = hidden;
+    down.classList.toggle('visible', visible);
+    return out;
+}"""
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+@pytest.mark.parametrize('case', [('docked', 1180, 820, 295, True), ('stack', 390, 844, 508, False)],
+                         ids=['docked-1180x295-reply', 'stack-390x508'])
+def test_back_to_reading_and_scroll_down_shown_together_each_take_their_own_press(shell_ui, case, direction):
+    """Back to reading stands at the composer's start and ↓ at its end, in either writing direction (round 3): shown
+    together, neither lies over the other and each takes its own press, in a short room (a tablet at 295 px with a reply
+    and files) and a roomy one (a phone at 508 px). Right to left, Back to reading stood at the physical left, over ↓."""
+    layout, width, height, visible, reply = case
+    if layout == 'docked':
+        page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
+                                            addressed=reply)
+    else:
+        page, field, field_id = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=width, height=height,
+                                                    addressed=reply)
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    both = page.evaluate(BOTH, field_id)
+    facts(f'both-{layout}-{width}x{visible}-{direction}-{shell_ui["engine"]}', both)
+    assert both['dir'] == direction and both['down']['own'] and both['back']['own'], both
+    assert both['down']['right'] <= both['back']['left'] + 0.5 or both['back']['right'] <= both['down']['left'] + 0.5, both
+
+
+DICTATED = 'Dictated words waiting for the owner.'
+# A dictation's offer delivered through the production voice component (voice_controls.js bindVoiceControls), as review
+# Astra's flow delivers it: a stand-in engine whose transcription lands after the draft changed, so the component shows
+# its own offer above the composer (Insert, Copy, Discard); the composer's insertAtCursor stands in for composer.js's
+# (the words at the caret). Each call delivers one offer, replacing a waiting one.
+OFFER = """async ({id, text}) => {
+    if (!window.__offer) {
+        const {bindVoiceControls} = await import('./modules/voice_controls.js');
+        const input = document.getElementById(id), slot = document.createElement('span');
+        slot.hidden = true;  // the stand-in's mic slot: no engine runs here, so it shows nothing
+        input.closest('.chat-input-wrap').append(slot);
+        let deliver = null;
+        bindVoiceControls({composer: {input, voiceSlot: slot, insertAtCursor: words => {
+                input.setRangeText(words, input.selectionStart, input.selectionEnd, 'end');
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+            }},
+            speech: {selected: () => ({available: false}), onChange: () => () => {}},
+            makeDictation: options => { deliver = options.onTranscript; return {destroy() {}}; }});
+        window.__offer = words => deliver({kind: 'offer', text: words});
+    }
+    window.__offer(text);
+}"""
+# With or without an offer waiting: its box and each of its actions with what a press at its centre meets; Back to
+# reading and ↓, whether drawn, whether their centre lies under the offer and what a press there meets.
+OFFER_PRESS = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const offer = wrap.querySelector('.voice-offer'), back = wrap.querySelector('.rw-back');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), o = offer?.getBoundingClientRect();
+    const at = el => { const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const hit = document.elementFromPoint(x, y);
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, own: Boolean(hit && el.contains(hit)),
+            inOffer: Boolean(hit && offer?.contains(hit)), under: Boolean(o) && x > o.left && x < o.right && y > o.top && y < o.bottom,
+            hitBy: hit ? (hit.closest('button')?.getAttribute('aria-label') || hit.className) : null}; };
+    const drawn = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden'
+        && getComputedStyle(el).pointerEvents !== 'none';
+    return {dir: getComputedStyle(area).direction, kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        offer: o ? {left: o.left, right: o.right, top: o.top, bottom: o.bottom} : null,
+        actions: offer ? [...offer.querySelectorAll('.voice-offer-actions button')].map(at) : [],
+        back: {...at(back), drawn: drawn(back)}, down: {...at(down), drawn: drawn(down)}};
+}"""
+
+
+def work_row_room(ui, *, width, height, visible, staged, direction):
+    """Main at a work's passage through a finger's press on its row in the work list (Back to reading shown), then a
+    draft typed with the keyboard up at ``visible`` px; ``staged``: a reply and four files as well (review Astra's flow)."""
+    from tests import test_room_work_browser as rw
+    page = ui['new_page'](viewport={'width': width, 'height': height}, has_touch=True, is_mobile=True)
+    page.add_init_script(VIEWPORT)
+    history = [*rw.reading(12), rw.progress('rw-live', 'Comparing the cited pages.', 20), *rw.reading(5, 30)]
+    for index, row in enumerate(history):
+        row['row_address'] = f"row:1@{row['ts']}#{index:012x}"  # a saved row's address: its Reply needs it
+    transport = rw.Transport(page, history={1: history}, activities=[rw.activity('rw-live')])
+    rw.open_app({**ui, 'page': page}, transport, theme='light')
+    page.wait_for_selector('#chat-messages .chat-bubble')
+    page.evaluate('h => window.__viewport(h)', height)
+    rw.wait_facts(page, 'main', lambda f: not f['disabled'], 'the work list ready')
+    page.locator('#chat-messages').evaluate('f => { f.scrollTop = f.scrollHeight * 0.4; }')
+    still(page)
+    rw.trigger(page).tap()
+    rw.row_main(page, 'rw-live').tap()
+    rw.wait_facts(page, 'main', lambda f: f['surfaceHidden'] and f['back'], 'Back to reading after a press on the row')
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    field = page.locator('#chat-input')
+    if staged:
+        stage_reply(page, 'chat-input')
+        page.locator('#chat-input-area input[type=file]').set_input_files(
+            [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    return page, field
+
+
+def offer_press(page, field, label):
+    """A new offer, then a finger's tap at the centre of its ``label`` action: what the click reached (trusted or not),
+    the draft after it, whether an offer still waits and what the page copied."""
+    field.focus()
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
+    still(page)
+    box = page.locator(f'#chat-input-area .voice-offer button[aria-label="{label}"]').bounding_box()
+    page.evaluate("""() => { window.__press = null; window.addEventListener('click', e => { window.__press = {
+        trusted: e.isTrusted, label: e.target.closest('button')?.getAttribute('aria-label') ?? String(e.target.className)}; },
+        {once: true, capture: true}); }""")
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_function('window.__press')
+    still(page)
+    return page.evaluate("""() => ({...window.__press, draft: document.getElementById('chat-input').value,
+        waiting: Boolean(document.querySelector('#chat-input-area .voice-offer')), copied: window.__copied || []})""")
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+@pytest.mark.parametrize('case', [(1180, 820, 295, True), (390, 844, 508, False)],
+                         ids=['docked-1180x295-reply-files', 'stack-390x508'])
+def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(shell_ui, case, direction):
+    """A dictation's offer waits above the composer while Back to reading is shown (a press on a work row left a
+    passage), on a tablet typing at 295 px with a reply and files and on a phone at 508 px, either writing direction
+    (round 4, Refs #4677). The offer stands at the composer's end and, while its choice waits, above Back to reading and
+    ↓ where they meet: a finger's tap on Insert, Copy and Discard each reaches that action (Insert puts the words in the
+    draft, Copy copies them, Discard leaves the draft), Back to reading and ↓ take their own press where the offer does
+    not lie over them, and both take it again once the offer has closed. Before, Back to reading lay over Insert and Copy
+    right to left on the tablet and in either direction on the phone, and ↓ over Discard left to right on both."""
+    width, height, visible, staged = case
+    page, field = work_row_room(shell_ui, width=width, height=height, visible=visible, staged=staged, direction=direction)
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
+    still(page)
+    name = f'offer-{width}x{visible}-{direction}-{shell_ui["engine"]}'
+    waiting = page.evaluate(OFFER_PRESS, 'chat-input')
+    facts(name, waiting)
+    assert waiting['dir'] == direction and waiting['offer'] and waiting['back']['drawn'], waiting
+    if width >= 720:  # the docked tablet's composer holds both apart: the offer at its end, Back to reading at its start
+        offer, back = waiting['offer'], waiting['back']
+        apart = offer['right'] <= back['left'] + 0.5 if direction == 'rtl' else back['right'] <= offer['left'] + 0.5
+        assert apart, ('the offer stands at the composer end, clear of Back to reading', waiting)
+    draft = field.input_value()
+    for label in ('Insert', 'Discard dictated text', 'Copy'):  # Copy last: its "Copied." notice stands over the room
+        press = offer_press(page, field, label)
+        facts(f'{name}-{label.split()[0].lower()}', press)
+        assert press['trusted'] and press['label'] == label and not press['waiting'], (label, press)
+        if label == 'Insert':
+            assert DICTATED in press['draft'] and press['draft'] != draft, press
+            draft = press['draft']
+        else:
+            assert press['draft'] == draft, (label, press)
+        if label == 'Copy':
+            assert press['copied'][-1:] == [DICTATED], press
+    for control in ('back', 'down'):  # while the offer waited
+        seen = waiting[control]
+        assert not seen['drawn'] or (seen['inOffer'] if seen['under'] else seen['own']), (control, waiting)
+    page.wait_for_function("() => !document.querySelector('.toast')")  # the notice's own time (toast.js, 6 s)
+    still(page)
+    closed = page.evaluate(OFFER_PRESS, 'chat-input')
+    facts(f'{name}-closed', closed)
+    assert closed['offer'] is None and closed['back']['drawn'] and closed['back']['own'], closed
+    assert not closed['down']['drawn'] or closed['down']['own'], closed
+
+
+# The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
+# keyboard, its foot's places and its last Project row, each with whether a press at its middle in sight reaches it.
+SIDEBAR_END = """visible => {
+    const sidebar = document.getElementById('primary-sidebar'), list = sidebar.querySelector('.nav-projects-list');
+    for (const el of [sidebar, list]) if (el) el.scrollTop = el.scrollHeight;
+    const reached = el => { const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const hit = y >= 0 && y < visible ? document.elementFromPoint(x, y) : null;
+        return {top: r.top, bottom: r.bottom, reached: Boolean(hit && el.contains(hit))}; };
+    const rows = [...sidebar.querySelectorAll('.nav-project-row')].filter(el => el.getClientRects().length);
+    return {height: sidebar.getBoundingClientRect().height, keyboard: document.body.classList.contains('keyboard-open'),
+        foot: [...sidebar.querySelectorAll('.nav-rail-system button')].filter(el => el.getClientRects().length).map(reached),
+        last: rows.length ? reached(rows.at(-1)) : null, rows: rows.length};
+}"""
+
+
+def test_a_finger_s_docked_sidebar_follows_a_shorter_view_without_a_keyboard(shell_ui):
+    """A visual viewport 110 px short of a sideways phone's 402 is no keyboard (keyboard_viewport.js keyboardShort): the
+    room follows it, and so does the sidebar (review N3): scrolled to its end, its foot's places are in sight and take
+    their press. Only a keyboard open outside the sidebar keeps it the window's height."""
+    page, field, field_id = docked_room(shell_ui, False, width=874, height=402, touch=True)
+    page.evaluate('window.__viewport(292)')
+    still(page)
+    end = page.evaluate(SIDEBAR_END, 292)
+    facts(f'docked-sidebar-292-{shell_ui["engine"]}', end)
+    assert not end['keyboard'] and round(end['height']) == 292, end
+    assert end['foot'] and all(place['reached'] and place['bottom'] <= 292.5 for place in end['foot']), end
+
+
+@pytest.mark.parametrize('size', [(874, 402, 150), (1180, 820, 420)], ids=['sideways-150', 'tablet-420'])
+def test_find_a_project_under_a_docked_finger_s_keyboard_brings_its_last_row_above_it(shell_ui, size):
+    """Find a project focused under a finger's keyboard (review N3): the keyboard is open inside the sidebar, so the sidebar
+    takes the visible height with the room, and scrolled to its end its last Project row is above the keyboard and takes
+    its press."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True)
+    page.locator('#primary-sidebar .nav-find-input').focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    end = page.evaluate(SIDEBAR_END, visible)
+    facts(f'docked-find-a-project-{width}x{visible}-{shell_ui["engine"]}', end)
+    assert end['keyboard'] and round(end['height']) == visible and end['last'], end
+    assert end['last']['reached'] and end['last']['bottom'] <= visible + 0.5, end
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
+                         ids=['sideways-150', 'sideways-292', 'tablet-420'])
+def test_a_mouse_s_docked_room_keeps_the_window_s_height(shell_ui, size, project_room):
+    """A desk with a mouse or a trackpad never meets a soft keyboard: the same shorter visual viewport moves nothing."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, project_room, width=width, height=height, touch=False)
+    rest_state = page.evaluate(DOCKED, field_id)
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    typing = page.evaluate(DOCKED, field_id)
+    facts(f'docked-mouse-{width}x{height}-{visible}-{"project" if project_room else "main"}-{shell_ui["engine"]}',
+          {'rest': rest_state, 'typing': typing})
+    assert (typing['layout'], typing['pointer'], typing['vvh']) == ('docked', 'fine', '100dvh'), typing
+    assert round(typing['room']['height']) == height and not typing['keyboard'], typing
+    assert typing['room'] == rest_state['room'] and typing['sidebar'] == rest_state['sidebar'], (rest_state, typing)
 
 
 # ---- Existing user-facing room, reading-place, gesture, short-room, and caret tests ----
@@ -1294,17 +1960,531 @@ def test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up(sh
     assert rested['focused'] and not rested['keyboard'] and rested['sheetHeight'] > 0, rested
     assert raised['focused'] and raised['keyboard'] and raised['sheetHeight'] > 0, raised
     assert 0 <= rested['fromBar'] <= 16, ('rested: the sheet floats a step under the floating bar', rested)
-    if fullscreen:
-        assert raised['barFlow'] == 'absolute', raised
-        assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
-    elif room == 'project':
-        assert raised['barFlow'] == 'relative', raised
-        assert 0 <= raised['gap'] <= 16 and abs(raised['fromBar']) <= 16, \
-            ('keyboard up: a full bar of extra gap is the #3653 bug', raised)
-    else:
-        assert raised['barFlow'] == 'relative', raised
-        # The short viewport can shrink the bar itself; keep Find's gap from its lower edge.
-        assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
+    # Typing keeps the room's reading construction in every host (owner 27.11, the keyboard's variant A): the bar still
+    # floats and Find keeps its step under it, never a full bar of extra gap (the #3653 bug); the short viewport can
+    # shrink the bar itself, so the step is read from its lower edge.
+    assert raised['barFlow'] == 'absolute', raised
+    assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
+
+
+# The typing room as it stands (read, never scrolled): its bar and composer, the feed they float over, the composer's edge.
+TYPING_ROOM = """id => {
+    const field = document.getElementById(id), area = field.closest('#chat-input-area, .chat-input-area');
+    const room = field.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.project-panel-bar, .chat-page-header');
+    const feed = (field.closest('.chat-instance-panel') || room).querySelector('#chat-messages, .chat-messages');
+    const box = (el) => el.getBoundingClientRect();
+    const rows = [...feed.querySelectorAll('.chat-bubble')].filter((el) => el.getClientRects().length);
+    return {keyboard: document.body.classList.contains('keyboard-open'), bar: getComputedStyle(bar).position,
+        area: getComputedStyle(area).position, roomTop: box(room).top, feedTop: box(feed).top, barBottom: box(bar).bottom,
+        areaTop: box(area).top, newest: box(rows.at(-1)).bottom, staged: area.querySelectorAll('.attach-badge').length,
+        edges: [...area.querySelectorAll(':scope > .room-edge')].filter((el) => getComputedStyle(el).display !== 'none').length,
+        lines: field.value.split('\\n').length};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shell_ui, project_room):
+    """An open keyboard makes the room shorter and changes nothing else (owner 27.11, the keyboard's variant A): the bar
+    and the composer still float over the feed, which runs to the room's top under the bar, the composer keeps its edge,
+    and the newest message rests just above the composer while it holds a staged file and a draft of three lines. The
+    room starts at its newest message and is read as it stands, so a reader left behind by the change shows (review A3)."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12)
+    scope = '#project-panel' if project_room else '#page-chat'
+    page.locator(f'{scope} input[type=file]').first.set_input_files(
+        {'name': 'notes.txt', 'mimeType': 'text/plain', 'buffer': b'Notes for the draft.'})
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(508)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    typing = page.evaluate(TYPING_ROOM, field_id)
+    name = f'typing-floating-room-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, typing)
+    shot(page, name, {'x': 0, 'y': 0, 'width': 390, 'height': 508})
+    assert typing['keyboard'] and typing['staged'] == 1 and typing['lines'] == 3, typing
+    assert typing['bar'] == 'absolute' and typing['area'] == 'absolute', ('both still float', typing)
+    assert typing['feedTop'] <= typing['roomTop'] + 1 < typing['barBottom'], ('the feed runs under the bar', typing)
+    assert typing['edges'] == 3, ("the composer keeps its edge's three layers", typing)
+    assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
+
+
+def stage_reply(page, field_id):
+    """The newest message's Reply stages its quote as the field's first line (at rest once its opening has run)."""
+    page.locator('#' + field_id.replace('input', 'messages')).locator('.chat-message-reply').last.evaluate('b => b.click()')
+    page.wait_for_function("""id => { const q = document.getElementById(id.replace(/input$/, 'input-area'))
+        .querySelector('.chat-quote--composer'); return Boolean(q) && !q.matches('[data-motion], [data-hold]'); }""",
+                           arg=field_id)
+
+
+STAGED_NAME = 'project-design-review-attachment-{}.txt'
+# A finger scrolling the composer until a staged × lies in the middle of what it sees: each scroller around it from the
+# inside out (the strip; the composer, where staged files and a reply scroll together), whose sight ends above a field
+# line anchored over its foot. The scroller stops at its ends.
+REVEAL = """button => {
+    const area = button.closest('.chat-input-area, #chat-input-area');
+    for (let el = button.parentElement; el && el !== area; el = el.parentElement) {
+        const style = getComputedStyle(el), r = button.getBoundingClientRect(), view = el.getBoundingClientRect();
+        const line = el.querySelector(':scope > .chat-field > .chat-text-row');
+        const bottom = line && getComputedStyle(line).position === 'sticky'
+            ? Math.min(view.bottom, line.getBoundingClientRect().top) : view.bottom;
+        if (/auto|scroll/.test(style.overflowX)) el.scrollLeft += (r.left + r.right - view.left - view.right) / 2;
+        if (/auto|scroll/.test(style.overflowY)) el.scrollTop += (r.top + r.bottom - view.top - bottom) / 2;
+    } }"""
+# A typing composer's staged content as a finger meets it: where the composer stands against the bar, every file's × and
+# a staged reply's cancel once scrolled into sight (whole: inside every box that clips it, and its centre and each side
+# answer a press as itself, so nothing lies over it), what each staged row and the sight above the field line measure,
+# and whether Send and the newest message's footer actions take their press.
+STAGED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), strip = area.querySelector('.chat-attachment-preview');
+    const wrap = area.querySelector('.chat-input-wrap'), line = area.querySelector('.chat-text-row');
+    const quote = area.querySelector('.chat-quote--composer'), cancel = quote?.querySelector('.chat-quote-cancel');
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const newest = [...feed.querySelectorAll('.chat-bubble')].filter(el => el.getClientRects().length).at(-1);
+    const footer = newest ? [...newest.querySelectorAll('button')].filter(el => el.getClientRects().length) : [];
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar'), send = area.querySelector('.chat-send-inline');
+    const box = el => el.getBoundingClientRect();
+    const answers = (el, x, y) => { const hit = y < visualViewport.height ? document.elementFromPoint(x, y) : null;
+        return Boolean(hit && el.contains(hit)); };
+    const reached = el => { const r = box(el); return answers(el, (r.left + r.right) / 2, (r.top + r.bottom) / 2); };
+    const clips = el => { const out = [];
+        for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+            const s = getComputedStyle(a);
+            if (s.overflowX !== 'visible' || s.overflowY !== 'visible') out.push(a);
+        }
+        return out; };
+    const sight = el => {
+        (""" + REVEAL + """)(el);
+        const r = box(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const inside = clips(el).every(a => { const v = box(a);
+            return r.left >= v.left - 0.5 && r.right <= v.right + 0.5 && r.top >= v.top - 0.5 && r.bottom <= v.bottom + 0.5; });
+        const sides = [[x, r.top + 2], [x, r.bottom - 2], [r.left + 2, y], [r.right - 2, y]].every(([px, py]) => answers(el, px, py));
+        return {whole: inside && sides, reached: reached(el)};
+    };
+    const scrolls = [strip, wrap].map(el => [el.scrollLeft, el.scrollTop]);
+    const removes = [...strip.querySelectorAll('.attach-remove')].map(sight);
+    const cancelled = cancel ? sight(cancel) : null;
+    [strip, wrap].forEach((el, n) => { [el.scrollLeft, el.scrollTop] = scrolls[n]; });
+    const rows = new Set([...strip.querySelectorAll('.attach-badge')].map(b => Math.round(box(b).top))).size;
+    const height = el => (el ? Math.round(box(el).height * 10) / 10 : null), style = getComputedStyle(area);
+    return {barBottom: box(bar).bottom, areaTop: box(area).top, viewport: visualViewport.height, rows, removes,
+            cancel: cancelled, sight: Math.round((box(line).top - box(wrap).top) * 10) / 10,
+            short: Boolean(area.closest('[data-short-room]')), send: reached(send), sendBottom: box(send).bottom,
+            kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+            footer: footer.map(reached),
+            keyboard: document.body.classList.contains('keyboard-open'),
+            parts: {area: height(area), pad: [style.paddingTop, style.paddingBottom], strip: height(strip),
+                    badge: height(strip.querySelector('.attach-badge')), row: height(area.querySelector('.chat-toolbar-row')),
+                    field: height(area.querySelector('.chat-field')), quote: height(quote), line: height(line),
+                    wrapGap: getComputedStyle(wrap).rowGap}};
+}"""
+
+
+# A typing composer holding a staged reply, as a finger meets it (reviews R2, R4): whether it scrolls, and with ↓ and Back
+# to reading shown as reading back shows them, whether each takes a press at its centre (nothing over it) and still
+# answers beneath whatever covers it (clipped, nothing answers there), how far above the composer it stands and how
+# far in from the composer's end (↓) or start (Back to reading) as the files' strip spans it; then,
+# scrolled to its other end (the files above in sight), whether it scrolled, how far ☰'s centre lies from "+"'s and
+# whether ☰ takes its press, and whether the field line kept its place at the composer's foot.
+ANCHORED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const wrap = area.querySelector('.chat-input-wrap'), menu = area.querySelector('.composer-menu');
+    const plus = area.querySelector('.chat-plus-btn'), down = area.querySelector('.chat-scroll-bottom-btn');
+    const line = area.querySelector('.chat-text-row');
+    const box = el => el.getBoundingClientRect(), at = wrap.scrollTop;
+    const centre = r => [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+    const own = el => el.contains(document.elementFromPoint(...centre(box(el))));
+    const under = el => document.elementsFromPoint(...centre(box(el))).some(n => el.contains(n));
+    let back = wrap.querySelector(':scope > .rw-back'), made = !back;
+    if (made) { back = document.createElement('button'); back.className = 'rw-back'; back.textContent = 'Back to reading';
+        wrap.append(back); }
+    const hidden = back.hidden;
+    back.hidden = false;
+    down.classList.add('visible');
+    const w = box(wrap), before = box(line), a = box(area), d = box(down), b = box(back), s = box(area.querySelector('.chat-attachment-preview'));
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const shown = el => getComputedStyle(el).visibility !== 'hidden';
+    const out = {scrolls: wrap.scrollHeight - wrap.clientHeight > 1, scroller: getComputedStyle(wrap).overflowY,
+        barBottom: box(room.querySelector('.chat-page-header, .project-panel-bar')).bottom,
+        downTop: d.top, backTop: b.top, downShown: shown(down), backShown: shown(back),
+        backReal: !made, downClear: own(down), downUnder: under(down), downAbove: w.top - d.bottom,
+        backClear: own(back), backUnder: under(back), backAbove: w.top - b.bottom,
+        downEnd: s.right - d.right, backStart: b.left - s.left,
+        lineFoot: a.bottom - before.bottom};
+    wrap.scrollTop = -wrap.scrollHeight;
+    const m = box(menu), p = box(plus), after = box(line);
+    Object.assign(out, {scrolled: wrap.scrollTop !== at, menu: Math.abs(m.top + m.bottom - p.top - p.bottom) / 2,
+        menuReached: own(menu), lineMoved: Math.abs(after.bottom - before.bottom) + Math.abs(after.top - before.top)});
+    down.classList.remove('visible');
+    if (made) back.remove(); else back.hidden = hidden;
+    wrap.scrollTop = at;
+    return out;
+}"""
+
+
+# (width, height, visible px, the room's short kind: '' short by height, 'staged' short for its staged reply and files,
+# None not short; a staged reply)
+@pytest.mark.parametrize('size', [(667, 375, 180, '', False), (667, 375, 180, '', True), (375, 667, 240, 'staged', True),
+                                  (375, 667, 295, None, False), (375, 667, 295, 'staged', True),
+                                  (390, 844, 420, None, True), (390, 844, 508, None, False), (390, 844, 508, None, True)],
+                         ids=['landscape-180', 'landscape-180-reply', 'portrait-240-reply', 'portrait-295',
+                              'portrait-295-reply', 'portrait-420-reply', 'portrait-508', 'portrait-508-reply'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell_ui, project_room, size):
+    """While typing the composer never grows under the room's bar and its staged files give way before the feed's 60px
+    (owner 27.11, the keyboard's variant A; review A1). In a short room they lie in one row that scrolls sideways; in a
+    room that is not short their strip keeps to what the bar, the unfolded composer and those 60px leave, so the newest
+    message's foot and its actions rest in the clear band (295 px), and a tall room keeps its rows (508 px, the passing
+    control). In each, every × is whole and in reach, Send anchored and every control in reach, and a tap at the second
+    ×'s centre removes that file. Four real files with long names, a three-line draft, the page's own viewport handler.
+    A 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The composer field"): there the
+    feed keeps what the row of files and one field line leave, and the newest footer sits behind the bar's band, where a
+    press reaches its actions only between the bar's controls. With a staged reply too (review R2) the files and the
+    reply scroll together above the anchored field line: the row of files and the reply each fit whole in the sight
+    above it, and every × and the reply's cancel come whole into that sight. A taller room that cannot hold the reply
+    and the files with one field line and the feed's 60px is short for them (review R4: 240 and 295 px): its composer
+    takes the short room's form and keeps those 60px, so ↓ and Back to reading take their press above it; a roomy room
+    keeps its layout (with the reply at 420 px, where the field gives way to two lines first, and at 508 px)."""
+    width, height, visible, kind, reply = size
+    short = kind is not None
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height,
+                                                addressed=reply)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    anchored = page.evaluate(ANCHORED, field_id) if reply else None
+    name = (f'staged-remove-{width}x{visible}{"-reply" if reply else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
+    shot(page, name, {'x': 0, 'y': 0, 'width': width, 'height': visible})
+    area.locator('.attach-remove').nth(1).evaluate(REVEAL)  # as a finger scrolls the composer to that file
+    settle(page)
+    second = area.locator('.attach-remove').nth(1).bounding_box()
+    # A finger's tap at the × centre: only touch meets a keyboard room (a fine pointer never opens one).
+    page.touchscreen.tap(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
+    remaining = area.locator('.attach-name').all_text_contents()
+    facts(name, {'staged': staged, 'fit': fit, 'anchored': anchored, 'remaining': remaining})
+    assert staged['keyboard'] and staged['kind'] == kind and len(staged['removes']) == 4, staged
+    assert staged['areaTop'] >= staged['barBottom'] - 0.5, ('the composer never grows under the bar', staged)
+    assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    if reply:  # the reply's cancel too, and each staged row fits whole in the sight above the field line (review R2)
+        assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
+        assert max(staged['parts']['strip'], staged['parts']['quote']) <= staged['sight'] + 0.5, ('a whole row', staged)
+        # The field line stays at the composer's foot; where the composer scrolls, scrolled to the files ☰ stays on the
+        # line beside "+"; ↓ and Back to reading stand above the composer, unclipped, and outside a room short by height
+        # (whose composer reaches the bar) nothing lies over them (review R4); a roomy room has no scroll at all.
+        assert anchored['lineFoot'] <= 8.5 and anchored['lineMoved'] <= 1, ('the field line pinned', anchored)
+        assert not anchored['scrolls'] or (anchored['scrolled'] and anchored['menu'] <= 1 and anchored['menuReached']), (
+            '☰ beside "+"', anchored)
+        # Where their place lies in the bar's band (a room short by height whose composer reaches the bar), ↓ and Back to
+        # reading are not shown, a press there meeting the bar's controls (review D1); elsewhere they stand above the
+        # composer, unclipped, with nothing over them.
+        if min(anchored['downTop'], anchored['backTop']) < anchored['barBottom'] - 0.5:
+            assert not anchored['downShown'] and not anchored['backShown'], ('↓ and Back to reading not shown', anchored)
+        else:
+            assert anchored['downUnder'] and anchored['backUnder'] and min(anchored['downAbove'], anchored['backAbove']) >= 7, (
+                '↓ and Back to reading above the composer, unclipped', anchored)
+            assert anchored['downClear'] and anchored['backClear'], ('↓ and Back to reading clear', anchored)
+        # They keep their place against the composer's top, as in any room: a step above it, ↓ a step in from its end,
+        # Back to reading at its start (review R4).
+        assert max(abs(anchored['downAbove'] - 8), abs(anchored['backAbove'] - 8), abs(anchored['downEnd'] - 8),
+                   abs(anchored['backStart'])) <= 1, ("↓ and Back to reading in their place", anchored)
+        assert short or anchored['scroller'] == 'visible', ('a roomy room keeps its layout', anchored)
+    assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
+    assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
+    assert short or (staged['footer'] and all(staged['footer'])), ("the newest footer takes its presses", staged)
+    assert not fit['unreached'] and fit['clearHeight'] >= 0, ('every control in reach, the feed above the composer', fit)
+    assert fit['foot'] or short, ("the newest message's foot in the clear band", fit)
+    # The file whose × took the tap is the one gone, not a neighbour (review R3).
+    assert remaining == [STAGED_NAME.format(n) for n in (1, 3, 4)], ('the tap removed its own file', remaining)
+
+
+@pytest.mark.parametrize('reading', [False, True], ids=['following', 'reading-back'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_reply_staged_while_typing_in_a_low_room_gives_it_the_short_form(shell_ui, project_room, reading):
+    """A reply staged while the owner types in a low room (375×667, 240 px visible) that holds four staged files makes
+    the room short for them (review R4) with nothing else moving: the room says so, and its composer takes the short
+    room's form at once (the capsule row folded, ☰ beside "+"), keeping the feed's 60px, every control in reach, every
+    × and the reply's cancel whole in reach. Read back first, which puts the keyboard away until the Reply's focus
+    brings it back (the visible height held at 240 px here), the feed holds its place as the composer grows, so no
+    scroll of the feed brings the fold: the room's word does."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 24, width=375, height=667,
+                                                addressed=True)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(240)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    if reading:  # the owner reads back a little (the keyboard goes away): the feed keeps its place from then on
+        page.locator('#' + field_id.replace('input', 'messages')).evaluate(
+            "f => { f.dispatchEvent(new WheelEvent('wheel', {deltaY: -600})); f.scrollTop -= 600; }")
+        still(page)
+    before = page.evaluate(STAGED, field_id)
+    assert before['kind'] is None, ('the files alone fit this room', before)
+    stage_reply(page, field_id)  # the reply's Reply (its press), the keyboard and the room as they were
+    field.focus()
+    still(page)
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    name = (f'staged-reply-while-typing-240{"-reading" if reading else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
+    facts(name, {'before': before, 'staged': staged, 'fit': fit})
+    shot(page, name, {'x': 0, 'y': 0, 'width': 375, 'height': 240})
+    assert staged['kind'] == 'staged' and fit['folded'], ('short for the reply and files, the row folded', staged, fit)
+    assert staged['areaTop'] >= staged['barBottom'] + 59.5, ("the composer keeps the feed's 60px", staged)
+    assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
+    assert not fit['unreached'], ('every control in reach', fit)
+
+
+# The composer a typing room gives its staged reply and files, as a finger meets it: whether the room is short for them,
+# the capsules in sight, the field's height and the feed it leaves above the composer.
+def staged_composer(page, field_id):
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    return {'kind': staged['kind'], 'capsules': fit['capsules'], 'field': fit['field'], 'feed': fit['clearHeight'],
+            'focused': fit['focused'], 'files': len(staged['removes'])}
+
+
+def same_composer(a, b):
+    return (a['kind'], a['capsules']) == (b['kind'], b['capsules']) and abs(a['field'] - b['field']) <= 1 \
+        and abs(a['feed'] - b['feed']) <= 1
+
+
+def typing_with_reply_and_files(shell_ui, project_room, names, *, width, visible):
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=844,
+                                                addressed=True)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': name, 'mimeType': 'text/plain', 'buffer': b'text'} for name in names])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    return page, area, field_id
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_widened_typing_room_asks_again_whether_its_staged_files_fit(shell_ui, project_room):
+    """A typing room short for a staged reply and files (review R4) asks again when its composer widens, as a split
+    screen widened while the owner types (review R5): at the same final size, widening alone and widening through a
+    taller room end in the same composer (its capsules, its field's height, the feed it leaves), the ordinary one where
+    the files now lie in a row, while a room still too narrow for them stays compact. 375 px wide and 375 px visible,
+    then 400 and 640 px wide; a reply, four short file names and a three-line draft."""
+    page, area, field_id = typing_with_reply_and_files(shell_ui, project_room, [f'file-{n}.txt' for n in range(1, 5)],
+                                                       width=375, visible=375)
+    narrow = staged_composer(page, field_id)
+    page.set_viewport_size({'width': 400, 'height': 844})
+    still(page)
+    nearly = staged_composer(page, field_id)
+    page.set_viewport_size({'width': 640, 'height': 844})
+    still(page)
+    widened = staged_composer(page, field_id)
+    for visible in (420, 375):  # the same size reached through a taller room
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+    through = staged_composer(page, field_id)
+    name = f'staged-widen-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, {'narrow': narrow, 'nearly': nearly, 'widened': widened, 'through': through})
+    shot(page, name, {'x': 0, 'y': 0, 'width': 640, 'height': 375})
+    assert narrow['kind'] == 'staged' and narrow['capsules'] == 0, ('the narrow room compact', narrow)
+    assert nearly['kind'] == 'staged' and nearly['capsules'] == 0, ('400 px still too narrow: compact', nearly)
+    assert same_composer(widened, through), ('both routes to 640 px end in one composer', widened, through)
+    assert widened['kind'] is None and widened['capsules'] > 0 and widened['feed'] >= 59.5, (
+        'the ordinary composer where the files fit', widened)
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_staged_files_removed_with_the_field_focused_let_the_rest_take_the_ordinary_composer(shell_ui, project_room):
+    """A typing room short for a staged reply and files (review R4) asks again when files are removed while the field
+    keeps its focus (review R6): at 390×844 with 385 px visible, a reply, four long file names and a three-line draft,
+    the room stays compact while what is left still cannot lie in the ordinary composer, and once one file is left it
+    takes the ordinary composer, the same one the room shows when it reaches that size afresh."""
+    names = [STAGED_NAME.format(n) for n in range(1, 5)]
+    page, area, field_id = typing_with_reply_and_files(shell_ui, project_room, names, width=390, visible=385)
+    steps = [staged_composer(page, field_id)]
+    for _ in range(3):  # each × activated without taking the focus from the field
+        remove = area.locator('.attach-remove').last
+        remove.evaluate(REVEAL)
+        remove.evaluate('b => b.click()')
+        still(page)
+        steps.append(staged_composer(page, field_id))
+    for visible in (420, 385):  # the same room and content reached afresh
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+    fresh = staged_composer(page, field_id)
+    name = f'staged-removed-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, {'steps': steps, 'fresh': fresh})
+    assert [s['files'] for s in steps] == [4, 3, 2, 1] and all(s['focused'] for s in steps), ('focus kept', steps)
+    assert all(s['kind'] == 'staged' and s['capsules'] == 0 for s in steps[:3]), ('compact while they overfill', steps)
+    assert steps[3]['kind'] is None and steps[3]['capsules'] > 0, ('one file left: the ordinary composer', steps)
+    assert same_composer(steps[3], fresh), ('the composer a fresh room of that size shows', steps[3], fresh)
+
+
+# A one-finger move over the staged row as the page's own handlers meet it: whether the keyboard's boundary lock
+# cancels a sideways move and a vertical one (cancelable synthetic touches, which no browser scrolls for).
+GESTURE = """strip => {
+    const file = strip.querySelector('.attach-name'), r = file.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const move = (dx, dy) => {
+        let cancelled = null;
+        for (const [type, a, b] of [['touchstart', x, y], ['touchmove', x + dx, y + dy]]) {
+            const event = new Event(type, {bubbles: true, cancelable: true});
+            const touch = {identifier: 1, clientX: a, clientY: b, target: file};
+            Object.defineProperty(event, 'touches', {value: [touch]});
+            Object.defineProperty(event, 'changedTouches', {value: [touch]});
+            file.dispatchEvent(event);
+            if (type === 'touchmove') cancelled = event.defaultPrevented;
+        }
+        return cancelled;
+    };
+    return {sideways: move(-80, 6), vertical: move(4, 60)};
+}"""
+
+
+def touch_drag(page, start, end, steps=24):
+    """A trusted one-finger drag (Chromium's touch input), straight from ``start`` to ``end`` (x, y)."""
+    session = page.context.new_cdp_session(page)
+    session.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': start[0], 'y': start[1]}]})
+    for step in range(1, steps + 1):
+        point = {'x': start[0] + (end[0] - start[0]) * step / steps, 'y': start[1] + (end[1] - start[1]) * step / steps}
+        session.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [point]})
+    session.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    session.detach()
+
+
+@pytest.mark.parametrize('reply', [False, True], ids=['files', 'files-reply'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_finger_swipes_a_short_rooms_files_into_view_and_taps_one(shell_ui, project_room, reply):
+    """A short typing room's staged files lie in one sideways row (review A1). A finger's sideways drag over it
+    scrolls it toward the files offscreen while the keyboard's boundary lock keeps vertical travel, and a tap on the ×
+    of a file that started offscreen removes that file (review R1). With a staged reply too the files and the reply
+    scroll together above the field's line, starting at its foot with the reply in sight (review R2): a finger's drag
+    down brings the row of files whole into sight before the same sideways drag and tap. Chromium drives trusted touch
+    drags; both engines check the page's own handlers with cancelable touches, as WebKit offers no trusted drag here."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=667, height=375,
+                                                addressed=reply)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(180)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    strip, wrap, line = (area.locator(s) for s in ('.chat-attachment-preview', '.chat-input-wrap', '.chat-text-row'))
+    owned = strip.evaluate(GESTURE)
+    # Vertical travel over the files belongs to the composer's own scroll toward them while a reply shares it.
+    assert owned == {'sideways': False, 'vertical': not reply}, ('sideways to the row, vertical as it scrolls', owned)
+    if shell_ui['engine'] != 'chromium':
+        return
+    name = f'staged-swipe{"-reply" if reply else ""}-{"project" if project_room else "main"}'
+    clip = {'x': 0, 'y': 0, 'width': 667, 'height': 180}
+    shot(page, f'{name}-before', clip)
+    if reply:  # the reply in sight at the scroll's foot, the files above it; a drag down brings them
+        quote, files = area.locator('.chat-quote--composer').bounding_box(), strip.bounding_box()
+        assert files['y'] < wrap.bounding_box()['y'], ('the scroll starts at its foot, the files above', files)
+        touch_drag(page, (quote['x'] + quote['width'] / 2, quote['y'] + 10), (quote['x'] + quote['width'] / 2, 175))
+        still(page)
+        files, top, sight = strip.bounding_box(), wrap.bounding_box()['y'], line.bounding_box()['y']
+        assert files['y'] >= top - 0.5 and files['y'] + files['height'] <= sight + 0.5, ('the files whole', files, sight)
+        shot(page, f'{name}-down', clip)
+    last, box = area.locator('.attach-remove').last, strip.bounding_box()
+    inside = lambda r: r['x'] >= box['x'] - 0.5 and r['x'] + r['width'] <= box['x'] + box['width'] + 0.5  # noqa: E731
+    start = last.bounding_box()
+    assert not inside(start), ('the last file starts offscreen', start, box)
+    for _ in range(3):  # a finger repeats the drag when one stroke stops short of the last file
+        y = box['y'] + box['height'] / 2
+        touch_drag(page, (box['x'] + box['width'] - 30, y), (box['x'] + 30, y))
+        still(page)
+        if inside(last.bounding_box()):
+            break
+    travelled, end = strip.evaluate('el => el.scrollLeft'), last.bounding_box()
+    shot(page, f'{name}-after', clip)
+    facts(name, {'owned': owned, 'travelled': travelled, 'start': start, 'end': end, 'strip': box})
+    assert travelled > 0 and inside(end), ('a sideways drag brings the last file whole into view', travelled, end, box)
+    page.touchscreen.tap(end['x'] + end['width'] / 2, end['y'] + end['height'] / 2)
+    remaining = area.locator('.attach-name').all_text_contents()
+    assert remaining == [STAGED_NAME.format(n) for n in (1, 2, 3)], ('the tap removed the offscreen file', remaining)
+
+# A search page of twenty matches, answered as the host answers a room's search (GET /api/chat/search).
+SEARCH_PAGE = {'candidates': [{'role': 'assistant', 'text': f'Heron count {n}: the grey heron stood in the shallows.',
+                               'ts': f'2026-11-03T16:{n:02d}:00Z', 'history_id': f'chat:heron-{n}',
+                               'history_position': {'source': 'chat:fixture', 'offset': 200 + n}} for n in range(20)],
+               'next_cursor': None, 'has_more': False, 'searched': {'beginning': True}}
+# An open search while typing, against the composer: where each ends, and whether the search field, every match the list
+# shows and the composer's own controls take a press at their visible centre.
+FIND_OVER_COMPOSER = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const room = area.closest('.chat-instance-panel') || document.getElementById('page-chat');
+    const sheet = room.querySelector('.chat-find'), list = sheet.querySelector('.chat-find-results');
+    const box = el => el.getBoundingClientRect();
+    const reached = (el, within = el) => { const r = box(el), v = box(within);
+        const top = Math.max(r.top, v.top), bottom = Math.min(r.bottom, v.bottom, visualViewport.height);
+        if (bottom - top < 1) return null;
+        const hit = document.elementFromPoint((r.left + r.right) / 2, (top + bottom) / 2);
+        return Boolean(hit && el.contains(hit)); };
+    return {keyboard: document.body.classList.contains('keyboard-open'), sheetBottom: box(sheet).bottom,
+        barBottom: box(sheet.querySelector('.chat-find-bar')).bottom,
+        areaTop: box(area).top, results: list.querySelectorAll('.chat-find-result').length,
+        shown: [...list.querySelectorAll('.chat-find-result')].map(el => reached(el, list)).filter(v => v !== null),
+        field: reached(sheet.querySelector('.chat-find-input')),
+        composer: ['textarea', '.chat-send-inline', '.chat-plus-btn'].map(s => reached(area.querySelector(s)))};
+}"""
+
+
+@pytest.mark.parametrize('size', [(375, 667, 295, False), (667, 375, 180, False), (667, 375, 180, True)],
+                         ids=['portrait-295', 'landscape-180', 'landscape-180-files'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_an_open_search_ends_above_the_typing_composer(shell_ui, project_room, size):
+    """A sheet covers what lies under it while it owns the interaction (the owner's cover rule, 30.11), never the room's
+    own controls, and they never cover it (review N5): while typing on a short screen an open search with twenty matches
+    ends above the composer and its matches scroll inside it, so the search field, every match it shows and the
+    composer's controls each take their press. A room too short for the sheet's field row above a composer holding four
+    staged files keeps that row, in the sheet, over the files: the search field and the composer's field, Send and "+"
+    still take their press."""
+    width, height, visible, files = size
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
+    if files:
+        page.locator('#' + field_id.replace('input', 'input-area')).locator('input[type=file]').set_input_files([
+            {'name': f'project-design-review-attachment-{n}.txt', 'mimeType': 'text/plain', 'buffer': b'text'}
+            for n in range(1, 5)])
+    page.route('**/api/chat/search?*', lambda route: route.fulfill(json=SEARCH_PAGE))
+    scope = '.project-panel .chat-instance-panel' if project_room else '#page-chat'
+    # A press in the feed (above a resting composer, which holds the staged files lower in the short room).
+    page.locator('#' + field_id.replace('input', 'messages')).click(position={'x': 40, 'y': 100 if files else 200})
+    page.keyboard.press('ControlOrMeta+f')
+    page.wait_for_function("s => document.querySelector(s + ' .chat-find input') === document.activeElement", arg=scope)
+    page.keyboard.type('heron')
+    page.wait_for_function("s => document.querySelectorAll(s + ' .chat-find-result').length === 20", arg=scope)
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    measured = page.evaluate(FIND_OVER_COMPOSER, field_id)
+    name = (f'find-over-composer-{width}x{height}{"-files" if files else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
+    facts(name, measured)
+    shot(page, name, {'x': 0, 'y': 0, 'width': width, 'height': visible})
+    assert measured['keyboard'] and measured['results'] == 20, measured
+    assert measured['sheetBottom'] >= measured['barBottom'] - 0.5, ('the sheet holds its own field row', measured)
+    assert measured['field'], ('the search field takes its press', measured)
+    assert all(measured['composer']), ("the composer's controls take theirs", measured)
+    if not files:
+        assert measured['sheetBottom'] <= measured['areaTop'] + 0.5, ('the sheet ends above the composer', measured)
+        assert measured['shown'] and all(measured['shown']), ('every match the sheet shows takes its press', measured)
 
 
 CAP = """id => { const f = document.getElementById(id); return {height: f.getBoundingClientRect().height,

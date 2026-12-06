@@ -18,6 +18,7 @@ import { chooseAndSendReview } from './review_command.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { statusMarkHtml } from './status_mark.js';
+import { doorSignNode, fluentIcon } from './page_icons.js';
 import { formatBytes, number, whenLabel } from './storage_format.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, commitSetting } from './settings_controls.js';
@@ -439,8 +440,8 @@ export function tipHtml(model, version, key) {
         + `<span>${esc(version.version)} · ${esc(fullDate(version.t))}</span><span class="evo-tip-head"${authoredIf(words)}>${esc(words.title)}</span>`;
 }
 
-const ICON_BACK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>';
-const ICON_NEXT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
+const ICON_BACK = fluentIcon('chevron-left', 16, 'regular');
+const ICON_NEXT = fluentIcon('chevron-right', 16, 'regular');
 
 function neighbourMilestone(model, version, step) {
     const list = model.milestones;
@@ -493,7 +494,8 @@ CODECS.evolutionWhen = {
     body: ([on, cadence]) => ({ OUROBOROS_POST_TASK_EVOLUTION: Boolean(on), OUROBOROS_POST_TASK_EVOLUTION_CADENCE: cadence }),
 };
 const everyWords = (value, n = Number(String(value?.[1]).slice(8))) => (n === 1 ? 'every task' : `every ${n} tasks`);
-export const whenName = (pair) => ({ off: 'Off', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
+// The choice's own name, as its strip says it: a frequency (Never), apart from the campaign's Off (owner 27.11.2026).
+export const whenName = (pair) => ({ off: 'Never', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
 // Checks the count, then writes as the generic writer does. "was" names the old pair, which rides on the name for Undo.
 WRITERS.evolutionWhen = async (row, value, options, undo = value?.pair) => {
     if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: 'Enter a whole number of tasks, 1 or more.', code: 'invalid_value' };
@@ -543,7 +545,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     main.append(head, note, lines, freshness);
     const side = element('div', 'evo-campaign-side');
     // Consciousness once, as a quiet pointer to its own tab (U071): its detail and allowance are that tab's.
-    // Its name is its visible state and the › that opens the tab (M16: a label over it would hide the state).
+    // Its name is its visible state and the door's sign that opens the tab (M16: a label over it would hide the state).
     const mind = element('button', 'btn btn-ghost btn-sm ui-status evo-consciousness',
         { id: 'evo-consciousness', type: 'button', 'data-tone': 'neutral' });
     mind.hidden = true;
@@ -659,7 +661,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
                 lines.append(line);
             }
             mind.hidden = false;
-            mind.textContent = `${facts.consciousness.text} ›`;
+            mind.textContent = facts.consciousness.text;
+            mind.append(doorSignNode(document));
             mind.setAttribute('data-tone', facts.consciousness.tone);
             startBtn.textContent = facts.enabled === true ? 'New objective…' : 'Start campaign…';
         }

@@ -230,9 +230,11 @@ def _agents_cases():
     row = {"subagent_id": "gallery-critic", "recommended_use": LONG_TITLE,
            "route": {"kind": "agent_session", "target_id": "codex=gpt-6.2-sol"}}
     cases = {}
-    # No installed review history, migration files or pricing are inputs to this recording.
+    # No installed review history, migration files or pricing are inputs to this recording: its migration ledger is
+    # empty, and the reader looks for receipt files in its own data root, not in the one this process runs in.
     with TemporaryDirectory(prefix="card-gallery-settings-") as temporary, \
             patch.object(reviewer_slot_config, "reviewer_slot_last_executions", return_value={}), \
+            patch.object(server_maintenance, "DATA_DIR", Path(temporary)), \
             patch.object(server_maintenance, "review_pool_migration_records", return_value={}), \
             patch.object(settings, "_review_pool_costs", return_value={}):
         path = Path(temporary) / "settings.json"

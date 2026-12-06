@@ -78,20 +78,19 @@ def test_floor_size_depends_on_protected_items_not_history_count():
 
 
 @pytest.mark.parametrize('route', [pytest.param(route, id=f'{route[0]}:{route[1]}') for route in scale.call_routes()
-                                   if route[0] != 'openai_realtime']
+                                   if route[0] not in ('openai_realtime', 'gemini_live')]
                          + [pytest.param(('text', '85k', None), id='text:85k')])
 def test_the_mature_fixture_is_refused_typed_before_any_socket_on_every_route(tmp_path, monkeypatch, route):
     """A mature install's call start (and a hard 85k text start) ends in a typed ``MinimumViewUnfit`` today, with no
     model call; on the estimator-basis route (Grok) the frame alone already exceeds the window, so the memory capture
-    is never reached. Expected to turn into starts by later changes: Grok and Gemini when host forms (the connections
-    text's and lossless memory forms) shrink the always-whole frame below their windows; the 85k text route when the
-    owner-chosen narrowings (the accounts' temporary view; the owner's words of other rooms stay one line per message)
-    land. The positive assertion is added per route by the pull request that makes it true. This prices the ordinary
-    builder with the fixture's synthetic schemas; the adapters' own session candidates are driven on the fresh drive
-    (``tests/test_live_call_start_fit.py``). The mature drive holds no MCP servers, running works, nested account
-    changes or gist-bearing finished works (``install``), so its numbers are a lower bound. OpenAI's route is asserted
-    on its real call path instead, through its own session candidate with the call's tools, where it admits the mature
-    and the rich install (``tests/test_live_call_start_fit.py``)."""
+    is never reached. Expected to turn into starts by later changes: Grok when host forms (the connections text's and
+    lossless memory forms) shrink the always-whole frame below its window; the 85k text route when the owner-chosen
+    narrowings (the accounts' temporary view; the owner's words of other rooms stay one line per message) land. This
+    prices the ordinary builder with the fixture's synthetic schemas, a lower bound (the mature drive holds no MCP
+    servers, running works, nested account changes or gist-bearing finished works, ``install``). OpenAI (290,666) and
+    Gemini (118,000) are asserted on their real call path instead, through each adapter's own session candidate with
+    the call's tools (``tests/test_live_call_start_fit.py``): there OpenAI admits the mature and the rich install and
+    Gemini refuses both, while this lower bound fits Gemini's window."""
     from ouroboros import context, llm
 
     skill, _model, facts = route
@@ -114,16 +113,27 @@ def test_the_mature_fixture_is_refused_typed_before_any_socket_on_every_route(tm
 
 
 @pytest.mark.parametrize('route', [pytest.param(route, id=f'{route[0]}:{route[1]}') for route in scale.call_routes()
-                                   if route[0] == 'openai_realtime'])
+                                   if route[0] in ('openai_realtime', 'gemini_live')])
 def test_the_mature_fixture_starts_at_the_ordinary_builder_where_the_window_holds_it(tmp_path, monkeypatch, route):
-    """The positive side of the lower bound above: OpenAI's measured window holds the mature install's start at the
+    """The positive side of the lower bound above: OpenAI's and Gemini's measured windows (290,666; 118,000) hold the
+    mature install's synthetic-schema lower bound at the ordinary builder; Gemini's real call path is priced in
+    ``tests/test_live_call_start_fit.py``. OpenAI's measured window holds the mature install's start at the
     ordinary builder in the owner's Nano (whose own 85k memory target may still fold memory and say so: a later change)."""
-    from ouroboros import context, llm
+    from ouroboros import capability_evidence as ce, config, context, llm
 
     skill, _model, facts = route
     monkeypatch.setattr(cf, 'main_output_reserve_tokens', lambda **_kw: 16_384)
     monkeypatch.setattr(llm.LLMClient, 'chat', lambda *_a, **_kw: pytest.fail('no model call'))
-    env, memory = scale.env_on(scale.installed(tmp_path, 'mature'))
+    drive = scale.installed(tmp_path, 'mature')
+    # The start's runtime section reads its install's data root (reviewer and delegation records, queue, budget): an
+    # install's root is its drive. Left on the test session's root, records an earlier test in the same worker wrote
+    # (53 reviewer slots: about 200 tokens) moved Gemini's margin of about 110 tokens below zero on a first try.
+    monkeypatch.setattr(config, 'DATA_DIR', drive)
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: drive)
+    # The drive path is printed in the start several times (about one estimator token per character): the margin is
+    # 109 tokens at a 64-character path and 70 at 103 (measured 2026-11-29); a temp root this long would eat it.
+    assert skill != 'gemini_live' or len(str(drive)) <= 150, ('temp root too long for the Gemini margin', str(drive))
+    env, memory = scale.env_on(drive)
     plan = context.build_context_fit_plan(env, memory, {'id': 'mature-start', 'type': 'task', 'chat_id': 1, 'text': 'hi',
                                                         '_is_direct_chat': True}, preferred_mode='nano',
                                           tool_schemas=scale.tools(), nano_base=('list_available_tools', 'enable_tools'),

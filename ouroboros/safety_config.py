@@ -2,6 +2,14 @@
 
 import os
 
+OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
+OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
+SUPERVISOR_AXES = {OWNER_COVERAGE_KEY: "supervisor", OWN_LIFE_COVERAGE_KEY: "consciousness_supervisor"}
+
+
+class SupervisorOwnerRefusal(PermissionError):
+    """A write without the owner's authority would change the resolved Safety Supervisor: nothing was saved."""
+
 
 def _safety_values(settings: dict) -> dict:
     from ouroboros.deployment_policy import effective_settings
@@ -23,15 +31,21 @@ def _resolved_safety_configuration(values: dict) -> tuple:
     from ouroboros.configured_subagents import parse_configured_subagents
     from ouroboros.deployment_policy import checker
     from ouroboros.settings_scales import normalize_safety_mode
-    from ouroboros.model_slots import (model_role_option, MODEL_ACCOUNTS_KEY,
-                                     MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
-    from ouroboros.route_choice import following_route
+    from ouroboros.model_slots import (model_role_option, normalize_model_role_options, safety_route,
+                                      MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
 
-    model, local = following_route("safety", read=values.get)  # the checker's route as the runtime resolves it
-    local = local or model.endswith(" (local)")
-    model = model.removesuffix(" (local)")
-    options = tuple(model_role_option(key, "safety", settings=values)
-                    for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY))
+    model, local = safety_route(read=values.get)
+
+    def option(key):
+        return model_role_option(key, "safety", settings=values, model=model, use_local=local)
+
+    # Keep and protect the checker's own saved pin even while dormant. A local or API checker does not use
+    # a subscription account: a pin on the Main or Light it follows is not a choice for this checker.
+    account = option(MODEL_ACCOUNTS_KEY)
+    if not account:
+        saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
+        account = saved_accounts.get("safety", "")
+    options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
     raw = values.get("OUROBOROS_SUBAGENTS")
     recheck = ()
     if (managed := checker()) is not None:
@@ -57,21 +71,40 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     checker. Keep every other checker input at its previous resolved value, so
     this exception never authorizes an explicit model, route, mark or rules edit.
     The gateway supplies effective snapshots to retain operator environment input;
-    the documents still own whether a slot was authored.
+    the documents still own whether a slot was authored. An unauthored slot the save
+    leaves as it was read (an operator's variable) is effective state on both sides,
+    never replaced by a proposal it did not take.
     """
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
     from ouroboros.server_runtime import provider_slot_proposals
 
     proposed = {**previous, **settings}
-    resolved_after = safety_configuration(proposed if after is None else after)
+    values_after = _safety_values(proposed if after is None else after)
+    resolved_after = _resolved_safety_configuration(values_after)
     expected = _safety_values(previous if before is None else before)
     if _resolved_safety_configuration(expected) == resolved_after:
         return False
-    proposals = provider_slot_proposals({**SETTINGS_DEFAULTS, **proposed})
+    proposals = provider_slot_proposals(_proposal_input(previous, settings, proposed, before, after))
     for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):
-        if key not in previous and key not in settings:
+        if key not in previous and key not in settings and expected[key] != values_after[key]:
             expected[key] = proposals[key]
     return _resolved_safety_configuration(expected) != resolved_after
+
+
+def _proposal_input(previous: dict, settings: dict, proposed: dict, before: dict | None, after: dict | None) -> dict:
+    """The access ``provider_slot_proposals`` derives sibling proposals from: defaults over the prepared write,
+    with an UNAUTHORED Main taken at its effective value (the gateway's ``after``/``before`` snapshot carries an
+    operator's environment Main the raw documents lack). Without it, removing a built-in key beside two named
+    connections proposed Light's connection from a Main the save never changed — a disk-saved Main and the
+    identical environment-supplied Main resolved differently. An authored Main keeps the write's own value, so
+    this never explains an explicit checker edit."""
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    base = {**SETTINGS_DEFAULTS, **proposed}
+    effective = after if after is not None else before
+    if effective is not None and "OUROBOROS_MODEL" not in previous and "OUROBOROS_MODEL" not in settings:
+        if "OUROBOROS_MODEL" in effective:
+            base["OUROBOROS_MODEL"] = effective["OUROBOROS_MODEL"]
+    return base
 
 
 def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) -> None:
@@ -84,7 +117,20 @@ def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) ->
     previous = normalize_consciousness_safety(
         cfg._settings_integrity.read_settings_json_verified(cfg.SETTINGS_PATH) or {})
     if safety_configuration_requires_owner(previous, settings):
-        raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
+        raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
+
+
+def _own_life_seed(raw: dict) -> str:
+    from ouroboros.settings_scales import normalize_safety_mode
+
+    return normalize_safety_mode(raw.get(OWNER_COVERAGE_KEY, "full"))
+
+
+def _own_life_upgrade_seed(raw: dict | None, *, pinned: bool) -> str | None:
+    """The proposed value, before admission knows whether it can save the upgrade."""
+    if raw is None or OWN_LIFE_COVERAGE_KEY in raw or pinned:
+        return None
+    return _own_life_seed(raw)
 
 
 def normalize_consciousness_safety(raw: dict) -> dict:
@@ -92,12 +138,9 @@ def normalize_consciousness_safety(raw: dict) -> dict:
 
     Pure and idempotent: explicit choices, including full, never follow later edits.
     """
-    from ouroboros.settings_scales import normalize_safety_mode
-
-    key = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
-    if key in raw or "OUROBOROS_SAFETY_MODE" not in raw:
+    if OWN_LIFE_COVERAGE_KEY in raw or OWNER_COVERAGE_KEY not in raw:
         return raw
-    return {**raw, key: normalize_safety_mode(raw["OUROBOROS_SAFETY_MODE"])}
+    return {**raw, OWN_LIFE_COVERAGE_KEY: _own_life_seed(raw)}
 
 
 def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
@@ -108,14 +151,15 @@ def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
     are absent.
     """
     from ouroboros import config as cfg
-    key = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
-    if key in raw or not lock_held or os.environ.get("OUROBOROS_SETTINGS_SHA256"):
+    from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
+
+    if not lock_held or (seed := _own_life_upgrade_seed(raw, pinned=bool(os.environ.get(SETTINGS_INTEGRITY_ENV)))) is None:
         return raw
-    from ouroboros.settings_scales import normalize_safety_mode
     from ouroboros.utils import append_jsonl, utc_now_iso, write_text_atomic
 
     cfg._guard_live_settings_write()
-    migrated = {**raw, key: normalize_safety_mode(raw.get("OUROBOROS_SAFETY_MODE", "full"))}
+    key = OWN_LIFE_COVERAGE_KEY
+    migrated = {**raw, key: seed}
     try:
         with cfg._settings_integrity.settings_publication_boundary(cfg.DATA_DIR):
             write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated))
@@ -138,9 +182,69 @@ def get_safety_mode(kind: str = "owner") -> str:
     decision authority and from the facts of a saved physical request.
     """
     from ouroboros import config as cfg
-    key = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE" if kind == "consciousness" else "OUROBOROS_SAFETY_MODE"
+    key = OWN_LIFE_COVERAGE_KEY if kind == "consciousness" else OWNER_COVERAGE_KEY
     default_val = str(cfg.SETTINGS_DEFAULTS[key])
     return cfg.normalize_safety_mode(cfg.runtime_setting(key, default_val) or default_val)
+
+
+def supervisor_process_inputs() -> dict:
+    """Read the live coverage inputs, without consulting any running task's snapshot."""
+    from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, SETTINGS_INTEGRITY_ENV
+
+    with SETTINGS_ENV_LOCK:
+        return {key: os.environ.get(key) for key in (*SUPERVISOR_AXES, SETTINGS_INTEGRITY_ENV)}
+
+
+def supervisor_levels(raw: dict | None, *, environ: dict, unreadable: bool = False) -> dict:
+    """New-work coverage facts from one document read. Reading does not publish an upgrade."""
+    from ouroboros import config as cfg
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
+
+    seed = _own_life_upgrade_seed(raw, pinned=bool(environ.get(SETTINGS_INTEGRITY_ENV)))
+    result = {}
+    for key in SUPERVISOR_AXES:
+        if effective_value(key, "off") == "full":
+            result[key] = {"source": "deployment_policy", "next_task": "full"}
+            continue
+        if unreadable:
+            result[key] = {"source": "unknown"}
+            continue
+        chosen, source = (raw or {}).get(key), "saved"
+        if not cfg._disk_setting_present(chosen):
+            chosen, source = environ.get(key), "environment"
+        if str(chosen or "").strip().lower() not in cfg.VALID_SAFETY_MODES:
+            source = "default"
+        wanted = cfg.normalize_safety_mode(chosen)
+        level = effective_value(key, wanted)
+        if key == OWN_LIFE_COVERAGE_KEY and seed is not None:
+            upgraded = effective_value(key, seed)
+            if upgraded != level:
+                result[key] = {"source": "unknown", "after_legacy_upgrade": upgraded, "without_legacy_upgrade": level}
+                continue
+            source = "legacy"  # both paths agree; no own-life choice has been persisted yet
+        result[key] = {"source": "deployment_policy" if level != wanted else source, "next_task": level}
+    return result
+
+
+def supervisor_settings_view(settings: dict, *, raw: dict | None, unreadable: bool, running: bool,
+                             environ: dict | None = None) -> dict:
+    """Show process and new-work facts separately from any running work's captured values."""
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.settings_scales import normalize_safety_mode
+
+    if environ is None:
+        environ = supervisor_process_inputs()
+    choices = supervisor_levels(raw, environ=environ, unreadable=unreadable)
+    result = {}
+    for key, name in SUPERVISOR_AXES.items():
+        choice = choices[key]
+        now = effective_value(key, normalize_safety_mode(environ.get(key)))
+        result[name] = {**choice, "effective": now, "current_process": now, "applies": "next_task",
+                        "active_task_snapshot": running, "pending": running or choice.get("next_task", now) != now}
+        if not unreadable:
+            result[name]["configured"] = normalize_safety_mode(settings.get(key))
+    return result
 
 
 def coverage_kind(metadata) -> str:

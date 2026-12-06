@@ -156,3 +156,92 @@ def test_a_discarded_answer_ends_presence_no_start_but_not_the_repair(setup, mon
         send(client, False)
     assert len(gateway.accepted_operations) == 3
     assert raised.value.presence_all_operations_not_started is False
+
+
+@pytest.mark.parametrize(("asynchronous", "case"), [
+    (False, "released"), (True, "released"), (True, "received"), (False, "unknown"),
+    (True, "unreleased"), (False, "contradictory"), (True, "different_attempt"),
+    (False, "other_strict"), (True, "overlapping_strict"), (False, "other_code"),
+    (True, "same_error_twice"), (False, "text_only"),
+])
+def test_legacy_resume_reissues_only_its_unstarted_auth_operation(setup, monkeypatch, asynchronous, case):
+    from dataclasses import replace
+
+    from ouroboros import budget_pause, working_checkpoint
+    from ouroboros.transport_custody import LegacyResumeSend, arm_legacy_resume, single_physical_send
+    from tests._budget_pause_exact_helpers import _fast_hold, _loop_ctx
+
+    root, gateway, client = setup
+    root.mkdir(exist_ok=True)
+    _fast_hold(monkeypatch, budget_pause)
+    ctx, limit = _loop_ctx(root, "task-one")
+    round_id = f"old-exec:round:{limit.round_idx}"
+    history = {"round_id": round_id, "count": 1, "error_kind": "provider_outcome_unknown"}
+    usage = {"execution_id": "old-exec", "_transport_deaths": history.copy()}
+    arm_legacy_resume(usage, ctx.task_id, limit.round_idx, {"authority": "explicit_resume", "grant_id": "g"})
+    limit.accumulated_usage = usage
+    old = ua.reserve_attempt(ua.AttemptRequest(model=MODEL, provider="claudexor", reservation_usd=1.0))
+    ua.mark_dispatched(old)
+    ua.mark_unresolved(old, "old fixture outcome is unknown")
+    [prior] = ledger(root)
+    assert working_checkpoint.save_round(limit, "ready")
+
+    unsent = {**auth_refusal(), "message": None, "usage": None, "cost": None, "appliedOptions": None}
+    value, dispatch = unsent, "not_started"
+    if case == "received":
+        dispatch = "response_received"
+    elif case == "unknown":
+        dispatch = "unknown"
+    elif case == "contradictory":
+        value = auth_refusal()  # not_started beside an actual answer, tokens and valuation
+    elif case == "other_code":
+        value = {**unsent, "problem": {**AUTH, "code": "auth_unavailable"}}
+    elif case == "text_only":
+        value = {**unsent, "problem": {"message": "auth_changed"}}
+    elif case == "unreleased":
+        monkeypatch.setattr(ua, "release_pre_dispatch_attempt", lambda *_: False)
+    elif case == "different_attempt":
+        record_capture = ua._record_attempt_capture
+
+        def misbound_capture(*args, **kwargs):
+            capture = record_capture(*args, **kwargs)
+            if capture.state == "released" and (error := kwargs.get("exc")) is not None:
+                error.physical_attempt_capture = replace(capture, attempt_id=old.attempt_id)
+            return capture
+
+        monkeypatch.setattr(ua, "_record_attempt_capture", misbound_capture)
+    gateway.results = [value, unsent if case == "same_error_twice" else result()]
+    gateway.dispatch = [dispatch, "not_started" if case == "same_error_twice" else "response_received"]
+    record = usage["_legacy_resume_send"]
+    claim = (lambda _reservation: None) if case == "other_strict" else LegacyResumeSend(
+        record, ctx.task_id, round_id, auth_reissue=case != "overlapping_strict")
+    create, claims_at_create = gateway.create_model_operation, []
+
+    def observe_create(*args, **kwargs):
+        if case != "other_strict":
+            _, ready = working_checkpoint.read_working(root, ctx.task_id, 1)
+            claims_at_create.append(ready["usage"]["_legacy_resume_send"]["attempt_id"])
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "create_model_operation", observe_create)
+    with working_checkpoint.model_call_scope(limit), single_physical_send(claim):
+        if case == "released":
+            message, facts = send(client, asynchronous, model_account_override="account-a")
+            assert message["content"] == "Ответ 🐍" and facts["claudexor"]["operation_id"] == "op-1"
+        else:
+            with pytest.raises(transport.ClaudexorModelError):
+                send(client, asynchronous, model_account_override="account-a")
+    rows = ledger(root)
+    assert rows[0] == prior and usage["_transport_deaths"] == history
+    assert len(gateway.accepted_operations) == (2 if case in {"released", "same_error_twice"} else 1)
+    if case != "other_strict":
+        assert claims_at_create == gateway.creates == [row["attempt_id"] for row in rows[1:]]
+    if case in {"released", "same_error_twice"}:
+        first, second = [payload for payload, _ in gateway.uploads]
+        assert first == second and second["account"] == {"mode": "pin", "profileId": "account-a"}
+        assert "retryOfOperationId" not in second and gateway.creates[0] != gateway.creates[1]
+        assert [gateway.dispatch[i] for i in gateway.accepted_operations.values()] == (
+            ["not_started", "response_received"] if case == "released" else ["not_started", "not_started"])
+        assert [row["state"] for row in rows] == ["unresolved", "released", "settled" if case == "released" else "released"]
+    elif case in {"unknown", "contradictory", "unreleased"}:
+        assert rows[-1]["state"] == "unresolved"

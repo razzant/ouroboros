@@ -6,9 +6,11 @@ channel fault classification, and event-driven flushing live in ``ouroboros/peer
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
+import json
 import logging
 import os
 import pathlib
@@ -38,9 +40,9 @@ TRANSPORT_URL = "url"
 TRANSPORT_CHANNEL = "channel"
 CHANNEL_ADDRESS_LABEL = "Another computer (channel)"
 CHANNEL_BASE_URL = "http://peer.localhost"
-_CHANNEL_ANNOUNCE_TIMEOUT_SEC = 15.0
+RETURN_CHECK_HEADER = "X-Ouroboros-Channel-Return"
 _DOOR_STATUS_LOCK = threading.Lock()
-_DOOR_STATUS: dict[str, dict[str, Any]] = {}
+_DOOR_STATUS: dict[str, tuple[int, dict[str, Any]]] = {}
 _CONNECT_ERRNOS = frozenset({errno.ENOENT, errno.ECONNREFUSED, errno.EACCES})
 
 
@@ -93,6 +95,21 @@ def allocate_channel_session(root: Any, link_id: str) -> str:
 
     row = peer_links.read_registry(root)["links"].get(str(link_id or "")) or {}
     return next_channel_session(str(row.get("channel_session") or ""))
+
+
+def pending_automatic_opener(root: Any, alias: str) -> str:
+    """Find a connected automatic introduction to this SSH name that still needs a local code check."""
+    from ouroboros import peer_links
+    from ouroboros.places import place_records
+
+    candidates = {lid: row.get("place_id") for lid, row in peer_links.read_registry(root)["links"].items()
+                  if isinstance(row, dict) and is_channel_link(row) and row.get("channel_role") == ROLE_OPENER
+                  and row.get("ssh_auto") is True and row.get("ssh_alias") == alias
+                  and not (row.get("revoked_at") or row.get("remote_unknown_at") or row.get("code_confirmed_at"))}
+    if not candidates:
+        return ""
+    places = place_records(root, persist_import=False).places
+    return next((lid for lid, pid in candidates.items() if pid in places and places[pid].connector == peer_links.CONNECTOR), "")
 
 
 def _fits_door_dir(directory: pathlib.Path) -> bool:
@@ -239,29 +256,33 @@ def verify_channel_socket(root: Any, sock_path: pathlib.Path, *, require_exists:
 
 def register_door_status(root: Any, *, listening: bool, door_dir: str = "", socket_path: str = "",
                          error_code: str = "", error: str = "") -> None:
+    global _DOOR_STATUS
+    row = {
+        "listening": bool(listening), "door_dir": str(door_dir or ""),
+        "socket_path": str(socket_path or ""), "error_code": str(error_code or ""),
+        "error": str(error or ""),
+    }
     with _DOOR_STATUS_LOCK:
-        _DOOR_STATUS[_canonical_root(root)] = {
-            "listening": bool(listening), "door_dir": str(door_dir or ""),
-            "socket_path": str(socket_path or ""), "error_code": str(error_code or ""),
-            "error": str(error or ""),
-        }
+        _DOOR_STATUS = {**_DOOR_STATUS, _canonical_root(root): (os.getpid(), row)}
 
 
 def unregister_door_status(root: Any) -> None:
+    global _DOOR_STATUS
+    key = _canonical_root(root)
     with _DOOR_STATUS_LOCK:
-        _DOOR_STATUS.pop(_canonical_root(root), None)
+        _DOOR_STATUS = {k: v for k, v in _DOOR_STATUS.items() if k != key}
 
 
 def door_status(root: Any) -> dict[str, Any]:
-    """Current in-process status of the letters door for ``root``."""
-    with _DOOR_STATUS_LOCK:
-        row = _DOOR_STATUS.get(_canonical_root(root))
-    if row is not None:
-        return dict(row)
+    """Current in-process status; a failed local registration is distinct from no registration."""
+    # A fork can inherit the server's map and locks, but not permission to act as the server.
+    registration = _DOOR_STATUS.get(_canonical_root(root))
+    if registration is not None and registration[0] == os.getpid():
+        return {**registration[1], "registered": True}
     code = "peer_door_unsupported" if not is_door_supported() else "peer_door_not_running"
     msg = ("the letters door is supported on POSIX systems only" if code == "peer_door_unsupported"
            else "the letters door is not running on this installation")
-    return {"listening": False, "door_dir": "", "socket_path": "", "error_code": code, "error": msg}
+    return {"registered": False, "listening": False, "door_dir": "", "socket_path": "", "error_code": code, "error": msg}
 
 
 def require_door_running(root: Any) -> tuple[str, str]:
@@ -432,14 +453,38 @@ def _cleanup_stale_receiver_sockets(door_dir: pathlib.Path, link_id: str, *,
             log.debug("stale channel socket %s could not be removed", entry, exc_info=True)
 
 
+def _active_channel_row(root: Any, link_id: str) -> dict:
+    from ouroboros import peer_links
+
+    row = peer_links.read_registry(root)["links"].get(link_id)
+    if row is None or row.get("revoked_at"):
+        raise peer_links.PeerLinkError("link_unknown", "no such active link", 401)
+    if not is_channel_link(row):
+        raise peer_links.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
+    return row
+
+
+def check_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]:
+    """Observe the exact session after the letters door has authenticated this link. No announce or flush."""
+    from ouroboros import peer_links
+
+    sess = validate_session(session)
+    row = _active_channel_row(root, link_id)
+    if row.get("channel_session") != sess:
+        raise peer_links.PeerLinkError("channel_session_stale", "checked session is not the active session", 409)
+    return {"ok": True, "link_id": link_id, "session": sess, "code_check": peer_links._code_check(row)}
+
+
 def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]:
     """Handle an incoming ``POST /api/letters/channel`` announcement (R6).
 
     - ``session < current``: refused ``channel_session_stale`` (409), nothing changes.
-    - ``session == current``: accepted on either role ("I am here again"); nothing changes, owed/queued resumed.
+    - ``session == current``: accepted on either role ("I am here again"); session unchanged, owed/queued resumed.
     - ``session > current`` on opener side (meaning receiver tried to advance): refused ``channel_session_stale`` (409).
     - ``session > current`` on receiver side: verifies ``r-<link16>-<session>.sock`` via ``lstat``, atomically
       advances ``channel_session``, removes only older ``r-<link16>-<s>.sock`` of this link, and resumes owed/queued.
+
+    The acknowledgement includes this installation's code check from the committed link row.
     """
     from ouroboros import peer_links
 
@@ -448,11 +493,7 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
     sess_val = _session_int(sess)
 
     # Pre-read to validate existence/role/direction and lstat-check the derived socket before locking registry.
-    row = peer_links.read_registry(root)["links"].get(link_id)
-    if row is None or row.get("revoked_at"):
-        raise peer_links.PeerLinkError("link_unknown", "no such active link", 401)
-    if not is_channel_link(row):
-        raise peer_links.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
+    row = _active_channel_row(root, link_id)
     role = str(row.get("channel_role") or "")
     cur = str(row.get("channel_session") or "")
     cur_val = _session_int(cur)
@@ -480,16 +521,16 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
         if live_val >= 0 and sess_val < live_val:
             raise peer_links.PeerLinkError("channel_session_stale",
                                            "announced channel session is older than the active session", 409)
-        if sess_val == live_val:
-            live["channel_announce_seq"] = int(live.get("channel_announce_seq") or 0) + 1
-            return {"ok": True, "link_id": link_id, "session": sess, "changed": False}
-        if live_role != ROLE_RECEIVER:
-            raise peer_links.PeerLinkError("channel_session_stale",
-                                           "only the opening side may advance the channel session", 409)
-        live["channel_session"] = sess
-        live["channel_updated_at"] = utc_now_iso()
+        changed = sess_val != live_val
+        if changed:
+            if live_role != ROLE_RECEIVER:
+                raise peer_links.PeerLinkError("channel_session_stale",
+                                               "only the opening side may advance the channel session", 409)
+            live["channel_session"] = sess
+            live["channel_updated_at"] = utc_now_iso()
         live["channel_announce_seq"] = int(live.get("channel_announce_seq") or 0) + 1
-        return {"ok": True, "link_id": link_id, "session": sess, "changed": True}
+        return {"ok": True, "link_id": link_id, "session": sess, "changed": changed,
+                "code_check": peer_links._code_check(live)}
 
     result = peer_links.update_registry(root, apply)
     if result.get("changed") and door_dir is not None:
@@ -516,6 +557,151 @@ def remove_link_channel_sockets(root: Any, link_id: str, row: Mapping[str, Any])
                 candidate.unlink(missing_ok=True)
 
 
+_CHANNEL_ACK_MAX_BYTES = 64 * 1024
+_CHANNEL_ANSWER_OVERALL_DEADLINE_SEC = 10.0
+_CHANNEL_RETURN_DEADLINE_SEC = 3.0  # must leave time for the outer check to deliver the observation
+
+
+async def _read_channel_answer(sock_path: pathlib.Path, headers: dict[str, str], body: dict[str, str]) -> tuple[int, bytes]:
+    """One UDS HTTP round trip without an executor, redirects, or response decompression."""
+    import httpx
+
+    transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
+    async with httpx.AsyncClient(transport=transport, base_url=CHANNEL_BASE_URL, timeout=None, trust_env=False) as client:
+        async with client.stream("POST", "/api/letters/channel", json=body, headers=headers) as response:
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ValueError("unsupported content encoding in channel answer")
+            data = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(data) + len(chunk) > _CHANNEL_ACK_MAX_BYTES:
+                    raise ValueError("channel answer exceeds the readable bound")
+                data.extend(chunk)
+            return response.status_code, bytes(data)
+
+
+async def _bounded_channel_answer(target: tuple[pathlib.Path, dict[str, str]], body: dict[str, str],
+                                  *, check: bool, deadline_sec: float) -> tuple[int, bytes]:
+    from ouroboros.peer_links import PeerLinkError
+
+    try:
+        # The cancellable socket operation includes connect, write, response line/headers and the entire body.
+        return await asyncio.wait_for(_read_channel_answer(*target, body), timeout=deadline_sec)
+    except (asyncio.TimeoutError, ValueError) as exc:
+        detail = "the channel answer did not finish in time" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+        raise PeerLinkError("channel_body_unreadable", detail, 503 if check else 502) from exc
+
+
+def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[pathlib.Path, dict[str, str]]:
+    from ouroboros import peer_links
+
+    own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
+    secret = peer_links._read_secret(root, link_id)
+    if not secret:
+        raise peer_links.PeerLinkError("link_unknown", "this link has no key here", 401)
+    headers = {
+        peer_links.LINK_HEADER: f"{link_id}.{secret}",
+        peer_links.INSTALL_HEADER: peer_links._current_install_id(root) or str(row.get("own_install_id") or ""),
+        peer_links.PROTOCOL_HEADER: str(peer_links.PROTOCOL),
+        "Accept-Encoding": "identity",
+    }
+    return own_sock, headers
+
+
+def channel_return_target(root: Any, link_id: str, session: str) -> tuple[pathlib.Path, dict[str, str]]:
+    """Resolve a callback exclusively from the receiving installation's current link row."""
+    from ouroboros.peer_links import PeerLinkError
+
+    row = _active_channel_row(root, link_id)
+    if row.get("channel_role") != ROLE_RECEIVER or row.get("channel_session") != session:
+        raise PeerLinkError("channel_session_stale", "return check is not for the active receiver session", 409)
+    return _channel_target(root, link_id, row)
+
+
+async def observe_channel_return(target: tuple[pathlib.Path, dict[str, str]], link_id: str, session: str) -> str:
+    """Send a terminal, read-only check over -R; never opt in to a callback on this leg."""
+    import httpx
+
+    from ouroboros.peer_links import PeerLinkError
+
+    try:
+        status, body = await _bounded_channel_answer(target, {"check": session}, check=True,
+                                                     deadline_sec=_CHANNEL_RETURN_DEADLINE_SEC)
+        ack = json.loads(body)
+    except PeerLinkError:
+        return "unreadable"
+    except (httpx.HTTPError, OSError):
+        return "unavailable"
+    except (ValueError, RecursionError):
+        return "mismatch"
+    if status == 503:
+        return "unreadable"
+    if status == 400 and isinstance(ack, dict) and ack.get("refusal_code") == "unexpected_fields":
+        return "unreported"
+    return "verified" if status == 200 and _valid_channel_ack(ack, link_id, session, check=True) else "mismatch"
+
+
+def _valid_channel_ack(ack: Any, link_id: str, session: str, *, check: bool) -> bool:
+    return (isinstance(ack, dict) and ack.get("ok") is True and ack.get("link_id") == link_id
+            and ack.get("session") == session and (not check or ack.get("code_check") in ("pending", "confirmed")))
+
+
+def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str, *, check: bool) -> dict[str, Any]:
+    """Reach only the peer over this link's socket, with the same credentials for check and announce."""
+    import httpx
+
+    from ouroboros import peer_links
+
+    target = _channel_target(root, link_id, row)
+    if check and row.get("channel_role") == ROLE_OPENER:
+        target[1][RETURN_CHECK_HEADER] = "1"
+    operation = "check" if check else "announce"
+    try:
+        status_code, body = asyncio.run(_bounded_channel_answer(
+            target, {"check" if check else "session": sess}, check=check, deadline_sec=_CHANNEL_ANSWER_OVERALL_DEADLINE_SEC,
+        ))
+    except (httpx.HTTPError, OSError) as exc:
+        raise peer_links.PeerLinkError(
+            "channel_unreachable",
+            f"the peer letters door did not answer over the channel: {type(exc).__name__}",
+            502,
+        ) from exc
+    if status_code != 200:
+        try:
+            body_json = json.loads(body) if body else {}
+        except (ValueError, RecursionError):
+            body_json = {}
+        code = str(body_json.get("refusal_code") or body_json.get("error") or "") if isinstance(body_json, dict) else ""
+        detail = str(body_json.get("detail") or code or status_code) if isinstance(body_json, dict) else str(status_code)
+        if check and status_code == 400 and code == "unexpected_fields":
+            # The preceding receiver checks link authentication, install, and place before request shape.
+            # That proves the link answered, but returns neither its session nor its confirmation state.
+            return {}
+        if status_code == 401 and code == "link_unknown":
+            with contextlib.suppress(Exception):
+                peer_links.mark_remote_unknown(root, link_id)
+        status = status_code if 400 <= status_code < 500 or (check and status_code == 503) else 502
+        raise peer_links.PeerLinkError(code or f"channel_{operation}_refused", detail, status)
+    try:
+        ack = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise peer_links.PeerLinkError(
+            "malformed_response", f"the peer letters door answered channel {operation} without JSON", 502,
+        ) from exc
+    if not _valid_channel_ack(ack, link_id, sess, check=check):
+        raise peer_links.PeerLinkError(
+            "malformed_response", f"the peer letters door returned an invalid channel {operation} acknowledgement", 502,
+        )
+    return ack
+
+
+def check_channel(root: Any, link_id: str, session: str) -> dict[str, Any]:
+    """Periodic health check: no session update, queue flush, or replay on either side."""
+    from ouroboros import peer_links
+
+    link_id = peer_links._valid_link_id(link_id)
+    return _channel_exchange(root, link_id, _active_channel_row(root, link_id), validate_session(session), check=True)
+
+
 def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, Any]:
     """Internal R6 channel announcement: POST ``{"session"}`` to peer's ``POST /api/letters/channel``.
 
@@ -524,16 +710,10 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
     - Lower session or greater session from receiver is refused ``channel_session_stale`` (409).
     - On 200: opener records the new session if greater, and this side resumes owed replies & queued messages.
     """
-    import httpx
-
     from ouroboros import peer_links
 
     link_id = peer_links._valid_link_id(link_id)
-    row = peer_links.read_registry(root)["links"].get(link_id)
-    if row is None or row.get("revoked_at"):
-        raise peer_links.PeerLinkError("link_unknown", "no such active link", 401)
-    if not is_channel_link(row):
-        raise peer_links.PeerLinkError("peer_channel_refused", "this link is not a channel link", 400)
+    row = _active_channel_row(root, link_id)
     role = str(row.get("channel_role") or "")
     cur = str(row.get("channel_session") or "")
     sess = validate_session(session if session != "" else cur)
@@ -544,48 +724,7 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
     if role == ROLE_RECEIVER and cur_val >= 0 and sess_val > cur_val:
         raise peer_links.PeerLinkError("channel_session_stale",
                                        "only the opening side may advance the channel session", 409)
-    own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
-    secret = peer_links._read_secret(root, link_id)
-    if not secret:
-        raise peer_links.PeerLinkError("link_unknown", "this link has no key here", 401)
-    headers = {
-        peer_links.LINK_HEADER: f"{link_id}.{secret}",
-        peer_links.INSTALL_HEADER: peer_links._current_install_id(root) or str(row.get("own_install_id") or ""),
-        peer_links.PROTOCOL_HEADER: str(peer_links.PROTOCOL),
-        "Content-Type": "application/json",
-    }
-    try:
-        with peer_http_client(channel_path=own_sock, timeout_sec=_CHANNEL_ANNOUNCE_TIMEOUT_SEC) as client:
-            response = client.post("/api/letters/channel", json={"session": sess}, headers=headers)
-    except (httpx.HTTPError, OSError) as exc:
-        raise peer_links.PeerLinkError(
-            "channel_unreachable",
-            f"the peer letters door did not answer over the channel: {type(exc).__name__}",
-            502,
-        ) from exc
-    if response.status_code != 200:
-        try:
-            body = response.json()
-        except ValueError:
-            body = {}
-        code = str(body.get("refusal_code") or body.get("error") or "") if isinstance(body, dict) else ""
-        detail = str(body.get("detail") or code or response.status_code) if isinstance(body, dict) else str(response.status_code)
-        if response.status_code == 401 and code == "link_unknown":
-            with contextlib.suppress(Exception):
-                peer_links.mark_remote_unknown(root, link_id)
-        status = response.status_code if 400 <= response.status_code < 500 else 502
-        raise peer_links.PeerLinkError(code or "channel_announce_refused", detail, status)
-    try:
-        ack = response.json()
-    except ValueError as exc:
-        raise peer_links.PeerLinkError(
-            "malformed_response", "the peer letters door answered channel announce without JSON", 502,
-        ) from exc
-    if (not isinstance(ack, dict) or ack.get("ok") is not True
-            or ack.get("link_id") != link_id or ack.get("session") != sess):
-        raise peer_links.PeerLinkError(
-            "malformed_response", "the peer letters door returned an invalid channel announce acknowledgement", 502,
-        )
+    ack = _channel_exchange(root, link_id, row, sess, check=False)
 
     def record_announce(document: dict) -> None:
         current = document["links"].get(link_id)
@@ -600,7 +739,10 @@ def announce_channel(root: Any, link_id: str, session: Any = "") -> dict[str, An
     from ouroboros import peer_channel_queue
 
     peer_channel_queue.trigger_link_flush(root, link_id)
-    return {"ok": True, "link_id": link_id, "session": sess}
+    result = {"ok": True, "link_id": link_id, "session": sess}
+    if ack.get("code_check") in ("pending", "confirmed"):
+        result["code_check"] = ack["code_check"]
+    return result
 
 
 def announce_existing_channels_at_start(root: Any) -> None:
@@ -617,6 +759,8 @@ def announce_existing_channels_at_start(root: Any) -> None:
     for lid, row in links.items():
         if (not isinstance(row, dict) or not is_channel_link(row) or row.get("revoked_at")
                 or not row.get("code_confirmed_at") or row.get("remote_unknown_at")):
+            continue
+        if row.get("channel_role") == ROLE_OPENER and str(row.get("ssh_alias") or "").strip():
             continue
         cur = str(row.get("channel_session") or "")
         if not SESSION_RE.fullmatch(cur):

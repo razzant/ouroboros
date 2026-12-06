@@ -60,6 +60,10 @@ def build_scheduled_task_payload(fields: Dict[str, Any]) -> Dict[str, Any]:
                          if key in fields}
     source_bindings = {key: copy.deepcopy(fields[key]) for key in ("parent_workspace", "workspace_copy")
                        if isinstance(fields.get(key), dict)}
+    if "executor_ref" in fields and fields.get("executor_ref") not in (None, {}):
+        from ouroboros.workspace_executor_paths import validate_raw_executor_ref
+
+        source_bindings["executor_ref"] = validate_raw_executor_ref(fields["executor_ref"])
     # A child inherits its tree origin: a consciousness label, category and level, and the owner's words.
     origin_metadata = fields.get("origin_metadata") if isinstance(fields.get("origin_metadata"), dict) else {}
     # A child of a Presence-bound task inherits only the binding it acts for, never the speaker's

@@ -156,6 +156,31 @@ def test_a_window_spent_before_the_401_resend_refuses_it_before_its_bytes(env, m
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("stale_token", "window_spent", "kinds"), [
+    pytest.param(True, False, ["chat"], id="cached-token"),
+    pytest.param(True, True, ["chat"], id="window-spent-after-post"),
+    pytest.param(False, False, ["auth", "chat"], id="initial-oauth"),
+])
+def test_gigachat_one_send_keeps_first_401(env, monkeypatch, asynchronous, stale_token, window_spent, kinds):
+    from ouroboros.transport_custody import attempt_end_known, single_physical_send
+
+    seen = gigachat_network(monkeypatch, env, chat_statuses=[401, 200],
+                            latency={"chat": 11} if window_spent else None)
+    claims = []
+    with single_physical_send(claims.append), pytest.raises(httpx.HTTPStatusError) as refusal:
+        call(gigachat_client(monkeypatch, stale_token=stale_token), asynchronous, caller_deadline_ts=110)
+
+    assert [item.kind for item in seen] == kinds
+    assert refusal.value.response.status_code == 401
+    capture = refusal.value.physical_attempt_capture
+    [claim] = claims
+    [row] = ledger_rows(env.root)
+    assert capture.attempt_id == claim.attempt_id == row["attempt_id"]
+    assert capture.provider_status_code == 401 and attempt_end_known(capture, refusal.value)
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_without_a_bound_the_callers_timeout_and_the_library_default_are_unchanged(env, monkeypatch,
                                                                                   asynchronous):
     """The caller's timeout replaces the library's 30 s at construction, as before; async used to drop it."""
@@ -230,13 +255,15 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
 def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypatch):
     """The hook rides private attributes, consumer-proven on the pinned 0.2.3 only: a lock bump that moves them
     must fail here instead of silently leaving library socket timeouts un-narrowed."""
-    from ouroboros.llm_gigachat import _bound_library_request
+    from ouroboros.llm_gigachat import _bound_library_request, _reject_single_send_401
 
     gigachat_network(monkeypatch, env)
     library = gigachat_client(monkeypatch)._get_gigachat_client(
         {"api_key": CREDENTIALS, "base_url": "https://giga.test/api/v1"})
     assert all(_bound_library_request in http.event_hooks["request"]
                for http in (library._client, library._auth_client))
+    assert _reject_single_send_401 in library._client.event_hooks.get("response", ())
+    assert _reject_single_send_401 not in library._auth_client.event_hooks.get("response", ())
 
 
 def test_a_library_client_without_its_http_clients_is_reported_and_a_stand_in_is_not(caplog):

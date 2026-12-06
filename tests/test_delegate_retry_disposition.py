@@ -6,6 +6,7 @@ from copy import copy
 import hashlib
 import json
 from pathlib import Path
+import sys
 import threading
 
 import pytest
@@ -16,7 +17,8 @@ from tests.test_delegate_retry_consumers import (
     bind_gateway, call, durable_run, queue_snapshot, retry_context,
     isolated_retry_state as isolated_retry_state,  # re-export the autouse pytest fixture
 )
-from tests.test_delegated_directory import DirectoryEngine
+from tests.test_delegated_directory import (CREATED, FOLDER, LAST, NEW3, OLD3, PARTIAL, DirectoryEngine,
+                                          RefusingEngine, older_key)
 from tests._store_shared import result_signature
 
 
@@ -118,12 +120,24 @@ def test_concurrent_registered_directory_disposition_materializes_once(tmp_path,
     assert len(engine.applies) == 1
 
 
+def effects(result):
+    """What the turn's structured effect signal reads of one integrate_delegated_patch call, as the loop records it."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.outcomes import reviewable_effect_projection
+
+    error = result.status != "ok"
+    facts = _typed_result_metadata("integrate_delegated_patch", result.text, error, result)
+    return reviewable_effect_projection({"tool_calls": [{"tool": "integrate_delegated_patch", "is_error": error,
+                                                         "result": result.text, **facts}]}, observed_only=True)
+
+
 def test_directory_retry_keeps_unknown_intent_and_original_path_selection(tmp_path, monkeypatch):
     ctx, entry, engine = directory_result(tmp_path, monkeypatch, lost_apply=True)
     first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["out.bin"])
-    assert "APPLY_UNCONFIRMED" in first.text
+    assert "APPLY_UNCONFIRMED" in first.text and "acknowledged reject" in first.text, first.text
+    assert not effects(first)  # no answer claims no effect
     blocked = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject")
-    assert "APPLY_AMBIGUOUS" in blocked.text
+    assert "APPLY_AMBIGUOUS" in blocked.text and not engine.decisions
     changed = call(ctx, "integrate_delegated_patch", run_id=entry.run_id,
                    acknowledge_ambiguous=True, paths=["other.bin"])
     assert "APPLY_AMBIGUOUS" in changed.text
@@ -131,6 +145,911 @@ def test_directory_retry_keeps_unknown_intent_and_original_path_selection(tmp_pa
                     acknowledge_ambiguous=True, paths=["out.bin"])
     assert json.loads(finished.text)["status"] == "applied", finished.text
     assert len(engine.applies) == 2 and engine.applies[0] == engine.applies[1]
+    # The resent key's receipt names its attempt's write, made on either send: an effect, never a fresh one.
+    assert finished.meta["files_attempted"] == 1 and finished.meta["files_changed"] is None
+    assert finished.meta["target_files_changed"] is True and len(effects(finished)) == 1
+
+
+def refusing_result(tmp_path, monkeypatch, **options):
+    """A captured folder copy of three changes whose engine journals applies and runs out of room."""
+    ctx = retry_context(tmp_path, monkeypatch)
+    entry = durable_run(ctx, owner="retry-a", run_id="directory-run", access="workspace_write",
+                        authority_source="external_workspace_root",
+                        resource_ref={"workspace_kind": "directory", "strategy": "copy", "scopePaths": ["."]})
+    engine = RefusingEngine(Path(ctx.workspace_root), **options)  # before any gateway class is bound
+    bind_gateway(monkeypatch, engine)
+    from ouroboros import claudexor_daemon
+    from ouroboros.delegate_directory import capture_directory_result
+
+    @contextmanager
+    def owned():
+        yield engine
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", owned)
+    capture_directory_result(custody.custody_root(ctx), entry, engine)
+    custody._CUSTODY.clear()
+    return ctx, entry, engine
+
+
+def finish_after_room(ctx, entry, engine):
+    """The cause is gone: the next explicit apply sends only what no refused attempt wrote."""
+    engine.room = 5
+    applied = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert json.loads(applied.text)["status"] == "applied", applied.text
+    assert engine.apply_requests[-1]["paths"] == ["later/last.txt"] and engine.applies[-1] != engine.applies[0]
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1, "later/last.txt": 1}
+    assert applied.meta["target_files_changed"] is True and applied.meta["files_changed"] == 1
+
+
+@pytest.mark.parametrize("change", ["kept", "reverted", "deleted"])
+def test_a_partial_refusal_survives_restart_and_its_writes_are_never_sent_again(tmp_path, monkeypatch, change):
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch)
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text and refused.status != "ok", refused.text
+    # The files it wrote before stopping reach the effect signal; the apply itself did not succeed.
+    assert refused.meta["target_files_changed"] is True and refused.meta["files_changed"] == 2
+    assert len(effects(refused)) == 1
+    resolved = [row for row in custody.custody_rows(drive) if row["type"] == custody.PATCH_APPLY_RESOLVED]
+    assert [(row["reason"], row["applied_paths"], row["apply_idempotency_key"]) for row in resolved] == [
+        ("engine_refused", ["edited.txt", "created.txt"], engine.applies[0])]
+    assert resolved[0]["engine_receipt"]["refusal"]["paths"] == ["later/last.txt"]
+    custody._CUSTODY.clear()  # a restart keeps only the saved log
+    current = custody.replay(drive)[entry.run_id]
+    assert current.patch_applied_paths == ["created.txt", "edited.txt"] and not current.patch_apply_pending
+    if change == "reverted":
+        (target / "edited.txt").write_bytes(OLD3[0])
+    elif change == "deleted":
+        (target / "created.txt").unlink()
+    finish_after_room(ctx, entry, engine)
+    assert (target / "edited.txt").read_bytes() == (OLD3 if change == "reverted" else NEW3)[0]
+    assert (target / "created.txt").exists() is (change != "deleted")
+
+
+def test_a_lost_partial_refusal_answers_under_its_original_request_before_a_new_attempt(tmp_path, monkeypatch):
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch)
+    drive, engine.lose_reply = custody.custody_root(ctx), True
+    lost = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "APPLY_UNCONFIRMED" in lost.text, lost.text
+    custody._CUSTODY.clear()
+    assert custody.replay(drive)[entry.run_id].patch_apply_pending
+    assert "APPLY_AMBIGUOUS" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+    answered = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in answered.text, answered.text
+    assert answered.meta["files_attempted"] == 2 and answered.meta["files_changed"] is None and effects(answered)
+    assert engine.applies == [engine.applies[0]] * 2 and len(engine.apply_requests) == 1
+    custody._CUSTODY.clear()
+    assert custody.replay(drive)[entry.run_id].patch_applied_paths == ["created.txt", "edited.txt"]
+    finish_after_room(ctx, entry, engine)
+
+
+def test_an_unrecorded_refusal_leaves_only_its_original_key_after_restart(tmp_path, monkeypatch):
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch)
+    drive, emit = custody.custody_root(ctx), custody.emit
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+        kind != custody.PATCH_APPLY_RESOLVED and emit(root, kind, payload, **options)))
+    unrecorded = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "could not be saved" in unrecorded.text, unrecorded.text
+    assert unrecorded.meta["files_changed"] == 2 and len(effects(unrecorded)) == 1  # an unsaved record keeps the effect
+    monkeypatch.setattr(custody, "emit", emit)
+    custody._CUSTODY.clear()
+    current = custody.replay(drive)[entry.run_id]
+    assert current.patch_apply_pending and not current.patch_applied_paths
+    assert current.patch_apply_key == engine.applies[0]
+    assert "APPLY_AMBIGUOUS" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+    answered = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in answered.text and "could not be saved" not in answered.text
+    assert answered.meta["files_attempted"] == 2 and answered.meta["files_changed"] is None  # not a second write
+    assert engine.applies == [engine.applies[0]] * 2 and len(engine.apply_requests) == 1
+    finish_after_room(ctx, entry, engine)
+
+
+def test_an_unrecorded_partial_delivery_stays_open_after_restart(tmp_path, monkeypatch):
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    drive, emit = custody.custody_root(ctx), custody.emit
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+        kind != custody.PATCH_APPLY_RESOLVED and emit(root, kind, payload, **options)))
+    unrecorded = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["edited.txt"])
+    assert "INTEGRATE_DISPOSITION_UNWRITTEN" in unrecorded.text and "stays open" in unrecorded.text, unrecorded.text
+    assert unrecorded.meta["files_changed"] == 1 and len(effects(unrecorded)) == 1
+    monkeypatch.setattr(custody, "emit", emit)
+    custody._CUSTODY.clear()  # a restart keeps only the saved log
+    assert custody.replay(drive)[entry.run_id].patch_apply_pending
+    for options in ({"decision": "reject"}, {"paths": ["created.txt"], "acknowledge_ambiguous": True}):
+        refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **options)
+        assert "INTEGRATE_DELEGATED_APPLY_AMBIGUOUS" in refused.text, refused.text
+    answered = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True,
+                    paths=["edited.txt"])
+    assert json.loads(answered.text)["status"] == "partially_applied", answered.text
+    assert answered.meta["files_attempted"] == 1 and answered.meta["files_changed"] is None
+    assert custody.replay(drive)[entry.run_id].patch_applied_paths == ["edited.txt"]
+    assert engine.decisions == [] and len(engine.apply_requests) == 1 and dict(engine.writes) == {"edited.txt": 1}
+
+
+def test_an_interrupted_apply_closes_only_by_a_confirmed_discard(tmp_path, monkeypatch):
+    """The engine restarted during a delivery, so that key answers delivery_interrupted for good: an acknowledged
+    reject is the exit, and only the engine's confirmed discard closes the copy. A lost reply, an unconfirmed
+    answer or a refused discard (an apply ahead of it finished) keeps the intent; the reject keeps what the
+    interrupted apply wrote and claims no file effect of its own. A lost reply, an undocumented 200 and a bare 409
+    prove nothing, so every reject asks again under the same key."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=1)
+    drive, target, deliver, started = custody.custody_root(ctx), Path(ctx.workspace_root), engine.apply_run, set()
+
+    def restarted_mid_delivery(rid, request, *, idempotency_key):
+        if idempotency_key not in started:  # it wrote edited.txt, then the engine restarted
+            started.add(idempotency_key)
+            deliver(rid, request, idempotency_key=idempotency_key)
+        raise ClaudexorUnavailable("delivery_interrupted", "delivery outcome is unknown after daemon restart",
+                                   status_code=409)
+
+    answers = [OSError("reply lost"), {"accepted": False, "status": "refused"},
+               ClaudexorUnavailable("http_409", "Only an unapplied copied files result can be discarded", status_code=409)]
+
+    def decide(rid, request, *, idempotency_key):
+        engine.decisions.append((request, idempotency_key))
+        answer = answers.pop(0) if answers else {"accepted": True, "status": "discarded"}
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(engine, "apply_run", restarted_mid_delivery)
+    monkeypatch.setattr(engine, "decide_run", decide)
+    for options in ({}, {"acknowledge_ambiguous": True}):
+        unknown = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **options)
+        assert "APPLY_UNCONFIRMED" in unknown.text and "acknowledged reject" in unknown.text, unknown.text
+        assert not effects(unknown)
+    assert len(started) == 1 and dict(engine.writes) == {"edited.txt": 1}
+    assert "APPLY_AMBIGUOUS" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject").text
+    for _ in range(3):
+        kept = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject", acknowledge_ambiguous=True)
+        assert "INTEGRATE_DELEGATED_DISCARD_UNCONFIRMED" in kept.text, kept.text
+        custody._CUSTODY.clear()
+        current = custody.replay(drive)[entry.run_id]
+        assert current.patch_apply_pending and not current.patch_disposed
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject", acknowledge_ambiguous=True)
+    answer = json.loads(rejected.text)
+    assert answer["status"] == "rejected" and "outcome is not recorded" in answer["note"], rejected.text
+    assert rejected.meta["target_files_changed"] is False and not effects(rejected)
+    assert len(engine.decisions) == 4 and len({key for _request, key in engine.decisions}) == 1
+    custody._CUSTODY.clear()
+    closed = custody.replay(drive)[entry.run_id]
+    assert closed.patch_disposed == "rejected" and not closed.patch_apply_pending
+    assert (target / "edited.txt").read_bytes() == NEW3[0] and dict(engine.writes) == {"edited.txt": 1}
+
+
+def test_resent_keys_report_their_attempts_writes_and_empty_receipts_claim_none(tmp_path, monkeypatch):
+    """A same-key retry's receipt names its keyed attempt's writes, which either send may have made: they reach
+    the effect signal as that attempt's (files_attempted), never as a second write of this call (files_changed
+    null). A receipt that wrote nothing claims no effect, resent or fresh."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    target, emit = Path(ctx.workspace_root), custody.emit
+    engine.lose_reply = True
+    lost = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["edited.txt"])
+    assert "APPLY_UNCONFIRMED" in lost.text and not effects(lost), lost.text
+    resent = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["edited.txt"], acknowledge_ambiguous=True)
+    assert json.loads(resent.text)["status"] == "partially_applied", resent.text
+    assert resent.meta["files_attempted"] == 1 and resent.meta["files_changed"] is None and len(effects(resent)) == 1
+    assert dict(engine.writes) == {"edited.txt": 1}  # one write, whichever send made it
+    (target / "created.txt").write_bytes(CREATED[0])  # the target already holds this result: nothing is written
+    held = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["created.txt"])
+    assert json.loads(held.text)["status"] == "partially_applied", held.text
+    assert held.meta["target_files_changed"] is False and not effects(held)
+    (target / "later").mkdir()
+    (target / "later/last.txt").write_bytes(b"the owner's own file\n")  # a stale preimage: refused before any write
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+        kind != custody.PATCH_APPLY_RESOLVED and emit(root, kind, payload, **options)))
+    stale = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["later/last.txt"])
+    assert "APPLY_REFUSED" in stale.text and stale.meta["target_files_changed"] is False and not effects(stale)
+    monkeypatch.setattr(custody, "emit", emit)
+    again = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["later/last.txt"], acknowledge_ambiguous=True)
+    assert "APPLY_REFUSED" in again.text and again.meta["target_files_changed"] is False and not effects(again)
+    assert dict(engine.writes) == {"edited.txt": 1} and len(engine.apply_requests) == 3
+
+
+EXTRA = ("notes/extra.txt", None, (b"never selected\n", 0o644))
+
+
+def older_history(ctx, entry, engine, later, *, room, pending):
+    """An older host's history of this copy: it applied A (edited.txt), then sent LATER under a later key with
+    ROOM writes (``None``: never sent), and the owner put A back. Its reducer kept only that later key, PENDING
+    or resolved."""
+    from ouroboros import store
+
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    earlier = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["edited.txt"]}
+    engine.apply_run(entry.run_id, earlier, idempotency_key=older_key(entry, engine, earlier))
+    if room is not None:
+        engine.room = room
+        engine.apply_run(entry.run_id, later, idempotency_key=older_key(entry, engine, later))
+    (target / "edited.txt").write_bytes(OLD3[0])
+    with store.open_store(drive, write=True) as txn:
+        older = {name: value for name, value in txn.custody_row(entry.run_id).items()
+                 if name not in ("patch_applied_paths", "patch_apply_refusals", "patch_apply_unknown")}
+        txn.put_custody(entry.run_id, {**older, "patch_apply_key": older_key(entry, engine, later),
+                                       "patch_apply_pending": pending}, state="held")
+    custody._CUSTODY.clear()
+
+
+def custody_row(ctx, entry):
+    from ouroboros import store
+
+    with store.open_store(custody.custody_root(ctx), write=False) as txn:
+        return txn.custody_row(entry.run_id)
+
+
+@pytest.mark.parametrize("last", ["refused", "lost", "unsent"])
+def test_an_older_copy_with_a_later_key_after_a_restored_file_sends_nothing(tmp_path, monkeypatch, last):
+    """An older host applied A (edited.txt), then B and C under a later key; its reducer kept only that key, and
+    the owner put A back. ``refused``: that apply wrote B and ran out of room; ``lost``: it wrote B and C and its
+    reply was lost; ``unsent``: it never reached the engine. No call sends an apply, even with B and C, the exact
+    last selection, acknowledged or not; the row is not rewritten; an ordinary write and a fresh process keep the
+    copy stopped; the run's bytes read back through the refusal's own handles; reject keeps every file as it is."""
+    from ouroboros.delegate_custody_current import run
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=[*PARTIAL, EXTRA], room=5)
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    later = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["created.txt", "later/last.txt"]}
+    older_history(ctx, entry, engine, later, room={"refused": 1, "lost": 5}.get(last), pending=last != "refused")
+    kept, sent, engine.room = custody_row(ctx, entry), len(engine.apply_requests), 5
+    for options in ({"paths": later["paths"]}, {"paths": later["paths"], "acknowledge_ambiguous": True}, {},
+                    {"acknowledge_ambiguous": True}, {"paths": ["edited.txt"], "acknowledge_ambiguous": True}):
+        stopped = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **options)
+        assert "INTEGRATE_DELEGATED_APPLY_AMBIGUOUS" in stopped.text and not effects(stopped), stopped.text
+    assert custody_row(ctx, entry) == kept and len(engine.apply_requests) == sent == (1 if last == "unsent" else 2)
+    assert custody.emit(drive, custody.OUTPUT_CONSUMED, {"run_id": entry.run_id, "task_id": entry.task_id})
+    custody._CUSTODY.clear()  # that ordinary write rewrote the row; a fresh process decodes it
+    assert custody_row(ctx, entry)["patch_apply_unknown"] is True and run(drive, entry.run_id).patch_apply_unknown
+    stopped = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=later["paths"], acknowledge_ambiguous=True)
+    assert stopped.text.startswith("⚠️ INTEGRATE_DELEGATED_APPLY_AMBIGUOUS: an older Ouroboros"), stopped.text
+    projection, _end = json.JSONDecoder().raw_decode(stopped.text, stopped.text.index("\n{") + 1)
+    manifest = call(ctx, "read_file", **projection["manifest_read"])
+    assert manifest.status == "ok" and "engine_directory" in manifest.text, manifest.text
+    for path, body in (("created.txt", CREATED[0]), ("later/last.txt", LAST[0]), ("edited.txt", NEW3[0])):
+        after, = [item for item in projection["file_outputs"] if item.get("source_path") == path and item["side"] == "after"]
+        read = call(ctx, "read_file", root="artifact_store", path=after["path"])
+        assert read.status == "ok" and body.decode() in read.text, read.text
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject",
+                    acknowledge_ambiguous=last != "refused")
+    answer = json.loads(rejected.text)
+    assert answer["status"] == "rejected" and "outcome is not recorded" in answer["note"], rejected.text
+    assert rejected.meta["target_files_changed"] is False and len(engine.decisions) == 1
+    assert (target / "edited.txt").read_bytes() == OLD3[0] and len(engine.apply_requests) == sent
+    assert (target / "created.txt").exists() is (last != "unsent") and (target / "later/last.txt").exists() is (last == "lost")
+    assert dict(engine.writes) == {"edited.txt": 1, **({} if last == "unsent" else {"created.txt": 1}),
+                                   **({"later/last.txt": 1} if last == "lost" else {})}
+
+
+@pytest.mark.parametrize("observed", ["whole", "replayed", "other_manifest", "other_run", "no_work_product",
+                                      "lost_discard", "discard_5xx", "discard_not_accepted", "discard_other_409"])
+def test_an_older_open_intent_the_engine_wholly_applied_closes_only_on_its_own_record(tmp_path, monkeypatch, observed):
+    """An older host's open intent covered the whole result and its reply was lost, so no apply is ever sent and
+    the engine refuses the discard: it holds nothing left. An acknowledged reject closes the copy as already
+    applied only on both engine facts: that definite refusal (as first answered or replayed under its key) and the
+    run's own detail naming this run, this captured manifest and its applied state. It writes nothing and the file
+    the owner put back keeps the owner's bytes. Another manifest or run, no work product, a lost reply, a 5xx, an
+    unaccepted answer or another 409 confirms no such thing and keeps the copy held."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    later = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["created.txt", "later/last.txt"]}
+    older_history(ctx, entry, engine, later, room=5, pending=True)  # that apply covered the rest; its reply was lost
+    kept, sent, detail = custody_row(ctx, entry), len(engine.apply_requests), engine.get_run
+    stopped = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=later["paths"], acknowledge_ambiguous=True)
+    assert "an older Ouroboros" in stopped.text, stopped.text
+
+    def observe(rid):  # the published run detail names its run; each other observation is no record of the delivery
+        found = detail(rid)
+        found["summary"]["runId"] = "another-run" if observed == "other_run" else rid
+        if observed == "other_manifest":
+            found["workProduct"]["meta"]["manifest_sha256"] = "sha256:" + "0" * 64
+        elif observed == "no_work_product":
+            del found["workProduct"]
+        return found
+
+    nothing = ("Only an unapplied copied files result or a kept stopped run can be discarded; "
+               "direct effects remain in place")  # the released discard route's own refusal
+    answers = {"replayed": ClaudexorUnavailable("delivery_failed", nothing, status_code=409),
+               "lost_discard": OSError("reply lost"),
+               "discard_5xx": ClaudexorUnavailable("internal_error", nothing, status_code=500),
+               "discard_not_accepted": {"accepted": False, "status": "refused"},
+               "discard_other_409": ClaudexorUnavailable("invalid_request", "EACCES: permission denied", status_code=409)}
+
+    def decide(rid, request, *, idempotency_key):  # what this discard answered instead of the first refusal
+        engine.decisions.append((request, idempotency_key))
+        answer = answers[observed]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(engine, "get_run", observe)
+    if observed in answers:
+        monkeypatch.setattr(engine, "decide_run", decide)
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject", acknowledge_ambiguous=True)
+    assert len(engine.apply_requests) == sent and len(engine.decisions) == 1 and not effects(rejected), rejected.text
+    assert (Path(ctx.workspace_root) / "edited.txt").read_bytes() == OLD3[0] and dict(engine.writes) == {
+        "edited.txt": 1, "created.txt": 1, "later/last.txt": 1}
+    if observed not in ("whole", "replayed"):
+        assert "INTEGRATE_DELEGATED_DISCARD_UNCONFIRMED" in rejected.text, rejected.text
+        assert custody_row(ctx, entry) == kept  # none of these proves its key spent: nothing is recorded
+        return
+    answer = json.loads(rejected.text)
+    assert answer["status"] == "applied" and answer["engine_receipt"]["source"] == "engine_run_detail", rejected.text
+    assert answer["engine_receipt"]["discard"]["nothing_held"] is True and "No apply was sent" in answer["note"]
+    assert rejected.meta["target_files_changed"] is False
+    custody._CUSTODY.clear()  # what the next call reads is the saved log
+    closed = custody.replay(custody.custody_root(ctx))[entry.run_id]
+    assert closed.patch_disposed == "applied" and not closed.patch_apply_pending
+
+
+def test_a_reject_after_a_partial_refusal_says_what_stays(tmp_path, monkeypatch):
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject")
+    answer = json.loads(rejected.text)
+    assert answer["status"] == "rejected", rejected.text
+    assert "removes or restores no file earlier applies delivered: created.txt, edited.txt." in answer["note"], answer
+    assert rejected.meta["target_files_changed"] is False and not effects(rejected)
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1}
+
+
+def test_a_delivered_subset_and_a_refusal_compose_and_neither_is_sent_again(tmp_path, monkeypatch):
+    """A delivered subset, then a refusal over the next files, then the owner restores the first file: the whole
+    remainder sends only what neither earlier apply wrote, so the restored file keeps the owner's bytes."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    target = Path(ctx.workspace_root)
+    subset = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["edited.txt"])
+    assert json.loads(subset.text)["status"] == "partially_applied", subset.text
+    engine.room = 1
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["created.txt", "later/last.txt"])
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text, refused.text
+    (target / "edited.txt").write_bytes(OLD3[0])
+    custody._CUSTODY.clear()  # what the next call reads is the saved log
+    assert custody.replay(custody.custody_root(ctx))[entry.run_id].patch_applied_paths == ["created.txt", "edited.txt"]
+    finish_after_room(ctx, entry, engine)
+    assert (target / "edited.txt").read_bytes() == OLD3[0]
+
+
+def test_a_folder_entry_above_a_refused_write_stays_unsent_and_the_rest_applies(tmp_path, monkeypatch):
+    """The engine applies a selected folder entry with everything under it, so a folder entry above a file an earlier
+    apply delivered is kept and named, never sent; the whole result's apply sends the rest and says what it kept."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=FOLDER, room=1, folder="later")
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["later/a.txt", "later/b.txt"])
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text, refused.text
+    engine.room = 5
+    whole = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    answer = json.loads(whole.text)
+    assert answer["status"] == "partially_applied", whole.text
+    assert "Kept for comparison, never sent: later (a new folder an earlier apply may have made" in answer["note"], answer
+    assert engine.apply_requests[-1]["paths"] == ["later/b.txt"]
+    assert dict(engine.writes) == {"later/a.txt": 1, "later/b.txt": 1}
+    for selection in ({}, {"paths": ["later"]}):  # only the folder entry remains
+        rest = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **selection)
+        assert "TOOL_ARG_ERROR" in rest.text and "Kept for comparison, never sent: later" in rest.text, rest.text
+        assert "reject discards what remains" in rest.text
+    assert len(engine.apply_requests) == 2
+
+
+NOTES = (b"the owner's notes\n", 0o644)
+# The run replaced the file box/notes with a folder holding a.txt and changed box's mode; two independent files beside.
+EXCHANGE = [("box", ("dir", 0o755), ("dir", 0o700)), ("box/notes", NOTES, ("dir", 0o755)),
+            ("box/notes/a.txt", None, (b"a\n", 0o644)), ("created.txt", None, CREATED), ("later/last.txt", None, LAST)]
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_half_made_exchange_stays_for_comparison_and_the_rest_applies(tmp_path, monkeypatch, typed):
+    """An apply removed the file box/notes, then could not make the folder in its place: for want of room the engine
+    names that path, after a permission error it names none. That change, every change under it and the folder entry
+    above it are never sent again, through a restart too, so the file the owner put back keeps the owner's bytes; every
+    independent change still applies, and reject restores nothing that apply left."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=EXCHANGE, room=5)
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    engine.half, engine.half_typed = "box/notes", typed
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["box/notes", "created.txt"])
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text and "box/notes changed but incomplete" in refused.text
+    assert ("The engine named no stop" in refused.text) is not typed, refused.text
+    assert not (target / "box/notes").exists() and (target / "created.txt").read_bytes() == CREATED[0]
+    assert refused.meta["target_files_changed"] is True and len(effects(refused)) == 1
+    (target / "box/notes").write_bytes(NOTES[0])  # the owner put the original back
+    custody._CUSTODY.clear()  # a restart keeps only the saved log
+    assert custody.replay(drive)[entry.run_id].patch_delivery["uncertain"] == ["box/notes"]
+    engine.half = ""
+    for selection in (["box/notes"], ["box/notes/a.txt"], ["box"]):
+        kept = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=selection)
+        assert "TOOL_ARG_ERROR" in kept.text and "Kept for comparison, never sent" in kept.text, kept.text
+    whole = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    answer = json.loads(whole.text)
+    assert answer["status"] == "partially_applied" and engine.apply_requests[-1]["paths"] == ["later/last.txt"], whole.text
+    for named in ("box/notes (an earlier apply may have left it", "box/notes/a.txt (it lies under", "box (a folder entry"):
+        assert named in answer["note"], answer
+    assert (target / "box/notes").read_bytes() == NOTES[0] and (target / "later/last.txt").read_bytes() == LAST[0]
+    assert dict(engine.writes) == {"created.txt": 1, "later/last.txt": 1} and len(engine.apply_requests) == 2
+    rejected = json.loads(call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject").text)
+    assert rejected["status"] == "rejected" and "may have left box/notes changed but incomplete" in rejected["note"]
+    assert (target / "box/notes").read_bytes() == NOTES[0]
+
+
+def test_a_stop_before_any_write_or_at_a_staged_file_holds_nothing_back(tmp_path, monkeypatch):
+    """A refusal that changed nothing, and one that stopped while writing a file's bytes (staged beside it, renamed into
+    place), left no path half made: after the cause is gone the next apply sends every owed change, the exchange of a
+    folder and a file it never reached included, and the copy completes with each change written once."""
+    files = [("box/notes", NOTES, ("dir", 0o755)), ("box/notes/a.txt", None, (b"a\n", 0o644)), *PARTIAL]
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=files, room=0)
+    target = Path(ctx.workspace_root)
+    nothing = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in nothing.text and not effects(nothing), nothing.text
+    engine.room = 1
+    one = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)  # writes edited.txt, stops writing created.txt
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in one.text and "changed but incomplete" not in one.text, one.text
+    engine.room = 9
+    done = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert json.loads(done.text)["status"] == "applied", done.text
+    assert engine.apply_requests[-1]["paths"] == ["box/notes", "box/notes/a.txt", "created.txt", "later/last.txt"]
+    assert dict(engine.writes) == {path: 1 for path, _before, _after in files}
+    assert (target / "box/notes/a.txt").read_bytes() == b"a\n"
+
+
+def test_a_delivered_selection_keeps_what_it_found_in_place_and_a_later_removal_stays(tmp_path, monkeypatch):
+    """A selected change the target already held is delivered with no write; the owner removes that file afterwards,
+    and after a restart the whole result's apply sends only the rest: the removal stays."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    (target / "created.txt").write_bytes(CREATED[0])  # already holding the run's result
+    held = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["created.txt"])
+    assert json.loads(held.text)["status"] == "partially_applied" and held.meta["target_files_changed"] is False
+    (target / "created.txt").unlink()  # the owner removes it
+    custody._CUSTODY.clear()
+    assert custody.replay(drive)[entry.run_id].patch_applied_paths == ["created.txt"]
+    rest = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert json.loads(rest.text)["status"] == "applied", rest.text
+    assert engine.apply_requests[-1]["paths"] == ["edited.txt", "later/last.txt"]
+    assert not (target / "created.txt").exists() and dict(engine.writes) == {"edited.txt": 1, "later/last.txt": 1}
+
+
+@pytest.mark.parametrize("record", ["read", "unavailable", "too_large", "other_manifest", "renamed", "short"])
+def test_a_partial_refusal_keeps_what_it_found_in_place_by_the_engines_record(tmp_path, monkeypatch, record):
+    """A refused apply wrote one change and found another already in place, which no answer names; the engine's own
+    delivery record does. The next apply sends only what that record leaves owed, so the file found in place and
+    removed since stays removed. While that record cannot be read, the run detail binds another manifest, or the
+    record names a path that is no deliverable change of this manifest (a name the route's masking rewrote) or leaves
+    out one this copy's answers named delivered, nothing is sent; once it reads whole, the rest applies."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=1)
+    target, detail = Path(ctx.workspace_root), engine.get_run
+    (target / "created.txt").write_bytes(CREATED[0])  # in place before the apply
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)  # writes edited.txt, stops at later/last.txt
+    assert "first reading from the engine's delivery record" in refused.text, refused.text
+    (target / "created.txt").unlink()  # the owner removes the file that apply found in place
+    engine.room = 5
+    if record != "read":
+        if record == "other_manifest":
+            def other(rid):
+                found = detail(rid)
+                found["workProduct"]["meta"]["manifest_sha256"] = "sha256:" + "0" * 64
+                return found
+            monkeypatch.setattr(engine, "get_run", other)
+        else:
+            engine.faults["final/delivery_state.yaml"] = record
+        unread = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+        assert "INTEGRATE_DELEGATED_DELIVERY_UNREAD" in unread.text and not effects(unread), unread.text
+        assert len(engine.apply_requests) == 1
+        engine.faults.clear()
+        monkeypatch.setattr(engine, "get_run", detail)
+    final = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert json.loads(final.text)["status"] == "applied" and engine.apply_requests[-1]["paths"] == ["later/last.txt"]
+    assert not (target / "created.txt").exists() and dict(engine.writes) == {"edited.txt": 1, "later/last.txt": 1}
+
+
+# Ordinary file names a YAML 1.1 reader types: a boolean, a date, an integer and its value key.
+TYPED = [("ON", OLD3, NEW3), ("2026-11-29", None, CREATED), ("1_000", None, LAST), ("=", None, (b"=\n", 0o644))]
+
+
+def test_names_the_engines_record_writes_plain_are_read_as_those_names(tmp_path, monkeypatch):
+    """The tagged producer writes such names plain in its delivery record (YAML 1.2 core schema). Read as the paths
+    they name, that record settles what a refused apply found in place, so the next apply sends only the rest and the
+    file the owner removed since stays removed."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=TYPED, room=1)
+    target, engine.plain_record = Path(ctx.workspace_root), True
+    (target / "2026-11-29").write_bytes(CREATED[0])  # in place before the apply
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)  # writes ON, stops at 1_000
+    assert "first reading from the engine's delivery record" in refused.text, refused.text
+    (target / "2026-11-29").unlink()  # the owner removes the file that apply found in place
+    engine.room = 5
+    final = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert '"status": "applied"' in final.text and engine.apply_requests[-1]["paths"] == ["1_000", "="], final.text
+    assert not (target / "2026-11-29").exists() and dict(engine.writes) == {"ON": 1, "1_000": 1, "=": 1}
+
+
+NAMES = ["ON", "yes", "Off", "true", "null", "123", "1.5", "1_000", "0b101", "1:20", "1_0.5", "2026-11-29",
+         "2026-11-29T10:00:00Z", "<<", "=", ".inf"]
+# Verbatim from the tagged producer (6.6.0), each beside what its own reader (yaml 2.9.1 ``parse``) reads as
+# appliedPaths. "names": the record it writes after a partial delivery of NAMES (``markRunApplyState``:
+# ``RunDeliveryState.parse``, then ``stringify``). "typed": its serializer's spelling of a null, a boolean and two
+# numbers beside ON, a record its own schema refuses to write; wrongly read as text, each would name a path of NAMES.
+# "tab": the record after an apply that wrote ON and found a<TAB>b.txt in place, the tab one literal byte in a plain
+# scalar, which PyYAML's own scanner refuses; read as a space, it would name the other path a b.txt.
+# "nel": the same after it found a<NEL>b.txt in place, the NEL one literal character inside the double quotes its
+# serializer gives a C1 control (``JSON.stringify`` leaves U+0085 as it is); read as PyYAML's line break, it folds into
+# a space and names a b.txt. "ls": a<LS>b.txt (U+2028), written plain; read as a break, it ends the scalar and the
+# record does not parse.
+PRODUCER_RECORDS = {
+    "tab": ("applyState: not_applied\nappliedPaths:\n  - ON\n  - a\tb.txt\ndeliveredAt: null\nrevertAnchorId: null\n"
+            "postTurnSha: null\n", ["ON", "a\tb.txt"]),
+    "nel": ('applyState: not_applied\nappliedPaths:\n  - ON\n  - "a\x85b.txt"\ndeliveredAt: null\n'
+            "revertAnchorId: null\npostTurnSha: null\n", ["ON", "a\x85b.txt"]),
+    "ls": ("applyState: not_applied\nappliedPaths:\n  - ON\n  - a\u2028b.txt\ndeliveredAt: null\n"
+           "revertAnchorId: null\npostTurnSha: null\n", ["ON", "a\u2028b.txt"]),
+    "names": ('applyState: not_applied\nappliedPaths:\n  - ON\n  - yes\n  - Off\n  - "true"\n  - "null"\n  - "123"\n'
+              '  - "1.5"\n  - 1_000\n  - 0b101\n  - 1:20\n  - 1_0.5\n  - 2026-11-29\n  - 2026-11-29T10:00:00Z\n  - <<\n'
+              '  - =\n  - ".inf"\ndeliveredAt: null\nrevertAnchorId: null\npostTurnSha: null\n', NAMES),
+    "typed": ("appliedPaths:\n  - ON\n  - null\n  - true\n  - 123\n  - 1.5\napplyState: not_applied\ndeliveredAt: null\n"
+              "revertAnchorId: null\npostTurnSha: null\n", ["ON", None, True, 123, 1.5]),
+}
+
+
+@pytest.mark.parametrize("record", sorted(PRODUCER_RECORDS))
+def test_the_engines_delivery_record_reads_as_its_producer_reads_it(record):
+    """Each name the producer wrote is the path it names, quoted or plain, a tab, NEL or LS inside one included, on
+    every platform. A null, a boolean or a number its serializer spells names no path, so a record holding one is no
+    record, as before: whole or none."""
+    from types import SimpleNamespace
+    from ouroboros.delegate_directory import engine_delivered
+
+    text, read = PRODUCER_RECORDS[record]
+    digest, after = "ab" * 32, {"kind": "file", "sha256": "sha256:" + "cd" * 32, "sizeBytes": 1, "mode": 0o644}
+
+    class Engine:
+        def get_run(self, rid):  # the run detail binding this run and manifest (``_engine_detail``)
+            return {"summary": {"runId": rid}, "workProduct": {"kind": "files", "meta": {"manifest_sha256": f"sha256:{digest}"}}}
+
+        def get_run_artifact(self, rid, path):
+            assert (rid, path) == ("directory-run", "final/delivery_state.yaml")
+            return text
+
+    names = [*NAMES, "a\tb.txt", "a b.txt", "a\x85b.txt", "a\u2028b.txt"]
+    rows = [{"path": name, "before": None, "after": after} for name in names]
+    held = SimpleNamespace(run_id="directory-run", patch_applied_paths=["ON"])
+    found = engine_delivered(Engine(), held, {"engine_manifest_sha256": digest}, rows)
+    assert found == (frozenset(read) if all(isinstance(name, str) for name in read) else None)
+
+
+@pytest.mark.parametrize("record", [
+    pytest.param("tab", marks=pytest.mark.skipif(sys.platform == "win32",
+                                                 reason="a Windows file name cannot hold a tab")),
+    "nel"])
+def test_a_name_the_engines_record_writes_beside_a_b_txt_stays_that_name(tmp_path, monkeypatch, record):
+    """A refused apply wrote ON and found a<TAB>b.txt or a<NEL>b.txt already in place, which only the engine's delivery
+    record names, served as the producer wrote it ("tab", "nel" above). Read as exactly that name, never the independent
+    a b.txt beside it, the record settles the next apply: it sends a b.txt alone, and the file the owner removed since
+    stays removed."""
+    text, named = PRODUCER_RECORDS[record]
+    found = named[1]
+    files = [(found, None, CREATED), ("ON", OLD3, NEW3), ("a b.txt", None, LAST)]
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=files, room=1)
+    target = Path(ctx.workspace_root)
+    (target / found).write_bytes(CREATED[0])  # in place before the apply
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)  # writes ON, stops at a b.txt
+    assert "first reading from the engine's delivery record" in refused.text, refused.text
+    engine.record = text
+    assert engine.delivered == set(named)  # the record of exactly this delivery, in the producer's own bytes
+    (target / found).unlink()  # the owner removes the file that apply found in place
+    engine.room = 5
+    final = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert '"status": "applied"' in final.text and engine.apply_requests[-1]["paths"] == ["a b.txt"], final.text
+    assert not (target / found).exists() and (target / "a b.txt").read_bytes() == LAST[0]
+    assert dict(engine.writes) == {"ON": 1, "a b.txt": 1}
+
+
+def test_a_discard_without_an_answer_asks_again_under_its_key_and_a_final_answer_renews_it(tmp_path, monkeypatch):
+    """The engine journals a discard under its key. Only a proven final answer renews it, once recorded: an interrupted
+    command, a failed one's replay (HTTP 500 delivery_failed), a documented decision result. A lost reply, a command
+    in progress or with an unsaved receipt, an engine code of its own (a 400 EACCES, then a 500 EACCES that may be its
+    replay or a refusal before the journal took it) and an unparsed 200 keep the same key, as does a final answer
+    whose record could not be saved. Across a restart too; the copy closes on the engine's confirmed discard."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    drive, emit = custody.custody_root(ctx), custody.emit
+    eacces = "EACCES: permission denied, rename 'final/delivery_state.yaml.tmp'"
+    answers = iter([
+        (OSError("reply lost"), "same key"),
+        (ClaudexorUnavailable("delivery_in_progress", "delivery with this Idempotency-Key is already in progress",
+                              status_code=409), "same key"),
+        (ClaudexorUnavailable("delivery_receipt_unavailable", "delivery completed but its durable receipt could not "
+                              "be saved", status_code=500), "same key"),
+        (ClaudexorUnavailable("delivery_interrupted", "delivery outcome is unknown after daemon restart; inspect "
+                              "before retrying", status_code=409), "final for its key: another reject"),
+        (ClaudexorUnavailable("EACCES", eacces, status_code=400), "same key"),
+        (ClaudexorUnavailable("EACCES", eacces, status_code=500), "same key"),  # its replay or not: no proof either way
+        (ClaudexorUnavailable("delivery_failed", eacces, status_code=500), "could not be saved"),
+        (ClaudexorUnavailable("delivery_failed", eacces, status_code=500), "final for its key: another reject"),
+        ({}, "same key"),  # an unparsed 200 is no decision result
+        ({"accepted": False, "status": "rejected"}, "final for its key: another reject"),  # a documented result
+    ])
+    expected = []
+
+    def decide(rid, request, *, idempotency_key):
+        engine.decisions.append((request, idempotency_key))
+        answer, step = next(answers, ({"accepted": True, "status": "discarded"}, ""))
+        expected.append(step)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(engine, "decide_run", decide)
+    for index in range(10):
+        if index == 6:  # the first delivery_failed is final, but its record does not land
+            monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+                kind != custody.PATCH_DISCARD_REFUSED and emit(root, kind, payload, **options)))
+        kept = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject")
+        assert "INTEGRATE_DELEGATED_DISCARD_UNCONFIRMED" in kept.text and expected[-1] in kept.text, kept.text
+        monkeypatch.setattr(custody, "emit", emit)
+        if index == 3:
+            custody._CUSTODY.clear()  # a restart keeps only the saved log
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject")
+    assert json.loads(rejected.text)["status"] == "rejected", rejected.text
+    base, keys = engine.decisions[0][1], [key for _request, key in engine.decisions]
+    assert keys == [base] * 4 + [base + ":1"] * 4 + [base + ":2"] * 2 + [base + ":3"]
+    custody._CUSTODY.clear()
+    closed = custody.replay(drive)[entry.run_id]
+    assert closed.patch_disposed == "rejected" and closed.patch_delivery["discards"] == 3 and not engine.apply_requests
+
+
+def test_an_open_intent_whose_folder_was_removed_is_not_sent_again(tmp_path, monkeypatch):
+    """docs/a.txt was delivered, docs made on the way. The next apply's request (docs/b.txt, solo.txt) needed docs
+    standing and was lost before the engine read it; then the owner removed docs. The acknowledged repeat sends
+    nothing, since that request would make docs again, and its request and key stay recorded as they were; once the
+    owner makes docs again, the repeat sends the same request under the same key."""
+    import shutil
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=DOCS, room=5)
+    drive, target = custody.custody_root(ctx), Path(ctx.workspace_root)
+    first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["docs/a.txt"])
+    assert json.loads(first.text)["status"] == "partially_applied", first.text
+    engine.lose_request = True
+    lost = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED" in lost.text and len(engine.apply_requests) == 1, lost.text
+    shutil.rmtree(target / "docs")  # the owner's own undo, while that apply's outcome is unknown
+    custody._CUSTODY.clear()
+    open_intent = custody.replay(drive)[entry.run_id]
+    request, key = open_intent.patch_delivery["request"], open_intent.patch_apply_key
+    assert request["paths"] == ["docs/b.txt", "solo.txt"] and open_intent.patch_delivery["standing"] == ["docs"]
+    held = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True)
+    assert "INTEGRATE_DELEGATED_APPLY_AMBIGUOUS" in held.text and "would make again docs" in held.text, held.text
+    assert engine.applies == [engine.applies[0], key] and not (target / "docs").exists()
+    custody._CUSTODY.clear()
+    still = custody.replay(drive)[entry.run_id]
+    assert still.patch_apply_pending and still.patch_apply_key == key and still.patch_delivery["request"] == request
+    (target / "docs").mkdir()  # the owner makes it again
+    resent = json.loads(call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True).text)
+    assert resent["status"] == "partially_applied" and engine.applies[-1] == key, resent
+    assert engine.apply_requests[-1] == request and (target / "docs/b.txt").read_bytes() == B[0]
+
+
+@pytest.mark.parametrize("selection", [None, ["edited.txt"]])
+def test_an_apply_whose_receipt_was_never_saved_closes_on_the_engines_record_of_the_whole_result(
+        tmp_path, monkeypatch, selection):
+    """This host's apply delivered and the engine recorded the run's state, but the command's receipt was never saved:
+    its key answers only that it is still in progress. An acknowledged reject closes the copy as applied when the engine
+    holds nothing left and its record shows this manifest wholly applied, sending no apply and writing nothing; after a
+    narrower delivery the engine still holds the rest, which it discards, and what that apply wrote stays."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    chosen = {"paths": selection} if selection else {}
+    engine.receipt_lost = True
+    lost = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **chosen)
+    assert "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED" in lost.text and not effects(lost), lost.text
+    again = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True, **chosen)
+    assert "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED" in again.text and "in progress" in again.text, again.text
+    rejected = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, decision="reject", acknowledge_ambiguous=True)
+    answer = json.loads(rejected.text)
+    if selection is None:
+        assert answer["status"] == "applied" and answer["engine_receipt"]["source"] == "engine_run_detail", answer
+        assert "No apply was sent" in answer["note"]
+    else:
+        assert answer["status"] == "rejected" and "outcome is not recorded" in answer["note"], answer
+    assert rejected.meta["target_files_changed"] is False and len(engine.apply_requests) == 1
+    assert dict(engine.writes) == ({"edited.txt": 1} if selection else {path: 1 for path, _b, _a in PARTIAL})
+
+
+def test_an_engine_that_could_not_record_the_runs_state_reports_the_writes_and_keeps_the_key(tmp_path, monkeypatch):
+    """The engine journaled this apply's receipt but could not record the run's state (HTTP 500
+    delivery_state_unavailable): its bounded facts reach the effect signal as that attempt's writes, custody records
+    nothing from the cut list and the intent stays open; the same selection, acknowledged, gets the journaled receipt
+    and records it, nothing written twice."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=5)
+    drive, selection = custody.custody_root(ctx), ["edited.txt", "created.txt"]
+    engine.state_unrecorded = True
+    first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=selection)
+    assert "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED" in first.text and "delivery_state_unavailable" in first.text, first.text
+    assert first.meta["target_files_changed"] is True and first.meta["files_attempted"] == 1
+    assert first.meta["files_changed"] is None and len(effects(first)) == 1
+    custody._CUSTODY.clear()
+    current = custody.replay(drive)[entry.run_id]
+    assert current.patch_apply_pending and current.patch_applied_paths == []
+    assert "INTEGRATE_DELEGATED_APPLY_AMBIGUOUS" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+    answered = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=selection, acknowledge_ambiguous=True)
+    assert json.loads(answered.text)["status"] == "partially_applied", answered.text
+    assert answered.meta["files_attempted"] == 2 and answered.meta["files_changed"] is None
+    assert custody.replay(drive)[entry.run_id].patch_applied_paths == ["created.txt", "edited.txt"]
+    assert len(engine.apply_requests) == 1 and dict(engine.writes) == {"edited.txt": 1, "created.txt": 1}
+
+
+def test_an_open_intent_is_resent_as_recorded_whatever_the_engine_record_reads_now(tmp_path, monkeypatch):
+    """An apply after a partial refusal read the engine's delivery record to choose what it sends; its reply was lost
+    after the engine delivered it. The acknowledged repeat, after a restart, resends the recorded request under its key
+    without reading that record again (it would now name more), so the engine answers from its journal."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=1)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+    engine.room, engine.lose_reply = 5, True
+    lost = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED" in lost.text, lost.text
+    reads = engine.requests.count("final/delivery_state.yaml")
+    custody._CUSTODY.clear()
+    final = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, acknowledge_ambiguous=True)
+    assert json.loads(final.text)["status"] == "applied", final.text
+    assert engine.requests.count("final/delivery_state.yaml") == reads == 1
+    first, sent, resent = engine.applies
+    assert resent == sent != first and engine.apply_requests[-1]["paths"] == ["created.txt", "later/last.txt"]
+
+
+A, B, SOLO = (b"a\n", 0o644), (b"b\n", 0o644), (b"independent\n", 0o644)
+DOCS = [("docs", None, ("dir", 0o755)), ("docs/a.txt", None, A), ("docs/b.txt", None, B), ("solo.txt", None, SOLO)]
+
+
+def test_a_folder_an_earlier_apply_delivered_and_the_owner_removed_is_never_made_again(tmp_path, monkeypatch):
+    """docs/a.txt was delivered, its new folder docs made on the way; the owner removed docs by hand. The whole
+    result's apply sends the independent file and holds docs/b.txt, whose writing would make docs again, naming it
+    for comparison; once the owner makes docs again, the next apply delivers docs/b.txt into it."""
+    import shutil
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=DOCS, room=5)
+    target = Path(ctx.workspace_root)
+    first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["docs/a.txt"])
+    assert json.loads(first.text)["status"] == "partially_applied" and (target / "docs/a.txt").exists(), first.text
+    shutil.rmtree(target / "docs")  # the owner's own undo
+    held = json.loads(call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text)
+    assert held["status"] == "partially_applied" and engine.apply_requests[-1]["paths"] == ["solo.txt"], held
+    assert "docs/b.txt (a folder above it that an earlier apply delivered or may have made is missing now" in held["note"]
+    assert not (target / "docs").exists() and (target / "solo.txt").read_bytes() == SOLO[0]
+    (target / "docs").mkdir()  # the owner makes it again
+    again = json.loads(call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text)
+    assert again["status"] == "partially_applied" and engine.apply_requests[-1]["paths"] == ["docs/b.txt"], again
+    assert (target / "docs/b.txt").read_bytes() == B[0] and not (target / "docs/a.txt").exists()
+    assert dict(engine.writes) == {"docs/a.txt": 1, "solo.txt": 1, "docs/b.txt": 1}
+
+
+# The run turned the file box into a folder holding child, made photos holding a.jpg, wrote docs/new.txt into a folder
+# that stood unchanged, and solo.txt beside them.
+SIBLINGS = [("box", NOTES, ("dir", 0o755)), ("box/child", None, A), ("docs", ("dir", 0o755), ("dir", 0o755)),
+            ("docs/new.txt", None, B), ("photos", None, ("dir", 0o755)), ("photos/a.jpg", None, CREATED),
+            ("solo.txt", None, SOLO)]
+
+
+def test_a_change_under_a_folder_that_replaced_a_file_never_stops_its_independent_neighbours(tmp_path, monkeypatch):
+    """A first apply turned the file box into a folder and made photos, then ran out of room at box/child. The engine
+    checks a request on a copy of the original, where box is still that file, so box/child sent without box refuses
+    the whole request, and box sent again would select every path under it. The whole result's apply holds box/child
+    for comparison and sends every independent change: into the folder that stood unchanged (docs), into the folder the
+    first apply made and that still stands (photos), and beside them (solo.txt). Once only box/child is left, nothing
+    is sent, with or without its folder named."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=SIBLINGS, room=2)
+    target = Path(ctx.workspace_root)
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, paths=["box", "photos"])
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text and (target / "box").is_dir(), refused.text
+    engine.room = 9
+    whole = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert '"status": "partially_applied"' in whole.text, whole.text
+    assert engine.apply_requests[-1]["paths"] == ["docs/new.txt", "photos/a.jpg", "solo.txt"]
+    note = json.loads(whole.text)["note"]
+    assert "Kept for comparison, never sent: box/child (a folder above it replaced a file or link" in note, note
+    for selection in ({}, {"paths": ["box"]}):
+        rest = call(ctx, "integrate_delegated_patch", run_id=entry.run_id, **selection)
+        assert "TOOL_ARG_ERROR" in rest.text and "Kept for comparison, never sent: box/child" in rest.text, rest.text
+    assert len(engine.apply_requests) == 2 and not (target / "box/child").exists()
+    assert (target / "photos/a.jpg").read_bytes() == CREATED[0] and (target / "solo.txt").read_bytes() == SOLO[0]
+    assert dict(engine.writes) == {"box": 1, "photos": 1, "docs/new.txt": 1, "photos/a.jpg": 1, "solo.txt": 1}
+
+
+# The run made the link album of the original a folder holding a.jpg, inside media, whose mode it changed; it wrote
+# media/notes.txt beside album, and edited.txt and report.txt at the top.
+LINKED = [("edited.txt", OLD3, NEW3), ("media", ("dir", 0o755), ("dir", 0o700)),
+          ("media/album", ("link", "old-album"), ("dir", 0o755)), ("media/album/a.jpg", None, CREATED),
+          ("media/notes.txt", None, B), ("report.txt", None, SOLO)]
+
+
+def test_a_repeat_after_a_refused_apply_holds_a_link_the_run_made_a_folder_and_sends_the_rest(tmp_path, monkeypatch):
+    """The first apply sends the whole result as asked. The owner had removed the link from the folder, so the engine
+    reads the target, but its check on a copy of the original still holds media/album and reads no path through it:
+    it refuses that request whole and writes nothing. The repeat, after that recorded refusal, holds the link's branch
+    for comparison, media/album/a.jpg with media/album and media, selectors that would send it again, and the
+    independent files go, inside media and beside it; once only the branch is left, nothing is sent."""
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=LINKED, room=9)
+    target = Path(ctx.workspace_root)
+    engine.links.clear()  # the owner removed the link from the folder; the engine's copy of the original keeps it
+    first = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in first.text and not engine.writes, first.text
+    assert engine.apply_requests == [{"target": {"kind": "original_project"}, "mode": "apply"}]  # as asked
+    second = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert '"status": "partially_applied"' in second.text, second.text
+    assert engine.apply_requests[-1]["paths"] == ["edited.txt", "media/notes.txt", "report.txt"]
+    note = json.loads(second.text)["note"]
+    assert ("Kept for comparison, never sent: media/album/a.jpg (a folder above it replaced a link" in note
+            and "; media, media/album (a folder entry the engine applies with everything under it" in note), note
+    rest = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "TOOL_ARG_ERROR" in rest.text and "never sent: media/album/a.jpg (" in rest.text, rest.text
+    assert len(engine.apply_requests) == 2 and not (target / "media/album").exists()
+    assert (target / "report.txt").read_bytes() == SOLO[0] and (target / "media/notes.txt").read_bytes() == B[0]
+    assert dict(engine.writes) == {"edited.txt": 1, "media/notes.txt": 1, "report.txt": 1}
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_new_folder_made_before_its_mode_failed_is_held_and_never_made_again(tmp_path, monkeypatch, removed):
+    """An apply made the new folder box, then could not set its mode: a permission error, so the engine names no
+    stop and anything unwritten may be where it stopped. box's own entry is never sent again; the file under it goes
+    into box while box stands, and the independent file goes either way; once the owner removed box, the file under
+    it is held too and box is never made again."""
+    import shutil
+
+    files = [("box", None, ("dir", 0o700)), ("box/x.txt", None, (b"x\n", 0o644)), ("solo.txt", None, SOLO)]
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=files, room=5)
+    target = Path(ctx.workspace_root)
+    engine.chmod_fails = "box"
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text and "The engine named no stop" in refused.text
+    assert "It may have made box" in refused.text and (target / "box").is_dir(), refused.text
+    engine.chmod_fails = ""
+    if removed:
+        shutil.rmtree(target / "box")
+    answer = json.loads(call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text)
+    assert answer["status"] == "partially_applied" and "box (a new folder an earlier apply may have made" in answer["note"]
+    assert engine.apply_requests[-1]["paths"] == (["solo.txt"] if removed else ["box/x.txt", "solo.txt"]), answer
+    assert (target / "box").is_dir() is not removed and (target / "box/x.txt").exists() is not removed
+
+
+def test_room_that_ran_out_making_a_parent_holds_the_file_until_that_folder_stands(tmp_path, monkeypatch):
+    """The apply wrote edited.txt and ran out of room at later/last.txt before its folder later stood: whether it
+    made later and the owner removed it, or never made it, 6.6.0 does not say. That file is held, named for
+    comparison; once the owner makes later, the next apply delivers it."""
+    files = [("edited.txt", OLD3, NEW3), ("later/last.txt", None, LAST)]
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, files=files, room=1)
+    target = Path(ctx.workspace_root)
+    engine.parent_full = True
+    refused = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in refused.text and not (target / "later").exists(), refused.text
+    engine.room = 5
+    held = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert "TOOL_ARG_ERROR" in held.text and "later/last.txt (a folder above it" in held.text, held.text
+    assert len(engine.apply_requests) == 1
+    (target / "later").mkdir()  # the owner makes the folder
+    final = call(ctx, "integrate_delegated_patch", run_id=entry.run_id)
+    assert json.loads(final.text)["status"] == "applied" and (target / "later/last.txt").read_bytes() == LAST[0]
+    assert dict(engine.writes) == {"edited.txt": 1, "later/last.txt": 1}
+
+
+def test_a_copys_capture_states_what_it_keeps_never_a_delivery(tmp_path, monkeypatch):
+    """A folder copy's capture projection names the files it keeps, how to compare them and the gaps it could not
+    keep, never that the copy is not applied: a capture an earlier host saved with that note reads the same, before
+    and after an apply wrote part of the copy."""
+    from ouroboros.delegate_collection import capture_projection
+
+    ctx, entry, engine = refusing_result(tmp_path, monkeypatch, room=1)
+    drive = custody.custody_root(ctx)
+    cap = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id) / "workspace_patch.json"
+    saved = json.loads(cap.read_text(encoding="utf-8"))
+    assert "not applied" not in saved["note"] and "keeps only the files listed in file_outputs" in saved["note"]
+    older = "The engine copy is not applied. Inspect the complete manifest and files before disposition."
+    gap = {"path": "later/last.txt", "side": "after", "reason": "installation_settings", "size": 16}
+    for applied in (False, True):
+        if applied:
+            assert "INTEGRATE_DELEGATED_APPLY_REFUSED" in call(ctx, "integrate_delegated_patch", run_id=entry.run_id).text
+        for stored in ({"note": older}, {"note": older, "status": "partial", "gaps": [gap]}):
+            cap.write_text(json.dumps({**saved, **stored}), encoding="utf-8")
+            note = capture_projection(drive, custody.replay(drive)[entry.run_id])["note"]
+            assert "The engine copy is not applied" not in note and "keeps only the files listed in file_outputs" in note
+            assert "the capture's history, never this copy's delivery" in note, note
+            assert ("Entries listed in gaps (1)" in note) is ("gaps" in stored)
+    cap.write_text(json.dumps(saved), encoding="utf-8")  # a capture saved by this version: nothing historical to name
+    assert "history" not in capture_projection(drive, custody.replay(drive)[entry.run_id])["note"]
 
 
 @pytest.mark.parametrize("decision", ["apply", "reject"])

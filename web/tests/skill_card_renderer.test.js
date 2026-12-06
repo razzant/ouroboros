@@ -6,13 +6,17 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    continuableReview, fillFindingsOnOpen, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
+import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
+// The words a card's name prints: its door's text without the › (skill_presentation.skillDoorNameHtml).
+const doorName = (html) => html.match(/<(button|span)[^>]*class="skills-card-name[^"]*"[^>]*>([\s\S]*?)<\/\1>/)[2].replace(/<[^>]+>/g, '').replace('›', '');
 const FIXES = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_fix_r1.json', import.meta.url), 'utf8')).skills;
 const ROUND2 = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_fix_r2.json', import.meta.url), 'utf8')).skills;
 const chipOf = (html) => html.match(/<span class="skills-card-status"><span class="ui-chip skills-chip" data-tone="([^"]+)"[^>]*>(?:<span class="status-mark"[^>]*>(?:<i><\/i>){3}<\/span>)?([^<]+)</);
@@ -30,13 +34,16 @@ function skill(overrides = {}) {
 
 test('one head: the name opens the detail sheet, marks stay beside it, the who line names the source', () => {
     const html = renderInstalledSkillCard(row('weather'));
-    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weather<\/span><span class="skills-card-name-more" aria-hidden="true">›<\/span><\/button>/);
+    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weathe<\/span><span class="ui-door-end"><span data-i18n-authored>r<\/span><span class="ui-door-sign" aria-hidden="true"><svg [^>]*>[^]*?<\/svg><\/span><\/span><\/button>/);
     assert.match(html, /data-official-mark[^>]*>[\s\S]*?Official<\/button>/, 'Official comes from the install record');
     assert.match(installedWhoHtml(row('weather')), /^Ouroboros · v0\.3\.1 · installed .* by Ouroboros$/);
     assert.match(installedWhoHtml(row('telegram')), /^Built in · v1\.3\.0 · came with Ouroboros /);
     assert.match(installedWhoHtml(row('zoom_meeting')), /^Made here · v0\.1\.0 · made here /);
     assert.equal((renderInstalledSkillCard(row('telegram')).match(/data-official-mark/g) || []).length, 1, 'built-in release carries one Official mark');
-    assert.doesNotMatch(html, / title="/, 'no explanation lives in a hover title');
+    // No explanation lives in a hover title: a tooltip only repeats a control's own name (its More's, owner decision
+    // 27.11.2026), so an explanation in a title still fails here.
+    const titles = [...html.matchAll(/<[^>]*\btitle="([^"]*)"[^>]*>/g)].filter(([tag, title]) => !tag.includes(`aria-label="${title}"`));
+    assert.deepEqual(titles.map(([, title]) => title), [], 'no explanation lives in a hover title');
 });
 
 test('Details lists each placed control in the Details row layout with a polarity-true Hide/Show', () => {
@@ -83,7 +90,9 @@ test('each attention tray is one sentence with its own actions, visible without 
     assert.match(problems, /Installed, but it doesn’t run and gets no keys until you decide\./);
     assert.match(problems, />Read findings</);
     assert.match(problems, /data-skill-action="repair"[^>]*>Ask Ouroboros to fix</);
-    assert.match(problems, /skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg[^>]*stroke="currentColor"/);
+    // Skip review keeps its warning beside its words: exactly the set's warning, as rendered.
+    const skip = problems.match(/skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg [^>]*>(.*?)<\/svg><\/span>Skip review</);
+    assert.equal(skip?.[1], FLUENT['warning-20-filled']);
 
     const reviewing = traysOf(renderInstalledSkillCard(row('whoop-health')));
     assert.match(reviewing, /Ouroboros reviews it before it runs or gets your keys\./);
@@ -332,6 +341,77 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
+test('the head\'s first line holds the name, the chip and then the switch and ⋯; purpose and who run under it', () => {
+    const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
+    const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
+    assert.ok(row, 'the purpose follows the first line, outside it');
+    const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
+    const card = drawn(html);
+    assert.deepEqual(moreTriggerFaults(card), []);
+    // It opens a menu and is drawn shut, before any use.
+    assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label'),
+        more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')]), [['', 'More actions for demo', 'menu', 'false']]);
+    assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
+    // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
+    assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);
+    assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
+});
+
+test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
+    // A list of installed cards as a page holds them: each card its purpose (or none) and its Details row.
+    const card = ({ scrollHeight = 0, clientHeight = 0, clipped = false, purpose = true, queued = false } = {}) => {
+        const words = { textContent: clipped ? 'Long words.' : '' };
+        const row = queued ? null : { hidden: !clipped, querySelector: () => words };
+        const element = { hasAttribute: (name) => queued && name === 'data-lifecycle-virtual',
+            querySelector: (selector) => (selector === '.skills-card-purpose' ? node : selector === '[data-skill-detail-purpose]' ? row : null) };
+        const node = purpose ? { scrollHeight, clientHeight, textContent: 'Long words.', attrs: new Set(clipped ? ['data-fold-clipped'] : []),
+            toggleAttribute(name, on) { if (on) this.attrs.add(name); else this.attrs.delete(name); },
+            closest: (selector) => (['.skills-card', '.skills-installed-card'].includes(selector) ? element : null) } : null;
+        return { element, node, row, words };
+    };
+    const long = card({ scrollHeight: 72, clientHeight: 48 }), short = card({ scrollHeight: 24, clientHeight: 48 });
+    const shrunk = card({ scrollHeight: 48, clientHeight: 48, clipped: true });
+    const cleared = card({ purpose: false, clipped: true }), queued = card({ scrollHeight: 72, clientHeight: 48, queued: true });
+    const cards = [long, short, shrunk, cleared, queued];
+    foldInstalledPurposes({ querySelectorAll: (selector) => (selector.includes('skills-card-purpose')
+        ? cards.filter((one) => one.node).map((one) => one.node) : cards.map((one) => one.element)) });
+    assert.ok(long.node.attrs.has('data-fold-clipped') && !long.row.hidden && long.words.textContent === 'Long words.', 'cut: faded, whole in Details');
+    assert.ok(!short.node.attrs.has('data-fold-clipped') && short.row.hidden && short.words.textContent === '', 'whole already: no fade, no repeat');
+    assert.ok(!shrunk.node.attrs.has('data-fold-clipped') && shrunk.row.hidden && shrunk.words.textContent === '', 'a wider card that fits it drops both');
+    assert.ok(cleared.row.hidden && cleared.words.textContent === '', 'a purpose the listing cleared leaves Details with its words');
+    assert.ok(!queued.node.attrs.has('data-fold-clipped'), 'a queued install keeps its words whole, unfolded');
+});
+
+test('a locked Publish says why under itself; Open Settings stands only where the verdict names the key to set', () => {
+    const missing = { visible: true, task_start_allowed: false, disabled: true, state: 'hard_block',
+        reason: 'Configure GITHUB_TOKEN in Settings → Accounts and keys', needs_key: 'GITHUB_TOKEN' };
+    const locked = renderInstalledSkillCard(skill({ submit_hub: missing }));
+    // Still aria-disabled, never disabled: a later verdict unlocks the same open menu in place.
+    assert.match(locked, /skills-submit-hub"[^>]*aria-disabled="true" aria-describedby="skill-publish-reason-demo">Publish…<\/button><p class="ui-menu-note" role="none" id="skill-publish-reason-demo" data-submit-note>Configure GITHUB_TOKEN in Settings → Accounts and keys<\/p><button type="button" role="menuitem" class="skills-menu-item" data-skill="demo" data-skill-action="open_secrets" data-keys="GITHUB_TOKEN" data-submit-remedy aria-describedby="skill-publish-reason-demo">Open Settings<\/button>/);
+    assert.doesNotMatch(locked, /skills-submit-hub"[^>]* disabled[ >]/);
+    // The same words without a typed key (here a host that refuses for another reason) offer no Open Settings.
+    const other = renderInstalledSkillCard(skill({ submit_hub: { ...missing, needs_key: '' } }));
+    assert.match(other, /data-submit-note>Configure GITHUB_TOKEN/);
+    assert.doesNotMatch(other, /data-submit-remedy|Open Settings/, 'a remedy is never read out of the reason');
+    // An admitted Publish with an advisory reason and a hidden one say nothing under the item.
+    const admitted = renderInstalledSkillCard(skill({ submit_hub: { visible: true, task_start_allowed: true, disabled: false,
+        reason: 'Open Publish to check the current bytes before publication', needs_key: '' } }));
+    assert.doesNotMatch(admitted, /data-submit-note|data-submit-remedy|aria-describedby="skill-publish-reason/);
+    assert.doesNotMatch(renderInstalledSkillCard(skill({ submit_hub: { ...missing, visible: false } })), /skills-submit-hub|data-submit-note/);
+    // The page's own token fact for a listing without a verdict: a missing token is the same typed key, an unknown one none.
+    const legacy = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: false });
+    assert.match(legacy, /data-submit-note>Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\.<\/p><button[^>]*data-keys="GITHUB_TOKEN" data-submit-remedy/);
+    const unknown = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: null });
+    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Refresh to retry\.<\/p>/);
+    assert.doesNotMatch(unknown, /data-submit-remedy/);
+    // Each card's reason has its own id: two skills' menus never point at one note.
+    const ids = [skill({ submit_hub: missing }), skill({ name: 'other', submit_hub: missing })]
+        .map((row) => /id="(skill-publish-reason-[^"]+)"/.exec(renderInstalledSkillCard(row))[1]);
+    assert.deepEqual(ids, ['skill-publish-reason-demo', 'skill-publish-reason-other']);
+});
+
 test('Details keep the record: review sentence and verdict, what it can use, the install record and live state', () => {
     const weather = renderInstalledSkillCard(row('weather'), new Set(), new Set(), LISTING.live);
     assert.match(weather, /Installed without review on 20 Sept? because you trust Ouroboros\./, 'the locale’s own month abbreviation');
@@ -411,7 +491,7 @@ test('skill titles prefer the optional title, then connector label, then canonic
     for (const [fields, expected] of [[{ ...connector, title: 'Email tools' }, 'Email tools'],
         [connector, 'Mailbox'], [{ connects: ['Mail'] }, 'demo'], [{}, 'demo']]) {
         const html = renderInstalledSkillCard(skill(fields));
-        assert.ok(html.includes(`<span data-i18n-authored>${expected}</span>`));
+        assert.equal(doorName(html), expected);
         assert.match(html, /data-skill="demo"/);
         assert.match(html, /skills-detail-label">ID<\/span><span class="skills-detail-value"><code data-i18n-authored>demo<\/code><\/span>/);
     }

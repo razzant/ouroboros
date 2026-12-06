@@ -65,12 +65,12 @@ def test_unknown_or_foreign_detail_cannot_authorize_main(tmp_path, task_id):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-def test_unreadable_room_authority_can_recover_within_same_epoch(tmp_path, monkeypatch):
-    from ouroboros import projects_registry as pr
+def test_unreadable_room_authority_can_recover_within_same_epoch(tmp_path):
+    from tests._bindings import break_bindings, heal_bindings
     question_world(tmp_path)
-    with monkeypatch.context() as patch:
-        patch.setattr(pr, '_load_bindings', lambda *a, **k: (_ for _ in ()).throw(ValueError('unreadable')))
-        unknown = detail_client(tmp_path).get('/api/tasks/context-main').json()
+    break_bindings(tmp_path)
+    unknown = detail_client(tmp_path).get('/api/tasks/context-main').json()
+    heal_bindings(tmp_path)
     known = detail_client(tmp_path).get('/api/tasks/context-main').json()
     run = subprocess.run([shutil.which('node'), 'web/tests/question_room_detail_consumer.mjs'],
                          input=json.dumps({'detail': known, 'unknown': unknown, 'project': ''}), text=True,

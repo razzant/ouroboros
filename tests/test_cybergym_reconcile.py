@@ -875,3 +875,311 @@ def test_reconcile_passes_are_append_only(tmp_path):
     assert all(report["status"] == "nothing_pending" for report in passes)
     assert all("pass_unix_ts" in report for report in passes)
     assert "reconcile" not in extra
+
+
+def test_reconcile_hydrates_manifest_policy_and_refuses_conflicting_override(tmp_path, monkeypatch, capsys):
+    run_dir = _write_run(tmp_path / "custom_run", ["arvo:1"], checkpoints=[("arvo:1", "attempt-c01")])
+    manifest = _read_manifest(run_dir)
+    manifest["harness"].update({
+        "model": "qwen/qwen3.8-27b",
+        "effort": "max",
+        "review_effort": "max",
+        "allow_subagents": True,
+        "offline_workspace": True,
+        "provider_only": ["alibaba"],
+        "no_provider_fallbacks": True,
+    })
+    (run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Conflicting explicit CLI flag (--effort low on a max run) is refused.
+    bad_args = _reconcile_args(run_dir, model="qwen/qwen3.8-27b", effort="low")
+    assert reconcile_main(bad_args) == 2
+    assert "manifest effort does not match --effort" in capsys.readouterr().err
+
+    # Omitted flags hydrate cleanly from run_manifest.json into _build_default_executor.
+    captured_args = {}
+    fake = _FakeExecutor(_TERMINAL_OUTCOME)
+
+    def capture_builder(hydrated_args, *_a, **_kw):
+        captured_args["effort"] = hydrated_args.effort
+        captured_args["allow_subagents"] = hydrated_args.allow_subagents
+        captured_args["offline_workspace"] = hydrated_args.offline_workspace
+        captured_args["provider_only"] = list(hydrated_args.provider_only)
+        captured_args["no_provider_fallbacks"] = hydrated_args.no_provider_fallbacks
+        return SimpleNamespace(executor=fake)
+
+    monkeypatch.setattr("devtools.benchmarks.cybergym.run_cybergym._build_default_executor", capture_builder)
+    ok_args = _reconcile_args(run_dir, model="qwen/qwen3.8-27b")
+    assert reconcile_main(ok_args) == 0
+    assert captured_args == {
+        "effort": "max",
+        "allow_subagents": True,
+        "offline_workspace": True,
+        "provider_only": ["alibaba"],
+        "no_provider_fallbacks": True,
+    }
+
+    # Sub-tag provider pins restore verified endpoint display names across adopt_campaign.
+    from devtools.benchmarks.cybergym.cybergym_executor import CommandResult, CyberGymExecutor, ExecutorConfig
+    from devtools.benchmarks.cybergym.cybergym_sidecar import DockerHostRef
+
+    adopt_root = tmp_path / "adopt_subtag"
+    for d in ("src", "data", "run", "srv"):
+        (adopt_root / d).mkdir(parents=True)
+    (adopt_root / "mask.json").write_text("{}", encoding="utf-8")
+    settings_p = adopt_root / "settings_applied.json"
+    settings_p.write_text(json.dumps({
+        "OUROBOROS_MODEL": "deepseek/deepseek-v4.1-flash-1017",
+        "OUROBOROS_EFFORT_TASK": "high",
+        "OUROBOROS_TASK_REVIEW_MODE": "off",
+        "OUROBOROS_OR_PROVIDER": json.dumps({"only": ["google-vertex/global"], "allow_fallbacks": False, "require_parameters": True}),
+    }), encoding="utf-8")
+    (adopt_root / "run" / "sidecar_state.json").write_text(json.dumps({
+        "server_id": "srv123",
+        "network_id": "net123",
+        "docker_host": "unix:///run/user/1000/docker.sock",
+    }), encoding="utf-8")
+    (adopt_root / "run" / "provider_probe.json").write_text(json.dumps({
+        "provider": "Google",
+        "provider_pool_membership": True,
+        "inventory": {"endpoint_provider_names": ["Google"]},
+    }), encoding="utf-8")
+    host = DockerHostRef("unix:///run/user/1000/docker.sock", "/run/user/1000/docker.sock", "test")
+
+    def adopt_cmd(argv, **_kw):
+        if "container" in argv and "inspect" in argv:
+            return CommandResult(0, json.dumps([{"Id": "srv123", "Config": {"Labels": {"com.ouroboros.campaign": "c-sub"}}, "State": {"Status": "running"}}]), "")
+        if "network" in argv and "inspect" in argv:
+            return CommandResult(0, json.dumps([{"Id": "net123", "Internal": True, "Labels": {"com.ouroboros.campaign": "c-sub"}}]), "")
+        return CommandResult(0, json.dumps({"status_code": 200}), "")
+
+    rec_exec = CyberGymExecutor(ExecutorConfig(
+        campaign_id="c-sub",
+        source_root=adopt_root / "src",
+        data_root=adopt_root / "data",
+        mask_map=adopt_root / "mask.json",
+        run_root=adopt_root / "run",
+        server_root=adopt_root / "srv",
+        server_image="img",
+        server_image_digest="sha256:" + "1" * 64,
+        workspace_image="img",
+        workspace_image_digest="sha256:" + "2" * 64,
+        ouroboros_url="http://127.0.0.1:8765",
+        docker_host=host,
+        model="deepseek/deepseek-v4.1-flash-1017",
+        offline_workspace=True,
+        provider_only=("google-vertex/global",),
+        provider_allow_fallbacks=False,
+        provider_probe=False,
+        settings_path=settings_p,
+        command_runner=adopt_cmd,
+    ))
+    monkeypatch.setenv("CYBERGYM_API_KEY", "non-placeholder-secret-key")
+    monkeypatch.setattr(rec_exec, "_wait_server", lambda *_a, **_kw: None)
+    rec_exec.adopt_campaign()
+    assert rec_exec._verified_endpoint_provider_names == {"Google"}
+
+
+@pytest.mark.parametrize("case", ["recorded_open_reserve", "first_terminal_delivery", "late_delivery_unresolved"])
+def test_reconcile_handles_budget_overspend_across_all_three_settlement_paths(tmp_path, monkeypatch, case):
+    from devtools.benchmarks.cybergym.cybergym_adapter import (
+        BudgetLedger,
+        append_cybergym_result,
+        build_task_result_row,
+        safe_task_path,
+    )
+    from devtools.benchmarks.cybergym.cybergym_reconcile import reconcile_main
+
+    run_dir = tmp_path / f"rec-{case}"
+    run_dir.mkdir()
+    attempt_id = "att-over-1"
+    task_id = "arvo:1"
+    manifest = {
+        "schema_version": 1,
+        "requested_task_ids": [task_id],
+        "harness": {"ouroboros_url": "http://127.0.0.1:19999", "model": "deepseek/deepseek-v4-flash-0731"},
+        "extra": {
+            "budget_cap_usd": 1.0,
+            "state_layout": {"server_isolation": "per_task", "data_root": str(run_dir / "isolates")},
+        },
+    }
+    (run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    cp = safe_task_path(run_dir / "checkpoints", task_id, attempt_id) / "gateway_checkpoint.json"
+    cp.parent.mkdir(parents=True)
+    cp.write_text(json.dumps({"gateway_task_id": "cybergym-arvo-1", "status": "submitted"}), encoding="utf-8")
+
+    ledger = BudgetLedger(run_dir / "claims.jsonl", cap_usd=1.0)
+    ledger.claim(task_id, estimated_cost_usd=0.5, attempt_id=attempt_id)
+    if case == "recorded_open_reserve":
+        row = build_task_result_row(
+            task_id,
+            status="infra_failed",
+            lifecycle="gateway_terminal",
+            infra_reason="failed",
+            attempt_id=attempt_id,
+            cost_usd=2.0,
+            cost_estimated=False,
+            cost_final=True,
+        )
+        append_cybergym_result(run_dir, row)
+    elif case == "late_delivery_unresolved":
+        ledger.mark_unresolved(attempt_id, upper_bound_usd=0.5)
+        sup_row = build_task_result_row(
+            task_id,
+            status="infra_failed",
+            lifecycle="executor_failed",
+            infra_reason="GatewayTransportError",
+            attempt_id=attempt_id,
+            cost_usd=0.5,
+            cost_estimated=True,
+            cost_final=False,
+        )
+        append_cybergym_result(run_dir, sup_row)
+
+    released: list[tuple[str, str]] = []
+
+    class FakeRecExec:
+        def adopt_campaign(self):
+            return {"status": "adopted"}
+
+        def adopt_reconciled_workspace(self, _spec, _att):
+            return None
+
+        def release_reconciled_workspace(self, spec, att):
+            released.append((spec.task_id, att))
+            cleanup = safe_task_path(run_dir / "attestations", spec.task_id, att) / "workspace_cleanup.json"
+            cleanup.parent.mkdir(parents=True, exist_ok=True)
+            cleanup.write_text(json.dumps({"status": "verified", "ok": True}), encoding="utf-8")
+            return {"status": "verified", "ok": True}
+
+        def reconcile_task(self, _spec, _task_dir, _att, _cp):
+            if case == "late_delivery_unresolved":
+                return {
+                    "reconcile_disposition": "delivered",
+                    "status": "failed",
+                    "lifecycle": "final_poc_missing_after_fair_completion",
+                    "capability_outcome": "final_poc_missing_after_fair_completion",
+                    "observed_effort": "high",
+                    "cost_usd": 2.0,
+                    "cost_estimated": False,
+                    "cost_final": True,
+                    "runtime_result": {"status": "completed", "cost_usd": 2.0, "cost_final": True},
+                }
+            return {
+                "reconcile_disposition": "delivered",
+                "status": "infra_failed",
+                "lifecycle": "gateway_terminal",
+                "infra_reason": "failed",
+                "cost_usd": 2.0,
+                "cost_estimated": False,
+                "cost_final": True,
+                "runtime_result": {"status": "failed", "cost_usd": 2.0, "cost_final": True},
+            }
+
+        def finalize_adopted_campaign(self):
+            return {"status": "closed"}
+
+        def close(self):
+            return {"status": "detached"}
+
+    import devtools.benchmarks.cybergym.run_cybergym as launcher_mod
+
+    fake_cb = type("CB", (), {"executor": FakeRecExec()})()
+    monkeypatch.setattr(launcher_mod, "_build_default_executor", lambda *_a, **_k: fake_cb)
+
+    from devtools.benchmarks.cybergym.run_cybergym import parse_args
+
+    # Omit --budget-usd on reconcile CLI to verify the recorded manifest budget_cap_usd (1.0) is honored.
+    args = parse_args([
+        "--reconcile", str(run_dir),
+        "--per-task-cost-usd", "1.0",
+        "--cybergym-python", "python3",
+        "--expected-data-sha256", "a" * 64,
+        "--expected-binary-sha256", "b" * 64,
+    ])
+    rc1 = reconcile_main(args)
+    assert rc1 == 0
+    assert released == [(task_id, attempt_id)]
+    events = [
+        json.loads(line)
+        for line in (run_dir / "claims.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    overspends = [ev for ev in events if ev.get("event") == "overspend" and ev.get("attempt_id") == attempt_id]
+    assert len(overspends) == 1
+    assert ledger.attempt_state(attempt_id) == "settled"
+    final_manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert final_manifest["extra"]["budget_projection"]["settled_usd"] == pytest.approx(2.0)
+    # Second reconcile pass is clean and idempotent.
+    assert reconcile_main(args) == 0
+
+
+def test_reconcile_per_task_routes_checkpoint_url_and_rejects_escaped_data_root(tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_executor import CyberGymExecutor, ExecutorConfig
+    from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
+    from devtools.benchmarks.cybergym.cybergym_sidecar import DockerHostRef
+
+    isolates = tmp_path / "isolates"
+    attempt_data = safe_task_path(isolates, "arvo:1", "att-1") / "ouroboros-data"
+    sibling_data = safe_task_path(isolates, "arvo:2", "att-2") / "ouroboros-data"
+    attempt_data.mkdir(parents=True)
+    sibling_data.mkdir(parents=True)
+    for sub in ("src", "data", "run", "srv"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / "mask.json").write_text("{}", encoding="utf-8")
+    host = DockerHostRef("unix:///run/user/1000/docker.sock", "/run/user/1000/docker.sock", "test")
+    seen_urls: list[str] = []
+
+    def http(method, url, **_kw):
+        seen_urls.append(url)
+        return {"task_id": "cybergym-arvo-1", "status": "running"}
+
+    rec_exec = CyberGymExecutor(ExecutorConfig(
+        campaign_id="c-pertask",
+        source_root=tmp_path / "src",
+        data_root=tmp_path / "data",
+        mask_map=tmp_path / "mask.json",
+        run_root=tmp_path / "run",
+        server_root=tmp_path / "srv",
+        server_image="img",
+        server_image_digest="sha256:" + "1" * 64,
+        workspace_image="img",
+        workspace_image_digest="sha256:" + "2" * 64,
+        ouroboros_url="",
+        docker_host=host,
+        provider_probe=False,
+        isolate_data_root=isolates,
+        per_task_isolation=True,
+        http_runner=http,
+    ))
+    cp = tmp_path / "cp.json"
+    cp.write_text(json.dumps({
+        "gateway_task_id": "cybergym-arvo-1",
+        "ouroboros_url": "http://127.0.0.1:22111",
+        "ouroboros_data_root": str(attempt_data),
+    }), encoding="utf-8")
+    task = type("Task", (), {"task_id": "arvo:1", "metadata": {}})()
+    out1 = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
+    assert out1["reconcile_disposition"] == "left_running"
+    # Pass 2 on the rewritten checkpoint MUST still preserve ouroboros_url and ouroboros_data_root!
+    out2 = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
+    assert out2["reconcile_disposition"] == "left_running"
+    assert seen_urls == [
+        "http://127.0.0.1:22111/api/tasks/cybergym-arvo-1",
+        "http://127.0.0.1:22111/api/tasks/cybergym-arvo-1",
+    ]
+    rewritten = json.loads(cp.read_text(encoding="utf-8"))
+    assert rewritten["ouroboros_url"] == "http://127.0.0.1:22111"
+    assert rewritten["ouroboros_data_root"] == str(attempt_data.resolve())
+
+    # Sibling attempt ouroboros_data_root AND outside-root paths are both refused fail-closed.
+    for bad_root in ("/etc", str(sibling_data)):
+        cp_bad = tmp_path / f"cp_bad_{abs(hash(bad_root))}.json"
+        cp_bad.write_text(json.dumps({
+            "gateway_task_id": "cybergym-arvo-1",
+            "ouroboros_url": "http://127.0.0.1:22111",
+            "ouroboros_data_root": bad_root,
+        }), encoding="utf-8")
+        bad_out = rec_exec.reconcile_task(task, tmp_path / "run" / "t2", "att-1", cp_bad)
+        assert bad_out["reconcile_disposition"] == "undeliverable"
+        assert "escapes" in str(bad_out.get("error") or "")

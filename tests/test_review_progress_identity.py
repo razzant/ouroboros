@@ -21,7 +21,7 @@ INTERNAL_TOKENS = ("run_failed", "route=", "state=", "target=", "[", "settled", 
 
 def _codex_slot(slot_id="triad_286lhb"):
     return ReviewSlot(slot_id, "codex=gpt-6-astra", effort="xhigh", route=ReviewRouteKind.AGENT_SESSION,
-                      session_target="codex=gpt-6-astra", session_profile="gptpro4")
+                      session_target="codex=gpt-6-astra", session_profile="lab-4")
 
 
 def _actor(*, status="ok", state="settled", usage=None, parse_status="valid", **facts):
@@ -30,7 +30,7 @@ def _actor(*, status="ok", state="settled", usage=None, parse_status="valid", **
 
 def test_a_started_row_names_the_reviewer_and_only_what_the_frozen_slot_asked_for():
     assert review_actor_progress_text("plan_review", "started", _codex_slot()) == (
-        "Plan reviewer codex=gpt-6-astra started — effort xhigh, account gptpro4.")
+        "Plan reviewer codex=gpt-6-astra started — effort xhigh, account lab-4.")
     # An API slot carries no harness effort order and no account pin: the row ends at the verb.
     assert review_actor_progress_text("plan_review", "started", ReviewSlot("api", "openai/gpt-5.6-sol")) == (
         "Plan reviewer openai/gpt-5.6-sol started.")
@@ -49,9 +49,9 @@ def test_requested_model_is_never_substituted_for_missing_observed_model():
     assert "ran as" not in message and "requested-profile" not in message
     # Other direction: a harness receipt names how it ran, model and account included.
     served = _actor(usage={"provider": "claudexor", "delegated_route": "cursor",
-                           "resolved_model": "Cursor Grok 4.6 Extra High Fast", "applied_profile": "valintine"})
+                           "resolved_model": "Cursor Grok 4.6 Extra High Fast", "applied_profile": "workbench"})
     assert review_actor_progress_text("plan_review", "finished", slot, served) == (
-        "Plan reviewer requested-model answered — ran as Cursor Grok 4.6 Extra High Fast (account valintine).")
+        "Plan reviewer requested-model answered — ran as Cursor Grok 4.6 Extra High Fast (account workbench).")
 
 
 def test_same_requested_model_keeps_per_task_observed_route_and_profile():
@@ -89,21 +89,29 @@ def test_refusal_is_not_reported_as_observed_execution():
 def test_api_sent_model_is_not_promoted_to_provider_observation():
     from ouroboros.llm import LLMClient
 
-    response = {"id": "response", "model": "provider-reported-model",
-        "choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0}}
-    client = object.__new__(LLMClient)
-    _, usage = client._normalize_remote_response(response,
-        {"provider": "openai", "usage_model": "openai::sent-route", "resolved_model": "sent-route"},
-        skip_cost_fetch=True)
+    def reply(**outer):
+        """One normalized reply to the same sent route; ``outer`` is its own ``model`` when it names one."""
+        response = {"id": "response", **outer,
+            "choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0, "reported_model": "usage-extension"}}
+        return object.__new__(LLMClient)._normalize_remote_response(response,
+            {"provider": "openai", "usage_model": "openai::sent-route", "resolved_model": "sent-route"},
+            skip_cost_fetch=True)[1]
+
     slot = ReviewSlot("api-slot", "requested-route")
-    actor = _actor(usage=usage)
-    message = review_actor_progress_text("plan_review", "finished", slot, actor)
-    assert message == ("Plan reviewer requested-route answered — sent as openai::sent-route; "
-                       "the provider did not report which model served it.")
-    assert "provider-reported-model" not in message and "ran as" not in message
-    usage["delivery"] = "native_tool_rounds"  # a retrieving delivery is still a sent route, not an observation
-    assert review_actor_progress_text("plan_review", "finished", slot, actor) == message
+    named, unnamed = reply(model="provider-reported-model"), reply()
+    sent = "Plan reviewer requested-route answered — sent as openai::sent-route; "
+    for usage, words in ((named, "its reply names provider-reported-model."),
+                         (unnamed, "the provider did not report which model served it.")):
+        assert review_actor_progress_text("plan_review", "finished", slot, _actor(usage=usage)) == sent + words
+        # A retrieving delivery is still a sent route beside what its answer names, never an observed run.
+        retrieved = _actor(usage={**usage, "delivery": "native_tool_rounds"})
+        assert review_actor_progress_text("plan_review", "finished", slot, retrieved) == sent + words
+    # A send without a readable answer says how it ended and no model, whatever its reply named.
+    for facts, ended in (({"parse_status": "malformed"}, "returned an unreadable verdict."),
+                         ({"status": "empty"}, "gave an empty answer."), ({"status": "error"}, "didn't answer.")):
+        assert review_actor_progress_text("plan_review", "finished", slot, _actor(usage=named, **facts)) == (
+            f"Plan reviewer requested-route {ended}")
 
 
 def test_a_dead_reviewer_row_quotes_the_reported_cause_and_never_a_code():

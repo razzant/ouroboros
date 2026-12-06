@@ -109,6 +109,11 @@ def test_an_accepted_job_bound_from_its_refused_start_settles_once_like_its_late
         assert (started["accepted_start_lookup"], started["start_refusal"]["status"]) == ("found", 429)
         assert "the engine answered this start with an error" in payload["note"].lower()
         assert "inputs: 1 file, 5 bytes, prepared before the first send" in payload["note"], payload["note"]
+        said = payload["note"].split("\n", 1)[0]  # the note, before its receipt
+        assert ("When the engine was read, the command it accepted had already ended (failed). lookup.problem is "
+                f'the failure its job recorded. Use delegate_wait(run_id="{job}") to collect its outcome; if '
+                "collection is still pending, the call may wait.") in said, said
+        assert "its run" not in said, "the job ended before any run: no run is named"
     assert c.invocation_record(tmp_path, token)["state"] == "started" and c.pending_invocations(tmp_path) == []
     for _ in range(2):  # the body's ordinary collection, repeated: one settlement, one money row
         body.collect_terminal(tmp_path, job, gateway=engine.gateway(), detail=engine.gateway().get_run(job))
@@ -118,6 +123,590 @@ def test_an_accepted_job_bound_from_its_refused_start_settles_once_like_its_late
     assert (row["failure_code"], row["cost_usd"]) == ("subscription_window_exhausted", None), "typed, never success"
     assert len(_rows(tmp_path, c.LEDGER_RECORDED)) == 1 and _rows(tmp_path, c.START_FAILED, token) == []
     assert len(engine.creates) == 1 and not any(method == "DELETE" for method, _path in engine.paths)
+
+
+@pytest.mark.parametrize("found", ["failed_behind_its_refusal", "live"])
+def test_a_nannys_first_receipt_calls_a_found_ended_start_ended_never_live(tmp_path, monkeypatch, found):
+    """The host's first start of a configured nanny, read through the receipt its first round gets. The engine
+    answered the POST with its command's own 429 yet had accepted that command, which ended before any run (its job
+    has no run id): the start stays the accepted one (started on the job, one STARTED row, nothing sent again), and
+    the receipt names the accepted command, the state the read observed, the failure its job recorded and that
+    delegate_wait on that id returns the outcome once the host has collected it, never that a run ran, ended or is
+    live. An ordinary accepted start states its acceptance and the id to supervise it by, and claims no state."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.tools import delegate
+
+    engine = _AcceptThenRefuse(tmp_path, refuse=(429, WINDOW) if found == "failed_behind_its_refusal" else None)
+    registry = _delegating(tmp_path, monkeypatch, engine)
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+        ctx, prompt, max_seconds=120))
+    wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                              {"canonical_work_order": "Summarize the layout."})
+    (job, command), = engine.commands.items()
+    receipt = json.loads(wake)
+    assert (receipt["status"], receipt["startup"]["status"], receipt["startup"]["run_id"]) == (
+        "configured_session_started", "started", command["run"] or job), receipt
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert "LIVE" not in guidance and "its run" not in guidance, guidance
+    if found == "live":
+        assert ("The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
+                "it by, and delegate_wait reads its state.") in guidance and "already ended" not in guidance, guidance
+        return
+    assert command["run"] is None and receipt["startup"]["lookup"]["problem"]["status"] == 429, receipt
+    assert ("The engine had accepted this start. When the engine was read, the command it accepted had already ended "
+            "(failed). The receipt's startup.lookup.problem is the failure its job recorded. "
+            f'Use delegate_wait(run_id="{job}") to collect its outcome; if collection is still pending, the call may '
+            "wait.") in guidance, guidance
+    token = _requested(tmp_path)[0]["invocation_id"]
+    assert len(_rows(tmp_path, c.STARTED, token)) == 1 and c.invocation_record(tmp_path, token)["state"] == "started"
+    assert len(engine.creates) == 1 and _rows(tmp_path, c.START_FAILED, token) == []
+
+
+class _BoundBeforeItsAnswer(_AcceptThenRefuse):
+    """The start's POST is accepted; while it still waits, ``reader`` (the periodic sweep) reads and binds the accepted
+    command, and only then does the POST's error arrive: that command's own 429 when it ended before any run
+    (``ended``), else a proxy's error page over a command that is still running. The POST lands in the store
+    ``lands_in`` names, else the one the start's handshake saw."""
+
+    def __init__(self, tmp_path, *, ended, lands_in=""):
+        super().__init__(tmp_path, refuse=(429, WINDOW) if ended else None)
+        self.ended, self.reader, self.lands_in = ended, None, lands_in
+
+    def __call__(self, request):
+        if not (request.url.path == "/v2/runs" and request.method == "POST" and self.reader is not None):
+            return super().__call__(request)
+        reader, self.reader, self.store = self.reader, None, self.lands_in or self.store
+        if self.ended:
+            answer = super().__call__(request)
+        else:
+            key, sent = request.headers.get("Idempotency-Key"), json.loads(request.read())
+            self.creates.append((key, self.store, sent))
+            self._held(key) or self.accept(key, sent)  # accepted and running
+            answer = httpx.Response(502, text="<html>bad gateway</html>")
+        reader()  # the command exists now; the start's own answer has not arrived
+        return answer
+
+
+@pytest.mark.parametrize("sweep", ["saw_it_fail", "saw_it_running", "saw_it_fail_then_collected"])
+def test_a_start_whose_command_a_sweep_bound_first_answers_with_that_handle(tmp_path, monkeypatch, sweep):
+    """The sweep reads and binds the accepted command while the start's POST still waits; then
+    the POST's error arrives. The start answers with that same invocation's custody (started on that handle,
+    nothing read or sent again) and what is already recorded of its end on that store and invocation: the state
+    the sweep's validated lookup saw, recorded with its binding, or custody's own terminal once collected. A
+    binding whose read saw the command running claims no end. The nanny's first receipt says the same, and a later
+    retry_of hears that the invocation is bound in custody under that id, never called a run, with the same end."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.tools import delegate
+
+    engine = _BoundBeforeItsAnswer(tmp_path, ended=sweep != "saw_it_running")
+    registry = _delegating(tmp_path, monkeypatch, engine)
+    handle, seen = ("run-1", "running") if sweep == "saw_it_running" else ("job-1", "failed")
+
+    def sweep_reads_first():
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", handle, seen)
+        if sweep == "saw_it_fail_then_collected":
+            body.collect_terminal(tmp_path, handle, gateway=engine.gateway(), detail=engine.gateway().get_run(handle))
+
+    engine.reader = sweep_reads_first
+    with monkeypatch.context() as first:  # the host's first start of the nanny, as its bootstrap sends it
+        first.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+            ctx, prompt, max_seconds=120))
+        wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                                  {"canonical_work_order": "Summarize the layout."})
+    receipt = json.loads(wake)
+    payload, token = receipt["startup"], _requested(tmp_path)[0]["invocation_id"]
+    assert (receipt["status"], payload["status"], payload["run_id"], payload["recovered_without_start"]) == (
+        "configured_session_started", "started", handle, True), receipt
+    assert (payload["lookup"]["lookup"], payload["lookup"]["reason"], payload["lookup"]["action"]) == (
+        "not_read", "invocation_started", "accepted_start_adopted"), payload["lookup"]
+    said = payload["note"].split("\n", 1)[0]  # the note, before its receipt
+    assert said.startswith("The engine answered this start with an error, yet it had accepted it; it is now in "
+                           "custody and nothing was sent again.") and "its run" not in said, said
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert "LIVE" not in guidance and "its run" not in guidance, guidance
+    wait = f'Use delegate_wait(run_id="{handle}") to collect its outcome; if collection is still pending, the call may wait.'
+    if sweep == "saw_it_running":  # the read that bound it saw no end: none is claimed, delegate_wait reads its state
+        assert not {"terminal_state", "accepted_start_state"} & set(payload) and "already ended" not in said, payload
+        assert ("The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
+                "it by, and delegate_wait reads its state.") in guidance and "already ended" not in guidance, guidance
+        ended = ""
+    elif sweep == "saw_it_fail":  # not collected: the end its binding's own validated read saw, and the handle
+        assert payload["accepted_start_state"] == "failed" and "terminal_state" not in payload, payload
+        ended = "When the engine was read to bind it, the command it accepted had already ended (failed)."
+        assert f"{ended} {wait}" in said, said
+        assert f"The engine had accepted this start. {ended} {wait}" in guidance, guidance
+    else:  # collected: custody's own terminal record speaks first
+        assert (payload["terminal_state"], payload["settled"], payload["accepted_start_state"]) == (
+            "failed", True, "failed"), payload
+        ended = "Custody records that it had already ended (failed)."
+        assert f"{ended} {wait}" in said, said
+        assert f"The engine had accepted this start. {ended} {wait}" in guidance, guidance
+    assert len(engine.creates) == 1 and len(engine.lookups) == 1, "one POST; only the sweep read the engine"
+    assert len(_rows(tmp_path, c.STARTED, token)) == 1 and _rows(tmp_path, c.START_FAILED, token) == []
+    assert c.invocation_record(tmp_path, token)["state"] == "started"
+    assert not _rows(tmp_path, c.SETTLED) or sweep == "saw_it_fail_then_collected", "an observation settles nothing"
+    again = _start(registry, retry_of=token)  # what the model's retry_of hears of the same invocation
+    assert (again["reason"], again["run_id"]) == ("invocation_already_started", handle), again
+    assert again["detail"] == " ".join(filter(None, (
+        "That invocation is already bound in custody under run_id (a run, or a command the engine accepted), "
+        "so nothing is posted again.", ended, wait))), again
+    assert len(engine.creates) == 1 and len(engine.lookups) == 1, "a refused retry reads and sends nothing"
+
+
+@pytest.mark.parametrize("sweep", ["saw_it_fail", "saw_it_fail_then_collected"])
+def test_a_queued_receipt_arriving_after_a_sweep_recorded_its_end_names_that_end(tmp_path, monkeypatch, sweep):
+    """For a successful POST, the sweep reads and binds the accepted command while the start's POST
+    still waits and sees it already failed (it ended before any run); then the POST's own reply arrives as an ordinary
+    queued receipt naming only that job. The start keeps the one custody the sweep made, and its first answer, as the
+    nanny's first receipt, names the end already recorded for that same invocation (what the sweep's validated read
+    saw, or custody's terminal once collected) with the id that collects it, never a run or a wait for one. One POST,
+    the sweep's one read, nothing else asked of the engine."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.tools import delegate
+
+    engine = _AcceptThenRefuse(tmp_path)  # no refusal: the POST's receipt is the ordinary queued one
+    registry = _delegating(tmp_path, monkeypatch, engine)
+    engine.queue_runs = True
+
+    def sweep_reads_first(job):  # inside the POST, once the command exists, before its receipt leaves
+        engine.commands[job].update(state="failed", failure=dict(WINDOW), spend=None)
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", job, "failed")
+        if sweep == "saw_it_fail_then_collected":
+            body.collect_terminal(tmp_path, job, gateway=engine.gateway(), detail=engine.gateway().get_run(job))
+
+    engine.on_accept = sweep_reads_first
+    with monkeypatch.context() as first:  # the host's first start of the nanny, as its bootstrap sends it
+        first.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+            ctx, prompt, max_seconds=120))
+        wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                                  {"canonical_work_order": "Summarize the layout."})
+    receipt = json.loads(wake)
+    payload, token = receipt["startup"], _requested(tmp_path)[0]["invocation_id"]
+    assert (receipt["status"], payload["status"], payload["run_id"]) == ("configured_session_started", "started",
+                                                                         "job-1"), receipt
+    wait = 'Use delegate_wait(run_id="job-1") to collect its outcome; if collection is still pending, the call may wait.'
+    if sweep == "saw_it_fail":
+        assert payload["accepted_start_state"] == "failed" and "terminal_state" not in payload, payload
+        ended = "When the engine was read to bind it, the command it accepted had already ended (failed)."
+    else:  # collected: custody's own terminal record speaks first
+        assert (payload["terminal_state"], payload["settled"], payload["accepted_start_state"]) == (
+            "failed", True, "failed"), payload
+        ended = "Custody records that it had already ended (failed)."
+    assert payload["note"].split("\n", 1)[0] == f"{ended} {wait}", payload["note"]  # before its receipt
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert f"The engine had accepted this start. {ended} {wait}" in guidance, guidance
+    assert "LIVE" not in guidance and "delegate_wait reads its state" not in guidance, guidance
+    assert len(engine.creates) == 1 and len(engine.lookups) == 1, "one POST; only the sweep read the engine"
+    assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {"job-1"}, "one custody, the sweep's"
+    assert c.invocation_record(tmp_path, token)["state"] == "started" and _rows(tmp_path, c.START_FAILED, token) == []
+    assert bool(_rows(tmp_path, c.SETTLED)) is (sweep == "saw_it_fail_then_collected"), "an answer settles nothing"
+
+
+def _unreadable_once_armed(armed):
+    """``delegate_invocation.snapshot`` as a custody read after a binding decision would find it once ``armed`` holds
+    anything: unreadable. Installed for one start's window; every read before arming (the sweep's own) is real."""
+    from ouroboros import delegate_invocation
+
+    real = delegate_invocation.snapshot
+
+    def snapshot(*args, **kwargs):
+        if armed:
+            raise OSError("custody unreadable for this read")
+        return real(*args, **kwargs)
+    return delegate_invocation, snapshot
+
+
+@pytest.mark.parametrize("read", ["readable", "unreadable"])
+def test_a_receipt_from_another_store_than_a_sweeps_binding_names_both_apart(tmp_path, monkeypatch, read):
+    """Unlike the same-store receipt above, the POST and the sweep name different jobs. While the start's one POST
+    still waits, a sweep binds this invocation in store-a, where the same key holds another command, already failed
+    (job-2); then the POST's own queued receipt names job-1 in store-b, where it landed. Custody keeps what
+    ``bind_started`` decides (job-2, in its store), and run_id stays job-2 for every existing operation, but the answer
+    never offers it as job-1: the start's note and the nanny's first receipt name both apart, each by its own id,
+    store and state or recorded end (a state the receipt did not give is not claimed, nor job-1's run dir beside
+    job-2), say that delegate_wait(run_id="job-2") addresses the saved binding and that this receipt gives job-1 no
+    separate address to wait on, and claim no run. job-2's recorded end is told by job-2's id, never as the command
+    the engine named. ``unreadable`` (fault control): a custody read after the binding decision would fail; the answer
+    is the same, all of it from the binding as that decision read it. One POST, the sweep's one read."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.tools import delegate
+
+    engine = _AcceptThenRefuse(tmp_path)  # no refusal: the POST's receipt is the ordinary queued one
+    registry = _delegating(tmp_path, monkeypatch, engine)
+    engine.queue_runs, engine.replace_at_post = True, "store-b"  # the one POST lands in store-b and names it
+    armed = []
+    module, failing = _unreadable_once_armed(armed)
+
+    def sweep_reads_another_store(job):  # inside the POST: store-a holds an ended command under the same key and body
+        command, engine.store = engine.commands[job], "store-a"
+        engine.accept(command["key"], command["body"], run=False, state="failed", spend=None, failure=dict(WINDOW))
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", "job-2", "failed")
+        engine.store = "store-b"  # the POST's receipt names the store it landed in
+        if read == "unreadable":
+            armed.append(True)
+
+    engine.on_accept = sweep_reads_another_store
+    with monkeypatch.context() as first:  # the host's first start of the nanny, as its bootstrap sends it
+        first.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+            ctx, prompt, max_seconds=120))
+        first.setattr(module, "snapshot", failing)
+        wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                                  {"canonical_work_order": "Summarize the layout."})
+    receipt = json.loads(wake)
+    payload, token = receipt["startup"], _requested(tmp_path)[0]["invocation_id"]
+    assert (receipt["status"], payload["status"], payload["run_id"]) == ("configured_session_started", "started",
+                                                                         "job-2"), receipt
+    assert current.run(tmp_path, "job-2").daemon_store_id == "store-a", "custody keeps the binding it held"
+    assert (payload["start_admitted"], payload["bound_elsewhere"]) == (
+        {"run_id": "job-1", "store_id": "store-b"},
+        {"run_id": "job-2", "store_id": "store-a", "accepted_start_state": "failed"}), payload
+    assert not {"terminal_state", "accepted_start_state"} & set(payload) and payload["run_dir"] is None, payload
+    apart = ('The engine names "job-1" in store "store-b" as the command it accepted for this start; custody holds this '
+             'invocation under run_id "job-2" in store "store-a" (bound_elsewhere), another store, so another command. '
+             'When the engine was read to bind it, run_id "job-2" had already ended (failed). '
+             'delegate_wait(run_id="job-2") addresses the saved binding; this receipt gives the command in store '
+             '"store-b" no separate address to wait on.')
+    assert payload["note"].split("\n", 1)[0] == apart, payload["note"]
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert guidance.endswith(f"\n{apart} Never rebuild its work; an explicit selector and new prompt create an "
+                             "independent run. Every captured result still needs your disposition."), guidance
+    assert "the receipt carries the id to supervise" not in guidance and "LIVE" not in guidance, guidance
+    assert len(engine.creates) == 1 and len(engine.lookups) == 1, "one POST; only the sweep read the engine"
+    assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {"job-2"}, "one custody, the sweep's"
+    assert _rows(tmp_path, c.SETTLED) == [] and _rows(tmp_path, c.START_FAILED, token) == []
+
+
+class _LostReplyAfterAcceptance(_AcceptThenRefuse):
+    """The start's POST is accepted as a command that ends before any run, in the store ``lands_in`` names (else the
+    one the start's handshake saw); ``reader`` (the periodic sweep), if any, binds it while the POST still waits, and
+    then the POST's reply is lost: no answer at all reaches the start. ``reply_lost_at`` marks where in ``paths`` that
+    happened, so what the engine is asked afterwards is countable."""
+
+    def __init__(self, tmp_path, *, lands_in=""):
+        super().__init__(tmp_path)
+        self.lands_in, self.reader, self.reply_lost_at = lands_in, None, None
+
+    def __call__(self, request):
+        if not (request.url.path == "/v2/runs" and request.method == "POST" and self.reply_lost_at is None):
+            return super().__call__(request)
+        self.paths.append((request.method, request.url.path))
+        self.store = self.lands_in or self.store
+        key, sent = request.headers.get("Idempotency-Key"), json.loads(request.read())
+        self.creates.append((key, self.store, sent))
+        self.accept(key, sent, run=False, state="failed", spend=None, failure=WINDOW,
+                    problem={"code": WINDOW["code"], "message": WINDOW["safeMessage"], "status": 429})
+        if self.reader is not None:
+            self.reader()  # the job exists now; the start has no answer yet
+        self.reply_lost_at = len(self.paths)
+        raise httpx.ConnectError("the reply was lost after the POST was accepted")
+
+
+@pytest.mark.parametrize("custody", ["bound_failed", "unbound", "bound_on_another_store"])
+def test_a_start_whose_reply_is_lost_answers_from_custody_only_when_it_proves_the_same_binding(tmp_path, monkeypatch,
+                                                                                               custody):
+    """The start's POST is accepted but its reply is lost: no answer, so nothing is read from the engine because of
+    it. Where the sweep had already bound this same invocation on the store the attempt recorded, the start answers
+    with that recorded id and the end its binding's read saw, never as a refusal it received, and the nanny's first
+    receipt names that end before collection. With no such binding (none, or one on another store) the start stays
+    pending with its token and retry hint and its outcome unknown, exactly as before; a binding on another store keeps
+    its own known end, by its own id, in both, never as this start's."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.delegate_start_claims import PENDING_START_RETRY
+    from ouroboros.tools import delegate
+
+    engine = _LostReplyAfterAcceptance(tmp_path, lands_in="store-b" if custody == "bound_on_another_store" else "")
+    registry = _delegating(tmp_path, monkeypatch, engine)
+
+    def sweep_binds():
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", "job-1", "failed")
+
+    engine.reader = None if custody == "unbound" else sweep_binds
+    with monkeypatch.context() as first:  # the host's first start of the nanny, as its bootstrap sends it
+        first.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+            ctx, prompt, max_seconds=120))
+        wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                                  {"canonical_work_order": "Summarize the layout."})
+    (requested,), receipt = _requested(tmp_path), json.loads(wake)
+    token, payload = requested["invocation_id"], receipt["startup"]
+    assert requested["handshake_store_id"] == "store-a", requested
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert "LIVE" not in guidance and "its run" not in guidance, guidance
+    assert len(engine.creates) == 1 and engine.paths[engine.reply_lost_at:] == [], "nothing is asked after the lost reply"
+    assert len(engine.lookups) == (0 if custody == "unbound" else 1), "only the sweep ever read the engine"
+    assert ("bound_elsewhere" in payload) is (custody == "bound_on_another_store"), "named apart, never as its own"
+    if custody == "bound_failed":
+        assert (receipt["status"], payload["status"], payload["run_id"], payload["accepted_start_state"]) == (
+            "configured_session_started", "started", "job-1", "failed"), receipt
+        assert payload["lookup"] == {"invocation_id": token, "lookup": "not_read", "start_reply": "lost",
+                                     "store_id": "store-a", "reason": "invocation_started",
+                                     "action": "accepted_start_adopted", "run_id": "job-1",
+                                     "accepted_start_state": "failed"}, payload["lookup"]
+        said = payload["note"].split("\n", 1)[0]  # the note, before its receipt
+        ended = "When the engine was read to bind it, the command it accepted had already ended (failed)."
+        wait = 'Use delegate_wait(run_id="job-1") to collect its outcome; if collection is still pending, the call may wait.'
+        assert said.startswith("This start's reply was lost, but custody had already bound what the engine accepted "
+                               f"for it on the same store; nothing was sent again. {ended} {wait}"), said
+        assert "answered this start with an error" not in said, "a lost reply is no refusal the start received"
+        assert f"The engine had accepted this start. {ended} {wait}" in guidance, guidance
+        assert c.invocation_record(tmp_path, token)["state"] == "started" and len(_rows(tmp_path, c.STARTED, token)) == 1
+        assert not _rows(tmp_path, c.SETTLED), "an observation settles nothing"
+        return
+    # No binding custody proves for this attempt's store: the outcome stays unknown, worded and kept as before.
+    assert (receipt["status"], payload["status"], payload["reason"], payload["pending_invocation_id"],
+            payload["retry_hint"]) == ("configured_session_startup_fault", "refused", "daemon_unreachable", token,
+                                       PENDING_START_RETRY), receipt
+    assert not {"run_id", "definitely_unrun", "lookup", "start_reply"} & set(payload), payload
+    assert "Do not call delegate_start over it" in guidance, guidance
+    for said in (payload["detail"], guidance):
+        assert ('run_id "job-1" had already ended (failed)' in said) is (custody == "bound_on_another_store"), said
+        assert "the command it accepted had already ended" not in said, said
+    assert c.invocation_record(tmp_path, token)["state"] == (
+        "pending" if custody == "unbound" else "started"), "the sweep's own binding on store-b stays its own"
+    assert not [row for row in _rows(tmp_path, c.START_FAILED, token) if row.get("definite")], "never definite"
+
+
+@pytest.mark.parametrize("answer", ["engine_error", "reply_lost"])
+def test_a_sweeps_binding_on_another_store_answers_neither_an_errored_nor_a_lost_start(tmp_path, monkeypatch, answer):
+    """The engine's store changes between the start's handshake (store-a) and its POST, which lands in store-b; the
+    sweep binds the accepted command there while the POST still waits. Then the start hears its command's own 429, or
+    nothing at all. Neither answer names a store, so neither proves that store-b's binding is this attempt's: both
+    starts stay pending with their token and retry hint, their outcome unknown, nothing read or sent again because of
+    the answer, and the sweep's binding stays its own (``delegate_accepted.attempt_binding``). The answer names that
+    binding as what it is: a separate record custody holds of this invocation in store-b, with
+    the end its read saw and the id that addresses it, never this POST's outcome, spend or run. After a restart nothing
+    more is known, and the restarted nanny's receipt and a retry_of say the same of both, from what is saved alone."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap
+    from ouroboros.delegate_accepted import apart_note
+    from ouroboros.delegate_start_claims import PENDING_START_RETRY
+
+    engine = (_BoundBeforeItsAnswer(tmp_path, ended=True, lands_in="store-b") if answer == "engine_error"
+              else _LostReplyAfterAcceptance(tmp_path, lands_in="store-b"))
+    registry = _delegating(tmp_path, monkeypatch, engine)
+
+    def sweep_binds():
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", "job-1", "failed")
+
+    engine.reader = sweep_binds
+    payload = _start(registry)
+    (requested,) = _requested(tmp_path)
+    token, record = requested["invocation_id"], c.invocation_record(tmp_path, requested["invocation_id"])
+    assert requested["handshake_store_id"] == "store-a", requested
+    assert (record["state"], current.run(tmp_path, record["run_id"]).daemon_store_id) == ("started", "store-b")
+    assert (payload["status"], payload["reason"], payload["pending_invocation_id"], payload["retry_hint"]) == (
+        "refused", "subscription_window_exhausted" if answer == "engine_error" else "daemon_unreachable", token,
+        PENDING_START_RETRY), payload
+    assert not {"run_id", "definitely_unrun", "start_reply", "recovered_without_start"} & set(payload), payload
+    assert payload["bound_elsewhere"] == {"run_id": "job-1", "store_id": "store-b", "accepted_start_state": "failed"}
+    note = apart_note(payload)
+    assert note == (
+        'What this start\'s POST did is not known here; custody holds this invocation under run_id "job-1" in store '
+        '"store-b" (bound_elsewhere), and nothing here shows that it is that POST\'s work. When the engine was read to '
+        'bind it, run_id "job-1" had already ended (failed). delegate_wait(run_id="job-1") addresses the saved '
+        'binding.')
+    assert payload["detail"].endswith(f" {note}"), payload["detail"]
+    c._CUSTODY.clear()  # the process that heard either answer is gone
+    bound = vars(current.run(tmp_path, "job-1"))
+    wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}}, {
+        key: bound[key] for key in ("selected_subagent_id", "config_fingerprint", "work_order_fingerprint")})
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    assert json.loads(wake)["startup"]["run_id"] == "job-1", wake
+    assert f"\n{note} This saved episode is continuing" in messages[0]["content"], messages[0]["content"]
+    again = _start(registry, retry_of=token)
+    assert (again["reason"], again["run_id"]) == ("invocation_already_started", "job-1"), again
+    assert again["detail"].endswith(f" {note}"), again
+    assert len(engine.creates) == 1 and len(engine.lookups) == 1, "one POST; only the sweep read the engine"
+    assert len(_rows(tmp_path, c.STARTED, token)) == 1, "the sweep's own binding on store-b stays its own"
+    assert not [row for row in _rows(tmp_path, c.START_FAILED, token) if row.get("definite")], "never definite"
+
+
+class _ReadOutrunBySweep(Engine):
+    """The start's POST is admitted in store-a as job-1 and answered with a proxy's error page; the start then reads
+    what it admitted (``accepted_after_refusal``). Inside that read, before its answer leaves, ``reader`` (the periodic
+    sweep) binds this invocation first. ``ended``: job-1 failed before any run, its job recording that failure."""
+
+    def __init__(self, tmp_path, *, ended):
+        super().__init__(tmp_path)
+        self.ended, self.reader = ended, None
+
+    def __call__(self, request):
+        if not (request.url.path == "/v2/runs" and request.method == "POST"):
+            return super().__call__(request)
+        key, sent = request.headers.get("Idempotency-Key"), json.loads(request.read())
+        self.creates.append((key, self.store, sent))
+        self.accept(key, sent, run=False, state="failed" if self.ended else "queued", spend=None, **({
+            "failure": dict(WINDOW), "problem": {"code": WINDOW["code"], "message": WINDOW["safeMessage"],
+                                                 "status": 429}} if self.ended else {}))
+        return httpx.Response(502, text="<html>bad gateway</html>")
+
+    def _lookup(self, request, key, path):
+        reader, self.reader = self.reader, None
+        if reader is not None:
+            reader()  # the start's own read is in flight; its answer has not left
+        return super()._lookup(request, key, path)
+
+
+@pytest.mark.parametrize("read", ["readable", "unreadable"])
+@pytest.mark.parametrize("first", ["another_command", "its_other_name"])
+def test_a_read_a_competing_binding_outran_lends_none_of_its_facts_to_that_id(tmp_path, monkeypatch, first, read):
+    """The start's errored POST admitted job-1 in store-a; its own read finds it,
+    but inside that read a sweep binds this invocation first. ``another_command``: meanwhile the store was replaced and
+    the sweep bound what the same key holds in store-b (run-2, running); the read then answers that job-1 failed before
+    any run, with the failure its job recorded. ``bind_started`` keeps the sweep's run-2, the id every existing
+    operation takes, and the start never puts job-1's store, state or recorded failure under it: both are named apart
+    in the tool result and the nanny's first receipt. ``its_other_name``, the ordinary neighbour: the sweep bound job-1
+    itself by its job id while queued, a run was bound to it, and the read finds it by that run: the same command under
+    its other name keeps the read's facts and words, as before. ``unreadable`` (fault control): a custody read after
+    the binding decision would fail, and both cases answer exactly the same, decided from the binding as that decision
+    read it and the read's own answer. One POST, two reads (the start's, the sweep's)."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.delegate_accepted import APART
+    from ouroboros.tools import delegate
+
+    engine = _ReadOutrunBySweep(tmp_path, ended=first == "another_command")
+    registry = _delegating(tmp_path, monkeypatch, engine)
+    bound = "run-2" if first == "another_command" else "job-1"
+    armed = []
+    module, failing = _unreadable_once_armed(armed)
+
+    def sweep_binds_first():
+        if first == "another_command":  # the store was replaced: the same key holds another, running command there
+            command, engine.store = engine.commands["job-1"], "store-b"
+            engine.accept(command["key"], command["body"])
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id})  # its owner is live: bound, never settled
+        assert (outcome["action"], outcome["run_id"]) == ("accepted_start_bound", bound), outcome
+        engine.store = "store-a"  # the start's own read answers from the store its POST landed in
+        if first == "its_other_name":
+            engine.bind_run("job-1")  # the queued command gets its run before that read answers
+        if read == "unreadable":
+            armed.append(True)
+
+    engine.reader = sweep_binds_first
+    with monkeypatch.context() as start:  # the host's first start of the nanny, as its bootstrap sends it
+        start.setattr(subagent_runtime, "exact_start", lambda ctx, prompt, _spec: delegate._delegate_start(
+            ctx, prompt, max_seconds=120))
+        start.setattr(module, "snapshot", failing)
+        wake = subagent_bootstrap._pre_start_leaf(registry._ctx, {"configured_subagent": {}},
+                                                  {"canonical_work_order": "Summarize the layout."})
+    receipt = json.loads(wake)
+    payload, token = receipt["startup"], _requested(tmp_path)[0]["invocation_id"]
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance, said = messages[0]["content"], payload["note"].split("\n", 1)[0]
+    assert (receipt["status"], payload["status"], payload["run_id"]) == ("configured_session_started", "started",
+                                                                         bound), receipt
+    assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {bound}, "one custody, the sweep's"
+    assert len(engine.creates) == 1 and len(engine.lookups) == 2 and engine.cancels == [], "nothing else is asked"
+    assert "LIVE" not in guidance and "its run" not in guidance, guidance
+    if first == "its_other_name":  # the same command: the read's state rides its own binding, as before
+        assert (payload["lookup"]["action"], payload["lookup"]["state"], payload["lookup"]["store_id"]) == (
+            "accepted_start_adopted", "running", "store-a"), payload["lookup"]
+        assert not set(APART) & (set(payload) | set(payload["lookup"])), payload
+        assert said == ("The engine answered this start with an error, yet it had accepted it; it is now in custody "
+                        'and nothing was sent again. Use delegate_wait(run_id="job-1") to collect its outcome; if '
+                        "collection is still pending, the call may wait. What it reports is evidence to check."), said
+        assert ("The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
+                "it by, and delegate_wait reads its state.") in guidance, guidance
+        return
+    assert current.run(tmp_path, "run-2").daemon_store_id == "store-b", "custody keeps the binding it held"
+    assert (payload["start_admitted"], payload["bound_elsewhere"]) == (
+        {"run_id": "job-1", "store_id": "store-a", "state": "failed"}, {"run_id": "run-2", "store_id": "store-b"})
+    assert not {"state", "problem", "store_id", *APART} & set(payload["lookup"]), "the read's facts never ride run-2's id"
+    assert not {"terminal_state", "accepted_start_state"} & set(payload), payload
+    assert WINDOW["code"] not in json.dumps(payload) + guidance, "job-1's recorded failure is told under no id"
+    apart = ('The engine names "job-1" in store "store-a" (failed) as the command it accepted for this start; custody '
+             'holds this invocation under run_id "run-2" in store "store-b" (bound_elsewhere), another store, so another '
+             'command. delegate_wait(run_id="run-2") addresses the saved binding; this receipt gives the command in '
+             'store "store-a" no separate address to wait on.')
+    assert said == f"The engine answered this start with an error; nothing was sent again. {apart}", said
+    assert guidance.endswith(f"\n{apart} Never rebuild its work; an explicit selector and new prompt create an "
+                             "independent run. Every captured result still needs your disposition."), guidance
+
+
+@pytest.mark.parametrize("held, store, answer, keyed, case", [
+    ("job-1", "store-a", {"jobId": "job-1", "storeId": "store-a"}, True, "same"),  # its own name and store
+    ("run-1", "store-a", {"jobId": "job-1", "runId": None, "storeId": "store-a"}, True, "same"),  # its other name: alias
+    ("job-1", "", {"jobId": "job-1", "storeId": "store-b"}, True, "same"),  # its name; no store recorded to compare
+    ("job-1", "store-a", {"jobId": "job-1", "storeId": "store-b"}, True, "distinct"),  # one id in two known stores
+    ("job-2", "store-a", {"jobId": "job-1", "state": "queued", "storeId": "store-b"}, True, "distinct"),
+    ("run-1", "", {"jobId": "job-1", "storeId": "store-b"}, True, "open"),  # another name, no store to compare
+    ("job-1", None, {"jobId": "job-1", "storeId": "store-b"}, True, "unread"),  # its row was not read: never shown the same
+    ("job-2", "store-b", {"jobId": "job-1", "storeId": "store-b"}, False, "open"),  # another member of a listed group
+    ("job-1", "store-b", {"jobId": "run-1", "alias": "job-1", "storeId": "store-b"}, False, "same"),  # a member's two names
+    ("job-1", "store-b", {"state": "queued", "storeId": "store-b"}, False, "same"),  # it names none: nothing to compare
+])
+def test_a_binding_is_the_answers_command_only_as_its_decision_read_shows(held, store, answer, keyed, case):
+    """Pure: whether the binding custody holds is the command an engine answer names comes from the binding as its
+    decision read it and that answer alone, with no read of its own. Two named stores that differ decide, so one opaque
+    id in two known stores is two addresses, and the words never deny custody the id it holds. One store makes one
+    command only where the engine finds a start by its key: among a listed group's members (``keyed`` false) a name
+    must show it. A binding with no store to compare is left open, and one whose row was not read promises no local
+    address, nor does its start's lead."""
+    from ouroboros.delegate_accepted import apart_note, custody_lead, held_apart
+
+    bound = {"run_id": held, **({"row": "unread"} if store is None else {"store_id": store})}
+    apart = held_apart(bound, answer, keyed=keyed)
+    if case == "same":
+        assert apart == {} and apart_note(apart) == "", apart
+        assert held_apart({}, answer, keyed=keyed) == {}, "no binding, nothing to tell apart"
+        return
+    said = apart_note(apart)
+    assert (apart["start_admitted"]["run_id"], apart["bound_elsewhere"]) == ("job-1", bound), apart
+    assert said.startswith(f'The engine names "job-1" in store "store-b"{" (queued)" if answer.get("state") else ""} '
+                           "as the command it accepted for this start; "), said
+    if case == "distinct":
+        assert (f'custody holds this invocation under run_id "{held}" in store "store-a" (bound_elsewhere), another '
+                f'store, so another command. delegate_wait(run_id="{held}") addresses the saved binding; this receipt '
+                'gives the command in store "store-b" no separate address to wait on.') in said, said
+        assert 'holds "job-1"' not in said, "custody holds that id: only the command in store-b has no address here"
+    elif case == "open":
+        where = f'in store "{store}"' if store else "with no store recorded"
+        assert said.endswith(f'custody holds this invocation under run_id "{held}" {where} (bound_elsewhere), and '
+                             "nothing here shows whether that is the command named. "
+                             f'delegate_wait(run_id="{held}") addresses the saved binding.'), said
+    else:
+        assert said.endswith("but no row of that binding was read here, so nothing shows whether it is the command "
+                             "named. No local address is confirmed for delegate_wait or delegate_cancel."), said
+        lead = custody_lead(False, bound, held)
+        assert lead.startswith("CUSTODY IS NOT DURABLE: ") and "delegate_cancel it" not in lead, lead
+        assert "nothing is sent again" in lead and custody_lead(True, bound, held) == ""
+        assert "finish it or delegate_cancel it in this session" in custody_lead(False, {}, held), "its own handle"
 
 
 @pytest.mark.parametrize("miss", ["not_found", "unsupported", "refused"])

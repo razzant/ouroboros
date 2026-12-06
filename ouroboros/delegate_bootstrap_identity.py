@@ -38,7 +38,9 @@ def claim_initial_invocation(drive: Any, task_id: str, request: dict) -> dict:
 
 
 def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
-    """A restart observes a claimed bootstrap; it never creates or replays a POST."""
+    """A restart observes a claimed bootstrap; it never creates or replays a POST. Its invocation's state, run and
+    what is saved of that run's start (``delegate_accepted.saved_facts``) come from one read of the invocation's
+    metadata (``delegate_invocation.snapshot``), never its request body."""
     try:
         drive, task_id = custody.custody_root(ctx), str(ctx.task_id)
     except AttributeError:
@@ -55,16 +57,25 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
             view = task_snapshot(drive, task_id)
             candidates = [vars(run) for run in view["runs"].values() if not run.review_owned]
             candidates += [item for item in view["pending"] if not custody.review_owned_source(item.get("source"))]
-            row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of") and all(
-                str(item.get(key) or "") == str(bootstrap.get(key) or "") for key in (
-                    "selected_subagent_id", "config_fingerprint", "work_order_fingerprint"))), {})
+            fingerprints = {str(value) for key in ("work_order_fingerprint", "legacy_work_order_fingerprint")
+                            if (value := bootstrap.get(key))}
+            row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of")
+                        and str(item.get("work_order_fingerprint") or "") in fingerprints and all(
+                            str(item.get(key) or "") == str(bootstrap.get(key) or "")
+                            for key in ("selected_subagent_id", "config_fingerprint"))), {})
         if not row:
             return {}
+        from ouroboros.delegate_accepted import saved_facts
+        from ouroboros.delegate_invocation import snapshot
+
         identity = str(row["invocation_id"])
-        fate = custody.invocation_record(drive, identity) or {}
+        fate, runs = snapshot(drive, [identity])[identity]
+        fate = fate or {}
+        held = str(fate.get("run_id") or "") if fate.get("state") == "started" else ""
         bootstrap["initial_invocation_id"] = identity
         bootstrap["exact_start_pending"] = False
         return {"status": "initial_invocation_recorded", "invocation_id": identity,
                 "invocation_state": str(fate.get("state") or "unknown"),
                 "run_id": str(fate.get("run_id") or ""), "physical_start": "not_repeated",
-                **({"retry_of": identity} if fate.get("state") == "pending" else {})}
+                **({"retry_of": identity} if fate.get("state") == "pending" else {}),
+                **(saved_facts(identity, runs.get(held), fate) if held else {})}

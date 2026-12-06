@@ -426,7 +426,8 @@ def test_handler_fences_a_confirmation_while_resuming_the_thread_result(monkeypa
     monkeypatch.setattr(owned, "ensure_owned_gateway", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(claudexor_restart, "restart_engine", lambda _token: {"outcome": "restarted"})
     monkeypatch.setattr(accounts, "_read_status_payload", lambda _models: _named_payload(home=str(tmp_path)))
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: _named_payload(home=str(tmp_path)))
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
+    monkeypatch.setattr(claudexor_passive, "_read_quota_payload", lambda **_kw: _named_payload(home=str(tmp_path)))
 
     async def resumed_after_confirmation(function, *args):
         payload = function(*args)  # worker completed with pre-mutation accounts

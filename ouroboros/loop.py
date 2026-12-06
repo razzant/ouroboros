@@ -57,9 +57,10 @@ from ouroboros.loop_tool_execution import (
     prune_reclaim_trace_refs,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
     reclaim_trace_refs,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 )
-from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, TRANSPORT_DEATHS_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
+from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY
-from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words
+from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
+from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -208,21 +209,21 @@ def _provider_unavailable_result(
     transport-wait episode's latched cause (survives later overwrites of the
     mutable ``_last_llm_error_kind``); ``waited_sec``/``interactive`` keep the
     terminal text honest for zero-wait and such turns."""
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, size_refusal_cause
+
     kind = str(error_kind or "")
-    # Terminal precedence is decided here alone (the text helper takes both flags as given): a
-    # round record (a granted transport-death repeat, no usable response since) leaves an attempt
-    # unresolved and outranks the wait terminal, which in turn outranks the overflow salvage.
-    record = isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)
+    # Terminal precedence is decided here alone (the text helper takes both flags as given): saved evidence of an
+    # unresolved request (no usable reply since) outranks the wait terminal, which outranks the overflow salvage.
+    record = legacy_transport_round(ctx.accumulated_usage) is not None
     # Pending custody outranks later failures; its unknown cost survives every wait.
-    unknown_outcome = record or bool(ctx.accumulated_usage.get("_pending_transport_outcome")) or str(
-        ctx.accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown"
+    unknown_outcome = round_provider_outcome_unknown(ctx.accumulated_usage)
     is_transport_wait = wait_cause == "transport_unavailable" or wait_cause in PRIMARY_REFUSAL_KINDS
     # A spent timeout repeat ran no size recovery: the no-call rail below owns its terminal.
     is_context_overflow = (kind == "context_overflow" and not (record or is_transport_wait)
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
-    is_deadline_exhausted = kind == "deadline_exhausted" or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") == "deadline_exhausted"
-    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
-    from ouroboros.loop_transport import deciding_failure, received_server_refusal
+    is_deadline_exhausted = "deadline_exhausted" in (kind, ctx.accumulated_usage.get("_last_llm_error_kind"),
+                                                   ctx.accumulated_usage.get("reason_code"))
+    from ouroboros.loop_transport import received_server_refusal
     walk = ctx.accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     received_fault = not (unknown_outcome or is_deadline_exhausted or control_reason) and (
         received_server_refusal(ctx.accumulated_usage) or (walk.get("trailing_skip")
@@ -240,19 +241,27 @@ def _provider_unavailable_result(
                 waited_sec=waited_sec, interactive=interactive,
                 is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
             )
-            local = "local_capacity" if capacity_refusal(usage) else "local_engine" if engine_unanswered(usage) else ""
-            if is_transport_wait and not unknown_outcome and local:  # the install's own limit, no provider: the incident's words
-                usage["terminal_provider_cause"] = local
-            elif not (unknown_outcome or show_overflow or is_deadline_exhausted or control_reason or usage.get("resource_refusal")):
-                if server := received_server_refusal(usage):
-                    usage["terminal_provider_cause"] = server
-                elif deciding_failure(usage).get("failure_code") == "content_filter":
-                    usage["terminal_provider_cause"] = "content_filter"
+            usage.pop("terminal_provider_cause", None)
+            cause = terminal_display_cause(usage, ctx.round_idx)
+            if cause in {"provider_outcome_unknown", "unattributed_403"}:
+                usage["terminal_provider_cause"] = cause
+            elif is_transport_wait and (capacity_refusal(usage) or engine_unanswered(usage)):
+                usage["terminal_provider_cause"] = "local_capacity" if capacity_refusal(usage) else "local_engine"
+            elif (cause and not (show_overflow or is_deadline_exhausted or control_reason)
+                  and (cause == "request_not_sent" or not usage.get("resource_refusal"))):
+                usage["terminal_provider_cause"] = cause
             if (not salvaged and text == fallback != notice and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
-                    and round_failure_words(usage, ctx.round_idx)):  # any other round keeps the words of its own failure
+                    and (usage.get("terminal_provider_cause") or round_failure_words(usage, ctx.round_idx))):
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
                 if (published := _publish_model_forced_candidate(ctx, trace, text, str(usage["reason_code"]))) is not None:
                     trace.get("forced_finalization", {}).update(candidate_sha256=published.content_sha256, candidate_revision=published.revision)
+            if usage.get("reason_code") == "context_capacity" and (
+                    usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_SALVAGE or
+                    (usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE and text == notice)):
+                from ouroboros.context_view_facts import required_book_cause, required_book_row
+
+                usage["terminal_provider_cause"] = cause = required_book_cause(usage, ctx.round_idx)
+                usage["host_notice_row"] = required_book_row(notice, cause)
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 
@@ -274,8 +283,6 @@ def _provider_unavailable_result(
             control_reason=control_reason, wait_cause=wait_cause,
         )
     if is_context_overflow:
-        from ouroboros.context_view_facts import size_refusal_cause  # a required handbook's known unfit keeps its cause
-
         reason = size_refusal_cause(ctx.accumulated_usage) if show_overflow else "provider_unavailable"
         # Stamped before composing, as every rail is: the composer may end it on the owner's Stop now.
         ctx.accumulated_usage.update(
@@ -288,7 +295,7 @@ def _provider_unavailable_result(
             source="context_overflow_local_salvage" if show_overflow else "received_server_fault_no_resend", host_words=not salvaged,
         )
         return with_terminal_notice(text, usage, llm_trace)
-    if is_transport_wait:
+    if is_transport_wait and not record:
         # No-resend terminal over dead egress.
         ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code="provider_unavailable")
         text, usage, llm_trace = _forced_fallback_result(
@@ -298,14 +305,22 @@ def _provider_unavailable_result(
         if usage.get("reason_code") == "provider_unavailable":
             usage["execution_status"] = RESULT_INFRA_FAILED
         return with_terminal_notice(text, usage, llm_trace)
-    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted)
+    from ouroboros.llm_substitution import UnrepairedRequestParameter
+
+    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
+                                           compare_output_limit=not is_deadline_exhausted)
     if no_call:
         terminal_reason = ("resource_refusal_no_resend" if no_call == "resource_refusal_no_resend"
                            else "provider_unavailable")
+        if record and not is_transport_wait:
+            if is_deadline_exhausted:
+                terminal_reason = "deadline_exhausted"
+            elif ctx.accumulated_usage.get("reason_code") == "context_overflow":
+                terminal_reason = size_refusal_cause(ctx.accumulated_usage)
         if wall:
             _finalize_forced_services(ctx, llm_trace)
             _drain_forced_owner_directives(ctx, llm_trace)
-        if ctx.accumulated_usage.get("execution_status") is not None:  # stamped before composing, as above
+        if record or ctx.accumulated_usage.get("execution_status") is not None:
             ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code=terminal_reason)
         text, usage, llm_trace = _forced_fallback_result(
             ctx, llm_trace, fallback, reason_code=terminal_reason,
@@ -321,24 +336,33 @@ def _provider_unavailable_result(
         f"[PROVIDER_UNAVAILABLE] No route returned a usable response.{met} The task is being INTERRUPTED, not "
         "completed. Summarize the verified work so far and state plainly what remains undone."
     )
-    text, usage, llm_trace = _forced_final_answer(
-        ctx, prompt=prompt, fallback_text=fallback,
-        reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
-        provider_terminal=not is_deadline_exhausted,
-        fallback_host_words=None if is_deadline_exhausted else not salvaged,
-    )
+    try:
+        text, usage, llm_trace = _forced_final_answer(
+            ctx, prompt=prompt, fallback_text=fallback,
+            reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
+            provider_terminal=not is_deadline_exhausted,
+            fallback_host_words=None if is_deadline_exhausted else not salvaged,
+        )
+    except UnrepairedRequestParameter as refusal:
+        ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code="provider_unavailable",
+                                     _acting_route_failure=refusal.failure)
+        text, usage, llm_trace = _forced_fallback_result(
+            ctx, llm_trace, fallback, reason_code="provider_unavailable", source="same_route_refusal_no_resend",
+            host_words=not salvaged,
+        )
     if not is_deadline_exhausted and usage.get("reason_code") == "provider_unavailable":
         usage["execution_status"] = RESULT_INFRA_FAILED
     return with_terminal_notice(text, usage, llm_trace)
 
 
 def _timeout_repeat_handover(limit_ctx: Any, transport_wait: Any, llm_trace: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """A configured API child's timeout repeat did not answer (#1886): the round ends on the no-call
-    provider terminal, with no configured route, wait, renewal or summary call; the parent that chose
-    the actor decides. An outage episode this round was redialing closes with its own durable row."""
+    """A fenced round ends on the no-call provider terminal, with no configured route, wait, renewal or summary call:
+    a configured API child's timeout repeat that did not answer (#1886; the parent that chose the actor decides), or a
+    saved round whose old request is unresolved and whose Resume send is spent or was never granted. An outage episode
+    this round was redialing closes with its own durable row."""
     if transport_wait is not None:
         _end_episode_budget(transport_wait, limit_ctx.drive_logs, limit_ctx.task_id, limit_ctx.active_model,
-                            detail="timeout_repeat_spent")
+                            detail="timeout_repeat_spent" if TIMEOUT_REPEAT_KEY in limit_ctx.accumulated_usage else "legacy_resume_held")
     text, usage, forced_trace = _handle_provider_unavailable(
         limit_ctx, error_kind=str(limit_ctx.accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"))
     _merge_finalization_trace(llm_trace, forced_trace)
@@ -456,7 +480,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._selected_answer_context = ctx._recovered_tool_draft = None
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
-    ctx.route_wait_on_primary, ctx.active_role_override, ctx._route_facts_pending = False, None, ""
+    ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
     ctx._round_prep_since = None  # an earlier turn's batch end starts no round of this one (``round_window``)
     ctx._primary_route_observation, ctx._accepted_route_binding, ctx._primary_return_requested = None, None, None
     ctx._lead_last_sent = ctx._lead_episode = ctx._lead_return_from = None
@@ -621,6 +645,7 @@ def run_llm_loop(
             if not (free_redial or pending_tool_budget or pending_candidate):
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
             free_redial = False
+            prepare_legacy_round(accumulated_usage, round_idx)
 
             ctx = tools._ctx
             (active_model, active_use_local, active_effort, context_fit_plan,
@@ -697,11 +722,12 @@ def run_llm_loop(
             model_call = None  # this round's call, once it starts: a yield before it keeps the loop's own state
             try:
                 from ouroboros.loop_llm_call import timeout_repeat_blocked
-                if timeout_repeat_blocked(accumulated_usage):  # before compaction can buy a call on re-entry
+                if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 if (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                         and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
-                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id, model=active_model, emit_progress=emit_progress)):
+                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
+                            model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
                     msg, cost = None, 0.0
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
@@ -742,7 +768,7 @@ def run_llm_loop(
                     transport_wait = None  # The leaf wake owns resumption, without a provider probe.
                     continue
                 limit_ctx.active_model, limit_ctx.active_use_local = active_model, active_use_local
-                if msg is None and TIMEOUT_REPEAT_KEY in accumulated_usage:  # before any route, wait or renewal
+                if msg is None and (TIMEOUT_REPEAT_KEY in accumulated_usage or legacy_resume_held(accumulated_usage, task_id, round_idx)):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 # Configured routes before any wait but a primary's first lost answer; an active episode owns its outcome.
                 # Fallbacks and an owner-wait resend are author calls too, receipted in their own window.
@@ -803,7 +829,7 @@ def run_llm_loop(
             output_recovery.latch_final_marker(limit_ctx, msg)  # a commentary or a cut is never the answer to fall back on
             # Every metered response counts as nanny progress; its delegate verb requests
             # anchor here, before the batch's saves or a park (a cold tail replays none).
-            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
+            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls, tools=tools)
             if not tool_calls:
                 if ctx._recovered_tool_draft and _last_assistant_text([{"role": "assistant", **msg}]):
                     ctx._recovered_tool_draft = None  # newer prose supersedes the tool-round draft
@@ -910,7 +936,6 @@ from ouroboros.loop_nudges import (  # noqa: E402, F401 -- intentional public re
     _forced_delegation_note,
     _maybe_inject_finalization_nudges,
     _claim_pre_delivery_notice,
-    _pre_delivery_notice,
     _answer_protocol_active,
 )
 from ouroboros.loop_model_call import (  # noqa: E402, F401 -- intentional public re-exports
@@ -945,7 +970,6 @@ from ouroboros.loop_budget import (  # noqa: E402, F401 -- intentional public re
     _TREE_ACCOUNTING_MAX_STALE_SEC,
     _loop_tree_accounting,
     _soft_land_exhausted_ceiling,
-    _service_finalization_evidence,
     _LoopExitContext,
     _handle_budget_exceeded,
     _handle_authority_unavailable,

@@ -14,7 +14,9 @@ transform copies before touching.
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+import json
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
@@ -22,6 +24,7 @@ from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+from ouroboros.usage_accounting import current_physical_attempt_context
 
 # The Main context builder's declaration on its leading system message: how many leading
 # text blocks are byte-stable across conversations (governance and books; with a memory
@@ -34,6 +37,20 @@ STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
 # cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
 # (``memory_view.story_is_whole``). Host-only, like the count.
 SHARED_HEAD_KEY = "_shared_head"
+# The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
+# rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
+# its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
+# or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+STABLE_HEAD_KEY = "_stable_head"
+# The opening of that head every work of the same kind repeats word for word: its ``chars`` leading characters, the blank
+# line after them included, are my overview and the global knowledge navigation. A send cached by explicit breakpoints
+# may place it before a story narrowed for this work (``_cache_declared_system_context``); a work resumed from a view
+# that did not declare it stays without it (``section_floor._system_blocks``). Host-only, like the others.
+COMMON_HEAD_KEY = "_common_head"
+# Each Main system block's role as its assembler made it (``section_floor._system_blocks``): governance "A", a required
+# handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
+# each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
+BLOCK_ROLE_KEY = "_block_role"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
 # no send carries it.
@@ -43,10 +60,12 @@ DISPLAY_KEY = "_display"
 # content. Strings (including JSON tool results/arguments) remain byte-identical.
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
-    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY,
-    "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
+    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
+    COMMON_HEAD_KEY,
+    BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
+    "_call_frame_original",
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
@@ -76,6 +95,142 @@ def project_wire_messages(messages, *, delivery_marks=False):
     return projected
 
 
+def _reject_non_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _utf8_ok(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _safe_raw_text(value: Any) -> str:
+    try:
+        text = value if isinstance(value, str) else repr(value)
+    except RecursionError:
+        return "<unrepresentable nested arguments>"
+    return text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)
+
+
+def _strict_json_dumps(value: Any) -> Optional[str]:
+    """Emit strict UTF-8 RFC 8259 JSON (no NaN/Infinity/lone surrogates), else None."""
+    try:
+        dumped = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        dumped.encode("utf-8")
+        return dumped
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+        return None
+
+
+def _strict_json_value_ok(value: Any) -> bool:
+    """Confirm a decoded or caller-supplied Python object emits strict UTF-8 RFC 8259 JSON."""
+    return _strict_json_dumps(value) is not None
+
+
+def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_non_json_constant)
+    except (ValueError, RecursionError):
+        return False, None
+    if isinstance(parsed, float) and not math.isfinite(parsed):
+        return False, None
+    return (_strict_json_value_ok(parsed), parsed)
+
+
+def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
+    """Project historical function tool-call arguments to a strict-JSON object mapping on a send copy.
+
+    Canonical history stays untouched. Empty/missing text becomes ``{}``; valid non-object JSON becomes
+    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow), lone-surrogate, or
+    overly deep inputs become ``{"raw": raw_text}`` without losing the original bytes.
+    """
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        dumped = _strict_json_dumps(raw_args)
+        if dumped is not None:
+            try:
+                return json.loads(dumped)
+            except (ValueError, RecursionError):
+                pass
+        return {"raw": _safe_raw_text(raw_args)}
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {}
+        ok, parsed = _decode_strict_json(raw_args)
+        if not ok:
+            return {"raw": _safe_raw_text(raw_args)}
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    dumped = _strict_json_dumps(raw_args)
+    if dumped is not None:
+        try:
+            return {"value": json.loads(dumped)}
+        except (ValueError, RecursionError):
+            pass
+    return {"raw": _safe_raw_text(raw_args)}
+
+
+def normalize_tool_call_arguments_json(raw_args: Any) -> str:
+    """Project historical function tool-call arguments to a strict UTF-8 JSON-object string on a send copy.
+
+    A string that already decodes as a strict UTF-8 JSON object is returned byte-identical so valid tool
+    calls never shift prompt-cache prefixes. Empty/missing text becomes ``"{}"``; invalid/non-finite/
+    lone-surrogate/deep inputs become ``{"raw": ...}``; valid non-object JSON becomes ``{"value": ...}``.
+    """
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return "{}"
+        ok, parsed = _decode_strict_json(raw_args)
+        if ok and isinstance(parsed, dict) and _utf8_ok(raw_args):
+            return raw_args
+        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)}
+        return _strict_json_dumps(envelope) or json.dumps(envelope, ensure_ascii=True, allow_nan=False)
+    obj = normalize_tool_call_arguments_object(raw_args)
+    return _strict_json_dumps(obj) or json.dumps(obj, ensure_ascii=True, allow_nan=False)
+
+
+def normalize_replayed_tool_call_arguments(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return a copy of ``messages`` whose historical assistant function-call arguments are strict JSON objects.
+
+    Valid JSON-object strings, non-function (``type="custom"``) calls and canonical inputs stay untouched.
+    """
+    out: List[Dict[str, Any]] = []
+    changed_any = False
+    for msg in messages:
+        calls = msg.get("tool_calls") if isinstance(msg, dict) and msg.get("role") == "assistant" else None
+        if not isinstance(calls, list) or not calls:
+            out.append(msg)
+            continue
+        new_calls: List[Any] = []
+        msg_changed = False
+        for call in calls:
+            if not isinstance(call, dict) or call.get("type") not in (None, "", "function"):
+                new_calls.append(call)
+                continue
+            fn = call.get("function")
+            if not isinstance(fn, dict):
+                new_calls.append(call)
+                continue
+            raw_args = fn.get("arguments")
+            norm_args = normalize_tool_call_arguments_json(raw_args)
+            if isinstance(raw_args, str) and norm_args == raw_args:
+                new_calls.append(call)
+            else:
+                new_calls.append({**call, "function": {**fn, "arguments": norm_args}})
+                msg_changed = True
+        if msg_changed:
+            out.append({**msg, "tool_calls": new_calls})
+            changed_any = True
+        else:
+            out.append(msg)
+    return out if changed_any else messages
+
+
 def own_lane_image_marker(lane: str, caption: str = "") -> str:
     """The text standing where an image was on a lane of ours that cannot carry image bytes.
 
@@ -99,7 +254,98 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
     "activity, rendered by the runtime as a continuation of the system prompt. Not "
     "written by my human and not a message to answer; the message to act on is the one above."
 )
+# The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
+# a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
+# It opens the task's own user message and closes with the end line it names (``local_notice_end``): a strict template
+# refuses two user turns, and a record or task that quotes an end line must not end it early.
+HOST_CONTEXT_NOTICE_LOCAL = (
+    "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
+    "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
+    "follows [END SYSTEM NOTICE]. Where the recent activity already shows that message, it is the same message, not "
+    "a repeat; bracketed row headers are host labels, never reply text."
+)
+LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
+_LOCAL_LEAD, _LOCAL_TRAIL = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)  # the header around the end line it names
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
+
+
+def local_notice_end(*texts: str) -> str:
+    """This request's end line: ``LOCAL_NOTICE_END`` unless a text holds it, else the first numbered one no text
+    holds (``[END SYSTEM NOTICE 2]``, ``3``, ...), so a record or task quoting an end line, never escaped, cannot end
+    the notice early. Deterministic: the same texts take the same line, an ordinary request the unnumbered one."""
+    end, number = LOCAL_NOTICE_END, 1
+    while any(end in text for text in texts):
+        number += 1
+        end = f"[END SYSTEM NOTICE {number}]"
+    return end
+
+
+def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
+    """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
+    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``, ``body``, then ``end``."""
+    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
+
+
+def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
+    """``(start, stop)`` of the body of the notice ``notice`` describes, the projection's insertion fact
+    (``project_local_system_prefix``), when ``text`` opens with it; else None. The fact fixes the notice's
+    length and end line, so neither is read from text a record or task could quote."""
+    end, chars = (notice.get("end"), notice.get("chars")) if isinstance(notice, dict) else (None, None)
+    if not isinstance(text, str) or not isinstance(end, str) or type(chars) is not int:
+        return None
+    head, stop = f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n", chars - len(end) - 1
+    return (len(head), stop) if stop > len(head) and text.startswith(head) and text[stop:chars] == "\n" + end else None
+
+
+def _text_parts(content: Any) -> List[str]:
+    """The text a user turn's content holds: the string, or each part's text and each image's caption (a lane that
+    cannot carry the image may say it in its place)."""
+    if isinstance(content, str):
+        return [content]
+    return [part[key] for part in content or () if isinstance(part, dict)
+            for key in ("text", "_caption") if isinstance(part.get(key), str)] if isinstance(content, list) else []
+
+
+def _opened_by_notice(notice: str, content: Any) -> Optional[Tuple[Any, str]]:
+    """``(content, part)``: ``content`` after ``notice`` and a blank line, placed as
+    ``_content_with_system_notice_marker`` places its marker, and how it entered (``part``). A string stays one
+    string and a list's leading text part takes it (``"lead"``); else it leads as a part of its own, so an image
+    keeps its place and every other part its bytes (``"own"``). Every ``input_text`` part becomes plain ``text``:
+    a local lane keeps no other kind. None for a content shape no user turn has."""
+    lead = notice + "\n\n"
+    if content is None or isinstance(content, str):
+        return lead + (content or ""), "lead"
+    if not isinstance(content, list):
+        return None
+    opened = [{**part, "type": "text"} if isinstance(part, dict) and part.get("type") == "input_text"
+              and isinstance(part.get("text"), str) else part for part in copy.deepcopy(content)]
+    first = opened[0] if opened else None
+    if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+        opened[0] = {**first, "text": lead + first["text"]}
+        return opened, "lead"
+    return [{"type": "text", "text": lead}, *opened], "own"
+
+
+def _declared_leading(messages: List[Dict[str, Any]]):
+    """``(leading, declared, content)`` of a leading system message that declares its stable blocks, else None.
+
+    The one shape both send projections take: a system message first carrying ``STABLE_PREFIX_BLOCKS_KEY``,
+    a list of text blocks longer than the declared count, and no second system message leading the transcript."""
+    if not messages or not isinstance(messages[0], dict):
+        return None
+    leading = messages[0]
+    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
+    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
+        return None
+    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
+        return None
+    content = leading.get("content")
+    if not isinstance(content, list) or len(content) <= declared or not all(
+        isinstance(block, dict) and str(block.get("type") or "text") == "text"
+        and isinstance(block.get("text"), str) for block in content
+    ):
+        return None
+    return leading, declared, content
 
 
 def split_leading_system_prefix(
@@ -131,20 +377,10 @@ def split_leading_system_prefix(
     """
     if placement not in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
         raise ValueError(f"unknown system prefix placement: {placement!r}")
-    if not messages or not isinstance(messages[0], dict):
+    found = _declared_leading(messages)
+    if found is None:
         return messages, 0
-    leading = messages[0]
-    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
-    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
-        return messages, 0
-    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
-        return messages, 0
-    content = leading.get("content")
-    if not isinstance(content, list) or len(content) <= declared or not all(
-        isinstance(block, dict) and str(block.get("type") or "text") == "text"
-        and isinstance(block.get("text"), str) for block in content
-    ):
-        return messages, 0
+    leading, declared, content = found
     while (keep_marked and declared < len(content) and isinstance(content[declared].get("cache_control"), dict)
            and content[declared]["text"].strip()):  # an empty block is never a system item of its own
         declared += 1
@@ -169,6 +405,159 @@ def split_leading_system_prefix(
     return [*systems, {"role": "user", "content": notice}, *rest], len(moved)
 
 
+def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") -> tuple[List[Dict[str, Any]], int]:
+    """``project_local_system_prefix`` without its insertion fact: ``(messages, moved_blocks)``."""
+    return project_local_system_prefix(messages, end=end)[:2]
+
+
+def project_local_system_prefix(
+    messages: List[Dict[str, Any]], *, end: str = "",
+) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
+    """Project a declared leading system message for a local server's message-boundary cache.
+
+    Takes the shape ``split_leading_system_prefix`` takes;
+    any other shape comes back unchanged with ``0``. llama.cpp and Ollama restore a hybrid
+    model's state only from checkpoints they take at message boundaries (llama.cpp: where a user
+    message starts), so a room, clock or counter that changes inside the leading system message
+    re-reads everything before it (S18: 51-56 thousand tokens per turn on a 9B; S19: with the
+    changing text in the first user message the next turn read 42,947 from cache). ONE system
+    message keeps the declared blocks and the changing block's declared head (``STABLE_HEAD_KEY``),
+    since strict chat templates refuse a second system message and the developer role; the rest of
+    the changing text, verbatim, opens the first user message as a ``local_notice``, the person's own
+    content after its end line, since a template that wants alternating roles refuses a second user
+    turn as well (with no user message right after the system one the notice is a user message of
+    its own). The end line is one neither the moved text nor that message holds (``local_notice_end``;
+    ``end`` replays a sent one). Pure: the canonical messages are never mutated, so a round's copy
+    extends the last and a count reads the send.
+
+    Returns ``(messages, moved_blocks, notice)``. ``notice`` is the insertion fact, None when nothing
+    moved: ``{"message": 1, "part", "chars", "end"}``, the projected message the notice opened (or is),
+    how it entered that message's first text (``"lead"`` prefixed to it, ``"own"`` its own leading part,
+    ``"alone"`` a message of its own), the notice's length and its end line. The sender carries it on
+    the call's ``wire_layout`` to every reader of the sent copy, which never infers a notice from text
+    a record or task could quote.
+    """
+    found = _declared_leading(messages)
+    if found is None:
+        return messages, 0, None
+    leading, declared, content = found
+    kept = [copy.deepcopy(block) for block in content[:declared]]
+    tail = [block["text"] for block in content[declared:]]
+    bound = content[declared].get(STABLE_HEAD_KEY)
+    chars = bound.get("chars") if isinstance(bound, dict) else None
+    if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
+            and tail[0][:chars].strip()):
+        head = {"type": "text", "text": tail[0][:chars]}
+        if BLOCK_ROLE_KEY in content[declared]:  # C's head is still C
+            head[BLOCK_ROLE_KEY] = content[declared][BLOCK_ROLE_KEY]
+        kept.append(head)
+        tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
+    moved = [text for text in tail if text.strip()]
+    if not moved:
+        return messages, 0, None
+    system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
+    system["content"] = kept
+    body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
+    first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
+    notice = local_notice(body, end or local_notice_end(body, *_text_parts(first and first.get("content"))))
+    opened = None if first is None else _opened_by_notice(notice, first.get("content"))
+    if opened is None:
+        rest.insert(0, {"role": "user", "content": notice})
+    else:
+        rest[0] = {**first, "content": opened[0]}
+    placed = {"message": 1, "part": "alone" if opened is None else opened[1], "chars": len(notice),
+              "end": notice.rsplit("\n", 1)[1]}
+    return [system, *rest], len(moved), placed
+
+
+# The copy a strict chat template accepts (``alternating_turns``): two turns of one role become one with the separator
+# the canonical transcript already merges user content with (``loop_messages._append_or_merge_user_content``), and a
+# user turn that would follow another across a tool round gets an assistant turn of one ASCII space first (an empty one
+# is refused by 4 of 6 strict templates surveyed and by mistral-common; the space by none: council S4, 01.12.2026).
+TURN_SEPARATOR = "\n\n---\n\n"
+TURN_BRIDGE: Dict[str, Any] = {"role": "assistant", "content": " "}
+ALTERNATING_TURNS_KEY = "alternating_turns"  # ``wire_layout``'s fact of that copy: its merges and where its bridges stand
+# The fields an answer keeps the reasoning it retained in, by route: Chat's string, a native Ollama row's, a gateway's.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def _turn(message: Any) -> str:
+    """The turn a strict template counts ``message`` as: ``user``, ``assistant`` (an answer without calls), or ``""``
+    for what its check skips (tool results, a turn of calls, a system message)."""
+    role = message.get("role") if isinstance(message, dict) else None
+    return "user" if role == "user" else "assistant" if role == "assistant" and not message.get("tool_calls") else ""
+
+
+def _parts(content: Any) -> Optional[List[Any]]:
+    """``content`` as parts: a string is one text part; None for a shape no turn has."""
+    if content is None or isinstance(content, str):
+        return [{"type": "text", "text": content or ""}]
+    return copy.deepcopy(content) if isinstance(content, list) else None
+
+
+def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Two adjacent turns of one role as one, or None where they cannot be one. Strings join by ``TURN_SEPARATOR``;
+    else the parts stay parts, a separator part between them, an image in its place. A native Ollama row carrying
+    images (``llm_ollama_wire``) takes no later text, which Ollama would print before its images. The later turn's
+    images and seal mark stay with the text they followed. Two answers keep the reasoning each retained, in order,
+    in the field the route carries it in (strings joined by a blank line); a pair whose reasoning is no string
+    (a gateway's list) is never one turn, so nothing it retained is dropped, nor is a pair that names different
+    participants (``name``): each keeps its own row."""
+    first, second = earlier.get("content"), later.get("content")
+    if "images" in earlier or earlier.get("name") != later.get("name"):
+        return None
+    thought = {}
+    for key in _REASONING_FIELDS:
+        values = [row[key] for row in (earlier, later) if row.get(key) not in (None, "")]
+        if values and not all(isinstance(value, str) for value in values):
+            return None
+        if values:
+            thought[key] = "\n\n".join(values)
+    if (first is None or isinstance(first, str)) and (second is None or isinstance(second, str)):
+        content: Any = (first or "") + TURN_SEPARATOR + (second or "")
+    else:
+        head, tail = _parts(first), _parts(second)
+        if head is None or tail is None:
+            return None
+        content = [*head, {"type": "text", "text": TURN_SEPARATOR}, *tail]
+    return {**earlier, "content": content, **{key: copy.deepcopy(later[key]) for key in ("images", "cache_control")
+                                              if key in later}, **thought}
+
+
+def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
+    """The send copy of ``messages`` whose turns alternate as a strict chat template requires; ``(messages, fact)``.
+
+    Strict templates (old Mistral GGUF copies, Ministral 3, Devstral 2, Mistral Nemo) count user turns and answers
+    without calls, skipping tool results and turns of calls, and raise unless they alternate from a user turn. Two
+    adjacent user turns become one (Main's task, facts, the owner's words and the clock line, each verbatim with its
+    header), so do two adjacent answers (host receipts, ``tools/owner_delivery.py``), and a user turn that would follow
+    another across a tool round gets ``TURN_BRIDGE`` before it; nothing is ever written into a tool result, so a
+    template that prints the system message only inside a final user turn keeps it (Nemo). A turn of a shape no turn
+    has, or after a native row with images, is bridged instead of merged. Roles, order and every text stay; no user
+    turn is invented. Pure, idempotent, and unchanged input comes back as the same list: the canonical transcript is
+    never touched. ``fact``: ``user_merges``, ``assistant_merges``, and the indices in the copy of the turns it joined
+    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole."""
+    out: List[Any] = []
+    fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "joined": [], "bridges": []}
+    last = ""
+    for message in messages:
+        turn = _turn(message)
+        if turn and turn == last:
+            joined = _joined(out[-1], message) if _turn(out[-1]) == turn else None
+            if joined is not None:
+                out[-1] = joined
+                fact[f"{turn}_merges"] += 1
+                fact["joined"] += [] if fact["joined"][-1:] == [len(out) - 1] else [len(out) - 1]
+                continue
+            if turn == "user":
+                fact["bridges"].append(len(out))
+                out.append(dict(TURN_BRIDGE))
+        out.append(message)
+        last = turn or last
+    changed = fact["user_merges"] or fact["assistant_merges"] or fact["bridges"]
+    return (out if changed else messages), fact
+
+
 def project_declared_system_prefix(
     target: Dict[str, Any], messages: List[Dict[str, Any]], *, keep_marked: bool = False,
 ) -> List[Dict[str, Any]]:
@@ -183,6 +572,7 @@ def project_declared_system_prefix(
     cached prefix only up to the end of the leading system group.
     """
     projected, moved_blocks = split_leading_system_prefix(messages, keep_marked=keep_marked)
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape
     if moved_blocks:
         target["wire_layout"] = {"system_prefix_split": True, "moved_blocks": moved_blocks}
     return projected
@@ -245,67 +635,89 @@ def reset_native_payload(payload: dict, route: dict, *, source: str, model: str,
     return updated, changed, surface
 
 
+def whole_system_blocks(blocks: Any, parts: Any) -> Any:
+    """Sent system ``blocks`` with each block its assembler made whole again, where the send's own record says which of
+    them hold it (``wire_layout["system_parts"]``, ``_cache_declared_system_context``); as sent without that record."""
+    try:
+        return [{"type": "text", "text": "".join(blocks[at]["text"] for at in held)} for held in parts] if parts else blocks
+    except (IndexError, KeyError, TypeError):
+        return blocks
+
+
 class _MessageShapingMixin:
     """Send-copy message transforms and reasoning-artifact predicates."""
 
     @classmethod
-    def _cache_declared_system_context(cls, source: List[Dict[str, Any]], payload: Dict[str, Any]) -> None:
-        """Use a spare Anthropic breakpoint for Main's complete starting context.
+    def _cache_declared_system_context(cls, source: List[Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Lay out Main's declared starting context for a cache read by explicit breakpoints.
 
-        A rolling history entry cannot preserve the unmarked system tail after
-        compaction. Keep the declared governance/memory endpoints and the rolling
-        one; C takes priority over the finalizer's optional tools-only endpoint.
-        No spare slot (e.g. a full separate handbook) means no change. Unsealed
-        prompts stay unchanged: caching their previously uncached C would buy a
-        write rather than merely split an already-cached prefix.
+        The provider serves the longest beginning some earlier request marked and writes everything after it again, so
+        each of its four breakpoints stands where a later request most likely still agrees: the end of governance (A),
+        one boundary inside what works share, the end of the system context (C) and the transcript's rolling row (T,
+        ``context_fit.seal_task_transcript``). Only this fresh payload is laid out: the canonical message keeps its one
+        order, every other route its own copy, and no text is added, dropped or changed.
 
-        Where C takes the slot and resident memory's block declares its shared head
-        (``SHARED_HEAD_KEY``), that block is sent as two text blocks, head then story,
-        whose texts concatenate to its bytes. It keeps its one breakpoint: at the end
-        of the head when the story was narrowed for this work (another work usually
-        repeats the head and seldom the narrowed story), at its own end when the
-        story is whole (a head entry another work wrote is still read from there,
-        one position back). The narrowed place has a price: a request whose C moved
-        under the same narrowed story, and a work whose story was narrowed to the
-        very bytes of another's, read to the head and write that story again.
-        Nothing is added: never a fifth breakpoint.
+        Resident memory declares the head every work repeats (``SHARED_HEAD_KEY``) and is sent as two blocks, head then
+        story. A story narrowed for this work is seldom another's, so the changing block's own common opening
+        (``COMMON_HEAD_KEY``, K) goes before it: A, head, K, story, rest. The shared boundary then moves once. A work's
+        first request on a route (its record of answered sends, bound with Main's attempt, else no answer in view) marks
+        the head, which another start still reads after K was rewritten; every later one marks K, when the rolling row
+        already serves those bytes and the entry costs no write, so the next start finds it.
+        Without a declared K the order stays canonical and the mark stands at the head's end; with a whole story it
+        stands at the story's own, the head another work wrote still being read one position back.
 
-        Called only by direct/OR Anthropic builders on their fresh payload, before
-        TTL finalization. The original transcript and native replay receipts are
-        never copied through a different lane's metadata scrubber here.
+        C is marked beside T. A size-refused retry with no room for another round (``loop_messages.seal_refused_retry``)
+        goes without both and keeps A and the shared boundary, whose entries other works read. A separate required
+        handbook takes the spare breakpoint: nothing moves then, and there is never a fifth.
+
+        Called only by the direct and OpenRouter Anthropic builders on their payload, before TTL finalization; native
+        replay receipts never pass another lane's metadata scrubber here. Returns the sent shape for
+        ``target["wire_layout"]``: which sent blocks hold each canonical one, in order (``system_parts``).
         """
-        if not source or source[0].get("role") != "system":
-            return
-        leading = source[0]
-        declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
-        content = leading.get("content")
-        if (not isinstance(declared, int) or declared < 1 or not isinstance(content, list)
-                or len(content) <= declared or not all(
+        leading = source[0] if source else {}
+        declared, content = leading.get(STABLE_PREFIX_BLOCKS_KEY), leading.get("content")
+        if (leading.get("role") != "system" or not isinstance(declared, int) or declared < 1
+                or not isinstance(content, list) or len(content) <= declared or not all(
                     isinstance(block, dict) and block.get("type") == "text"
                     and isinstance(block.get("text"), str) for block in content)
                 or not content[-1]["text"].strip()):
-            return
-        if not any(message.get("role") in {"user", "tool"}
-                   and isinstance(message.get("cache_control"), dict) for message in source):
-            return
+            return {}
         blocks = payload.get("system")
         if blocks is None:
             messages = payload.get("messages") or []
             blocks = messages[0].get("content") if messages and messages[0].get("role") == "system" else None
-        if (not isinstance(blocks, list) or not blocks or not isinstance(blocks[-1], dict)
-                or blocks[-1].get("text") != content[-1]["text"]
+        if (not isinstance(blocks, list) or not all(isinstance(block, dict) for block in blocks)
+                or [block.get("text") for block in blocks] != [block["text"] for block in content]
                 or isinstance(blocks[-1].get("cache_control"), dict)
-                or len(cls._payload_cache_breakpoints(payload)) >= cls._MAX_CACHE_BREAKPOINTS):
-            return
-        blocks[-1]["cache_control"] = {"type": "ephemeral"}
-        memory, sent = content[-2], blocks[-2] if len(blocks) > 1 else None
-        shared = memory.get(SHARED_HEAD_KEY)
+                or sum(isinstance(block.get("cache_control"), dict) for block in blocks) > cls._MAX_CACHE_BREAKPOINTS - 2):
+            return {}
+        prefix = getattr(current_physical_attempt_context(), "prefix", None) or {}
+        rolling = any(message.get("role") in {"user", "tool"} and isinstance(message.get("cache_control"), dict)
+                      for message in source)
+        if rolling and len(cls._payload_cache_breakpoints(payload)) < cls._MAX_CACHE_BREAKPOINTS:
+            blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        memory, changing = content[-2]["text"], content[-1]["text"]
+        shared, common = content[-2].get(SHARED_HEAD_KEY), content[-1].get(COMMON_HEAD_KEY)
         at = shared.get("chars") if isinstance(shared, dict) else None
-        if (isinstance(at, int) and isinstance(sent, dict) and isinstance(sent.get("cache_control"), dict)
-                and sent.get("text") == memory["text"] and 0 < at < len(memory["text"])):
-            parts = [{"type": "text", "text": memory["text"][:at]}, {"type": "text", "text": memory["text"][at:]}]
-            parts[bool(shared.get("story_whole"))]["cache_control"] = sent["cache_control"]
-            blocks[-2:-1] = parts
+        mark = blocks[-2].get("cache_control")
+        if not isinstance(at, int) or not 0 < at < len(memory) or not isinstance(mark, dict):
+            return {}
+        first = len(content) - 2
+        head, story = ({"type": "text", "text": text} for text in (memory[:at], memory[at:]))
+        upto = common.get("chars") if isinstance(common, dict) and not shared.get("story_whole") else None
+        if isinstance(upto, int) and 0 < upto < len(changing) and changing[:upto].strip() and changing[upto:].strip():
+            opening = {"type": "text", "text": changing[:upto]}
+            departs = prefix.get("departs")
+            later = departs not in {"first", "route"} if departs not in {None, "unrecorded"} else any(
+                message.get("role") == "assistant" for message in source[1:])  # without the route's record
+            (opening if later else head)["cache_control"] = mark
+            blocks[-2:] = [head, opening, story, {**blocks[-1], "text": changing[upto:]}]
+            parts = [[first, first + 2], [first + 1, first + 3]]
+        else:
+            (story if shared.get("story_whole") else head)["cache_control"] = mark
+            blocks[-2:-1] = [head, story]
+            parts = [[first, first + 1], [first + 2]]
+        return {"system_parts": [*([index] for index in range(first)), *parts]}
 
     @classmethod
     def _copy_messages_with_cache_policy(
@@ -316,9 +728,13 @@ class _MessageShapingMixin:
         flatten_tool_content_blocks: bool,
         flatten_non_user_content_blocks: bool = False,
         allow_cache_ttl: bool = False,
+        tool_cache_boundary: bool = True,
     ) -> List[Dict[str, Any]]:
+        """``tool_cache_boundary=False``: a tool row's seal mark is dropped, never rendered, so its content keeps the
+        string the flattening gives it (a server that reads no cache hints and whose template prints the content)."""
         cleaned = scrub_native_custody(messages)
-        sealed = allow_message_cache_control and any(isinstance(m.get("cache_control"), dict) for m in cleaned)
+        own = (getattr(current_physical_attempt_context(), "prefix", None) or {}).get("bare_retry")  # Main's tight retry
+        sealed = allow_message_cache_control and (own or any(isinstance(m.get("cache_control"), dict) for m in cleaned))
         for msg in cleaned:
             for key in ("acceptance_observation", "_acceptance_observation", "review_feedback", DISPLAY_KEY,
                         STABLE_PREFIX_BLOCKS_KEY, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
@@ -326,11 +742,9 @@ class _MessageShapingMixin:
                 msg.pop(key, None)
             msg.pop("nativeContinuation", None)
             boundary = msg.pop("cache_control", None)
-            # Keep user block boundaries stable after the rolling mark moves.
-            # A live OpenRouter/Anthropic probe (2026-10-21) reused the tool prefix
-            # but rewrote each tool-free tail when its former marked list became
-            # a string; consistent send-copy blocks restored growing cache reads.
-            # Unsealed caller prompts and marker-free lanes retain their shape.
+            # User block boundaries stay as the rolling mark moves (a live OpenRouter/Anthropic probe, 2026-10-21, saw
+            # a tail rewritten when its marked list became a string) and on Main's size-refused retry without it
+            # (``bare_retry``, ``seal_refused_retry``); other unmarked prompts and marker-free lanes keep theirs.
             if sealed and msg.get("role") == "user" and isinstance(msg.get("content"), str) and msg["content"].strip():
                 msg["content"] = [{"type": "text", "text": msg["content"]}]
             role = msg.get("role")
@@ -344,7 +758,8 @@ class _MessageShapingMixin:
                     block.get("text", "") if isinstance(block, dict) else str(block)
                     for block in msg["content"]
                 )
-            if allow_message_cache_control and isinstance(boundary, dict) and role in {"user", "tool"}:
+            if (allow_message_cache_control and isinstance(boundary, dict)
+                    and (role == "user" or role == "tool" and tool_cache_boundary)):
                 msg["content"] = cls._content_with_cache_boundary(msg.get("content"), boundary)
             content = msg.get("content")
             if not isinstance(content, list):
@@ -391,16 +806,14 @@ class _MessageShapingMixin:
         deep copy; the canonical transcript is untouched.
 
         ``reasoning_content`` is the OpenAI-compatible direct-provider field name
-        (GLM / Z.AI / cloud.ru Foundation Models, legacy vLLM) — distinct from the
-        OpenRouter/Anthropic ``reasoning``/``reasoning_details`` shapes. Strict
-        OpenAI-compatible servers (vLLM/SGLang) reject an echoed ``reasoning_content``
-        with HTTP 400 ``Extra inputs are not permitted``, so it must be scrubbed on
-        the cloudru / openai-compatible / local lanes too. DeepSeek is the third
-        class — a server that REQUIRES its own echo (tool-bearing requests 400
-        without the previous turns' ``reasoning_content``) — so its lane passes
-        ``keep_reasoning_content=True`` to retain that one field while every
-        other round-trip artifact is still stripped. Direct MiniMax retains both
-        ``reasoning_details`` and ``reasoning_content`` for same-route continuation,
+        (GLM / Z.AI / cloud.ru Foundation Models, llama.cpp, vLLM, SGLang) — distinct
+        from the OpenRouter/Anthropic ``reasoning``/``reasoning_details`` shapes.
+        Direct cloudru, Z.ai, OpenAI and built-in local lanes scrub it by default.
+        Generic ``openai-compatible`` retains string ``reasoning_content`` on same-route
+        continuation and lets ``request_wire_recovery`` drop ``messages.reasoning_content``
+        if a strict server rejects it with 400/422. DeepSeek REQUIRES its own echo
+        (tool-bearing requests 400 without the previous turns' ``reasoning_content``),
+        and direct MiniMax retains both ``reasoning_details`` and ``reasoning_content``
         without converting either carrier. Cross-family switches still scrub them
         (``sanitize_reasoning_on_model_switch``); retention alone proves no
         cross-route portability."""
@@ -624,7 +1037,10 @@ class _MessageShapingMixin:
         the FAMILY produces (and alone can validate) a thinking-block signature."""
         norm = (normalize_model_identity(str(model or "")) or str(model or "")).strip().lower().lstrip("~")
         if "/" in norm:
-            return norm.split("/", 1)[0]
+            prefix = norm.split("/", 1)[0]
+            if prefix == "openai-compatible" or prefix.startswith("openai-compatible@"):
+                return norm
+            return prefix
         return norm
 
     @classmethod

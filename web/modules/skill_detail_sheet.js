@@ -5,6 +5,7 @@
 // so while it does. Close, Escape and the backdrop return focus to the opener.
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { disposeNotices } from './toast.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
@@ -111,7 +112,7 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
                 <div class="document-reader-meta">${catalogWhoHtml(item, { version: true })}${popularity ? ` · ${escapeHtml(popularity)}` : ''}</div>
             </div>
             <div class="document-reader-actions" data-sheet-actions>${actionsHtml}</div>
-            <button type="button" class="btn btn-default document-reader-close" data-sheet-close>Close</button>
+            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-sheet-close aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
         </div>
         <div class="document-reader-body skills-sheet-body scroll-fade-y is-quiet-focus" tabindex="-1" data-sheet-body><section class="skills-sheet-section" data-sheet-places hidden></section><section class="skills-sheet-section" data-sheet-sign-ins hidden></section><div class="skills-sheet-content" data-sheet-content></div></div>
     </div>`;

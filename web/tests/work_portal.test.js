@@ -11,7 +11,8 @@ import { createWorkPortals } from '../modules/work_portal.js';
 import { closeTaskControlMenu } from '../modules/task_control_menu.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
-import { projection, room as serverRoom, SERVER_CASES, work as fixtureWork } from './work_fixture.js';
+import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
+import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 
 const originalQuery = ElementStub.prototype.querySelector;
 after(() => { ElementStub.prototype.querySelector = originalQuery; });
@@ -190,31 +191,55 @@ test('conversion leaves Main controls available and a concurrent binding survive
 });
 
 test('a naming refusal shows the server\'s one sentence and leaves the card and its button for a retry', async () => {
-    const sentences = {
-        project_name_unavailable: 'The naming model gave no title, so the work stayed in Main. Press Turn into project to try again.',
-        project_name_source_unavailable: 'This work couldn\'t be named automatically, so it stayed in Main.',
-    };
+    const sentences = SERVER_NAMING_REFUSALS; // every typed refusal the server can send, as it words it (the shared fixture)
+    const russian = 'Модель, называющая проекты, недоступна, поэтому работа осталась в Main.';
     const toasts = (text) => {
         const found = [];
         const walk = (node) => { for (const child of node.children || []) { if (child.textContent === text) found.push(child); walk(child); } };
         walk(document.body);
         return found;
     };
+    const everyToast = () => {
+        const found = [];
+        const walk = (node) => { for (const child of node.children || []) { if (child.textContent) found.push(child.textContent); walk(child); } };
+        walk(document.body);
+        return found;
+    };
+    setMissTransport(() => Promise.resolve(null));
     for (const [reason, sentence] of Object.entries(sentences)) {
-        const f = fixture({ conversion: async () => ({ ok: false, status: 409, json: async () => ({ error: sentence, reason_code: reason }) }) });
-        const restore = quietToasts();
-        try {
-            f.narrate('w-1', 'Reading the harbor map.');
-            const node = f.card('w-1');
-            clickControl(node.querySelector('[data-turn-into-project]'));
-            await settle();
-            assert.equal(toasts(sentence).length, 1, `${reason}: the sentence the server wrote, as written`);
-            assert.equal(f.card('w-1'), node, 'the card stays in Main');
-            const again = node.querySelector('[data-turn-into-project]');
-            assert.ok(again && !again.disabled, 'the existing button is available again');
-            assert.equal(again.textContent, 'Turn into project');
-            assert.equal(node.dataset.projectCreating, undefined);
-        } finally { restore(); f.close(); }
+        // The sentence is the server's, read through the one `tr` seam under the card's own code: an English client
+        // shows it as written; a translated one shows its entry, or the server's English while it is reported missing.
+        for (const language of ['english', 'translated', 'missing']) {
+            const code = `${CODE_PREFIX}task.card.project_refused.${reason}`;
+            applyPayload(language === 'english' ? { language: '', english: true, revision: 0, entries: {} }
+                : { language: 'ru', english: false, revision: 1, entries: language === 'translated' ? { [code]: { text: russian } } : {} });
+            const sent = [];
+            const f = fixture({ conversion: async (init) => { sent.push(init); return { ok: false, status: 409,
+                json: async () => ({ error: sentence, reason_code: reason }) }; } });
+            const restore = quietToasts();
+            try {
+                f.narrate('w-1', 'Reading the harbor map.');
+                const node = f.card('w-1');
+                clickControl(node.querySelector('[data-turn-into-project]'));
+                await settle();
+                const shown = language === 'translated' ? russian : sentence;
+                assert.equal(toasts(shown).length, 1, `${reason} (${language}): the sentence the server wrote, as written or as translated`);
+                assert.equal(toasts(language === 'translated' ? sentence : russian).length, 0, `${reason} (${language}): one text only`);
+                assert.ok(!everyToast().some((text) => text.startsWith('Project conversion not confirmed')),
+                    `${reason}: a typed refusal is no unknown outcome`);
+                assert.deepEqual(pendingMisses().filter((key) => key === code), language === 'missing' ? [code] : [],
+                    `${reason} (${language}): a sentence the memory lacks is reported once, by the card's own code`);
+                assert.equal(sent.length, 1, `${reason} (${language}): one request; nothing retries by itself`);
+                assert.equal(f.card('w-1'), node, 'the card stays in Main');
+                const again = node.querySelector('[data-turn-into-project]');
+                assert.ok(again && !again.disabled, 'the existing button is available again');
+                assert.equal(again.textContent, 'Turn into project');
+                assert.equal(node.dataset.projectCreating, undefined);
+                clickControl(again);
+                await settle();
+                assert.equal(sent.length, 2, `${reason} (${language}): the explicit press is the only retry`);
+            } finally { restore(); f.close(); flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} }); }
+        }
     }
 });
 

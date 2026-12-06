@@ -22,6 +22,8 @@ def test_agent_context_budget_values_pinned():
     # turn and a helper leave one (owner decision 2026-10-29, question 3 = A).
     assert cb.OWNER_LOW_TARGET_TOKENS == 250_000
     assert cb.OWNER_NANO_TARGET_TOKENS == 85_000
+    # Main's reply (#4392): the reserve Low and Max fit with, and the most any Main request asks for.
+    assert (cb.MAIN_REPLY_RESERVE_TOKENS, cb.MAIN_REPLY_CEILING_TOKENS) == (65_536, 131_072)
     assert cb.start_room_levels("integrator") == 2
     assert cb.start_room_levels("consciousness") == cb.start_room_levels("consciousness", direct_chat=True) == 1
     assert cb.start_room_levels("integrator", direct_chat=True) == cb.start_room_levels("presence") == 1
@@ -34,6 +36,8 @@ def test_agent_context_budget_values_pinned():
     # Structural low-water divisor of the automatic reclaim pass (12.5 % of the
     # binding boundary): a disclosed design choice, not a setting.
     assert cb.RECLAIM_LOW_WATER_DIVISOR == 8
+    # The room that makes a size-refused retry's long cached tail worth its price: half the reply reserve.
+    assert cb.REFUSED_RETRY_ROOM_TOKENS == 32_768 == cb.MAIN_REPLY_RESERVE_TOKENS // 2
 
 
 def test_reclaim_low_water_divisor_is_one_constant_read_at_call_time(monkeypatch):

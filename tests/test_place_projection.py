@@ -472,10 +472,12 @@ def test_owner_views_keep_manifest_labels_safety_and_accounts_without_identity(c
 ])
 def test_model_route_is_shared_by_brief_full_and_inspect(tmp_path, monkeypatch, place_model, circle_model,
                                                        consciousness_model, value, layer, local):
-    monkeypatch.setattr("ouroboros.route_choice.runtime_setting", lambda key, default="": {
-        "OUROBOROS_MODEL_CONSCIOUSNESS": consciousness_model, "OUROBOROS_MODEL_LIGHT": "light/model",
-        "USE_LOCAL_LIGHT": "true"}.get(key, default))
-    monkeypatch.setattr("ouroboros.model_slots._main_model", lambda: "main/model")
+    from tests._shared import saved_settings
+
+    # The saved settings a place's route resolves through, read live: Light on its own box, the rest not.
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="main/model", OUROBOROS_MODEL_CONSCIOUSNESS=consciousness_model,
+                   OUROBOROS_MODEL_LIGHT="light/model", USE_LOCAL_LIGHT=True, USE_LOCAL_MAIN=False,
+                   USE_LOCAL_CONSCIOUSNESS=False)
     monkeypatch.setattr(projection, "place_declarations", lambda _root: [])
     place = places.connect_place(tmp_path, connector="bridge", provider="chat")
     place = places.edit_place(tmp_path, place.place_id, "set_model", author="owner", model=place_model)

@@ -223,8 +223,9 @@ def test_owner_wait_restoration_uses_its_existing_settlement_owner(restart_case,
 
 @pytest.mark.parametrize("change", ["none", "foreign_transaction", "unreadable_result"])
 def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, monkeypatch, change):  # noqa: F811
-    from ouroboros import projects_registry as registry
     from supervisor import update_merge
+    from supervisor.terminal_delivery import pending_deliveries
+    from tests._bindings import break_bindings, heal_bindings
     from tests.test_project_authority_outages import _resolver, _acknowledged_resolver_restart
 
     monkeypatch.setattr(workers, "ensure_worker_pool_started", lambda **_kw: True)
@@ -233,9 +234,7 @@ def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, 
     assert queue.persist_queue_snapshot()
     _acknowledged_resolver_restart(host.root, queue.PENDING)
     write_task_result(host.root, task["id"], "scheduled", admitted_dispatch="possible")
-    bindings = registry._bindings_path(host.root)
-    bindings.parent.mkdir(parents=True, exist_ok=True)
-    bindings.write_text("{torn")
+    break_bindings(host.root)
     queue.PENDING.clear()
     assert queue.restore_pending_from_snapshot() == 1
     assert update_merge.enqueue_assisted_resolution_task(tx) == task["id"]
@@ -249,10 +248,15 @@ def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, 
     expiry.reap()
     assert not queue.RUNNING and not host.attempts
     if change == "none":
+        # The deadline settles while the bindings cannot be read: its answer is owed at the task's own chat as its
+        # unbound address (``terminal_delivery.send_address``), and the send seam's strict room read holds it owed
+        # until the bindings name its room (``message_bus.send_with_budget``).
         assert not queue.PENDING
         assert load_task_result(host.root, task["id"])["reason_code"] == "deadline"
+        assert [row["task_id"] for row in pending_deliveries(host.root)] == [task["id"]]
     else:
         assert queue.PENDING == [task] and not expiry.frames
+    heal_bindings(host.root)
 
 
 def test_spent_owner_wait_after_mark_retains_custody_until_its_owner_settles(restart_case, expiry, monkeypatch):  # noqa: F811

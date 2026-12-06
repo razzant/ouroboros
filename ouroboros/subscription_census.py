@@ -359,10 +359,16 @@ def _refresh(stop: Callable[[], bool], root: Any) -> str:
         return "no_engine"  # never provisioned: nothing is read and no file appears
     started = time.time()
     revision = claudexor_accounts.account_read_revision()
-    payload = claudexor_passive._quota_payload()  # discovery, roster and one quota epoch; no handshake or refresh
+    # dispatch() already unlinked REQUEST_FILE: read fresh rather than joining a poll begun before a limit request.
+    payload = claudexor_passive._quota_payload(join=False)
     if stop():
         return "stopped"
     now, reads = time.time(), _mapping(payload.get("reads"))
+    if (claudexor_accounts.account_read_revision() != revision
+            and reads.get("accounts") == "not_read"
+            and reads.get("quota") == "ok"
+            and "discovery" not in _mapping(payload.get("read_errors"))):
+        return "roster_changed"
     if reads.get("accounts") == "ok" and next(_subscription_profiles(payload), None) is None:
         families: Optional[Dict[str, Any]] = {}  # the roster answered: no subscription account, whatever the quota
     elif reads.get("accounts") != "ok" or reads.get("quota") != "ok":

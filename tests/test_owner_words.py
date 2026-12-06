@@ -19,6 +19,7 @@ from ouroboros.owner_mailbox import (KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ
                                      write_owner_message, write_task_message)
 from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.tools.tool_context import ToolContext
+from tests._bindings import load_bindings, save_bindings
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ROOT = "root0001"
@@ -86,11 +87,13 @@ def _annotate(tmp_path, client_id, *, action="promote_chat_to_task", status="sch
 
 
 def _bind(tmp_path, task_id=ROOT, **origin):
-    path = tmp_path / "state" / "project_task_bindings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"bindings": {}}
+    """A binding row exactly as written (its retained copy included), beside the rows the store already holds."""
+    from ouroboros import store_bindings
+
+    store_bindings.prepare(tmp_path)  # the store and its tables, as the first bind of a fresh root makes them
+    data = load_bindings(tmp_path)
     data["bindings"][task_id] = {"task_id": task_id, "project_id": "p", "project_chat_id": -7, **origin}
-    path.write_text(json.dumps(data), encoding="utf-8")
+    save_bindings(tmp_path, data)
 
 
 def _texts(rows):
@@ -172,11 +175,13 @@ def test_schedule_never_reads_dialogue_and_a_render_reads_the_room_once(tmp_path
     import ouroboros.dialogue_store as ds
     import ouroboros.project_dialogue as project_dialogue
 
+    # Arranged before the refusal: the first bind of a fresh root creates its current store, and that first-touch
+    # import (the boot's job on an install) reads the dialogue store's probes; the claims below are about the run.
+    room = _project(tmp_path)
     refuse = _raising(AssertionError("the dialogue store was read"))
     for module, name in ((ds, "iter_probes"), (ds, "annotation_sources"), (project_dialogue, "resolve_owner_message_source"),
                          (chat_chain, "room_rows"), (project_dialogue, "project_origin_rows")):
         monkeypatch.setattr(module, name, refuse)
-    room = _project(tmp_path)
     ref = build_owner_message_ref(chat_id=room, client_message_id="msg-9", ts=TS, text="Go")
     ctx = _ctx(tmp_path, metadata={"origin_message_ref": ref, "root_task_id": ROOT},
                directives=[{"source": "initial_user", "content": "Go"}, {"source": "owner_mailbox", "content": "On"}])
@@ -281,10 +286,13 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     _drain_incoming_messages(messages, incoming, tmp_path, "main0001", None, set(), owner_ctx=root)
     quoted = _in_row("Quoted by the teller", "cm-relay", ts=_at(5))
     inject_relay(root, {"owner_rows": [quoted], "text": "note", "relay": {"relay_id": "r1"}, "source_task_id": "t"}, messages)
+    from ouroboros.answer_facts import unrecorded_entry_text
+    from ouroboros.presence_runner import presence_chat_id
+
+    legacy_form = unrecorded_entry_text("Save")
     received = {row["content"]: row.get("received") for row in root._owner_directives}
     assert all(received[text] for text in ("Undated payload", "Plain direct text", "Mailbox only",
-                                           "typed into the card", "Place words mid-turn"))
-    from ouroboros.presence_runner import presence_chat_id
+                                           legacy_form, "Place words mid-turn"))
     rows = [row for row in ow.work_words(root)[0] if row["source"] != ow.REPLY_TARGET]
     assert _stamps(rows) == [
         ("ctx", "chat 1 / cm-door", _at(1), "Build it"),
@@ -294,8 +302,17 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
         ("ctx", "chat 1 / cm-mail", _at(2), "Add charts"),
         ("ctx", "msg mail-2", f"received {received['Mailbox only']}", "Mailbox only"),
         ("ctx", "chat 1 / cm-ans", _at(3), PRESSED.format("1. Publish it")),  # a press: an act, never words
-        ("ctx", "msg card-1", f"received {received['typed into the card']}", "typed into the card"),
+        ("ctx", "msg card-1", f"received {received[legacy_form]}", legacy_form),
         ("ctx", "chat 1 / cm-relay", _at(5), "Quoted by the teller")]
+    [form] = [row for row in rows if row["ref"] == "msg card-1"]
+    assert form["source"] == "owner_card_input"
+    # Its snapshot kept values, so it reads as a form (``card_store.press_snapshot``), as ``legacy_form`` says: the fact
+    # carries that kind for its readers (``answer_facts.card_reference``), never words.
+    assert form["answer_input"] == {"source_task_id": "chart-maker", "card_id": "card_7777777777777777",
+                                    "reply_address": "card card_7777777777777777 of task chart-maker",
+                                    "pressed_label": "Save", "submitted_values": {"caption": "typed into the card"},
+                                    "form": True}
+    assert not ow.owner_words_contain(root, "typed into the card")
     assert ow.render_owner_words(rows, audience="child").count("[received ") == 4
     place = [item for item in root._owner_directives if item.get("content") == "Place words mid-turn"]
     assert [(item["source"], item.get("msg_id"), item.get("carried")) for item in place] == [
@@ -556,7 +573,7 @@ def test_history_carriers_fall_through_in_order(tmp_path):
     assert (_texts(rows), rows[0]["carrier"], absent) == (["origin text"], "origin_message", "")
     rows, _ = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
     assert (_texts(rows), rows[0]["carrier"]) == (["binding text"], "binding")
-    (tmp_path / "state" / "project_task_bindings.json").unlink()
+    save_bindings(tmp_path, {"bindings": {}})  # the binding gone: no row, the next carrier speaks
     rows, _ = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
     assert (_texts(rows), rows[0]["carrier"], rows[0]["source"]) == (["annotated text"], "annotation",
                                                                      "promote_chat_to_task")
@@ -588,6 +605,30 @@ def test_manual_target_annotation_is_not_a_carrier(tmp_path):
     assert ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT}) == ([], ow.NOT_RECORDED)
     _annotate(tmp_path, "msg-s", action="steer_task", status="delivered", token="t2")
     assert _texts(ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})[0]) == ["Steer this"]
+
+
+def test_annotation_carrier_places_only_candidate_messages_and_keeps_distinct_acts(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store as ds
+
+    _chat(tmp_path, _in_row("Keep these words", "msg-keep"), _in_row("Moved", "msg-moved"),
+          _in_row("Foreign", "msg-foreign"))
+    _annotate(tmp_path, "msg-keep", action="steer_task", status="delivered", token="keep")
+    _annotate(tmp_path, "msg-keep", target="other", token="later")
+    _annotate(tmp_path, "msg-moved", token="move")
+    _annotate(tmp_path, "msg-moved", target="other", token="move")
+    _annotate(tmp_path, "msg-foreign", target="other")
+    asked, real = [], ds.annotation_sources
+
+    def resolving(root, ids):
+        asked.append(set(ids))
+        return real(root, ids)
+
+    monkeypatch.setattr(ds, "annotation_sources", resolving)
+    rows, absent = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
+    assert absent == ""
+    assert [(row["text"], row["carrier"], row["source"]) for row in rows] == [
+        ("Keep these words", "annotation", "steer_task")]
+    assert asked == [{"msg-keep", "msg-moved"}]
 
 
 def test_annotation_counts_only_through_an_inbound_row(tmp_path):
@@ -808,3 +849,26 @@ def test_a_displaced_row_with_a_full_identity_never_takes_another_rows_files_by_
     assert text.count("read_file(root='artifact_store', path='attachments/") == 2
     store = task_artifact_dir_path(tmp_path, "birth-exact") / "attachments"
     assert sorted(path.read_bytes() for path in store.iterdir()) == [b"other", b"third"]
+
+
+def test_an_absence_is_never_claimed_beside_a_coverage_gap():
+    """A gap says the coverage is unknown: no "No words ... recorded" beside it; without one the marker stands."""
+    assert "No words of my human are recorded" in ow.render_owner_words([], ow.NOT_RECORDED, audience="reviewer")
+    text = ow.render_owner_words([], ow.NOT_RECORDED, audience="reviewer", gaps=["[Host fact: a room could not be read]"])
+    assert "No words of my human" not in text and "could not be read" in text
+
+
+def test_a_damaged_binding_copy_makes_the_words_unknown_never_absent(tmp_path):
+    from ouroboros import store
+    from ouroboros.store import StoreError
+
+    text = "Build the fictional kiln log"
+    ref = build_owner_message_ref(chat_id=1, client_message_id="o-kiln", ts="2026-12-01T00:00:00+00:00", text=text)
+    save_bindings(tmp_path, {"bindings": {"kiln": {"task_id": "kiln", "project_id": "alpha", "project_chat_id": 7,
+                                                   "bound_at": "2026-12-01T00:00:01Z", "source_ref": ref, "source_text": text}}})
+    record = {"id": "kiln", "root_task_id": "kiln"}
+    ow.task_owner_words(tmp_path, "kiln", task=record)  # readable: no raise
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    with pytest.raises(StoreError, match="missing or damaged"):
+        ow.task_owner_words(tmp_path, "kiln", task=record)

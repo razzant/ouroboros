@@ -829,7 +829,7 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     name B under its own identity, with B's files and surface or their absence; A and C keep theirs."""
     from ouroboros.owner_relay import owner_row_address, owner_row_source
     from ouroboros.project_dialogue import latest_chat_annotations
-    from ouroboros.projects_registry import project_task_bindings
+    from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.tools.control import _start_task
     from supervisor.continuation_admission import admit_continuation
 
@@ -850,7 +850,7 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     assert (root["origin_message_ref"], root["origin_message_text"]) == (ref_b, authored)
     assert root["metadata"].get("client_surface") == (b.get("client_surface") or None)
     assert [row.get("label") for row in root.get("attachments") or []] == (["seed-counts.csv"] if b.get("attachments") else [])
-    binding = project_task_bindings(tmp_path)[root["id"]]
+    binding = project_binding_for_task(tmp_path, root["id"])
     assert (binding["source_ref"], binding["source_text"]) == (ref_b, words_b)
     assert binding.get("source_text_placeholder") is (True if shape == "file_only" else None)
     corpus = [(row["source"], row.get("client_message_id"), row["content"]) for row in root["metadata"]["owner_corpus"]]
@@ -944,7 +944,7 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
     assert answer["reply_to"]["address"] == owner_row_address(c) and answer["reply_to"]["snippet"] == answer_words
     assert (answer["reply_to"]["role"], answer["reply_to"]["author_label"]) == ("system", "You")
     # The work then places itself in a room: its binding keeps C, another room's row, by a checked copy.
-    from ouroboros.projects_registry import project_task_bindings
+    from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.tools.control_delegation import _move_to_project
 
     running = types.SimpleNamespace(task_id=second["id"], drive_root=tmp_path, budget_drive_root=str(tmp_path),
@@ -952,7 +952,7 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
                                                    "origin_message_text": second["origin_message_text"]},
                                     pending_events=[], event_queue=turn.event_queue)
     assert _move_to_project(running, project_name="Table legend").startswith("OK: this work"), events[-1]
-    binding = project_task_bindings(tmp_path)[second["id"]]
+    binding = project_binding_for_task(tmp_path, second["id"])
     assert (binding["source_ref"], binding["source_text"]) == (ref_c, answer_words)
     # The copy keeps whose act C was, so no reader takes the asking task's label for my human's words: the binding,
     # its projection and the memory view, without reading C again; an older binding that kept no type is read from
@@ -992,7 +992,7 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
                               {"id": "held-by-value", "project_id": binding["project_id"], "chat_id": room})
         untyped = bind_task_to_project(tmp_path, "untyped-copy", binding["project_id"], room,
                                        origin={"ref": ref_c, "text": answer_words, "snapshot": {"projectable": True}})
-    held = project_task_bindings(tmp_path)["held-by-value"]
+    held = project_binding_for_task(tmp_path, "held-by-value")
     assert (held["source_ref"], held["source_text"], held["source_input"]) == (ref_c, answer_words, typed)
     assert untyped["source_text"] == answer_words and "source_input" not in untyped
     # A Restart stops that fresh work; its Continue keeps C as its original and B and A as other owner words.

@@ -233,7 +233,8 @@ def test_a_found_source_list_serves_its_engine_build_and_anything_else_is_asked_
                listed("claude", "standard"), listed("codex", "standard"), listed("codex", "fast"), listed("codex", "fast")]
     assert [cx.prepare_processing_target(codex)["processing_preferences"] for _ in range(4)] == [
         [], [], ["standard", "fast"], ["standard", "fast"]]
-    assert len(reads) == 3 and reads[-1] == {"processing_view": True}, "the found list served the fourth call"
+    assert len(reads) == 3 and reads[-1] == {"processing_view": True, "engine": ""}, (
+        "This Mac's engine is asked, and the found list served the fourth call")
     assert cx.prepare_processing_target(claude)["processing_preferences"] == ["standard"] and len(reads) == 4
     build["engine"] = ("6.1.2", "sha-b")
     assert cx.prepare_processing_target(codex)["processing_preferences"] == ["standard"] and len(reads) == 5

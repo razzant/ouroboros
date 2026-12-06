@@ -91,10 +91,12 @@ def present(txn) -> bool:
     return held
 
 
-def upgrade(txn) -> None:
-    """Schema-only addition inside the schema-version publication gate: no body is decoded."""
-    txn.conn.execute(SCHEMA.rstrip(";\n"))
-    txn._cards = True
+def upgrade(txn, held: int, target: int) -> None:
+    """Schema-only addition inside the schema-version publication gate (each schema owner applies its own step
+    when the published version crosses it): no body is decoded."""
+    if held < VERSION <= target:
+        txn.conn.execute(SCHEMA.rstrip(";\n"))
+        txn._cards = True
 
 
 def read(txn, task_id: str) -> Optional[sqlite3.Row]:

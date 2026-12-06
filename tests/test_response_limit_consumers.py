@@ -98,6 +98,29 @@ def test_legacy_compatible_endpoint_and_fit_reserve_use_the_same_cap(transport, 
     assert resolve_response_limit(root, **ack).ceiling(65536) == 65536
 
 
+
+def test_only_a_stated_fresh_maximum_proves_room_above_the_reserve():
+    """A Main request asks past the reserve only on a maximum the route's metadata or its owner stated (#4392);
+    a legacy ceiling, stale or absent metadata still lower a request and never raise one."""
+    from ouroboros.response_limits import ResponseLimit
+
+    assert ResponseLimit(131_072, "confirmed", "OpenRouter top_provider.max_completion_tokens").proven()
+    assert ResponseLimit(128_000, "asserted", "owner_ack").proven()
+    legacy = ResponseLimit(100_000, "reconfirmation_required", "legacy_owner_ceiling")
+    assert not legacy.proven() and legacy.ceiling(131_072) == 100_000
+    assert not ResponseLimit(131_072, "confirmed", "OpenRouter", stale=True).proven()
+    assert not ResponseLimit().proven() and ResponseLimit().ceiling(131_072) == 131_072
+    # OpenRouter's catalog states its top provider, which default routing honours; a route whose own routing may choose
+    # another upstream is not proven by it (its owner's acknowledgement still proves it), and the filter presets are.
+    catalog = ResponseLimit(131_072, "confirmed", "OpenRouter top_provider.max_completion_tokens")
+    pinned = {"provider": "openrouter", "provider_routing": {"order": ["baseten"], "allow_fallbacks": False}}
+    assert not catalog.proven(pinned) and ResponseLimit(131_072, "asserted", "owner_ack").proven(pinned)
+    assert catalog.proven({"provider": "openrouter"}) and catalog.proven({"provider": "openrouter", "provider_routing": "repro"})
+    # The routing the candidate itself carries decides (a recovery rung may pin an upstream the settings do not), and an
+    # empty exclusion list excludes nothing.
+    assert not catalog.proven({"provider": "openrouter"}, {"only": ["baseten"]})
+    assert catalog.proven({"provider": "openrouter", "provider_routing": {"ignore": []}})
+
 def test_old_output_metadata_cannot_borrow_the_fresh_context_timestamp(tmp_path, monkeypatch):
     from ouroboros.response_limits import record_metadata_limit
     route = {"provider": "openai-compatible", "model": "openai-compatible::new", "base_url": "https://old.invalid/v1"}
@@ -442,3 +465,50 @@ def test_light_consolidation_and_memory_fit_plan_the_route_maximum(monkeypatch):
     consolidator._call_consolidation_llm(llm, prompt, "Probe")
     assert len(llm.calls) == 1 and llm.calls[0]["max_tokens"] == 4096
     assert memory_fallback._light_fit({"model": "test/model", "use_local": False})[0] == window - 4096
+
+
+def test_the_models_preview_carries_the_route_facts_of_its_own_route(transport):
+    """Settings › Models reads what the previewed route's server showed of its chat template (``local_role_order``):
+    the saved route's own facts, none of another model's."""
+    from ouroboros import local_role_order
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    root, _client, _sent = transport
+    settings = {"OUROBOROS_MODEL": "openai-compatible::strict", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:8080/v1",
+                "OPENAI_COMPATIBLE_API_KEY": "synthetic"}
+    route = _active_main_route(settings)
+    local_role_order._keep_fact({"provider": "openai-compatible", "capability_route": route}, "turns", {})
+    notes = response_limit_preview(root, route, settings=settings)["route_notes"]
+    assert [(note["fact"], note["path"]) for note in notes] == [("turns", "server")]
+    other = _active_main_route({**settings, "OUROBOROS_MODEL": "openai-compatible::other"})
+    assert response_limit_preview(root, other, settings=settings)["route_notes"] == []
+
+
+def test_the_models_preview_reads_route_facts_from_its_own_store_under_its_own_settings(transport, tmp_path):
+    """The preview reads the route facts of the store it is given (``drive_root``) under the settings it is given:
+    another root's facts, and a stopped built-in model's file that only those settings name, are found there, never
+    in the process's canonical store or under its global settings (council S5, round 1)."""
+    from ouroboros import local_role_order
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    canonical, _client, _sent = transport
+    other = tmp_path / "other-root"
+    (other / "state").mkdir(parents=True)
+    own = {"OUROBOROS_MODEL": "openai-compatible::strict", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:8080/v1",
+           "OPENAI_COMPATIBLE_API_KEY": "synthetic"}
+    built_in = {**own, "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/saved.gguf", "LOCAL_MODEL_FILENAME": ""}
+    routes = {"server": (_active_main_route(own), own), "built_in": (_active_main_route(built_in), built_in)}
+    keys = {"server": ce.route_fingerprint(provider="openai-compatible", base_url=routes["server"][0]["base_url"],
+                                           model=own["OUROBOROS_MODEL"]),
+            "built_in": ce.route_fingerprint(provider="local", model="/models/saved.gguf")}
+    with ce._store_transaction(other):
+        data = ce._load(other)
+        data[local_role_order.ROUTE_FACTS] = {key: {"turns": {"path": path, "seen": ce.utc_now_iso()}}
+                                              for path, key in keys.items()}
+        assert ce._save(other, data)
+    for path, (route, settings) in routes.items():
+        notes = response_limit_preview(other, route, settings=settings)["route_notes"]
+        assert [(note["fact"], note["path"]) for note in notes] == [("turns", path)], path
+        assert response_limit_preview(canonical, route, settings=settings)["route_notes"] == [], path

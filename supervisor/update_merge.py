@@ -27,7 +27,8 @@ from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, utc_now_iso
-from supervisor import git_ops as _g
+from supervisor import git_ops as _g, git_ops_updates as _checkout
+from supervisor.git_ops_updates import UPDATE_TX_MARKER_NAME as UPDATE_TX_MARKER_NAME
 # Candidate primitives live in supervisor.update_candidate (module-size split);
 # re-exported: every caller and test reaches them via this module (F401 intended).
 from supervisor.update_candidate import (  # noqa: F401
@@ -50,8 +51,6 @@ from supervisor.update_candidate import (  # noqa: F401
 from supervisor.update_merge_plan import (  # noqa: F401
     _build_clean_merge_commit, materialize_assisted_merge_live, plan_managed_update_merge,
 )
-
-UPDATE_TX_MARKER_NAME = "ouroboros-update-tx.json"
 
 # Strict readers accept legacy unstamped/schema-1 transactions. Stash restoration
 # and a rollback carrying stashed work need schema 2 BEFORE checking out old code:
@@ -78,16 +77,10 @@ def _update_tx_marker_path():
 
 
 def read_update_tx() -> Dict[str, Any]:
-    import json
-
-    path = _update_tx_marker_path()
-    if not path.is_file():
+    from ouroboros.utils import read_json_dict
+    if _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
         return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
+    return read_json_dict(_update_tx_marker_path()) or {}
 
 
 def write_update_tx(payload: Dict[str, Any]) -> None:
@@ -98,6 +91,8 @@ def write_update_tx(payload: Dict[str, Any]) -> None:
         payload.get("phase") == "rolling_back" and payload.get("stash_sha")
     )
     with _g.bootstrap_transition_lock():
+        if _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
+            raise RuntimeError(_checkout.FOREIGN_COLAB_CHECKOUT)
         atomic_write_json(
             _update_tx_marker_path(),
             with_schema_version(payload, 2 if protected_restore else 1),
@@ -117,6 +112,8 @@ def clear_update_tx() -> Optional[bool]:
 
     try:
         with _g.bootstrap_transition_lock():
+            if _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
+                return False  # diagnostic copy; never consume it
             try:
                 _update_tx_marker_path().unlink()
             except FileNotFoundError:
@@ -256,11 +253,9 @@ def read_update_tx_strict() -> Tuple[str, Dict[str, Any]]:
     overwrite it); ANY present non-integer stamp — an explicit ``null``
     included — is ``corrupt`` (no writer ever stamps ``null``, so it is a
     damaged stamp, not the legacy unstamped form)."""
-    import json
-
     path = _update_tx_marker_path()
-    if not path.is_file():
-        return "absent", {}
+    if not path.is_file() or _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
+        return "absent", {}  # a foreign marker is not operational authority
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -909,8 +904,8 @@ def _log_supervisor(payload: Dict[str, Any]) -> bool:
 
 
 def _observed(tx: Dict[str, Any], outcome: str) -> Dict[str, Any]:
-    """This boot branch's meaning for the attempt projection (gateway/update_progress.py): the transaction
-    it processed and the commit a server must serve for that meaning. Never read by recovery."""
+    """The transaction and commit this boot processed, for attempt display and exact recovery-point corroboration
+    (``git_ops_updates.advance_colab_recovery_point`` on Colab, ``advance_recovery_point`` elsewhere)."""
     commit = tx.get("merge_commit") if outcome == "applied" else tx.get("pre_update_sha")
     return {"observed": {"outcome": outcome, "attempt_id": str(tx.get("attempt_id") or ""),
                          "commit": str(commit or "")}}
@@ -1480,22 +1475,25 @@ def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
                                                          instruction=command)}
 
 
-def finalize_managed_update_on_boot(supervisor_ready: bool = True) -> Dict[str, Any]:
+def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_source: Optional[Tuple[pathlib.Path, str]] = None) -> Dict[str, Any]:
     """Finish boot recovery under one update lock, never raising.
 
-    Every completed boot rollback retains custody for one re-exec: HEAD may
-    equal pre_update_sha while imported files came from an assisted merge.
-    The restored generation clears the existing handoff without another reset.
-    Explicit ``observed`` facts name that branch's transaction and expected served commit;
-    they are presentation, never read by recovery.
+    Rollback retains custody across re-exec: HEAD may equal the base while imports came from an assisted merge.
+    The restored generation clears the handoff without resetting again. ``observed`` names the processed transaction
+    and expected served SHA for attempt display and recovery-point corroboration; it never authorizes a checkout.
     """
     lock_fh = None
     try:
         try:
             lock_fh = acquire_update_lock()
         except RuntimeError:
-            return {"finalized": False, "reason": "update lock held by an active apply"}
-        return _finalize_managed_update_locked(supervisor_ready)
+            return {"finalized": False, "reason": "managed update lock unavailable"}
+        if boot_source is not None and not _checkout.colab_boot_source_matches(*boot_source):
+            return {"finalized": False, "reason": "colab_boot_source_mismatch"}
+        result = _finalize_managed_update_locked(supervisor_ready)
+        if boot_source is not None and supervisor_ready:
+            _checkout.advance_colab_recovery_point(*boot_source, result)
+        return result
     except Exception:
         _g.log.warning("finalize_managed_update_on_boot failed", exc_info=True)
         return {"finalized": False, "error": "exception"}
@@ -1506,6 +1504,8 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True) -> Dict[str, 
 
 def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
     """Dispatch the strict marker under the caller's existing update lock."""
+    if _checkout.colab_checkout_kind(_g.current_repo_dir()) == "foreign":
+        return {"finalized": False, "reason": "foreign_colab_checkout", "message": _checkout.FOREIGN_COLAB_CHECKOUT}
     status, tx = read_update_tx_strict()
     if status == "absent":
         return {"finalized": False, "reason": "no pending update"}

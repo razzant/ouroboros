@@ -26,13 +26,17 @@ OWNER IMMEDIATELY.**
   never edits to task files; solving starts only after install completes.
 - Harbor owns task timeouts; Ouroboros deadline milestones are inert unless the
   task carries `deadline_at`. The in-container finalization margin is
-  `_DEADLINE_SAFETY_SEC=105` (measured overhead, v6.55.0).
+  `_DEADLINE_SAFETY_SEC=15` paired with `OUROBOROS_FINALIZATION_GRACE_SEC=15`
+  (post-cancel telemetry capture stays bounded by `_SETTLE_AFTER_CANCEL_SEC=180`).
 - k trials per task follow the leaderboard's k; the disclosure ledger
   (`disclosure_ledger.<invocation>.json`, also mirrored atomically to
   `disclosure_ledger.json`, schema `tb_disclosure_ledger.v1`) records the
   reward distribution, timeout/rate-limit/provider-failure histograms,
   per-task pass rate, concurrency, and the multiplier/gating flags actually
-  used, so each run's leaderboard validity is auditable after the fact.
+  used, so each run's leaderboard validity is auditable after the fact. `tb_trial_audit.py`
+  also flags `harness_suspect` (live-server poll retries without recovery before `final`)
+  and screens web/Keenable/shell tool logs for benchmark repository/solution lookups
+  (`online_lookup_suspect`, zeroing `screened_reward` while keeping raw `reward` intact).
 
 ## Task images
 

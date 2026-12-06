@@ -720,7 +720,8 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
     no hold, keeping a fresh claim's preparation for the next pass."""
     q = _queue()
     from supervisor.queue_schedules import (
-        ScheduleStoreUnreadable, _write_scheduled_tasks, load_schedule_store, schedule_transaction,
+        ScheduleStoreUnreadable, _schedule_phase, _write_scheduled_tasks, automatic, load_schedule_store,
+        schedule_transaction,
     )
 
     if stop is not None and stop():
@@ -743,6 +744,12 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
             _DEFERRED[_occurrence_key(item)] = item
 
     with contextlib.ExitStack() as locked:
+        if billing:  # only prepared admissions can reach enqueue_task
+            from ouroboros.store import acquisition_budget
+
+            # Prime the shared read before Q, keeping the automatic pass's no-wait probe.
+            with acquisition_budget(0) if automatic() else contextlib.nullcontext():
+                locked.enter_context(q.bindings_before_q(q.DRIVE_ROOT))
         try:
             locked.enter_context(schedule_transaction(q.DRIVE_ROOT))
         except Exception as exc:
@@ -866,9 +873,13 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
             _unqueue(admitted)  # the receipts stand; the rows' claims reconcile next pass
             log.error("Scheduled task store write failed after admission; admitted tasks withdrawn", exc_info=True)
             return
-        if admitted and q.publish_queue_snapshot(reason="scheduled_tasks") is not True:  # durable or withdrawn
-            _unqueue(admitted)  # not durable in the queue: republished from their receipts next pass
-            log.error("Queue snapshot failed after scheduled admission; %d task(s) withdrawn", len(admitted))
+        if admitted:
+            published = None
+            with _schedule_phase("queue_snapshot_publish", failed_return=lambda: published is not True):
+                published = q.publish_queue_snapshot(reason="scheduled_tasks")
+            if published is not True:
+                _unqueue(admitted)  # republished from their receipts next pass
+                log.error("Queue snapshot failed after scheduled admission; %d task(s) withdrawn", len(admitted))
 
 
 def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> None:
@@ -1103,10 +1114,10 @@ def dispatch_projection(task: Dict[str, Any], *, row: str = "") -> Optional[Any]
 def occurrence_row(task: Dict[str, Any]) -> str:
     """Before the mark, under the caller's table hold: ``ours`` (the row still names this
     occurrence), ``absent`` (deleted: the frozen receipt alone suffices) or ``other``."""
-    from supervisor.queue_schedules import load_schedule_store, schedule_transaction
+    from supervisor.queue_schedules import load_schedule_store, schedule_table_transaction
 
     occ = _occurrence_of(task) or {}
-    with schedule_transaction(_queue().DRIVE_ROOT):
+    with schedule_table_transaction(_queue().DRIVE_ROOT):
         rows = load_schedule_store(_queue().DRIVE_ROOT).get("tasks") or []
     row = next((r for r in rows if r.get("id") == occ.get("schedule_id")), None)
     if row is None:

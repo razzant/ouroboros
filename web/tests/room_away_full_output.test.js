@@ -1,6 +1,7 @@
 // A room away draws nothing (room_retire.js). The full output of a line the owner expanded can answer after the room
 // left the screen: it waits, kept, and the room's return (chat.js `stay`) draws that card's timeline once from it, with
-// no second read. A room on screen draws it as soon as it answers, as before.
+// no second read. A room on screen draws it as soon as it answers, as before; a line closed while it read is drawn
+// again with its new action.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
@@ -38,9 +39,10 @@ async function fixture() {
     });
     // The timeline writes this stub keeps flat: a line drawn with the full output is a write holding its tail.
     const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
-    let drawn = 0;
+    let drawn = 0, lastLine = '';
     Object.defineProperty(ElementStub.prototype, 'innerHTML', { ...html, set(value) {
         if (/^\s*<div\s+class="chat-live-line\s/.test(String(value)) && String(value).includes('REPORT_TAIL')) drawn += 1;
+        if (String(value).includes('REPORT_HEAD') && String(value).includes('chat-live-line-expand-label')) lastLine = String(value);
         html.set.call(this, value);
     } });
     const socket = { on() { return () => {}; }, isConnected: () => true, send: () => ({ status: 'sent' }), ws: { readyState: 1 } };
@@ -62,6 +64,9 @@ async function fixture() {
     return {
         instance, rooms, timeline, fullReads,
         get drawn() { return drawn; },
+        // The report line as last drawn, and the word its action shows (the chevron, an element, follows it).
+        get lastLine() { return lastLine; },
+        label: () => lastLine.match(/class="chat-live-line-expand-label">([^<]*)/)?.[1] ?? null,
         // Show full on the card's one expandable line. The fixture has no general closest/bubbling: the real listener.
         showFull() {
             const line = timeline.querySelector('.chat-live-line.expandable');
@@ -106,5 +111,22 @@ test('a full output that answers while the room is on screen is drawn at once', 
         f.instance.page.hidden = false;
         f.rooms.show('p1');
         assert.equal(f.drawn, 1, 'its return owes nothing more');
+    } finally { f.close(); }
+});
+
+test('a line closed while its full output is read offers Details once the read answers, before any press', async () => {
+    const f = await fixture();
+    try {
+        assert.equal(f.label(), 'Show full', 'not read yet: its own command');
+        f.showFull();
+        assert.equal(f.fullReads.length, 1, 'the press opens the line and reads it');
+        f.showFull();
+        assert.equal(f.label(), 'Show full', 'closed while the read runs, it is still owed');
+        f.answer();
+        await settle();
+        assert.equal(f.label(), 'Details', 'the read answered: the closed line now unfolds in place, and says so');
+        f.showFull();
+        assert.equal(f.fullReads.length, 0, 'and it opens from what was read, with no second read');
+        assert.match(f.lastLine, /REPORT_TAIL/);
     } finally { f.close(); }
 });

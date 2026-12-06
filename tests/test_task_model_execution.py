@@ -169,6 +169,8 @@ def test_real_loop_records_initial_request_before_the_first_fallback(tmp_path, m
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     kwargs = _loop_kwargs(tmp_path, registry, [], FallbackModel({"role": "assistant", "content": "Fallback result"}, {}))
     kwargs["drive_logs"] = tmp_path / "logs"
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")
     text, usage, trace = loop.run_llm_loop(**kwargs)
     assert text == "Fallback result"
     assert noted == [(kwargs["task_id"], "max")]  # a fresh start is weighed for its Low-start line once

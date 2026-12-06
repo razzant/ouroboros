@@ -155,6 +155,31 @@ def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monk
     assert live["system_type"] == "terminal_incident" and "card_row" not in live
 
 
+@pytest.mark.parametrize("task", [CHILD_TASK, {"id": "root-1", "chat_id": 1}], ids=["child", "root"])
+@pytest.mark.parametrize("status, phase", [("failed", "error"), ("cancelled", "cancelled"), ("completed", "done")])
+def test_a_host_notice_ends_its_task_on_replay_as_the_stored_result_did(tmp_path, monkeypatch, task, status, phase):
+    """The host's own final (``host_notice``) is the one untyped System row a task's terminal producer writes, and with no
+    other row of that task on the page it is the row that ends it: as the stored result ended, never a bare Done (#4549)."""
+    host, _frames, _published = _wire(tmp_path, monkeypatch)
+    delivery._handle_send_message(_worker_final(tmp_path, task, origin="host_notice", text="It ended before the model answered."), host)
+    seed_result(tmp_path, task["id"], {"task_id": task["id"], "status": status, "terminal_origin": "host_notice",
+                                       **{key: value for key, value in task.items() if key != "id"}})
+    (stored,) = _stored_rows(tmp_path)
+    assert (stored["direction"], stored.get("type", "")) == ("system", "")
+    (replayed,) = _replayed_rows(tmp_path)
+    assert (replayed["role"], replayed["system_type"], replayed["text"]) == ("system", "", "It ended before the model answered.")
+    assert (replayed["task_terminal_status"], replayed["outcome_phase"], replayed["outcome_final"]) == (status, phase, True)
+    assert replayed.get("delegation_role") == task.get("delegation_role")
+
+
+def test_a_childs_host_notice_without_a_stored_result_is_no_ending(tmp_path, monkeypatch):
+    host, _frames, _published = _wire(tmp_path, monkeypatch)
+    delivery._handle_send_message(_worker_final(tmp_path, CHILD_TASK, origin="host_notice", text="It ended early."), host)
+    (replayed,) = _replayed_rows(tmp_path)
+    assert (replayed["delegation_role"], replayed["task_phase"]) == ("subagent", "unfinished")
+    assert "task_terminal_status" not in replayed and not replayed.get("outcome_final")
+
+
 @pytest.mark.parametrize(("origin", "cause", "code", "words"), [
     ("host_salvage", "server_is_overloaded", "provider_overloaded", "reported overload"),
     ("host_notice", "server_error", "provider_server_error", "returned a server error"),

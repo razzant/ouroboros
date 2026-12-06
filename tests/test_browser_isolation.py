@@ -14,6 +14,7 @@ from ouroboros import browser_policy, chromium_runtime
 from tests._browser_fakes import close_generations, coro, install_async_api, run_on
 
 _blocked = partial(browser_policy.browser_url_block_reason, restricted=True)
+_embedded_windows_root = browser_mod._embedded_windows_browsers_root  # the real lookup, for the Windows overlay tests
 
 
 def _pinned_layout(root: pathlib.Path, receipt: dict | None = None) -> pathlib.Path:
@@ -281,34 +282,6 @@ class TestHasPlatformChromium:
         assert browser_mod._has_platform_chromium(root) is expected
 
 
-class TestHasPlatformWebKit:
-    @pytest.mark.parametrize("kind,expected", [
-        ("missing", False),
-        ("wrong_engine", False),
-        ("metadata_only", False),
-    ])
-    def test_classification(self, kind, expected, tmp_path):
-        if kind == "missing":
-            root = tmp_path / "missing"
-        else:
-            root = tmp_path
-            if kind == "wrong_engine":
-                (root / "chromium-1234").mkdir()
-            elif kind == "metadata_only":
-                meta = root / "webkit-1234" / "metadata.json"
-                meta.parent.mkdir(parents=True)
-                meta.write_text("{}", encoding="utf-8")
-            elif kind == "pw_run":
-                exe = root / "webkit-1234" / "pw_run.sh"
-                exe.parent.mkdir(parents=True)
-                exe.write_text("stub", encoding="utf-8")
-            elif kind == "minibrowser":
-                exe = root / "webkit-1234" / "MiniBrowser.app" / "Contents" / "MacOS" / "MiniBrowser"
-                exe.parent.mkdir(parents=True)
-                exe.write_text("stub", encoding="utf-8")
-        assert browser_mod._has_platform_webkit(root) is expected
-
-
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 @pytest.mark.parametrize("allow_install", [True, False])
 def test_driver_node_is_selected_before_either_engine_starts(monkeypatch, tmp_path, engine, allow_install):
@@ -322,13 +295,7 @@ def test_driver_node_is_selected_before_either_engine_starts(monkeypatch, tmp_pa
     monkeypatch.setattr(node_runtime, "select_playwright_node",
                         lambda **kwargs: order.append(("node", kwargs.get("allow_install", False))) or "/managed/node")
     monkeypatch.setattr(browser_mod, "_pinned_chromium", lambda **kwargs: order.append("chromium") or "/cft")
-    monkeypatch.setattr(browser_mod, "_playwright_ready", True)
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "operator-browsers"))
-    # The operator's own browsers path, whatever ran before: once another test had left the module's path marked
-    # as managed, the WebKit row replaced it with the data root's cache, no longer found its ready engine and ran
-    # the real ``playwright install webkit`` (QA 457: alone it passed, in another order it downloaded).
-    monkeypatch.setattr(browser_mod, "_playwright_browsers_path_managed", False)
-    monkeypatch.setattr(browser_mod, "_playwright_ready_engines", {("webkit", str(tmp_path / "operator-browsers"))})
+    monkeypatch.setattr(browser_mod, "_prepare_webkit", lambda allowed: order.append(("webkit", allowed)))
     real_beside = browser_mod._install_beside_calls
 
     def beside_calls(key, what, install, hint=""):
@@ -386,11 +353,13 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
     @pytest.fixture(autouse=True)
     def _module_state_ends_with_the_test(self, monkeypatch):
-        """The function assigns the module's own path state; left behind, it changed what later tests installed."""
+        """The function assigns the module's own path state; left behind, it changed what later tests installed.
+        Each test starts unset (a `0` this module's import chose is not an explicit one) and, on a packaged Windows
+        interpreter, without that installation's own browsers; the Windows overlay tests bring the real lookup back."""
         import ouroboros.tools.browser as bmod
-        for name in ("_playwright_browsers_path_managed", "_playwright_ready"):
-            monkeypatch.setattr(bmod, name, getattr(bmod, name))
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set(bmod._playwright_ready_engines))
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
+        monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+        monkeypatch.setattr(bmod, "_embedded_windows_browsers_root", lambda: None)
 
     def test_no_op_when_env_already_set(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/some/custom/path")
@@ -437,7 +406,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
         bmod._set_playwright_browsers_path_if_bundled()
         assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
 
-    def test_sets_zero_when_webkit_dir_matches(self, monkeypatch, tmp_path):
+    def test_import_default_does_not_guess_a_webkit_build_or_start_its_driver(self, monkeypatch, tmp_path):
         import os
         monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
         import ouroboros.tools.browser as bmod
@@ -447,8 +416,44 @@ class TestSetPlaywrightBrowsersPathIfBundled:
         exe.write_text("stub", encoding="utf-8")
         fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "__init__.py"))
         monkeypatch.setitem(sys.modules, "playwright", fake_pw)
+        monkeypatch.setattr(bmod, "_sdk_webkit_executable", lambda: pytest.fail("eager SDK probe"))
         bmod._set_playwright_browsers_path_if_bundled()
-        assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == "0"
+        assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
+
+    def test_a_removed_playwright_that_left_its_folder_has_no_browsers_and_never_breaks_the_import(self, monkeypatch, tmp_path):
+        import os
+        (tmp_path / "playwright" / "driver").mkdir(parents=True)  # a namespace package: importable, without a file
+        monkeypatch.setitem(sys.modules, "playwright", None)
+        monkeypatch.delitem(sys.modules, "playwright")
+        monkeypatch.setattr(sys, "path", [str(tmp_path)])
+        monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+        assert chromium_runtime.browsers_root("0") is None and sys.modules["playwright"].__file__ is None
+        browser_mod._set_playwright_browsers_path_if_bundled()
+        assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
+
+    @pytest.mark.parametrize("allow_install", [False, True])
+    def test_at_first_use_a_removed_playwrights_folder_is_no_installed_sdk(self, monkeypatch, tmp_path, allow_install):
+        """The folder a removed SDK left imports as a namespace: first use installs the package (a read-only actor
+        refuses) and drops that namespace, so the next import finds the package and not the folder."""
+        from ouroboros import deployment_policy
+
+        leftover = types.ModuleType("playwright")  # as the import system makes it: no file, a path of folders
+        leftover.__file__, leftover.__path__ = None, [str(tmp_path / "playwright")]
+        monkeypatch.setitem(sys.modules, "playwright", leftover)
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: None)
+        monkeypatch.setattr(browser_mod, "_pinned_chromium", lambda **_: "/pinned")
+        installs = []
+        monkeypatch.setattr(browser_mod, "_diagnostic_install", installs.append)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda key, what, install, hint="": install({}))
+        if allow_install:
+            assert browser_mod._ensure_playwright_installed() == "/pinned"
+            assert [cmd[-1].split("==")[0] for cmd in installs] == ["playwright"]
+        else:
+            with pytest.raises(RuntimeError, match="Playwright is not already installed"):
+                browser_mod._ensure_playwright_installed(allow_install=False)
+            assert installs == []
+        assert sys.modules.get("playwright") is not leftover
 
     def test_chromium_installs_the_pin_into_the_data_cache_when_zero_has_none(self, monkeypatch, tmp_path):
         import os
@@ -457,7 +462,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         calls, installs = [], []
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
         monkeypatch.setitem(sys.modules, "playwright",
@@ -484,7 +489,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
         operator = tmp_path / "operator-browsers"
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(operator))
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: None)
         monkeypatch.setitem(sys.modules, "playwright",
                             types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
@@ -509,7 +514,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: None)
         monkeypatch.setitem(sys.modules, "playwright",
                             types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
@@ -565,7 +570,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: None)
         monkeypatch.setitem(sys.modules, "playwright",
                             types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
@@ -597,7 +602,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: None)
         monkeypatch.setitem(sys.modules, "playwright",
                             types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
@@ -631,7 +636,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
 
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
+        monkeypatch.setattr(bmod, "_playwright_managed_path", None)
         calls = []
         monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
         stale = tmp_path / "playwright" / "driver" / "package" / ".local-browsers" / "chromium_headless_shell-1234"
@@ -646,191 +651,281 @@ class TestSetPlaywrightBrowsersPathIfBundled:
         assert refused.value.code == chromium_runtime.UNAVAILABLE and "read-only" in str(refused.value)
         assert calls == [] and not (tmp_path / "data" / "playwright-browsers").exists()
 
-    def test_webkit_install_uses_data_cache_when_zero_has_no_bundled_webkit(self, monkeypatch, tmp_path):
-        import os
+    @pytest.mark.parametrize("allow_install", [False, True])
+    def test_exact_chromium_in_embedded_windows_sdk_survives_user_overlay(self, monkeypatch, tmp_path, allow_install):
+        from ouroboros import node_runtime
 
-        import ouroboros.tools.browser as bmod
-
+        executable = tmp_path / "python-standalone" / "python.exe"
+        embedded = executable.parent / "Lib" / "site-packages" / "playwright" / "driver" / "package" / ".local-browsers"
+        user = tmp_path / "python-userbase" / "site-packages" / "playwright"
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(user / "__init__.py")))
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_ready", False)
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set())
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
-        calls = []
-        monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
-        fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py"))
-        monkeypatch.setitem(sys.modules, "playwright", fake_pw)
-        fake_sync = types.ModuleType("playwright.sync_api")
+        monkeypatch.setattr(browser_mod, "sys", types.SimpleNamespace(platform="win32", executable=str(executable)))
+        monkeypatch.setattr(browser_mod, "_embedded_windows_browsers_root", _embedded_windows_root)
+        monkeypatch.setattr(chromium_runtime, "host_pin", lambda: chromium_runtime.PINS["win64"])
+        bundle = _pinned_layout(embedded)
+        monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda *a, **k: pytest.fail("no install needed"))
+        assert browser_mod._ensure_playwright_installed(allow_install=allow_install) == str(bundle)
+        assert not (tmp_path / "data").exists()
 
-        class FakeSyncPlaywright:
-            def __enter__(self):
-                chromium = types.SimpleNamespace(executable_path=str(tmp_path / "bundled-chromium"))
-                webkit = types.SimpleNamespace(executable_path=str(tmp_path / "missing-webkit"))
-                return types.SimpleNamespace(chromium=chromium, webkit=webkit)
+    def test_foreign_embedded_pin_never_blocks_an_operator_install(self, monkeypatch, tmp_path):
+        from ouroboros import node_runtime
 
-            def __exit__(self, *_args):
-                return False
-
-        fake_sync.sync_playwright = lambda: FakeSyncPlaywright()
-        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
-
-        bmod._ensure_playwright_installed(engine="webkit")
-
-        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(tmp_path / "data" / "playwright-browsers")
-        assert calls[-1][-3:] == ["playwright", "install", "webkit"]
-
-    def test_webkit_cache_fallback_does_not_strand_bundled_chromium(self, monkeypatch, tmp_path):
-        import os
-
-        import ouroboros.tools.browser as bmod
-
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+        pin = chromium_runtime.PINS["win64"]
+        executable = tmp_path / "python-standalone" / "python.exe"
+        embedded = executable.parent / "Lib" / "site-packages" / "playwright" / "driver" / "package" / ".local-browsers"
+        monkeypatch.setattr(chromium_runtime, "host_pin", lambda: pin)
+        _pinned_layout(embedded, {**pin.receipt(), "version": "150.0.0.0"})
+        user = tmp_path / "python-userbase" / "site-packages" / "playwright"
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(user / "__init__.py")))
+        operator = tmp_path / "operator"
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(operator))
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_ready", False)
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set())
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
-        bundled = _pinned_layout(tmp_path / "playwright" / "driver" / "package" / ".local-browsers")
+        monkeypatch.setattr(browser_mod, "sys", types.SimpleNamespace(platform="win32", executable=str(executable)))
+        monkeypatch.setattr(browser_mod, "_embedded_windows_browsers_root", _embedded_windows_root)
+        monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+        monkeypatch.setattr(browser_mod, "_repair_host_dependencies", lambda *_: None)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda key, what, install, hint="": install({}))
+        monkeypatch.setattr(chromium_runtime, "install", lambda root, pin, **_: _pinned_layout(root))
+        with pytest.raises(chromium_runtime.ChromiumRefusal, match="may not install"):
+            browser_mod._ensure_playwright_installed(allow_install=False)
+        assert browser_mod._ensure_playwright_installed() == str(operator / pin.directory / pin.executable)
+
+    @pytest.mark.parametrize("name", ["webkit-2388/Playwright.exe", "webkit_mac14-arm64_special-2251/pw_run.sh"])
+    @pytest.mark.parametrize("mode", ["read-hit", "read-miss", "install", "install-missing"])
+    def test_cold_webkit_resolves_exact_build_before_selecting_root(self, monkeypatch, tmp_path, name, mode):
+        from ouroboros import node_runtime
+
+        local = tmp_path / "playwright" / "driver" / "package" / ".local-browsers"
+        chromium = _pinned_layout(local)
+        stale = local / "webkit-2336" / pathlib.Path(name).name
+        stale.parent.mkdir()
+        stale.touch()
+        data = tmp_path / "data"
+        target = data / "playwright-browsers" / name
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
+        monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+        calls, probes = [], []
+        def probe():
+            probes.append(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+            return local / name
+        def check_call(cmd, *, env, **_):
+            calls.append((cmd[-3:], env["PLAYWRIGHT_BROWSERS_PATH"]))
+            if cmd[-2] == "install" and mode == "install":
+                target.parent.mkdir(parents=True)
+                target.touch()
+
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", probe)
+        monkeypatch.setattr(browser_mod.subprocess, "check_call", check_call)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda key, what, install, hint="": install({}))
+        if mode == "read-hit":
+            target.parent.mkdir(parents=True)
+            target.touch()
+        if mode == "read-miss":
+            with pytest.raises(RuntimeError, match="local_readonly_subagent"):
+                browser_mod._ensure_playwright_installed(engine="webkit", allow_install=False)
+            assert not data.exists()
+        elif mode == "install-missing":
+            with pytest.raises(RuntimeError, match="after installation"):
+                browser_mod._ensure_playwright_installed(engine="webkit")
+        else:
+            assert browser_mod._ensure_playwright_installed(engine="webkit", allow_install=mode == "install") is None
+            assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(target.parents[1])
+        assert probes == ["0"] and not (local / name).exists()
+        assert browser_mod._ensure_playwright_installed(allow_install=False) == str(chromium)
+        assert calls == ([(["playwright", action, "webkit"], str(target.parents[1]))
+                           for action in ("install-deps", "install")] if mode.startswith("install") else [])
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="a macOS bundle's symbolic links")
+    @pytest.mark.parametrize("where", ["resources", "frameworks", "data", "stale"])
+    @pytest.mark.parametrize("configured", ["0", "managed"])
+    def test_macos_bundle_whose_driver_lives_in_resources_finds_its_exact_webkit(self, monkeypatch, tmp_path, where, configured):
+        frameworks, resources = (tmp_path / "Contents" / side / "site-packages" / "playwright" / "driver" / "package"
+                                 for side in ("Frameworks", "Resources"))
+        for package in (frameworks, resources):  # PyInstaller: the folder twice, the files once, a dotted name linked
+            (package / "__dot__local-browsers").mkdir(parents=True)
+            (package / ".local-browsers").symlink_to("__dot__local-browsers")
+        for name in ("cli.js", "browsers.json"):
+            (resources / name).write_text(name, encoding="utf-8")
+            (frameworks / name).symlink_to(resources / name)
+        local, own, data = frameworks / ".local-browsers", resources / ".local-browsers", tmp_path / "data"
+        exact = pathlib.Path("webkit-2388/pw_run.sh")
+        present = {"resources": own, "frameworks": local, "data": data / "playwright-browsers", "stale": None}[where]
+        for root, build in ((own, "webkit-2336/pw_run.sh"), (local, "webkit-2336/pw_run.sh"), (present, exact)):
+            if root is not None:
+                (root / build).parent.mkdir(parents=True)
+                (root / build).touch()
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+        monkeypatch.setitem(sys.modules, "playwright",
+                            types.SimpleNamespace(__file__=str(frameworks.parents[1] / "__init__.py")))
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+        if configured == "managed":  # the default this module set when the bundle carries the pinned Chromium
+            browser_mod._set_managed_browser_path("0")
+        monkeypatch.setattr(browser_mod, "_default_browsers_cache", lambda: tmp_path / "default")
+        # the SDK's answer: its own folder is beside the real cli.js, an explicit directory is taken as given
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", lambda: (
+            own if os.environ["PLAYWRIGHT_BROWSERS_PATH"] == "0" else pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])) / exact)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda *a, **k: pytest.fail("a read-only lookup"))
+        if where == "stale":
+            with pytest.raises(RuntimeError, match="not already installed"):
+                browser_mod._ensure_playwright_installed(engine="webkit", allow_install=False)
+            assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == "0" and not data.exists()
+            return
+        for _again in range(2):  # the second call starts from the directory the first one chose
+            assert browser_mod._ensure_playwright_installed(engine="webkit", allow_install=False) is None
+            assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == ("0" if where == "resources" else str(present))
+            assert browser_mod._sdk_webkit_executable().is_file()  # what the driver will start
+
+    @pytest.mark.parametrize("configured", [None, "0"])
+    @pytest.mark.parametrize("embedded_build", ["webkit-2388", "webkit-2336"])
+    def test_exact_webkit_in_embedded_windows_sdk_survives_user_overlay(self, monkeypatch, tmp_path, configured, embedded_build):
+        executable = tmp_path / "python-standalone" / "python.exe"
+        embedded = executable.parent / "Lib" / "site-packages" / "playwright" / "driver" / "package" / ".local-browsers"
+        (embedded / embedded_build).mkdir(parents=True)
+        (embedded / embedded_build / "Playwright.exe").touch()
+        user = tmp_path / "python-userbase" / "site-packages" / "playwright"
+        own, default, data = user / "driver" / "package" / ".local-browsers", tmp_path / "default", tmp_path / "data"
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(user / "__init__.py")))
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+        if configured is None:
+            monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH")
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+        monkeypatch.setattr(browser_mod, "sys", types.SimpleNamespace(platform="win32", executable=str(executable)))
+        monkeypatch.setattr(browser_mod, "_embedded_windows_browsers_root", _embedded_windows_root)
+        monkeypatch.setattr(browser_mod, "_default_browsers_cache", lambda: default)
+
+        def probe():
+            path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+            return (own if path == "0" else pathlib.Path(path) if path else default) / "webkit-2388" / "Playwright.exe"
+
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", probe)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda *a, **k: pytest.fail("no install needed"))
+        if embedded_build == "webkit-2388":
+            for allow_install in (False, True):
+                browser_mod._ensure_playwright_installed(engine="webkit", allow_install=allow_install)
+                assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(embedded) and probe().is_file()
+        else:  # the older package's build is another revision, so it is not this SDK's WebKit
+            with pytest.raises(RuntimeError, match="not already installed"):
+                browser_mod._ensure_playwright_installed(engine="webkit", allow_install=False)
+            assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == configured
+        assert not data.exists()
+
+    def test_exact_webkit_in_an_operator_path_does_not_consider_other_roots(self, monkeypatch, tmp_path):
+        local = tmp_path / "package"
+        operator = tmp_path / "operator"
+        name = pathlib.Path("webkit-2388/Playwright.exe")
+        (local / name).parent.mkdir(parents=True)
+        (local / name).touch()
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(operator))
+        monkeypatch.setattr(chromium_runtime, "browsers_root", lambda value: local)
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", lambda: operator / name)
+        assert browser_mod._webkit_location(tmp_path) == (None, operator, name)
+        (operator / name).parent.mkdir(parents=True)
+        (operator / name).touch()
+        assert browser_mod._webkit_location(tmp_path) == (operator, operator, name)
+
+    def test_webkit_layout_cache_survives_root_change_but_not_sdk_change(self, monkeypatch, tmp_path):
+        local = tmp_path / "package" / ".local-browsers"
+        metadata = local.parent / "browsers.json"
+        metadata.parent.mkdir()
+        metadata.write_text("SDK-v1", encoding="utf-8")
+        first, second = tmp_path / "first", tmp_path / "second"
+        build = pathlib.Path("webkit-2388/Playwright.exe")
+        (first / build).parent.mkdir(parents=True)
+        (first / build).touch()
         calls = []
-        monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
-        monkeypatch.setattr(chromium_runtime, "install", lambda *a, **k: pytest.fail("bundled pin was reinstalled"))
-        fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py"))
-        monkeypatch.setitem(sys.modules, "playwright", fake_pw)
-        fake_sync = types.ModuleType("playwright.sync_api")
 
-        class FakeSyncPlaywright:
-            def __enter__(self):
-                webkit = types.SimpleNamespace(executable_path=str(tmp_path / "data" / "playwright-browsers" / "missing-webkit"))
-                return types.SimpleNamespace(webkit=webkit)
+        def probe():
+            calls.append(metadata.read_text(encoding="utf-8"))
+            return pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"]) / build
 
-            def __exit__(self, *_args):
-                return False
-
-        fake_sync.sync_playwright = lambda: FakeSyncPlaywright()
-        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
-
-        bmod._ensure_playwright_installed(engine="webkit")
-        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(tmp_path / "data" / "playwright-browsers")
-
-        assert bmod._ensure_playwright_installed(engine="chromium") == str(bundled)
-        assert any(cmd[-3:] == ["playwright", "install", "webkit"] for cmd in calls)
-        assert not any("chromium" in cmd for cmd in calls)
+        monkeypatch.setattr(chromium_runtime, "browsers_root", lambda value: local)
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", probe)
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(first))
+        assert browser_mod._webkit_location(tmp_path)[0] == first
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(second))
+        assert browser_mod._webkit_location(tmp_path)[0] is None
+        assert calls == ["SDK-v1"]  # same SDK layout, presence is checked again at the new root
+        metadata.write_text("SDK-v2", encoding="utf-8")
+        assert browser_mod._webkit_location(tmp_path)[0] is None
+        assert calls == ["SDK-v1", "SDK-v2"]
 
     def test_frozen_missing_bundled_engine_installs_with_embedded_python(self, monkeypatch, tmp_path):
-        import os
+        from ouroboros import node_runtime
+        from ouroboros.platform_layer import embedded_python_candidates
 
-        import ouroboros.tools.browser as bmod
+        embedded = embedded_python_candidates(tmp_path)[0]
+        embedded.parent.mkdir(parents=True)
+        embedded.touch()
+        local = tmp_path / "playwright" / "driver" / "package" / ".local-browsers"
+        build = pathlib.Path("webkit-2388/Playwright.exe")
+        target = tmp_path / "data" / "playwright-browsers"
+        calls = []
+        def check_call(cmd, *, env, **_):
+            calls.append(cmd)
+            assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(target)
+            if cmd[-2] == "install":
+                (target / build).parent.mkdir(parents=True)
+                (target / build).touch()
 
-        embedded_python_posix = tmp_path / "python-standalone" / "bin" / "python3"
-        embedded_python_win = tmp_path / "python-standalone" / "python.exe"
-        embedded_python_posix.parent.mkdir(parents=True)
-        embedded_python_win.parent.mkdir(parents=True, exist_ok=True)
-        embedded_python_posix.write_text("#!/bin/sh\n", encoding="utf-8")
-        embedded_python_win.write_text("@echo off\r\n", encoding="utf-8")
-        monkeypatch.setattr(bmod.sys, "frozen", True, raising=False)
-        monkeypatch.setattr(bmod.sys, "_MEIPASS", str(tmp_path), raising=False)
+        monkeypatch.setattr(browser_mod, "sys", types.SimpleNamespace(frozen=True, _MEIPASS=str(tmp_path),
+                                                                     executable=sys.executable, platform=sys.platform))
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_ready", False)
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set())
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
-        calls = []
-        monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
-        fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py"))
-        monkeypatch.setitem(sys.modules, "playwright", fake_pw)
-        fake_sync = types.ModuleType("playwright.sync_api")
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py")))
+        monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", lambda: local / build)
+        monkeypatch.setattr(browser_mod.subprocess, "check_call", check_call)
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda key, what, install, hint="": install({}))
+        browser_mod._ensure_playwright_installed(engine="webkit")
+        assert calls[-1] == [str(embedded), "-m", "playwright", "install", "webkit"]
+        assert not local.exists()
 
-        class FakeSyncPlaywright:
-            def __enter__(self):
-                return types.SimpleNamespace(
-                    chromium=types.SimpleNamespace(executable_path=str(tmp_path / "missing-chromium")),
-                    webkit=types.SimpleNamespace(executable_path=str(tmp_path / "missing-webkit")),
-                )
+    def test_a_frozen_app_names_the_default_cache_its_exact_webkit_was_found_in(self, monkeypatch, tmp_path):
+        """Unset is `0` to a frozen app's SDK, not the user's default cache: a WebKit found only there is named."""
+        from ouroboros import node_runtime
 
-            def __exit__(self, *_args):
-                return False
-
-        fake_sync.sync_playwright = lambda: FakeSyncPlaywright()
-        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
-
-        bmod._ensure_playwright_installed(engine="webkit")
-
-        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(tmp_path / "data" / "playwright-browsers")
-        assert calls[-1][0] in {str(embedded_python_posix), str(embedded_python_win)}
-        assert calls[-1][-3:] == ["playwright", "install", "webkit"]
-
-    def test_readonly_missing_bundled_engine_does_not_create_cache(self, monkeypatch, tmp_path):
-        import os
-
-        import ouroboros.tools.browser as bmod
-
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+        local = tmp_path / "playwright" / "driver" / "package" / ".local-browsers"
+        default, build = tmp_path / "default", pathlib.Path("webkit-2388/pw_run.sh")
+        (default / build).parent.mkdir(parents=True)
+        (default / build).touch()
+        monkeypatch.setattr(browser_mod, "sys", types.SimpleNamespace(frozen=True, executable=sys.executable,
+                                                                     platform=sys.platform))
         monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_ready", False)
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set())
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
-        calls = []
-        monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
-        fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py"))
-        monkeypatch.setitem(sys.modules, "playwright", fake_pw)
-        fake_sync = types.ModuleType("playwright.sync_api")
+        monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(__file__=str(local.parents[2] / "__init__.py")))
+        monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+        monkeypatch.setattr(browser_mod, "_default_browsers_cache", lambda: default)
+        monkeypatch.setattr(browser_mod, "_sdk_webkit_executable", lambda: local / build)  # the SDK's answer for `0`
+        monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda *a, **k: pytest.fail("a read-only lookup"))
+        assert browser_mod._ensure_playwright_installed(engine="webkit", allow_install=False) is None
+        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(default) and not (tmp_path / "data").exists()
 
-        class FakeSyncPlaywright:
-            def __enter__(self):
-                return types.SimpleNamespace(
-                    chromium=types.SimpleNamespace(executable_path=str(tmp_path / "missing-chromium")),
-                    webkit=types.SimpleNamespace(executable_path=str(tmp_path / "missing-webkit")),
-                )
 
-            def __exit__(self, *_args):
-                return False
+@pytest.mark.parametrize("platform,expected", [("win32", "playwright==1.65.3"), ("darwin", "playwright==1.62.0"),
+                                               ("linux", "playwright==1.62.0")])
+def test_lazy_playwright_pip_uses_platform_lock(monkeypatch, platform, expected):
+    from ouroboros import deployment_policy, node_runtime
+    from packaging import markers
 
-        fake_sync.sync_playwright = lambda: FakeSyncPlaywright()
-        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
-
-        with pytest.raises(RuntimeError, match="local_readonly_subagent"):
-            bmod._ensure_playwright_installed(engine="webkit", allow_install=False)
-
-        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == "0"
-        assert not (tmp_path / "data" / "playwright-browsers").exists()
-        assert calls == []
-
-    def test_readonly_existing_webkit_cache_is_reused_without_install(self, monkeypatch, tmp_path):
-        import os
-
-        import ouroboros.tools.browser as bmod
-
-        cache = tmp_path / "data" / "playwright-browsers"
-        webkit = cache / "webkit-9999" / "pw_run.sh"
-        webkit.parent.mkdir(parents=True)
-        webkit.write_text("stub", encoding="utf-8")
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
-        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-        monkeypatch.setattr(bmod, "_playwright_ready", False)
-        monkeypatch.setattr(bmod, "_playwright_ready_engines", set())
-        monkeypatch.setattr(bmod, "_playwright_browsers_path_managed", False)
-        calls = []
-        monkeypatch.setattr(bmod.subprocess, "check_call", lambda cmd: calls.append(cmd))
-        fake_pw = types.SimpleNamespace(__file__=str(tmp_path / "playwright" / "__init__.py"))
-        monkeypatch.setitem(sys.modules, "playwright", fake_pw)
-        fake_sync = types.ModuleType("playwright.sync_api")
-
-        class FakeSyncPlaywright:
-            def __enter__(self):
-                return types.SimpleNamespace(
-                    chromium=types.SimpleNamespace(executable_path=str(tmp_path / "missing-chromium")),
-                    webkit=types.SimpleNamespace(executable_path=str(webkit)),
-                )
-
-            def __exit__(self, *_args):
-                return False
-
-        fake_sync.sync_playwright = lambda: FakeSyncPlaywright()
-        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
-
-        bmod._ensure_playwright_installed(engine="webkit", allow_install=False)
-
-        assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(cache)
-        assert calls == []
+    environment = {**markers.default_environment(), "sys_platform": platform}
+    monkeypatch.setattr(markers, "default_environment", lambda: environment)
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: None)
+    monkeypatch.setattr(node_runtime, "select_playwright_node", lambda: "/approved/node")
+    monkeypatch.setattr(browser_mod, "_pinned_chromium", lambda **_: "/already-installed")
+    calls = []
+    monkeypatch.setattr(browser_mod, "_diagnostic_install", calls.append)
+    monkeypatch.setattr(browser_mod, "_install_beside_calls", lambda key, what, install, hint="": install({}))
+    assert browser_mod._ensure_playwright_installed() == "/already-installed"
+    assert len(calls) == 1 and calls[0][-1] == expected
+    calls.clear()
+    with pytest.raises(RuntimeError, match="local_readonly_subagent"):
+        browser_mod._ensure_playwright_installed(allow_install=False)
+    assert calls == []
 
 
 class TestCleanupBrowser:

@@ -139,16 +139,16 @@ def test_selection_replaces_only_the_named_records_and_the_rest_stay_whole(tmp_p
     assert chosen.ok and chosen.record["kind"] == "selection" and chosen.current_head is None
     story = _story(tmp_path)
     block = _block(story, g)
-    assert block.startswith(f"\n### My account across rooms · 2026-09-03 00:00 → 2026-09-03 00:03 · account {g}\n")
+    assert block.startswith(f"\n### My account across rooms · 2026-09-03 00:00Z → 2026-09-03 00:03Z · account {g}\n")
     assert f"  {G_TEXT}\n- written " in block and "by me (root, task t1) from 2 sources; their rows span the period above, not every event in it" in block
     assert f"exact composition, source versions and selections: memory_read(node_id='{g}')" in block
-    assert "1 story records told through this account (including nested selections); 2026-09-03 00:03 → 2026-09-03 00:03" in block
+    assert "1 story records told through this account (including nested selections); 2026-09-03 00:03Z → 2026-09-03 00:03Z" in block
     exact = _memory_read(_ctx(tmp_path), node_id=g)
     assert f"source page {a1} (room {alpha}): revision {a1} used" in exact
     assert f"source page {b1} (room 1): revision {b1} used" in exact
     assert f"shown=True; replaces 1: {a1};" in exact
     assert "Alpha asked again and I counted." not in story  # A1's meaning now lives in the selected account
-    assert f"### Main · 2026-09-03 00:00 → 2026-09-03 00:01 · page {b1}\n  Main started" in story  # B1 stays whole
+    assert f"### Main · 2026-09-03 00:00Z → 2026-09-03 00:01Z · page {b1}\n  Main started" in story  # B1 stays whole
     assert "A helper's draft about Beta." in story  # H1 untouched
     assert "\nMy accounts across rooms: 1 written, 1 in the common view.\n" in story + "\n"
     # Root and child read the same account block; the story is the same bytes; a nanny has none.
@@ -501,7 +501,7 @@ def test_a_new_record_after_the_account_is_open_and_a_later_account_replaces_onl
     later = _story(tmp_path)
     block = _block(later, g_next)
     assert NEXT_TEXT in block and G_TEXT not in later
-    assert "4 story records told through this account (including nested selections); 2026-09-01 00:02 → 2026-09-03 00:03" in block
+    assert "4 story records told through this account (including nested selections); 2026-09-01 00:02Z → 2026-09-03 00:03Z" in block
     assert f"replaces 2: {g}, {a3};" in _memory_read(_ctx(tmp_path), node_id=g_next)
     assert f"replaces 2: {a1}, {b1};" in _memory_read(_ctx(tmp_path), node_id=g)
     assert "\nMy accounts across rooms: 2 written, 1 in the common view (the rest one memory_read away).\n" in later + "\n"
@@ -554,7 +554,7 @@ def test_the_floor_keeps_selected_accounts_whole_and_addresses_only_pages(tmp_pa
     assert "legacy-b01-r1" not in "".join(f3.values()) and "Main was quiet." not in "".join(f3.values())
     assert mf.fit_memory_view(snapshot, {"margin": None, "physical": None, "budget": None}) == mv.FULL_VIEW
     full = mv.render_story(snapshot)
-    represented = "2 story records told through this account (including nested selections); 2026-09-02 00:00 → 2026-09-03 00:03 (includes block periods)"
+    represented = "2 story records told through this account (including nested selections); 2026-09-02 00:00Z → 2026-09-03 00:03Z (includes block periods)"
     assert "Main was quiet." not in full and represented in full
     # Even an old selected F5 address cannot collapse the protected account.
     assert mv.render_story(snapshot, mv.FloorLevel((("F5", (g,)),))) == full

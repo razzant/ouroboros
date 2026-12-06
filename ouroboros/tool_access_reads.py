@@ -29,12 +29,18 @@ def canonical_runtime_reader(ctx: Any, canonical_root: pathlib.Path, rel: str) -
     (``core_file_tools._stamp_read_view``), and they and ``update_identity`` answers
     end with this reader.
     """
-    source = (canonical_root / rel).resolve(strict=False)
     if ctx is None:
+        source = (canonical_root / rel).resolve(strict=False)
         return f"{source} (no tool context here, so whether this actor can open it is unknown)"
-    path = rel if pathlib.Path(ctx.drive_root).resolve(strict=False) == canonical_root.resolve(strict=False) else str(source)
-    return (f"read_file(root='runtime_data', path={path!r})"
+    return (f"read_file(root='runtime_data', path={canonical_runtime_path(ctx, canonical_root, rel)!r})"
             " (reader address, subject to this task's tool/resource restrictions and Presence grants; see Runtime context)")
+
+
+def canonical_runtime_path(ctx: Any, canonical_root: pathlib.Path, rel: str) -> str:
+    """``rel`` where the actor's drive is the canonical one (or no actor is known), else the absolute canonical path."""
+    source = (canonical_root / rel).resolve(strict=False)
+    same = ctx is None or pathlib.Path(ctx.drive_root).resolve(strict=False) == canonical_root.resolve(strict=False)
+    return rel if same else str(source)
 
 
 def capture_parent_workspace(ctx: Any) -> dict[str, str]:
@@ -151,8 +157,12 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     if str(params.get("write_surface") or "").strip().lower() == "genesis":
         raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project; "
                          "omit workspace_root")
-    folder = readonly_start_folder(value)
-    write_root = str(params.get("write_root") or "").strip()
+    from ouroboros.workspace_executor import executor_ref_from_ctx
+    from ouroboros.workspace_executor_paths import map_executor_backend_folder
+
+    executor = executor_ref_from_ctx(ctx)
+    folder = readonly_start_folder(map_executor_backend_folder(executor, value))
+    write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
     if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
             and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
         raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")

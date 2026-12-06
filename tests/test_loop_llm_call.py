@@ -61,7 +61,7 @@ def test_incomplete_native_round_retains_partial_and_blocks_configured_fallback(
     server = install_http(OllamaHTTP(httpx.Response(200, content=b'{"message":') if unfinished_first_frame else frames))
     usage = {}
     message, _ = call_llm_with_retry(client, MESSAGES, TARGET["requested_model"], None, "low", 3,
-        tmp_path / "logs", "root", 1, None, usage, initial_messages=MESSAGES, transport_death_retries=2)
+        tmp_path / "logs", "root", 1, None, usage, initial_messages=MESSAGES)
     assert message is None and len(server.posts) == 1
     assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
     assert usage["_pending_transport_outcome"]["retain_partial_reply"]

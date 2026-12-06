@@ -147,6 +147,7 @@ class StandingFacts:
     now: float
     registry: Optional[List[Dict[str, Any]]]
     clock: Optional[Mapping[str, Any]] = None
+    named_above: frozenset = frozenset()  # tasks this observation's interrupted project work lines name
 
 
 FALLEN_KIND = "fallen_work"
@@ -209,10 +210,24 @@ def open_projects(projects: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
             if str(row.get("id") or "")}
 
 
-def fallen_line(row: Dict[str, Any], *, project: str, now: float) -> str:
+def continue_offer_words(offer: Mapping[str, Any]) -> str:
+    """``owner_continue.offer_view`` in the agent's words, as the card shows it (``task_continue.js``): open with its
+    cause, a bound claim's unconfirmed admission (the same action is retried, never a new one), else the refusal by
+    its code, an admitted successor named."""
+    if offer.get("eligible"):
+        return f"Continue open ({offer.get('cause') or 'cause not recorded'})"
+    if offer.get("refusal") == "continuation_unconfirmed":
+        return f"Continue admission unconfirmed (successor {offer.get('successor_task_id')})"
+    successor = f"; successor {offer['successor_task_id']}" if offer.get("successor_task_id") else ""
+    return f"Continue refused ({offer.get('refusal') or 'not offered'}{successor})"
+
+
+def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False) -> str:
     """One work, card-like: id, its outcome word and when it ended, its title (else its description, else its request),
     its recorded cause, the Continue offer as ``owner_continue.offer_view`` reads it now, the work it continues when its
-    own body records that, its reader; never its summary again (its terminal line carried that once)."""
+    own body records that, its reader; never its summary again (its terminal line carried that once). ``named_above``:
+    this observation's interrupted project work line already gives its title, cause, offer and reader, so it stands
+    here without a second copy of them (a later wake lists it whole)."""
     from ouroboros.outcomes import recorded_cause
     from ouroboros.owner_continue import offer_view
     from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
@@ -221,29 +236,27 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float) -> str:
     task_id = str(row.get("task_id") or "")
     stamp = _parse_iso(terminal_time_fact(row).get("occurred_at"))
     ended = f"ended {ago_text(now - stamp)}" if stamp is not None else "end time not recorded"
-    title = _clip_preview(row.get("title") or row.get("description") or row.get("text") or "title not recorded", 100)
-    origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
-    cause = recorded_cause(row) or "not recorded"
-    if origin.get("source"):  # a cancel records its cause as its origin
-        cause += f"; cancel source {origin['source']}"
-    offer = offer_view(row, task_id) or {}
-    if offer.get("eligible"):
-        continuing = f"Continue open ({offer.get('cause') or 'cause not recorded'})"
-    elif offer.get("refusal") == "continuation_unconfirmed":
-        continuing = f"Continue admission unconfirmed (successor {offer.get('successor_task_id')})"
-    else:
-        continuing = f"Continue refused ({offer.get('refusal') or 'not offered'})"
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     of = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
     lineage = ""
     if of.get("predecessor_task_id"):
         lineage = f"; continuation of {of['predecessor_task_id']}" + (f", work {of['work_id']}" if of.get("work_id") else "")
     outcome = OUTCOME_PHASE_HEADLINE[outcome_phase(row, {})]
+    if named_above:
+        return (f"- task {task_id} {outcome} in project {project}, {ended}: title, cause, Continue and reader on its "
+                f"interrupted project work line above{lineage}")
+    title = _clip_preview(row.get("title") or row.get("description") or row.get("text") or "title not recorded", 100)
+    origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
+    cause = recorded_cause(row) or "not recorded"
+    if origin.get("source"):  # a cancel records its cause as its origin
+        cause += f"; cancel source {origin['source']}"
+    continuing = continue_offer_words(offer_view(row, task_id) or {})
     return (f"- task {task_id} {outcome} in project {project}, {ended}: {title}; cause {cause}; {continuing}{lineage}; "
             f"get_task_result(task_id='{task_id}')")
 
 
-def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]) -> List[FallenWork]:
+def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]],
+                 named_above: frozenset = frozenset()) -> List[FallenWork]:
     """The works that stand, newest-started first: in each open project its newest-started work root when it ended
     failed or cancelled and ``ended_without_success`` holds. A root's project is its binding when it has one (owner
     B4=A, ``projects_registry.project_id_for_task``; read strictly: a broken store or row raises): the stored
@@ -288,7 +301,8 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
             fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
                                         (json.dumps(sorted(task_id for _known, _ts, task_id, _p in candidates)),))
     bodies = dict(task_store._documents(fetched))
-    return [FallenWork(task_id, project_id, fallen_line(bodies[task_id], project=names[project_id], now=now))
+    return [FallenWork(task_id, project_id, fallen_line(bodies[task_id], project=names[project_id], now=now,
+                                                         named_above=task_id in named_above))
             for _known, _ts, task_id, project_id in sorted(candidates, reverse=True)
             if ended_without_success(bodies.get(task_id))]
 
@@ -301,7 +315,7 @@ def _fallen_section(facts: StandingFacts) -> Optional[StandingSection]:
     # empty is "no projects" only where the registry proves it (``readable_rooms``' rule), and the rows that read
     # validated are the ones listed: a registry repaired after the wake's lenient read still names its projects
     projects = facts.registry or list_reserved_projects(facts.root, require_readable=True)
-    works = fallen_works(facts.root, now=facts.now, projects=projects)
+    works = fallen_works(facts.root, now=facts.now, projects=projects, named_above=facts.named_above)
     return StandingSection(FALLEN_KIND, FALLEN_TITLE, FALLEN_WORDS, tuple(work.line for work in works)) if works else None
 
 

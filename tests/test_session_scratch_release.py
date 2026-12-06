@@ -586,7 +586,7 @@ def test_a_home_record_still_releases_after_the_home_stopped_qualifying_but_not_
 
 @pytest.mark.parametrize("reason", ["the live process table could not be enumerated", "debug retention"],
                          ids=["process-proof-failed", "debug-keep"])
-def test_a_retained_scratch_keeps_its_record_as_a_visible_hold_until_its_marker_goes(tmp_path, reason, monkeypatch):
+def test_a_retained_scratch_keeps_its_record_as_a_visible_hold_until_its_marker_goes(tmp_path, reason, monkeypatch, request):
     """#2708: a producer's retention marker never deletes the scratch, and no longer drops its owner: the
     record stays in the trash as the hold ``producer_retained`` (the marker's words, since it was written),
     re-read every run, and the scratch goes only once the marker is gone, a failed process proof and a
@@ -599,8 +599,16 @@ def test_a_retained_scratch_keeps_its_record_as_a_visible_hold_until_its_marker_
     nested.mkdir(parents=True)
     assert test_environment.retain_tree(nested, reason)
     marker = nested / test_environment.RETENTION_MARKER
+    # This test's own marker, retired whatever the test does: a failed assertion must not
+    # leave the synthetic retention behind holding the whole enclosing run (#3675).
+    request.addfinalizer(lambda: retire_synthetic_retention(nested, reason))
     assert release_finished_scratch(data, OVER)["released"]
-    hold = {"class": "producer_retained", "count": 1, "example": f"{container}: {reason}", "since": _iso(marker.lstat().st_mtime)}
+    # The engine cuts a hold's example at HOLD_EXAMPLE_CHARS, so a long temp root makes the
+    # uncut expectation differ from the record for no reason (#3675).
+    from ouroboros.maintenance_jobs import HOLD_EXAMPLE_CHARS
+    hold = {"class": "producer_retained", "count": 1,
+            "example": f"{container}: {reason}"[:HOLD_EXAMPLE_CHARS],
+            "since": _iso(marker.lstat().st_mtime)}
     report = task_custody.remove_custody_trash(data)
     assert report["removed"] == 0 and report["stuck"] == {} and report["holds"] == [hold]
     assert (scratch / "env" / "pyvenv.cfg").is_file() and marker.is_file()
@@ -623,13 +631,14 @@ def test_a_retained_scratch_keeps_its_record_as_a_visible_hold_until_its_marker_
     assert not scratch.exists() and not list((data / "state" / "custody_trash").iterdir())
 
 
-def test_a_retained_sibling_does_not_pin_the_retired_drive_and_keeps_only_its_own_record(tmp_path):
+def test_a_retained_sibling_does_not_pin_the_retired_drive_and_keeps_only_its_own_record(tmp_path, request):
     """A drive whose settlement retired it goes at once; the one marked scratch inside it keeps its record in
     a handoff entry of its own, and the drive's other scratch is deleted."""
     data, held = _started(tmp_path)
     plain = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED), key="snap-2").scratch)
     reason = "producer could not prove process exit"
     assert test_environment.retain_tree(held, reason)
+    request.addfinalizer(lambda: retire_synthetic_retention(held, reason))
     assert task_custody.settle_child_drive(data, "task-1", data / "task_drives" / "task-1", live=OVER,
                                            admission_rollback=True)["status"] == "removed"
     report = task_custody.remove_custody_trash(data)
@@ -643,7 +652,7 @@ def test_a_retained_sibling_does_not_pin_the_retired_drive_and_keeps_only_its_ow
 
 
 @pytest.mark.parametrize("fault", ["invalid_record", "unreadable_record", "failed_handoff"])
-def test_a_failed_release_or_handoff_keeps_the_trash_entry_and_every_record_in_it(tmp_path, monkeypatch, fault):
+def test_a_failed_release_or_handoff_keeps_the_trash_entry_and_every_record_in_it(tmp_path, monkeypatch, fault, request):
     """A trash entry goes only once its scratch is released and each marked record has moved into its own
     entry: an invalid or unreadable ownership record, or a record that could not move, keeps the moved drive
     whole with its records, held as ``removal_failed``, and leaves the trash as it was (the unchanged entry
@@ -667,6 +676,7 @@ def test_a_failed_release_or_handoff_keeps_the_trash_entry_and_every_record_in_i
     plain = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED), key="snap-2").scratch)
     reason = "producer could not prove process exit"
     assert test_environment.retain_tree(held, reason)
+    request.addfinalizer(lambda: retire_synthetic_retention(held, reason))
     assert task_custody.settle_child_drive(data, "task-1", data / "task_drives" / "task-1", live=OVER,
                                            admission_rollback=True)["status"] == "removed"
     trash = data / "state" / "custody_trash"

@@ -59,7 +59,7 @@ _MEASURE = """([name, selector]) => {
             // The width of its word on one line, with the option's own padding and border.
             word: ink.measureText(button.textContent.trim()).width + px(look.letterSpacing) * button.textContent.trim().length
               + px(look.paddingLeft) + px(look.paddingRight) + px(look.borderLeftWidth) + px(look.borderRightWidth),
-            touch: px(look.getPropertyValue('--touch-target-min')),
+            touch: px(look.getPropertyValue('--touch-target-min')), rest: px(look.minHeight),
             chosen: button.matches('.active, [aria-checked="true"], [aria-pressed="true"]'),
             fill: button.matches('.active, [aria-checked="true"]') && fill ? getComputedStyle(fill).backgroundColor : look.backgroundColor, overflows: button.scrollWidth > button.clientWidth + 1};
   });
@@ -70,6 +70,8 @@ _MEASURE = """([name, selector]) => {
     + (style.getPropertyValue('--measure-gap') ? px(style.getPropertyValue('--measure-gap')) : px(style.columnGap)) * (buttons.length + separators.length - 1);
   const doc = document.scrollingElement;
   return {name, needed, inset, ...box(group.getBoundingClientRect()), track: style.backgroundColor, overflowX: style.overflowX,
+          shared: group.matches('.ui-segment-group'), corner: px(style.borderTopLeftRadius), insetY: px(style.paddingTop),
+          objectRadius: px(getComputedStyle(document.documentElement).getPropertyValue('--radius-object')),
           spills: group.scrollWidth > group.clientWidth + 1, buttons, backing: fill ? box(fill.getBoundingClientRect()) : null,
           row: {left: rowBox.left + px(rowStyle.borderLeftWidth) + px(rowStyle.paddingLeft),
                 right: rowBox.right - px(rowStyle.borderRightWidth) - px(rowStyle.paddingRight)},
@@ -179,6 +181,13 @@ def _check(strip: dict, count: int, *, desk: bool) -> list[str]:
             problems.append(f"{label!r} sticks out of the track")
         if name != "skills-trust" and button["word"] <= available - strip["inset"] and button["lines"] != 1:
             problems.append(f"{label!r} breaks its words although its whole option fits a line")
+    if strip["shared"] and buttons:
+        # The track has a card's corner, or the larger one concentric with its options' resting height where they need
+        # it (under a finger): #4374 item 2, owner 27.11.2026. An option that wraps its words or stretches to a taller
+        # neighbour keeps that resting height as its minimum.
+        corner = max(strip["objectRadius"], min(button["rest"] for button in buttons) / 2 + strip["insetY"])
+        if abs(strip["corner"] - corner) > 0.5:
+            problems.append(f"its corner is {strip['corner']:.1f}px, not {corner:.1f}px (a card's, or concentric with its options)")
     chosen = [button for button in buttons if button["chosen"]]
     if len(chosen) != 1:
         problems.append(f"{len(chosen)} chosen options")

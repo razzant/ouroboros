@@ -280,6 +280,7 @@ def _creator_run_ended(w):
 
 def _b_refused_with_nothing_sent(w, b, reason="registration_replaced"):
     assert (b["reason"], b["definitely_unrun"]) == (reason, True)
+    assert b["workspace_unprepared"] is True, "its folder's registration was not had: the folder was not prepared"
     assert _rows(w.root, custody.START_REQUESTED, "t-b") == [], "no row names the removed id"
     assert _rows(w.root, custody.START_FAILED, "t-b")[-1]["definite"] is True
     assert "t-b" not in {row.get("task_id") for row in _rows(w.root, custody.STARTED)}
@@ -521,6 +522,7 @@ def test_failed_definite_publication_keeps_the_request_and_prevents_delete(w, mo
         assert request["project_id"] == "prj-1" and state == "pending"
     else:
         assert result["definitely_unrun"] and custody.pending_invocations(w.root) == [] and state == "failed_definite"
+        assert "workspace_unprepared" not in result, "the owner's Pause refused it, not its folder"
     assert not result["project_retired"] and _owed(w.root) == ["prj-1"]
     assert not w.engine.deletes and not w.engine.run_posts
 
@@ -975,6 +977,7 @@ def test_a_busy_fence_before_anything_is_sent_is_a_typed_definite_refusal(w, mon
     monkeypatch.setattr(hold, "workspace_lock", busy)
     refused = _start(w.root, "t-a")
     assert (refused["reason"], refused["definitely_unrun"]) == ("registration_busy", True), refused
+    assert refused["workspace_unprepared"] is True, "the folder's hold was not had: its folder was not prepared"
     assert not w.engine.posts and not w.engine.run_posts and not _rows(w.root, custody.START_REQUESTED, "t-a")
 
 
@@ -1735,6 +1738,69 @@ def test_a_bound_thread_successor_keeps_its_predecessors_binding_without_creator
                                  invocation_id="succ3", preparation=preparing, bound_project_id="prj-1",
                                  bound_resolution=binding)
     assert refused.value.code == "registration_replaced", "a changed registration is not weakened"
+
+
+def test_a_registration_the_engine_binds_to_another_folder_refuses_a_first_start_as_its_folder_unprepared(w):
+    """The engine answers a first start's addressed check that its registration now names another folder
+    (``project_root_mismatch``): the claim is refused before anything is recorded or sent, and the registration's own
+    owner says that this start's working folder was not prepared, beside its definite nonstart."""
+    engine = policy.engine_facts(w.engine)
+    w.engine.projects["/elsewhere"] = "prj-1"
+    current.mark_removal(w.root, "prj-1", engine, "")  # changed since the start resolved it: read again by address
+    row = {"project_id": "prj-1", "invocation_id": "fresh",
+           "request": {"scope": {"kind": "project", "root": str(w.root)}}}
+    resolution = {**engine, "registration_store_id": STORE, "registration_root": str(w.root), "removal_stamp": 0}
+    with policy.registration_held(w.root, w.engine, row, resolution) as refusal:
+        assert (refusal["reason"], refusal["definitely_unrun"], refusal["workspace_unprepared"]) == (
+            "project_root_mismatch", True, True), refusal
+    assert not w.engine.run_posts and _rows(w.root, custody.START_REQUESTED) == []
+
+
+@pytest.mark.parametrize("answer", ["reply_timed_out", "engine_busy", "lookup_failed"])
+def test_a_folder_registration_the_engine_does_not_confirm_refuses_its_start_as_an_unprepared_folder(
+        w, monkeypatch, answer):
+    """The registration a first start needs for its folder gets no confirming answer (its reply
+    timed out, the engine answered busy, or the lookup before it failed). That registration may or may not exist; the
+    request to start the model was never sent. The refusal keeps the engine's own code, names that registration as
+    the step that failed, and says the folder was not prepared, beside its definite nonstart; the child's notice
+    says the same, never that its route cannot run, and offers no other model."""
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.agent_dispatch import executor_blocked_outcome
+    from ouroboros.subagents import SubagentExecutorResolution
+
+    code, status, said = {
+        "reply_timed_out": ("daemon_unreachable", 0, "Claudexor control POST /v2/projects failed after 30.000s: ReadTimeout"),
+        "engine_busy": ("daemon_busy", 503, "the engine's local RPC timed out"),
+        "lookup_failed": ("daemon_unreachable", 0, "Claudexor control GET /v2/projects failed after 30.000s: ReadTimeout"),
+    }[answer]
+
+    def unconfirmed(root):
+        w.engine.posts.append(root)  # the registration was asked for; its answer never confirms it
+        raise ClaudexorUnavailable(code, said, status_code=status)
+
+    def lookup_failed(root):
+        raise ClaudexorUnavailable(code, said, status_code=status)
+
+    if answer == "lookup_failed":
+        monkeypatch.setattr(w.engine, "find_project_id", lookup_failed)
+    else:
+        monkeypatch.setattr(w.engine, "project_registration_receipt", unconfirmed)
+    refused = _start(w.root, "t-a")
+    assert (refused["reason"], refused["definitely_unrun"], refused["workspace_unprepared"]) == (code, True, True)
+    assert refused["detail"] == f"The engine did not confirm registering this start's working folder: {said}", refused
+    assert "pending_invocation_id" not in refused and w.engine.run_posts == [], "the model was never asked to start"
+    assert w.engine.posts == ([] if answer == "lookup_failed" else [str(w.root)])
+    assert [row["definite"] for row in _rows(w.root, custody.START_FAILED, "t-a")] == [True]
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_k: delegate.delegate_result(refused))
+    monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives", lambda _selected: [{"subagent_id": "b"}])
+    child, task = SimpleNamespace(task_id="child"), {"configured_subagent": {"selected_subagent_id": "a"}}
+    assert subagent_bootstrap._pre_start_leaf(child, task, {}) == "", "a definite refusal: the child ends unrun"
+    text, usage_facts = executor_blocked_outcome(SubagentExecutorResolution("harness", "blocked", reason=code),
+                                                 availability=task["subagent_availability"], task_id="child")
+    assert (f"could not prepare its working folder ({code}), so no request to start its model was sent. "
+            f"The engine did not confirm registering this start's working folder: {said}") in text, text
+    assert "its route cannot run" not in text and '"b"' not in text, text
+    assert usage_facts["reason_code"] == "subagent_workspace_unprepared", usage_facts
 
 
 def test_a_fresh_scope_root_resolves_before_the_engine_compares_it(w):

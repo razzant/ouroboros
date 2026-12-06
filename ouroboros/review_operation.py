@@ -1197,6 +1197,9 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         detail = gateway.get_run(run_id, timeout_sec=_OBSERVE_TIMEOUT_SEC)
         if not custody.is_terminal(detail):
             return None
+        from ouroboros.delegate_collection import complete_terminal_facts
+
+        detail = complete_terminal_facts(gateway, run_id, detail)
         summary = custody.summary_of(detail)
         state = str(summary.get("state") or "")
         observed = final_attempt_facts(detail, run_id)

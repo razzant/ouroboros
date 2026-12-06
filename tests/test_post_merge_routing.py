@@ -134,10 +134,13 @@ def test_issues_whose_tests_pass_at_the_head_are_closed_and_others_stay_open():
     assert record["closed"] == []  # a red Node lane in this run is not green
 
 
-@pytest.mark.parametrize("status,closed", [("passed", True), ("absent", True), ("skipped", False),
-                                          ("unknown", False), ("failed", False)])
+@pytest.mark.parametrize("status,closed", [("passed", True), ("absent", True), ("xfailed", True),
+                                          ("skipped", False), ("unknown", False), ("failed", False)])
 @pytest.mark.parametrize("kind", ["culprit", "pre-existing", "unattributed"])
-def test_a_recheck_closes_only_executed_passes_or_removed_tests(status, closed, kind):
+def test_a_recheck_closes_only_passes_removals_or_executed_xfails(status, closed, kind):
+    # #3695: an xfailed answer is a test the recheck ran and that failed exactly as its xfail marker expects
+    # (post_merge_check.outcomes -> tests/ci_verdicts.expected_failures). It retires the tracked red separately
+    # from a pass, while the plain skip beside it — the healthy opposite — keeps the issue open.
     nodeid = "tests/t.py::test_previous_failure"
     github = FakeGitHub(label=True, issues=[_issue(5, {"kind": kind, "pr": 1, "ids": [nodeid]})])
     record = _route(github, [], [], recheck=lambda ids: dict.fromkeys(ids, status))
@@ -163,32 +166,40 @@ def test_only_a_head_at_or_after_the_recorded_failure_can_retire_or_narrow_it():
             assert record["closed"] == [5]
 
 
-def test_an_issue_loses_each_test_that_passes_and_keeps_what_is_not_green():
-    left = ["tests/t.py::test_red", "tests/t.py::test_skip", "tests/t.py::test_unknown", "tests/t.py::test_xfailed"]
-    github = FakeGitHub(label=True, issues=[_issue(5, {"os": "windows", "kind": "pre-existing",
-                                                       "ids": sorted(["tests/t.py::test_fixed", "tests/t.py::test_gone", *left])})])
-    status = {"tests/t.py::test_fixed": "passed", "tests/t.py::test_gone": "absent", "tests/t.py::test_red": "failed",
-              "tests/t.py::test_skip": "skipped", "tests/t.py::test_unknown": "unknown", "tests/t.py::test_xfailed": "xfailed"}
+@pytest.mark.parametrize("closes", [False, True], ids=["narrows", "closes"])
+def test_mixed_retirements_name_which_test_passed_and_which_xfailed(closes):
+    passed, absent, breach = (f"tests/t.py::test_{letter}" for letter in "abc")
+    status = {passed: "passed", absent: "absent", breach: "xfailed"}
+    if not closes:
+        status.update({"tests/t.py::test_red": "failed", "tests/t.py::test_skip": "skipped",
+                       "tests/t.py::test_unknown": "unknown"})
+    left = sorted(node for node in status if node not in (passed, absent, breach))
+    github = FakeGitHub(label=True, issues=[_issue(5, {"os": "windows", "kind": "pre-existing", "ids": sorted(status)})])
     record = _route(github, [], [], recheck=lambda ids: {nodeid: status[nodeid] for nodeid in ids}, system="windows")
-    assert record["closed"] == [] and record["narrowed"] == [{"issue": 5, "ids": ["tests/t.py::test_fixed",
-                                                                                  "tests/t.py::test_gone"]}]
+    assert record["closed"] == ([5] if closes else [])
+    assert record["narrowed"] == ([] if closes else [{"issue": 5, "ids": [passed, absent, breach]}])
+    assert github.issues[5]["state"] == ("closed" if closes else "open")
+    [(issue, comment)] = github.comments
+    assert issue == 5 and f"`{HEAD}`" in comment and "Windows" in comment
+    assert [line for line in comment.splitlines() if line.startswith("- ")] == [
+        f"- `{passed}`: passed", f"- `{absent}`: no longer found", f"- `{breach}`: XFAIL (ran and failed as expected)"]
+    assert [line for line in comment.splitlines() if line.startswith("Still tracked here:")] == [
+        f"Still tracked here: {len(left)}."]
+    if closes:
+        return
     body = github.issues[5]["body"]
-    assert routing.parse_machine_block(body)["ids"] == left and github.issues[5]["state"] == "open"
-    assert f"Still not passing at `{HEAD}`" in body and "takes a test off this list when a check on Windows runs it and it passes, or finds it gone" in body
-    [(number, text)] = github.comments  # the record of what left the issue
-    assert number == 5 and text.startswith(f"Green at `{HEAD}` on Windows (https://example.invalid/run/7)")
-    assert "`tests/t.py::test_fixed`" in text and "`tests/t.py::test_gone`" in text and "Still tracked here: 4." in text
-    assert not any(nodeid in text for nodeid in left)
+    assert routing.parse_machine_block(body)["ids"] == left and f"Still not passing at `{HEAD}`" in body
     asked = []  # the next run rechecks only what is left, and closes the issue once that passes
     record = _route(github, [], [], recheck=lambda ids: asked.append(ids) or dict.fromkeys(ids, "passed"), system="windows")
     assert asked == [left] and record["closed"] == [5] and github.issues[5]["state"] == "closed"
 
 
 @pytest.mark.parametrize("refused", [("POST", "issues/5/comments"), ("PATCH", "issues/5")])
-def test_an_issue_is_narrowed_only_after_the_comment_that_names_what_left(refused):
+@pytest.mark.parametrize("retiring", ["passed", "xfailed"])
+def test_an_issue_is_narrowed_only_after_the_comment_that_names_what_left(refused, retiring):
     ids = ["tests/t.py::test_fixed", "tests/t.py::test_red"]
     github = FakeGitHub(label=True, issues=[_issue(5, {"kind": "pre-existing", "ids": ids})], fail={refused})
-    record = _route(github, [], [], recheck=lambda asked: {ids[0]: "passed", ids[1]: "failed"})
+    record = _route(github, [], [], recheck=lambda asked: {ids[0]: retiring, ids[1]: "failed"})
     assert record["narrowed"] == [] and routing.parse_machine_block(github.issues[5]["body"])["ids"] == ids
     assert record["warnings"] == [("comment on #5" if refused[0] == "POST" else "narrow #5") + ": HTTP 502 Bad Gateway"]
     assert len(github.comments) == (refused[0] == "PATCH")  # a later run names them again; nothing leaves unrecorded
@@ -202,7 +213,8 @@ def test_a_long_list_of_passing_tests_is_named_over_comments_within_the_limit(mo
                                                           for nodeid in asked})
     texts = [text for _, text in github.comments]
     assert len(texts) > 1 and all(len(text) <= 600 for text in texts)
-    assert [line[3:-1] for text in texts for line in text.splitlines() if line.startswith("- `")] == ids
+    assert [line for text in texts for line in text.splitlines() if line.startswith("- `")] == [
+        f"- `{node}`: passed" for node in ids]
     assert record["narrowed"] == [{"issue": 5, "ids": ids}]
     assert routing.parse_machine_block(github.issues[5]["body"])["ids"] == ["tests/t.py::test_red"]
 
@@ -261,6 +273,28 @@ def test_a_carried_untracked_red_shares_the_tracking_recheck_batch():
                     checkpoint=lambda row: saved.append(list(row["untracked"])))
     assert batches == [[renamed, tracked]] and record["untracked"] == [skipped]
     assert record["closed"] == [5]
+
+
+def test_an_exact_xfail_settles_carried_debt_from_this_run_or_the_recheck():
+    early, late, skipped, tracked = [f"tests/t.py::test_{name}" for name in ("early", "late", "skipped", "tracked")]
+    github = FakeGitHub(label=True, issues=[_issue(5, {"kind": "unattributed", "ids": [tracked]})])
+    saved = []
+    record = _route(github, [], [], owed=[early, late, skipped],
+                    owed_same_run=lambda ids: {early: "xfailed", skipped: "kept"},
+                    same_run=lambda ids: dict.fromkeys(ids, "passed"),
+                    recheck=lambda ids: dict.fromkeys(ids, "xfailed"),
+                    checkpoint=lambda row: saved.append((set(row["untracked"]), dict(row["same_run"]))))
+    assert saved == [({late, skipped}, {early: "xfailed"})]
+    assert record["same_run"] == {early: "xfailed", tracked: "passed"} and record["closed"] == [5]
+    assert record["untracked"] == [skipped] and record["rechecked"] == {late: "xfailed"}
+
+
+def test_a_same_run_xfail_does_not_retire_a_test_that_was_flaky_here():
+    node = "tests/t.py::test_flaky"
+    github = FakeGitHub(label=True, issues=[_issue(5, {"kind": "unattributed", "ids": [node]})])
+    record = _route(github, [], [], classification={"flaky": [{"id": node, "retry": "passed"}]},
+                    same_run=lambda ids: dict.fromkeys(ids, "xfailed"))
+    assert not record["closed"] and github.comments == []
 
 
 def test_a_lint_issue_closes_only_once_a_linted_head_no_longer_has_its_finding():
@@ -440,6 +474,7 @@ def test_a_size_red_is_handed_over_with_the_base_it_was_measured_against():
     plain, mixed = (routing.issue_body({"kind": "unattributed", "base": "a" * 40, "ids": ids}, head=HEAD, run_url="u")
                     for ids in (["tests/t.py::test_a"], ["tests/t.py::test_a", SIZED]))
     assert "it passes, or finds it gone, and closes" in plain
+    assert "fully executed expected failure (XFAIL)" in plain and "(XFAIL)" not in github.issues[100]["body"]
     assert "it passes, and closes" in github.issues[100]["body"] and "it passes, and closes" in book
     assert "it passes, or finds one outside the size check gone, and closes" in mixed
 

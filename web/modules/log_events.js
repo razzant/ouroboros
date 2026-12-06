@@ -1,13 +1,13 @@
 import { accountedUpperBound, accountedUpperBoundWithChildren, isoMicros, machineWords, plainCauseText, projectMarkdownLines, savedTerminalRowNote } from './utils.js';
 import { formatUsd } from './storage_format.js';
 import { compactTokens } from './cost_period.js';
-import { cancelCauseClauses, ownerStopEnding } from './cancel_presentation.js';
+import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_presentation.js';
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
-    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords } from './task_reason_words.js';
+    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
 import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
-import { compactModel, displayApiModelTarget, recordedCoordinator, routeIdentity } from './harness_presentation.js';
+import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
 import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
 import { acceptanceIncidentClauses } from './acceptance_incident_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
@@ -101,16 +101,16 @@ function isSubagentEvent(evt) {
 
 // The child card's headline is its identity, not its status: `role · model`
 // (or `Subagent · model` when the role is unknown). The status lives in the
-// card's chip, so no ` — Done` suffix, and the short task id is never part of
-// the compact form — chat.js appends it for twins at render time. Logs keep
-// the full diagnostic form (`role · model (id) — status`).
-function subagentHeadline(sid = '', role = '', label = '', model = '', { full = false } = {}) {
-    const shortId = String(sid || '').slice(0, 8);
+// card's chip, so no ` — Done` suffix, and the task id is never part of the
+// compact form — chat.js appends it for twins at render time. Logs keep the
+// full form (`role · agent model … — status`); there too the task's id is a fact
+// of the opened card, never on a line (owner 27.11.2026).
+function subagentHeadline(role = '', label = '', model = '', { full = false } = {}) {
     const cleanRole = String(role || '').trim() || 'Subagent';
     const suffix = full && label ? ` — ${label}` : '';
     // Show the resolved model compactly NEXT TO the role (e.g. "planning-scout · gemini-3.5-flash").
     const modelPart = full && compactModel(model) ? ` · agent model ${compactModel(model)}` : '';
-    return `${cleanRole}${modelPart}${shortId && full ? ` (${shortId})` : ''}${suffix}`;
+    return `${cleanRole}${modelPart}${suffix}`;
 }
 
 const SUBAGENT_CARD_LABEL = { scheduled: 'Working', running: 'Working', interrupted: 'Working' };
@@ -216,6 +216,7 @@ const toolObservation = (evt, groupId, status) => ({
     fact: (evt.type || evt.event) === 'tool_call_started' ? 'started'
         : ['tool_call_timeout', 'tool_timeout'].includes(evt.type || evt.event) ? 'wait_ended' : 'settled',
     hostError: evt.status === 'host_error', live: evt._live_tool_frame === true,
+    ...(evt.invocation_id && evt.invocation_not_started === true ? {notStarted: true} : {}),
 });
 
 function describeStartupChecks(checks) {
@@ -584,20 +585,19 @@ export function summarizeLogEvent(evt) {
         // its executor said (or its count of technical events) is the words; who said it (an attempt's id), the run,
         // its range, its journal's sequence numbers and its source stay in its record.
         const delegated = delegatedActivityView(evt, { seq: false });
-        if (delegated) {
-            return view('progress', '', { body: delegated.body || 'Progress update', markdown: true,
-                full: delegated.fullBody === delegated.body ? '' : delegated.fullBody });
+        if (delegated) {  // its line in owner words; the raw problem, the kinds and the gaps in its whole text, plain text
+            return view('progress', '', { body: delegated.logBody || 'Progress update',
+                full: delegated.logFull === delegated.logBody ? '' : delegated.logFull });
         }
         // A host note loses only the opening its producer marks it with (host_notice_text.js), as in a chat's timeline.
         const narration = describeText(hostRowDisplayText({ ...evt, text: String(evt.content || evt.text || '').replace(/^💬\s*/, '') }),
             240, { markdown: true });
         const words = { body: narration.preview || 'Progress update', full: narration.full === narration.preview ? '' : narration.full, markdown: true };
         if (isSubagentEvent(evt)) {
-            const sid = subagentId(evt);
             const event = String(evt.subagent_event || 'update').toLowerCase();
             const role = String(evt.subagent_role || '').trim();
             return view(event === 'completed' ? 'done' : event === 'failed' || event === 'rejected' ? 'warn' : 'progress',
-                subagentHeadline(sid, role, event, evt.model, { full: true }), { ...words, body: narration.preview,
+                subagentHeadline(role, event, evt.model, { full: true }), { ...words, body: narration.preview,
                     meta: [evt.write_surface ? `write surface ${evt.write_surface}` : ''] });  // its role and model: its name
         }
         return view('progress', '', words);
@@ -712,7 +712,7 @@ export function summarizeLogEvent(evt) {
         const finished = t === 'tool_call_finished';
         const label = signalDeath ? `killed (${evt.signal || evt.exit_code})` : evt.status === 'interrupted'
             ? `interrupted (${evt.control_reason || 'control'})` : failed ? 'failed' : finished ? 'finished' : 'result';
-        return view(refusedByStop(evt) ? 'info' : held || handled ? 'warn' : evt.status === 'interrupted' ? 'info' : failed ? 'error' : finished ? 'done' : 'result', held || handled || `${tool} ${label}`, {
+        return view(refusedByStop(evt) ? 'info' : held || handled ? 'warn' : evt.status === 'interrupted' ? 'info' : failed ? 'error' : finished ? 'done' : 'result', held || handled || toolStartFailurePhrase(evt) || `${tool} ${label}`, {
             body: shortText([!held && refusal,
                 toolErrorDisplayText(evt, evt.result_preview) || (finished ? '' : compactJson(evt.args, 220))].filter(Boolean).join(' '), 260),
             meta: [formatLogDuration(evt.duration_sec)],
@@ -745,21 +745,22 @@ export function summarizeLogEvent(evt) {
     }
 
     if (t === 'task_message_injected') {
-        // Group by the receiving task; the meta field keeps the delivery's exact framing.
-        return view('info', taskMessagePresentation(evt).headline, {
+        // Group by the receiving task; its sender task's id and the delivery's exact framing are facts of the opened row.
+        const { headline, task } = taskMessagePresentation(evt);
+        return view('info', headline, {
             body: shortText(evt.text_preview, 200),
-            meta: [evt.provenance ? `provenance ${evt.provenance}` : ''],
+            meta: [task ? fmt('from task {id}', { id: task }) : '', evt.provenance ? `provenance ${evt.provenance}` : ''],
         });
     }
 
     if (t === 'task_message_routed') {
-        // The SENDER's row for a task-authored message (task_id is the author):
-        // written to the target's mailbox, or refused with the host's reason.
-        const target = evt.target_task_id ? String(evt.target_task_id) : 'task';
+        // The SENDER's row for a task-authored message (task_id is the author): written to another task's mailbox, or
+        // refused with the host's reason. The target's id is a fact of the opened row, never on the line (owner 27.11.2026).
         const written = String(evt.status || '') === 'written';
-        return view(written ? 'info' : 'warn', written ? `Message sent to task ${target}` : `Message to task ${target} refused`, {
+        return view(written ? 'info' : 'warn', written ? tr('logs.message.sent', 'Message sent to another task')
+            : tr('logs.message.refused', 'Message to another task refused'), {
             body: written ? '' : shortText(evt.reason, 160),
-            meta: [evt.status ? String(evt.status) : ''],
+            meta: [evt.target_task_id ? fmt('to task {id}', { id: String(evt.target_task_id) }) : '', evt.status ? String(evt.status) : ''],
         });
     }
 
@@ -824,6 +825,12 @@ export function summarizeLogEvent(evt) {
 }
 
 function summarizeHostLogEvent(evt, t, view, about, tool) {
+    if (t === 'cancel_intent' || t === 'task_cancel_subtree_snapshot') {  // what became of a stop, in its own words
+        // A record's reason is its line; a refusal's diagnostic (the host's own, ids inside) is said where it opens.
+        const stop = stopRecordView(evt), error = String(evt.error || '');
+        return { ...view(stop.phase, stop.headline, { body: stop.diagnosed ? '' : shortText(error, 260), full: stop.diagnosed ? error : '',
+            meta: stop.meta }), subject: stop.subject };
+    }
     if (t === 'startup_verification') {
         return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {
             body: describeStartupChecks(evt.checks),
@@ -1005,24 +1012,27 @@ export function taskTerminalSummary(evt = {}) {
 export function modelExecutionView(fact, child = false) {
     if (!fact || typeof fact !== 'object') return null;
     const requested = compactModel(fact.requested_model || '', fact.requested_use_local);
+    const engineOf = (id, local) => (local ? '' : routeEngine(id));
+    const unplaced = (text, local) => (local ? text.replace(/^claudexor@[^:]*::/, 'claudexor::') : text);
     if (fact.source !== 'usable_solve_response') {
         return { observed: false, model: '', label: '',
-            value: requested ? `Requested ${requested} · execution not observed` : 'Execution not observed' };
+            value: requested ? `Requested ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model) : requested} · execution not observed` : 'Execution not observed' };
     }
     const used = String(fact.used_model || '');
     const reported = String(fact.reported_model || '');
     const short = compactModel(reported || used, fact.used_local), shown = (id) => (child ? displayApiModelTarget(id) : id);
-    const requestDiffers = routeIdentity(fact.requested_model) !== routeIdentity(used)
+    const requestDiffers = unplaced(routeIdentity(fact.requested_model), fact.requested_use_local) !== unplaced(routeIdentity(used), fact.used_local)
         || (fact.requested_use_local ?? fact.used_local) !== (fact.used_local ?? fact.requested_use_local);  // an unstated lane is no switch
     // Where the short names agree with the request's, or a report under the used route's short name names another model of
     // the provider that served it, Details say the answer by the qualified id that answered (the reported one, else the
     // used route), the used route beside a different report, so no two such answers read alike; the line keeps the short name.
     const served = routeIdentity(used).split('::')[0], reportedId = routeIdentity(reported.includes('::') ? reported : `${served}::${reported}`);
     const reportCollides = reported && compactModel(reported, false) === compactModel(used, false) && reportedId !== routeIdentity(used);
-    const qualified = (requested && requestDiffers && requested === short || reportCollides) && shown((reported || used).replace(/ \(local\)$/i, ''));
+    const qualified = (requested && requestDiffers && requested === short || reportCollides) && unplaced(shown((reported || used).replace(/ \(local\)$/i, '')), fact.used_local);
     const answered = qualified ? `${qualified}${fact.used_local ? ' (local)' : ''}` : short;
-    const initial = requested && requestDiffers ? ` (initial request: ${requested === short ? routeIdentity(fact.requested_model) : requested})` : '';
-    const route = reported && reported !== used ? shown(used) : '';
+    const initial = requested && requestDiffers ? ` (initial request: ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model)
+        : unplaced(requested === short ? routeIdentity(fact.requested_model) : requested, fact.requested_use_local)})` : '';
+    const route = (reported && reported !== used) || (engineOf(used, fact.used_local) && !qualified) ? unplaced(shown(used), fact.used_local) : '';
     return { observed: true, model: short, label: 'Last solve response',
         value: [`${answered}${initial}`, fact.provider || '', route && `route: ${route}`].filter(Boolean).join(' · ') };
 }
@@ -1150,7 +1160,7 @@ function summarizeChatLiveEventView(evt, known) {
                 : [resultText, errorText, traceText].find(text => text.full) || (terminal ? note : traceText);
         return Object.assign(chatView({
             phase,
-            headline: subagentHeadline(sid, role, label, evt.model),
+            headline: subagentHeadline(role, label, evt.model),
             body: terminalCause || activity.preview || '',
             fullBody: [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n'),  // a notice's details too
             activityPreview: terminalCause || activity.preview || '',

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.system_e2e.harness import (
-    ArtifactOracle, ModelGate, ScriptedStubModel, keyless_settings, message_text,
+    ArtifactOracle, ModelGate, ScriptedStubModel, keyless_settings, message_text, turn_texts,
     start_server, wait_durable_result, wait_until,
 )
 from tests.test_owner_wait_integration import wait_clone as clone_fixture
@@ -71,7 +71,9 @@ class ToolCallOnlyModel(ScriptedStubModel):
 
 
 def _user_rows(body):
-    return [message_text(row) for row in body["messages"] if row.get("role") == "user"]
+    """The call's user rows as its actor reads them: past the host context notice a local route opens with (#4571),
+    which lists the other works at hand and is no actor's own words (``turn_texts``)."""
+    return turn_texts(body)
 
 
 def _belongs(body, marker):
@@ -565,7 +567,7 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
     child_calls = []
 
     def response(body):
-        user_messages = [message_text(m) for m in body.get("messages", []) if m.get("role") == "user"]
+        user_messages = _user_rows(body)
         if any(_work_order(text).startswith(child_marker) for text in user_messages):
             child_calls.append(body)
             return ({"tool": "read_file", "arguments": {"root": "system_repo", "path": "VERSION"}}
@@ -628,8 +630,8 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
                         assert child_metrics and child_metrics[-1]["tool_calls"] == 1
                         assert len(child_calls) >= 2
                         # The follow-up is told the addressing turn drafted its objective.
-                        drafted = next(message_text(m) for m in child_calls[0]["messages"] if m.get("role") == "user"
-                                       and _work_order(message_text(m)).startswith(child_marker))
+                        drafted = next(text for text in _user_rows(child_calls[0])
+                                       if _work_order(text).startswith(child_marker))
                         assert drafted.startswith("[OBJECTIVE_AUTHOR]") and f"drafted by task {task_id}," in drafted, drafted
                         page.locator('.msg-routing-annotation[data-annotation-status="scheduled"]').wait_for(timeout=30000)
                         page.locator(f'.chat-live-card[data-task-id="{child_id}"]').wait_for(state="attached", timeout=30000)

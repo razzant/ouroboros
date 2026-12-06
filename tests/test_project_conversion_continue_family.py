@@ -7,29 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import dialogue_store
-
-
-def _request(tmp_path, body):
-    async def _json():
-        return body
-
-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)), json=_json)
-
-
-def _convert(tmp_path, **body):
-    reply = asyncio.run(_post(tmp_path, body))
-    return reply.status_code, json.loads(reply.body)
-
-
-async def _post(tmp_path, body):
-    from ouroboros.gateway.projects import api_project_from_task
-
-    return await api_project_from_task(_request(tmp_path, body))
+from tests._project_conversion_shared import (
+    _LIGHT_PAIRS, _RefusingClient, _TitleClient, _convert, _light_client, _light_settings, _origin,
+)
 
 
 def _no_model_call(monkeypatch, why="no naming call is needed"):
@@ -73,12 +57,6 @@ def _patch(tmp_path, task_id, *, drop=(), **changes):
 
     patch_document(tmp_path, task_id, lambda current: stamp_task_result_schema(
         {**{k: v for k, v in current.items() if k not in drop}, **changes}))
-
-
-def _origin(text, client_id="owner-start"):
-    from ouroboros.project_dialogue import build_owner_message_ref
-
-    return build_owner_message_ref(chat_id=1, client_message_id=client_id, ts="2026-06-18T00:00:00Z", text=text)
 
 
 def _sentence_as_written(payload):
@@ -486,6 +464,289 @@ def test_a_refusing_provider_leaves_the_work_in_main_through_the_gateway(tmp_pat
     assert project_binding_for_task(tmp_path, "refused") is None
 
 
+@pytest.mark.parametrize("scenario", list(_LIGHT_PAIRS))
+def test_the_gateway_names_with_the_one_pair_the_light_slot_routes_and_the_whole_request(tmp_path, monkeypatch, scenario):
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.task_results import write_task_result
+
+    settings, (model, local) = _LIGHT_PAIRS[scenario]
+    _light_settings(monkeypatch, settings)
+    text = "Sketch the lighthouse.\n" + "A long brief about the north pier.\n" * 200
+    assert len(text) > 4000, "a conversion sends the whole input, never the card namer's head view"
+    write_task_result(tmp_path, "named", "completed", origin_message_ref=_origin(text, "named"), origin_message_text=text)
+    client = _TitleClient()
+    _light_client(monkeypatch, client)
+    status, payload = _convert(tmp_path, task_id="named")
+    assert status == 200 and payload["project"]["name"] == "Harbor map", payload
+    [call] = client.calls
+    assert (call["model"], call["use_local"], call["model_role"]) == (model, local, "light")
+    assert call["messages"][0]["content"].endswith(text), "the full request, not a head"
+    assert call["wait_for_resources"] is False, "one send, no owner wait"
+    assert project_binding_for_task(tmp_path, "named")["project_id"] == payload["project"]["id"]
+
+
+def _typed_refusals():
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, ClaudexorModelError
+    from ouroboros.llm_ollama import OllamaUpgradeRequired
+    from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+    from ouroboros.transport_custody import ProviderNotDispatched
+
+    return {
+        "a named connection that is off": (ConnectionUnavailable("openai@work", "disabled"), 0.0,
+                                           "project_naming_route_unavailable"),
+        "a private server awaiting the owner's confirmation": (
+            UnidentifiedRouteWithheld("ollama_guard_consent", "The server does not show which program it runs; nothing was sent."),
+            0.0, "project_naming_route_confirmation"),
+        # An address hold and an old server need different guidance; neither is resolved by confirming.
+        "an address held where Ollama was seen before": (
+            UnidentifiedRouteWithheld("ollama_guard_held", "Ollama was seen at this address before; nothing was sent."),
+            0.0, "project_naming_route_unavailable"),
+        "a server too old to prove it keeps the history": (
+            OllamaUpgradeRequired("This Ollama is older than 0.12.6; nothing was sent."),
+            0.0, "project_naming_route_upgrade"),
+        # A discovery that did not finish may settle by itself: no Settings change is the way out.
+        "an Ollama discovery that did not finish": (
+            OllamaRouteUnsettledError("Discovery did not finish; nothing was sent."), 0.0, "project_name_unavailable"),
+        # Refused before upload by this Mac's consent check: only the engine's confirmation changes it.
+        "a server engine not confirmed for Light's jobs": (
+            ClaudexorModelNotDispatched({"code": "remote_scope_unconfirmed", "message": "Light's job is not confirmed there."},
+                                        model_role="light"),
+            0.0, "project_naming_route_engine_scope"),
+        # The engine proved dispatch.state=not_started, so the account refusal is the route's own and nothing
+        # was sent; the same code with an unknown delivery keeps the generic answer.
+        "an engine account refusal proven not started": (
+            ClaudexorModelNotDispatched({"code": "model_account_unavailable", "message": "No account can serve it."},
+                                        model_role="light"),
+            0.0, "project_naming_route_unavailable"),
+        "an engine request refusal proven not started": (
+            ClaudexorModelNotDispatched({"code": "model_request_invalid", "message": "The request was not accepted."},
+                                        model_role="light"),
+            0.0, "project_name_unavailable"),
+        "an engine account refusal of unknown delivery": (
+            ClaudexorModelError({"code": "model_account_unavailable", "message": "Delivery is unknown."},
+                                model_role="light", unknown=True),
+            0.0, "project_name_unavailable"),
+        "a route nothing was dispatched on for another reason": (ProviderNotDispatched("the slot is full"), 0.0,
+                                                                 "project_name_unavailable"),
+        "a provider error": (RuntimeError("503 from the provider"), 0.0, "project_name_unavailable"),
+        "an empty answer": (None, 0.0, "project_name_unavailable"),
+        "no answer in time": (None, 0.6, "project_name_unavailable"),
+    }
+
+
+@pytest.mark.parametrize("case", list(_typed_refusals()))
+def test_only_the_typed_refusal_of_the_route_has_its_own_409_and_every_other_no_title_keeps_the_old_one(
+        tmp_path, monkeypatch, case):
+    from ouroboros import project_naming
+    from ouroboros.project_placement import NAMING_REFUSALS
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.task_results import write_task_result
+
+    error, delay, reason = _typed_refusals()[case]
+    _light_settings(monkeypatch, _LIGHT_PAIRS["a named Light"][0])
+    # An immediate refusal still pays worker startup and request preparation: give it the normal deadline so the
+    # typed 409 is what lands, not a timeout. Only the deliberately late answer races a short, synchronized bound.
+    monkeypatch.setattr(project_naming, "_naming_async_timeout_sec", lambda: 0.2 if delay else 5.0)
+    text = "Sketch the lighthouse."
+    write_task_result(tmp_path, "refused", "completed", origin_message_ref=_origin(text, "refused"), origin_message_text=text)
+    client = _RefusingClient(error=error, delay=delay)
+    _light_client(monkeypatch, client)
+    status, payload = _convert(tmp_path, task_id="refused")
+    assert status == 409 and payload["reason_code"] == reason and payload["error"] == NAMING_REFUSALS[reason], payload
+    assert len(client.calls) == 1, "one request, never a retry on another route"
+    assert project_binding_for_task(tmp_path, "refused") is None
+
+
+def _name_async(monkeypatch, client, *, timeout_sec):
+    """One inline naming request over ``client``; returns ``(title, outcome, outcome as the worker left it after it ended)``.
+
+    ``asyncio.run`` waits for the worker thread when it closes the loop, so the last value is read after the thread
+    that outlived a timed-out wait has finished."""
+    from ouroboros import project_naming
+
+    _light_settings(monkeypatch, _LIGHT_PAIRS["a named Light"][0])
+    outcome: dict = {}
+
+    async def run():
+        title = await project_naming.llm_project_name_async(
+            "Name the harbor map", llm_client=client, timeout_sec=timeout_sec, outcome=outcome)
+        return title, dict(outcome)
+
+    title, at_return = asyncio.run(run())
+    return title, at_return, dict(outcome)
+
+
+def test_a_typed_refusal_that_arrives_before_the_wait_ends_is_reported_and_one_after_it_is_not(monkeypatch):
+    """``wait_for`` stops waiting, not the worker thread: a refusal the thread raises after the wait gave up must not
+    reach the dict the gateway reads (the 409 for that press is the timeout's, ``project_name_unavailable``)."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    refusal = ConnectionUnavailable("openai@work", "disabled")
+    assert _name_async(monkeypatch, _RefusingClient(error=refusal), timeout_sec=5) == (
+        "", {"route_unavailable": True}, {"route_unavailable": True})
+    late = _RefusingClient(error=refusal, delay=0.6)
+    assert _name_async(monkeypatch, late, timeout_sec=0.2) == ("", {}, {}), "no terminal before the timeout: nothing is published"
+    assert len(late.calls) == 1, "the worker did run on to its refusal after the wait ended"
+    answered = _name_async(monkeypatch, _RefusingClient(content="Harbor map"), timeout_sec=5)
+    assert answered == ("Harbor map", {}, {}), "a title carries no route fact"
+
+
+def test_naming_stops_when_the_selected_route_cannot_be_read(monkeypatch):
+    from ouroboros import llm_routing, project_naming
+
+    _light_settings(monkeypatch, _LIGHT_PAIRS["a named Light"][0])
+    client = _RefusingClient(content="Harbor map")
+
+    def broken(model, *args, **kwargs):
+        raise RuntimeError("the route view could not be read")
+
+    monkeypatch.setattr(llm_routing, "resolve_target", broken)
+    outcome: dict = {}
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client, outcome=outcome) == ""
+    assert client.calls == [] and outcome == {}
+
+
+def test_a_connection_moved_since_selection_refuses_the_naming_call_before_any_send(monkeypatch):
+    """The route selects a model and its connection together; a Settings save that moves the connection's endpoint
+    between selection and dispatch must refuse before anything is sent, never pair the captured model with a new host."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import expect_connection, target_connection_identity
+
+    _light_settings(monkeypatch, _LIGHT_PAIRS["a named Light"][0])
+    model = _LIGHT_PAIRS["a named Light"][1][0]
+    client = LLMClient()
+    selected = client._resolve_remote_target(model)
+    identity = target_connection_identity(selected)
+    sent = []
+
+    def capture(target, *_args, **_kwargs):
+        sent.append(target)
+        return {"role": "assistant", "content": "Harbor map"}, {"response_finish_reason": "stop"}
+
+    monkeypatch.setattr(client, "_chat_remote", capture)
+    with expect_connection(model, identity):
+        client.chat(messages=[{"role": "user", "content": "Name the harbor map"}], model=model, use_local=False)
+    assert sent and target_connection_identity(sent[0]) == identity, "the target sent is the one checked"
+
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://after.invalid/v1")
+    with expect_connection(model, identity):
+        with pytest.raises(ConnectionUnavailable):
+            client._resolve_remote_target(model)
+    assert len(sent) == 1, "nothing sent on a connection that moved since selection"
+
+
+def test_naming_binds_the_connection_it_selected_to_the_target_the_dispatch_seam_returns(monkeypatch):
+    """The naming call captures one connection identity beside its route and hands it to the normal dispatch seam;
+    the target that seam resolves and sends is the one checked against that identity, never a later third reading."""
+    import contextlib
+
+    from ouroboros import llm_routing, project_naming
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import target_connection_identity
+
+    _light_settings(monkeypatch, _LIGHT_PAIRS["a named Light"][0])
+    model = _LIGHT_PAIRS["a named Light"][1][0]
+    client = LLMClient()
+    sent = []
+
+    def capture(target, *_args, **_kwargs):
+        sent.append(target)
+        return {"role": "assistant", "content": "Harbor map"}, {"response_finish_reason": "stop"}
+
+    monkeypatch.setattr(client, "_chat_remote", capture)
+    seen = []
+    real_expect = llm_routing.expect_connection
+
+    @contextlib.contextmanager
+    def spy(bound_model, identity):
+        seen.append((bound_model, identity))
+        with real_expect(bound_model, identity):
+            yield
+
+    monkeypatch.setattr(llm_routing, "expect_connection", spy)
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client) == "Harbor map"
+    assert seen and seen[0][0] == model, "the naming call bound the model it selected"
+    assert sent and target_connection_identity(sent[0]) == seen[0][1], "the target sent is the one bound"
+
+
+@pytest.mark.parametrize(("settings", "explicit", "pair"), [
+    ("a named Light", True, ("openai-compatible::fictional-light", True)),
+    ("an empty Light under a local Main", False, ("fictional-local-main", False)),
+])
+def test_an_explicit_lane_replaces_the_lane_of_the_pair_and_never_its_model(monkeypatch, settings, explicit, pair):
+    from ouroboros import project_naming
+
+    _light_settings(monkeypatch, _LIGHT_PAIRS[settings][0])
+    client = _TitleClient()
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client, use_local=explicit) == "Harbor map"
+    [call] = client.calls
+    assert (call["model"], call["use_local"], call["model_role"]) == (*pair, "light")
+
+
+def test_the_pair_comes_from_one_reading_of_the_live_route_view_even_if_a_save_lands_between_its_fields(monkeypatch):
+    """Light's model and its box are two settings. A Settings save between two reads of them named a model of one
+    configuration for the lane of the other (a local model sent remote). Both fields come from one reading of the
+    live route view; the view a save replaces afterwards is never asked."""
+    from ouroboros import project_naming, route_choice
+
+    before = ({}, {"OUROBOROS_MODEL": "openai::fictional-main", "OUROBOROS_MODEL_LIGHT": "fictional-local-light",
+                   "USE_LOCAL_LIGHT": "true"})
+    after = ({}, {"OUROBOROS_MODEL": "openai::fictional-main", "OUROBOROS_MODEL_LIGHT": "openai::fictional-saved-light"})
+    readings = []
+
+    def view():  # the view as it stands at each reading: the first is the document before the save
+        readings.append(1)
+        return before if len(readings) == 1 else after
+
+    monkeypatch.setattr(route_choice, "route_settings_view", view)
+    assert project_naming._light_naming_route(None) == ("fictional-local-light", True)
+    assert readings == [1], "one reading of the view, never one per field"
+    monkeypatch.setattr(route_choice, "route_settings_view", lambda: before)  # the same pair travels on the call
+    client = _TitleClient()
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client) == "Harbor map"
+    [call] = client.calls
+    assert (call["model"], call["use_local"], call["model_role"]) == ("fictional-local-light", True, "light")
+
+
+@pytest.mark.parametrize("first", ["no saved document", "an unreadable document"])
+def test_the_pair_of_a_reading_that_serves_no_key_comes_from_the_entry_view_even_if_a_document_appears_after_it(
+        monkeypatch, first):
+    """The same rule where the live view answers nothing: both fields come from the entry view of the moment of the
+    reading, never one from it and one from the document that is saved or repaired between the two reads."""
+    from ouroboros import project_naming, route_choice
+
+    _light_settings(monkeypatch, {"OUROBOROS_MODEL": "openai::fictional-main", "OUROBOROS_MODEL_LIGHT": "fictional-local-light",
+                                  "USE_LOCAL_LIGHT": "true"})
+    saved = ({}, {"OUROBOROS_MODEL": "openai::fictional-main", "OUROBOROS_MODEL_LIGHT": "openai::fictional-saved-light"})
+    readings = []
+
+    def view():
+        readings.append(1)
+        return (route_choice._ABSENT if first == "no saved document" else None) if len(readings) == 1 else saved
+
+    monkeypatch.setattr(route_choice, "route_settings_view", view)
+    assert project_naming._light_naming_route(None) == ("fictional-local-light", True)
+    assert readings == [1], "one reading of the view, never one per field"
+
+
+def test_an_inherited_model_keeps_the_light_roles_account_pin_on_the_call(monkeypatch):
+    """Synthetic metadata only: no credential is read and no model is asked. The pin belongs to the role the call is
+    labelled with (``model_slots.route_binding``), so Light's own pin travels with the model Light inherits."""
+    from ouroboros import project_naming
+    from ouroboros.model_slots import route_binding
+
+    main = "claudexor::codex=fictional-main-model"
+    _light_settings(monkeypatch, {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_ACCOUNTS": '{"light": "fictional-profile"}'})
+    client = _TitleClient()
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client) == "Harbor map"
+    [call] = client.calls
+    assert (call["model"], call["use_local"], call["model_role"]) == (main, False, "light")
+    assert route_binding(call["model"], call["use_local"], call["model_role"]) == (main, False, "fictional-profile")
+
+
 def test_a_pre_bound_sibling_is_joined_with_its_fresh_folder_and_without_a_name_call(tmp_path, monkeypatch):
     from ouroboros.projects_registry import project_binding_for_task, update_project
 
@@ -615,3 +876,15 @@ def test_ancestry_walks_back_over_proved_hops_only_and_reads_no_other_root(tmp_p
         (_ for _ in ()).throw(OSError("result unreadable")) if task_id == "first" else real(root, task_id, **kw)))
     assert continuation_ancestry(tmp_path, successor) == (successor,)  # the answer is the same either way
     assert continuation_ancestry(tmp_path, successor, gaps) == (successor,) and gaps == [successor]
+def test_a_typed_refusal_at_capture_sends_nothing_even_to_a_handed_stub(monkeypatch):
+    """A selected Light whose connection cannot serve refuses at capture (``resolve_target``), before any send: the
+    handed stub is never asked and the conversion's outcome records the route as unavailable."""
+    from ouroboros import project_naming
+    from tests._project_conversion_shared import _TitleClient, _light_settings
+
+    _light_settings(monkeypatch, {"OUROBOROS_MODEL": "openai::fictional-main", "OPENAI_API_KEY": "fixture",
+                                  "OUROBOROS_MODEL_LIGHT": "openai@ghost::fictional-light"})
+    client = _TitleClient()
+    outcome: dict = {}
+    assert project_naming.llm_project_name("Name the harbor map", llm_client=client, outcome=outcome) == ""
+    assert client.calls == [] and outcome == {"route_unavailable": True}

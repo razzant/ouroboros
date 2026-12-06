@@ -158,6 +158,11 @@ def direct_trial_results(job_dir: pathlib.Path) -> Iterator[tuple[str, bytes | N
     with os.scandir(job_dir) as entries:
         names = sorted(entry.name for entry in entries)
     for trial in names:
+        trial_dir = job_dir / trial
+        res_file = trial_dir / "result.json"
+        if trial_dir.is_symlink() or res_file.is_symlink():
+            yield trial, None
+            continue
         try:
             raw: bytes | None = safe_join_under(job_dir, trial, "result.json").read_bytes()
         except (FileNotFoundError, NotADirectoryError):

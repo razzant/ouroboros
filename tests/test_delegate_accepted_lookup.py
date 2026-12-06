@@ -265,6 +265,8 @@ def test_a_queued_job_with_no_run_yet_is_bound_by_its_job_id_and_settles_once_th
     if consumer == "retry":
         payload = _start(registry, retry_of=token)
         assert (payload["status"], payload["run_id"], payload["lookup"]["state"]) == ("started", job, "queued"), payload
+        assert f'Use delegate_wait(run_id="{job}") to collect its outcome' in payload["note"], payload["note"]
+        assert "already ended" not in payload["note"], payload["note"]
     else:  # the owner is live: the sweep reads and binds, never replays, cancels or settles
         outcome, = _sweep(tmp_path, engine, live={"t-family"})
         assert (outcome["action"], outcome["run_id"], outcome["state"]) == ("accepted_start_bound", job, "queued")
@@ -291,10 +293,32 @@ def test_a_job_that_failed_before_any_run_settles_as_an_observed_failure_with_un
     job = engine.accept(token, engine.creates[0][2], run=False, state="failed", spend=None, failure=failure,
                         problem=problem)
     if consumer == "retry":
+        from ouroboros import model_sleep
+        from tests._delegated_transport_shared import _delegate_registry
+
         payload = _start(registry, retry_of=token)
         assert (payload["run_id"], payload["lookup"]["state"]) == (job, "failed"), payload
         assert payload["lookup"]["problem"] == problem, "the job's recorded failure is its outcome, kept whole"
+        # Still the accepted start (its custody, money and results unchanged), never polled as live: the note names
+        # the command the read found ended (no run began), its recorded failure and when the same id answers.
+        said = payload["note"].split("\n", 1)[0]  # the note, before its receipt
+        assert payload["status"] == "started" and "its run" not in said, said
+        assert ("When the engine was read, the command it accepted had already ended (failed). lookup.problem is "
+                f'the failure its job recorded. Use delegate_wait(run_id="{job}") to collect its outcome; if '
+                "collection is still pending, the call may wait.") in said, said
+        # Called before the collection, the wait does not answer with an outcome: here a parking worker sleeps.
+        registry._ctx.owner_wait_callback = lambda *_a, **_k: "unknown"  # a worker that parks its sleep
+        registry._ctx.task_attempt = 1  # the attempt the family's running record names
+        early = json.loads(registry.execute_result("delegate_wait", {"run_id": job}).text)  # before the collection
+        assert (early["reason"], early["slept"], early["runs"]) == ("sleep_armed", False, [job]), early
+        assert "failure" not in early and not model_sleep.wake_reason(registry._ctx, {"runs": [job]}), early
         body.collect_terminal(tmp_path, job, gateway=engine.gateway(), detail=engine.gateway().get_run(job))
+        assert model_sleep.wake_reason(registry._ctx, {"runs": [job]}), "its collection wakes that sleep"
+        later = _delegate_registry(tmp_path, monkeypatch)  # the nanny's next turn, its earlier wait answered
+        waited = json.loads(later.execute_result("delegate_wait", {"run_id": job}).text)
+        assert (waited["status"], waited["run_id"], waited["state"], waited["failure"]) == (
+            "terminal", job, "failed", failure), waited
+        assert waited["cost"]["cost_usd"] is None and waited["sleep"]["mode"] == "answered_at_call", waited
     else:  # an orphaned start: bound, then reconciled like any open run of an ended owner
         outcome, = _sweep(tmp_path, engine)
         assert (outcome["run_id"], outcome["action"], outcome["settled"]) == (job, "settle_attempted", True), outcome
@@ -921,6 +945,42 @@ def test_a_retained_turn_binds_its_exact_run(tmp_path, monkeypatch, retained):
     started, = _rows(tmp_path, c.STARTED, "inv-turn")
     assert started["accepted_start_lookup"] == ("turn_only" if retained == "run" else "found")
     assert engine.creates == []
+
+
+def test_a_nannys_receipt_over_a_bound_turn_whose_read_names_no_state_claims_no_liveness(tmp_path, monkeypatch):
+    """A retained turn's run is accepted work, bound by its run id, but the engine's read names no state for it. The
+    start keeps its shape (started on that run, nothing sent again), and the nanny's first receipt over it states the
+    acceptance and the id to supervise it by and that delegate_wait reads its state, never that the run is live."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+
+    registry, engine = _delegating(tmp_path, monkeypatch)
+    request = {"prompt": "next turn", "mode": "ask", "access": "readonly", "_use_thread": True, "_thread_id": "th-1",
+               "scope": {"kind": "project", "root": str(tmp_path)}, "execution": {"isolation": "envelope"}}
+    assert c.record_start_requested(tmp_path, run_id="", task_id="t-family", invocation_id="inv-turn",
+                                    idempotency_key="k-turn", request=request, route="some-route", project_id="",
+                                    project_owned=False, handshake_store_id="store-a", store_identity_unproven=True)
+    command = engine.accept("unused-key", {}, state="succeeded")
+    engine.commands[command]["key"] = None  # the turn's run outlived its pruned command
+    run = engine.commands[command]["run"]
+    engine.turns[("store-a", "th-1", "inv-turn")] = {"turn": "tn-1", "job": None, "run": run, "error": None}
+    retried = registry.execute_result("delegate_start", {"retry_of": "inv-turn"})
+    payload = json.loads(retried.text)
+    assert (payload["status"], payload["run_id"], payload["lookup"]["lookup"]) == ("started", run, "turn_only"), payload
+    assert "state" not in payload["lookup"] and payload["recovered_without_start"] is True
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a: retried)
+    wake = subagent_bootstrap._pre_start_leaf(SimpleNamespace(task_id="t-nanny"), {"configured_subagent": {}},
+                                              {"canonical_work_order": "next turn"})
+    assert json.loads(wake)["status"] == "configured_session_started"
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    guidance = messages[0]["content"]
+    assert "LIVE" not in guidance and "already ended" not in guidance, guidance
+    assert ("The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it "
+            "by, and delegate_wait reads its state.") in guidance, guidance
+    assert engine.creates == [] and c.invocation_record(tmp_path, "inv-turn")["state"] == "started"
 
 
 def test_lost_response_then_pause_then_lookup_settles_under_pause_and_resume_returns_the_full_result(

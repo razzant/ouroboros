@@ -1,7 +1,7 @@
 import { apiClient } from './api_client.js';
 import { setInlineStatus } from './ui_primitives.js';
 
-/* This computer › Start and background: two host switches that act at once through the host's own endpoints, never
+/* Host computer › Start and background: two host switches that act at once through the host's own endpoints, never
    through the settings save. Sign-in startup is the OS registration; keep-running is the host's own settings choice
    (the desktop's first close may also set it). Both are read again whenever the page is shown
    (`ouro:settings-page-shown`), because the OS or another client can change them meanwhile. A host that cannot offer

@@ -86,19 +86,41 @@ _SVG_INK = re.compile(r"(?:fill|stroke|stop-color|flood-color|color)\s*[=:]\s*['
 _GEOMETRY_INKS = {"none", "black", "%23000", "%23000000"}
 
 
+_TOKEN_DECLARATION = re.compile(r"(--[\w-]+)\s*:\s*url\(\"data:image/svg\+xml")
+_TOKEN_USE = re.compile(r"([\w-]+)\s*:[^;{}]*var\((--[\w-]+)\)")
+_MASK_PROPERTY = re.compile(r"(?:-webkit-)?mask(?:-image)?")
+
+
+def _mask_only_tokens(css: str) -> set[str]:
+    """Custom properties holding SVG geometry that the sheet only ever uses as a mask (the shared `--ui-caret`)."""
+    uses: dict[str, set[str]] = {}
+    for prop, token in _TOKEN_USE.findall(css):
+        uses.setdefault(token, set()).add(prop)
+    return {token for token, props in uses.items() if all(_MASK_PROPERTY.fullmatch(prop) for prop in props)}
+
+
 def _baked_svg_lines(css: str) -> list[str]:
-    """Inline SVG lines that fix a colour: neither the `--select-arrow` token nor black mask geometry."""
+    """Inline SVG lines that fix a colour: neither the `--select-arrow` token nor black mask geometry, the latter
+    written on a mask itself or held by a token the sheet uses only as a mask."""
+    masks = _mask_only_tokens(css)
+
+    def geometry(line: str) -> bool:
+        uncoloured = {ink.lower() for ink in _SVG_INK.findall(line)} <= _GEOMETRY_INKS
+        token = _TOKEN_DECLARATION.search(line)
+        return uncoloured and bool(_MASK_DECLARATION.match(line) or (token and token.group(1) in masks))
+
     return [line for line in css.splitlines() if "data:image/svg+xml" in line and "--select-arrow:" not in line
-            and not (_MASK_DECLARATION.match(line) and {ink.lower() for ink in _SVG_INK.findall(line)} <= _GEOMETRY_INKS)]
+            and not geometry(line)]
 
 
 def test_the_select_arrow_is_a_theme_token_not_a_baked_colour():
     ui = _read("web/ui.css")
     dark, light = ui.split(':root[data-theme="light"]', 1)
     assert "--select-arrow:" in dark and "--select-arrow:" in light
-    # Two DIFFERENT inks: the pale arrow on a white field was the reported defect.
-    dark_ink = re.search(r"--select-arrow:.*?stroke='(%23[0-9a-fA-F]{6})'", dark).group(1)
-    light_ink = re.search(r"--select-arrow:.*?stroke='(%23[0-9a-fA-F]{6})'", light).group(1)
+    # Two DIFFERENT inks: the pale arrow on a white field was the reported defect. The arrow is the set's filled
+    # chevron, so its visible ink is its fill (a stroked arrow would carry it as its stroke).
+    ink = r"--select-arrow:.*?(?:fill|stroke)='(%23[0-9a-fA-F]{6})'"
+    dark_ink, light_ink = re.search(ink, dark).group(1), re.search(ink, light).group(1)
     assert dark_ink.lower() != light_ink.lower()
     for rel in ("web/ui.css", "web/settings.css", "web/style.css", "web/onboarding.css"):
         baked = _baked_svg_lines(_read(rel))
@@ -114,6 +136,12 @@ _SVG = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3C
     (f"    -webkit-mask-image: {_SVG.format('black')};", False),
     (f"    background-image: {_SVG.format('black')};", True),
     (f"    mask-image: {_SVG.format('black').replace('/%3E', ' style=%22fill:%23888%22/%3E')};", True),
+    # A geometry token is a mask only where the sheet uses it as one; unused or painted as a background it is baked,
+    # and a tone inside it is baked wherever it is used.
+    (f":root {{ --caret: {_SVG.format('black')}; }}\n.x {{ mask: var(--caret) center / contain no-repeat; }}", False),
+    (f":root {{ --caret: {_SVG.format('black')}; }}", True),
+    (f":root {{ --caret: {_SVG.format('black')}; }}\n.x {{ mask: var(--caret); background-image: var(--caret); }}", True),
+    (f":root {{ --caret: {_SVG.format('%23888')}; }}\n.x {{ mask: var(--caret); }}", True),
 ])
 def test_inline_svg_guard_separates_token_paint_and_mask_geometry_from_baked_colour(line, baked):
     assert bool(_baked_svg_lines(line)) is baked
@@ -146,6 +174,59 @@ def test_surface_sheets_carry_no_near_white_ink():
         if near_white.search(line)
     ]
     assert not leftovers, "near-white literals outside the token sheet:\n" + "\n".join(leftovers)
+
+
+def _resolved(value: str, palette: dict, seen: tuple = ()) -> str:
+    """``value`` with each ``var(--name)`` in it replaced by that name's value in ``palette``, through any chain of
+    aliases, spacing normalised as ``_palette_values`` does; a name the palette does not hold stays ``var(--name)``."""
+    def one(found):
+        name = found.group(1)
+        return found.group(0) if name in seen or name not in palette else _resolved(palette[name], palette, seen + (name,))
+    return re.sub(r"(?<![\d])\.(\d)", r"0.\1", re.sub(r"\s+", "", re.sub(r"var\((--[\w-]+)\)", one, value)))
+
+
+def _plate_faults(css: str, part: str = ".ui-icon-button::before") -> list[str]:
+    """Each plate the part's rules paint, resolved through its aliases in each theme, that draws nothing (a name no
+    theme holds, transparent, the shorthand's reset `none` or a CSS-wide keyword, which leave the button's own empty
+    background) or is the paint of the objects it lies on (the float and object surfaces), so the round button it draws
+    is not there."""
+    plates = [plate.strip() for selector, body in _rules(css) if selector == part
+              for plate in re.findall(r"(?:^|[;\s])background(?:-color)?\s*:\s*([^;]+)", body)]
+    if not plates:
+        return [f"{part} has no plate"]
+    dark = _palette_values(css, ":root")
+    themes = {"dark": dark, "light": {**dark, **_palette_values(css, ':root[data-theme="light"]')}}
+    faults = []
+    for plate in plates:
+        for theme, palette in themes.items():
+            paint = _resolved(plate, palette)
+            if "var(" in paint or paint in {"transparent", "none", "initial", "unset", "inherit", "revert", "revert-layer"}:
+                faults.append(f"{theme}: {plate} draws no plate")
+            faults += [f"{theme}: {plate} is {paint}, as {surface} is" for surface in ("--surface-float", "--surface-object")
+                       if paint == _resolved(palette[surface], palette)]
+    return faults
+
+
+def test_a_round_icon_buttons_plate_reads_on_its_object_in_both_themes():
+    """A staged file's × is a round button inside the staged capsule (owner's choice of 27.11.2026, #4374 item 7); a
+    plate in the capsule surface is the capsule's own white in the light theme. Every plate the part paints counts, each
+    resolved through its aliases in each theme; the specimens are that plate, the chip alias that is the same white in
+    the light theme, a later rule that repaints the plate, a name no theme holds, a transparent plate and a later
+    shorthand reset of it (`background: none`, as the button itself writes)."""
+    ui = _read("web/ui.css")
+    assert _plate_faults(ui) == []
+    plate = lambda paint: re.sub(r"(\.ui-icon-button::before\s*\{[^}]*?background(?:-color)?\s*:\s*)[^;]+",  # noqa: E731
+                                 lambda found: found.group(1) + paint, ui, count=1)
+    white = lambda name: [f"light: var({name}) is #ffffff, as --surface-float is",  # noqa: E731
+                          f"light: var({name}) is #ffffff, as --surface-object is"]
+    assert _plate_faults(plate("var(--surface-capsule)")) == white("--surface-capsule")
+    assert _plate_faults(plate("var(--chip-float)")) == white("--chip-float")
+    assert _plate_faults(ui + "\n.ui-icon-button::before { background-color: var(--surface-capsule); }") == white("--surface-capsule")
+    assert _plate_faults(plate("var(--tone-quiet-hvoer)")) == [f"{theme}: var(--tone-quiet-hvoer) draws no plate"
+                                                               for theme in ("dark", "light")]
+    assert _plate_faults(plate("transparent")) == [f"{theme}: transparent draws no plate" for theme in ("dark", "light")]
+    assert _plate_faults(ui + "\n.ui-icon-button::before { background: none; }") == [f"{theme}: none draws no plate"
+                                                                                     for theme in ("dark", "light")]
 
 
 # ---- Screens before the interface (#1111): what paints before, or outside, the page that reads the choice ----

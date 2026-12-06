@@ -192,7 +192,7 @@ def reading(world, drive=None, **kw):
 
 
 def post(world, number=None, text="One more thing.", *, thread="1.0", conversation="C1", facts=("any_message",),
-         actor=None, message=None, version=2):
+         actor=None, message=None, identity=None, version=2):
     world.sequence[0] += 1
     number = number if number is not None else 1000 + world.sequence[0]
     source = f"{world.provider}:{world.account}:{number}"
@@ -200,6 +200,7 @@ def post(world, number=None, text="One more thing.", *, thread="1.0", conversati
         "source_event_id": source, "provider": world.provider, "account_id": world.account, "conversation_id": conversation,
         "thread_id": thread, "conversation_key": "ignored", "actor": actor or {"platform_actor_id": "U2", "username": "person"},
         "conversation": {}, "message": message or {"message_id": str(number), "source_order": number},
+        **({"identity": identity} if identity is not None else {}),
         "text": text, "facts": list(facts)}})
 
 
@@ -326,8 +327,8 @@ def test_a_wake_landing_before_the_roots_final_close_reopens_it_and_one_after_is
     ("another thread", ("mention",), {"thread": "1.0"}, {"thread": "2.0"}, None),
     ("threadless group chatter", ("mention",), {"thread": ""}, {"thread": "", "facts": ("any_message",)}, None),
     ("a deletion in its thread", ("mention",), {"thread": "1.0"}, {"thread": "1.0", "text": "", "facts": ()}, None),
-    ("a bot outside the selection", ("mention",), {"thread": "1.0"},
-     {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, None),
+    ("a bot's untagged thread message, the same as a person's", ("mention",), {"thread": "1.0"},
+     {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, True),
     ("a bot in the selected channel", ("mention", "from_bot"), {"thread": "1.0"},
      {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, True),
 ])
@@ -618,6 +619,35 @@ def test_a_note_beside_the_handover_stays_the_focus_own_words_in_its_own_row(hos
     assert len(rows) == 1 and "My own reading of it." not in rows[0]["text"] and "Their exact words" in rows[0]["text"]
     assert [event["message"] for event in steered] == ["My own reading of it."]
     assert not steered[0]["quotes"]
+
+
+def test_a_note_whose_room_cannot_be_read_is_not_sent_and_a_handover_beside_it_is_still_reported(host, monkeypatch):
+    """The note waits for the teller's own room; the handover before it is a durable write, never "nothing was sent"."""
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import control_relay, control_routing, tool_result
+    from ouroboros.tools.control_relay import _tell_task
+
+    world = host()
+    work = reading(world, objective="Open")
+    ctx, _task = _focus_ctx(world, event_of(world, "focus-unread-room", text="Their exact words"))
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
+    steered, published = [], []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event: steered.append(event) or ("confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(tool_result, "_publish_tool_result", lambda _ctx, result: published.append(result) or result.text)
+
+    def unreadable(_ctx):
+        raise StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(control_relay, "_teller_room", unreadable)
+    alone = _tell_task(ctx, work["id"], note="Only my note.")
+    assert "nothing was sent" in alone and published[-1].meta.get("operation_outcome") == "completed_no_effect", alone
+    assert published[-1].meta.get("reason_code") == "teller_room_unreadable" and place_rows(world.data, work["id"]) == []
+    beside = _tell_task(ctx, work["id"], note="My own reading of it.", arrival=True)
+    assert "exactly as captured" in beside and "note was not sent" in beside and "nothing was sent" not in beside, beside
+    assert published[-1].meta.get("arrival_handed") is True and "operation_outcome" not in published[-1].meta
+    assert published[-1].meta.get("reason_code") == "teller_room_unreadable"
+    assert len(place_rows(world.data, work["id"])) == 1 and not steered, "the handover stands; the note was never sent"
 
 
 # --- Controls: nothing resumes, nothing lands in a mailbox nobody reads -------------------------------------------

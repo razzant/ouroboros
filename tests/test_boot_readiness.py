@@ -246,7 +246,7 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
         boot = _health(client)["boot"]
         reason = boot["error"]
         assert boot["phase"] == "failed" and not boot["dialogue_ready"] and not boot["tasks_ready"]
-        assert "Reset was interrupted" in reason and "Settings → This computer → About" in reason
+        assert "Reset was interrupted" in reason and "Settings → Host computer → About" in reason
         assert retry_ran.wait(5) and retried == [root]
         response = client.get("/api/onboarding")
         assert response.status_code == 409

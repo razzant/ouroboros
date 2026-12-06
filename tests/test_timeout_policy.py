@@ -123,6 +123,30 @@ def test_low_level_main_transport_admission_and_timeout_share_raw_default(monkey
     assert _main_transport_timeout("openai/gpt-5.5", 1005.0) == 5.0
 
 
+@pytest.mark.parametrize("model,use_local,native", [
+    ("anthropic::claude-fable-5", False, True),
+    ("anthropic::claude-fable-5 (local)", False, True),  # a network id that itself ends so
+    ("anthropic::claude-fable-5", True, False),  # Main's text stays while its box runs this computer's model
+])
+def test_a_send_waits_by_the_lane_it_takes_never_by_what_its_models_name_says(tmp_path, monkeypatch, model, use_local, native):
+    import ouroboros.deadline_utils as deadlines
+    from ouroboros.loop_llm_call import call_llm_with_retry
+
+    monkeypatch.setattr("ouroboros.config.get_llm_transport_read_timeout_sec", lambda: 900.0)
+    waited = []
+
+    class Answering:
+        def chat(self, **kwargs):
+            waited.append(kwargs["timeout"])
+            return {"content": "done", "tool_calls": [], "finish_reason": "stop"}, {"provider": "fixture"}
+
+    call_llm_with_retry(Answering(), [{"role": "user", "content": "x"}], model, None, "high", 1, tmp_path / "logs",
+                        "lane-timeout", 1, None, {}, use_local=use_local)
+    assert waited == [120.0 if native else 900.0]
+    deadline = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat()
+    assert deadlines.review_transport_timeout(model, None, deadline, use_local) == (120.0 if native else 900.0)
+
+
 def test_spent_main_deadline_does_not_dispatch_or_fallback(tmp_path):
     from ouroboros.loop_llm_call import call_llm_with_retry
 

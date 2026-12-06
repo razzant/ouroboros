@@ -111,7 +111,7 @@ def test_opus_p1_one_cut_fit_publishes_two_files_not_per_seal(host_world, packag
     host.model = provider['catalog'].models[0]
     host.turn.native_model = host.model.id
     host._session_opened = True
-    for i in range(700):
+    for i in range(1050):  # past Gemini's window, so the fit reaches the physical cut
         host.messages.extend([bound_host_row('owner_words', f'Owner turn {i}: could you check the build output again and say what failed there? '),
             bound_host_row('owner_dialogue', f'Spoken reply {i}: '+'I looked at the log and the failing step is the packaging stage; '*6)])
     host.messages.append(bound_host_row('owner_words', 'Newest owner question.'))
@@ -132,7 +132,7 @@ def test_opus_p1_one_cut_fit_publishes_two_files_not_per_seal(host_world, packag
     assert any(r['rung'] == 'physical_cut' for r in evidence['recovery'])
     assert len(files) == 2, result  # one exact cut and the final prior-view reader
     assert len(seals) < 100, result
-    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= 92000
+    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= host.model.facts.conversation_window_tokens
 
 
 def test_checkpoint_serializes_non_json_metadata_without_losing_whole_rows(tmp_path):
@@ -160,7 +160,7 @@ def test_gemini_continues_non_owner_bulk(host_world, packages, shape):
     host.turn.native_model = host.model.id
     host._session_opened = True
     old = []
-    for i in range(900 if shape == 'meeting' else 300):
+    for i in range(1350 if shape == 'meeting' else 450):  # past Gemini's window
         if shape == 'chat':
             old.append(bound_host_row('owner_words', f'Question {i}'))
         old.append({'role':'user' if shape == 'meeting' else 'assistant', 'content':
@@ -169,7 +169,7 @@ def test_gemini_continues_non_owner_bulk(host_world, packages, shape):
     tail = bound_host_row('owner_words', 'Newest question') if shape != 'autonomous' else {'role':'assistant','content':'Current tail'}
     host.messages.extend([*old, tail])
     _, request, evidence = session_candidate(host, provider['session'], LiveOptions())
-    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= 92000
+    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= host.model.facts.conversation_window_tokens
     assert any(row['rung'] == 'physical_cut' for row in evidence['recovery']), evidence
     assert tail in host.messages
     remaining = [row for row in host.messages if row in old]

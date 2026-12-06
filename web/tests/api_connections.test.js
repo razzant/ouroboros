@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import {
     apiConnections, apiProviderLabel, changeRouteChoice, composeModelSource, configuredApiProviders, connectionDefaults,
     decodeRouteChoice, encodeRouteChoice, parseModelSource, routeChoiceGroups, routeModelFields,
-    routeModelInputHtml, routeModelSuggestions, routeSupportsAccount, routeTargetFromModel, sourceIdentityLabel,
+    routeModelInputHtml, routeModelSuggestions, routeSupportsAccount, routeTargetFromModel, setupProviderProfile, sourceIdentityLabel,
+    subscriptionSlotDefaults,
 } from '../modules/route_editor_primitives.js';
 import { modelSourceGroups, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../modules/connection_labels.js';
@@ -23,6 +24,7 @@ import {
 } from '../modules/settings_connections.js';
 import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
 const entry = (kind, name, { label = '', enabled = true, configured = true, source = 'settings' } = {}) => ({
@@ -193,7 +195,7 @@ test('setup renders one card per provider with its Default row, and an added row
         [{ name: 'one', grants: { requested_keys: [...PROVIDER_SECRET_KEYS, 'GITHUB_TOKEN', 'SLACK_TOKEN'] } }]).map((row) => row.id);
     for (const key of PROVIDER_SECRET_KEYS) assert.ok(!others.includes(key), key);
     assert.deepEqual(others, ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_TOKEN', 'TEAM_HOOK']);
-    // The network password has one control, a row beside the choice it guards (This computer), not a field here.
+    // The network password has one control, a row beside the choice it guards (Host computer), not a field here.
     assert.doesNotMatch(others.join(' ') + html, /OUROBOROS_NETWORK_PASSWORD/);
     assert.deepEqual([rowById('OUROBOROS_NETWORK_PASSWORD').page, rowById('OUROBOROS_SERVER_HOST').page], ['computer', 'computer']);
 
@@ -216,6 +218,11 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.match(draft, /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
     assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
+    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
+    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
+        assert.deepEqual(buttonsIn(html, 'data-connection-remove').map(({ tone, words }) => [tone, words]), [['btn-danger', 'Remove']]);
+        assert.deepEqual(['data-connection-test', 'data-connection-toggle'].map((act) => buttonsIn(html, act)[0]?.tone), ['btn-default', 'btn-default']);
+    }
 });
 
 test('a row says what is true of its key now: status, use, and who provides it', () => {
@@ -315,6 +322,34 @@ test('a wizard draft lists named endpoints without saved metadata, keeping ident
     assert.equal(apiConnections({ OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:41001/v1',
         OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name: 'default', enabled: false }] })
         .find((entry) => entry.id === 'openai-compatible').enabled, false);
+});
+
+// The wizard's profile is the setup contract's (settings_setup_contract.derive_provider_profile): OpenRouter first, then a
+// compatible endpoint, several direct kinds, the one kind, a local model alone, else OpenRouter's shipped defaults.
+test('the setup profile follows the keys the draft holds', () => {
+    const keys = (...kinds) => ({ OUROBOROS_CONNECTIONS: kinds.map((kind, index) => ({ kind, name: `k${index}`, api_key: 'k' })) });
+    assert.equal(setupProviderProfile(keys('openai', 'openrouter')), 'openrouter');
+    assert.equal(setupProviderProfile({ ...keys('anthropic'), OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:41001/v1' }), 'openai-compatible');
+    assert.equal(setupProviderProfile(keys('openai', 'anthropic')), 'direct-multi');
+    assert.equal(setupProviderProfile(keys('openai', 'openai')), 'openai', 'two keys of one kind are that kind');
+    assert.equal(setupProviderProfile({}, {}, true), 'local');
+    assert.equal(setupProviderProfile({}), 'openrouter');
+});
+
+// A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
+// subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
+test('a subscription Main leaves Light and Fallback off any key', () => {
+    assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::claude=haiku'),
+        { light: 'claudexor::claude=haiku', fallback: '' }, 'the preset\'s Light on the same subscription stays');
+    assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::codex=gpt'), { light: '', fallback: '' });
+    assert.deepEqual(subscriptionSlotDefaults('claudexor@box::codex=gpt', 'openrouter::or/light'), { light: '', fallback: '' },
+        'a named engine\'s Main is a subscription too');
+    assert.equal(subscriptionSlotDefaults('claudexor::claude=opus', '', { localFallback: true }).fallback, 'claudexor::claude=opus (local)');
+    assert.equal(subscriptionSlotDefaults('claudexor::claude=opus (local)', '', { localFallback: true }).fallback,
+        'claudexor::claude=opus (local)', 'one label, never doubled');
+    for (const [main, options] of [['openrouter::or/main', {}], ['claudexor::claude=opus', { localMain: true }], [' ', {}]]) {
+        assert.equal(subscriptionSlotDefaults(main, '', options), null, `${main}: a key's, local or empty Main keeps the key defaults`);
+    }
 });
 
 // The defaults are the chosen key's own: an OpenAI key on Responses proposes that profile, a key that never chose the

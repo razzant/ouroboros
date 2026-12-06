@@ -215,6 +215,10 @@ def ephemeral_scope(gateway: Any, *, thread: bool = False) -> bool:
     return engine_at_least(str(getattr(gateway, "engine_version", "") or ""), floor)
 
 
+def _uses_ephemeral_scope(gateway: Any, *, minted: bool = False, thread: bool = False) -> bool:
+    return bool((minted or getattr(gateway, "stages_workspace", False)) and ephemeral_scope(gateway, thread=thread))
+
+
 def resolve_registration(gateway, scope_root: str, execution_root: str, access: str, *, minted: bool = False,
                          thread: bool = False, resolution=None, before_lookup=None, before_post=None):
     """Register (or adopt) the scope root and decide the markers in one step.
@@ -231,14 +235,15 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
     A gateway without ``project_registration`` (an older client or a test double)
     keeps the previous flow exactly. ``before_lookup`` acquires the legacy scope lock only on the branch that
     looks up the root. ``before_post`` runs right before any request that may create the
-    registration; what it raises sends nothing, and a registration the lookup already found is adopted.
+    registration; what it raises sends nothing, and a registration the lookup already found is adopted. An engine
+    failure of that lookup or registration refuses as the folder's (``registration_claim_refused``), its code kept.
     """
     from ouroboros.execution_domain import is_work_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     version = str(getattr(gateway, "engine_version", "") or "")
-    if minted and ephemeral_scope(gateway, thread=thread):
-        return "", "", False, True
+    if _uses_ephemeral_scope(gateway, minted=minted, thread=thread):
+        return "", "", False, True  # a remote engine runs only its staged copy of a root (``remote_workspace``)
     persistent = persistent_registration(execution_root, access)
     register = getattr(gateway, "project_registration", None)
     receipt = getattr(gateway, "project_registration_receipt", None)
@@ -248,13 +253,14 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
         before_lookup()
         # The previous owner of the scope lock may have learned the reply shape while we waited.
         reported = _CREATED_REPORTED.get(identity) if register or receipt else False
-    existing = "" if reported else gateway.find_project_id(scope_root)
-    if not (register or receipt) or (existing and reported is False):
-        if not existing and before_post is not None:
-            before_post()
-        project_id = existing or gateway.register_project(scope_root)
-        return project_id, ("" if existing else project_id), persistent, False
+    existing = ""
     try:
+        existing = "" if reported else gateway.find_project_id(scope_root)
+        if not (register or receipt) or (existing and reported is False):
+            if not existing and before_post is not None:
+                before_post()
+            project_id = existing or gateway.register_project(scope_root)
+            return project_id, ("" if existing else project_id), persistent, False
         if before_post is not None:
             before_post()
         if receipt:
@@ -271,8 +277,10 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
                         resolution["engine_ref"] = {**ref, "store": store}
         else:
             project_id, created = register(scope_root)
-    except ClaudexorUnavailable:
-        if not existing:
+    except ClaudexorUnavailable as exc:
+        if not existing:  # sent or not, the registration is unconfirmed and the model unasked; a hold's refusal keeps its words
+            if not getattr(exc, "registration_claim_refused", False):  # the engine's own failure: its words, named
+                exc.args, exc.registration_claim_refused = (f"The engine did not confirm registering this start's working folder: {exc}",), True
             raise
         return existing, "", persistent, False  # the previous flow needed no POST here
     _CREATED_REPORTED[identity] = created is not None
@@ -309,10 +317,10 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
 
     engine, folder, prepared = engine_facts(gateway), used_workspace or execution_root, False
     prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
-    if minted and ephemeral_scope(gateway, thread=thread):
-        return "", "", persistent, True, None
     if bound_project_id:  # a continued thread already owns its scope; never register a substitute
         project_id, owned_id, stable, ephemeral, resolution = bound_project_id, "", True, False, bound_resolution
+    elif _uses_ephemeral_scope(gateway, minted=minted, thread=thread):
+        return "", "", persistent, True, None
     else:
         stable = persistent or persistent_registration(execution_root, access)
         with contextlib.ExitStack() as held:
@@ -328,7 +336,8 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
 
             resolution = {"removal_stamp": registration_revision(drive), **engine}
             project_id, owned_id, _, ephemeral = resolve_registration(gateway, root, execution_root, access,
-                resolution=resolution, before_lookup=before_lookup, before_post=None if stable else before_post)
+                minted=minted, thread=thread, resolution=resolution,
+                before_lookup=before_lookup, before_post=None if stable else before_post)
             if owned_id and not stable:  # created: its duty, then its preparation, before the fence lets go
                 changed = engine != engine_facts(resolution)
                 if not owe_registration(drive, project_id, resolution, task_id=task_id, invocation_id=invocation_id,
@@ -365,11 +374,10 @@ RETIRED, KEPT = "removed", "kept"
 REGISTRATION_IN_USE = "registration_in_use"
 PROJECT_HAS_THREADS = "project_has_threads"
 REMOVAL_CONFLICTS = frozenset((PROJECT_HAS_THREADS, "project_has_active_run"))
-BINDING_DEAD = frozenset(("store_mismatch", "project_root_mismatch"))  # the served base cannot answer for this
-# address: the record answers from another store (``store_mismatch``) or its folder differs
-# (``project_root_mismatch``). A first request is settled by either; a repeat or an addressed read is
-# answered only by the store that took the request — the engine checks the store before the folder, so
-# only ``project_root_mismatch`` is that store's own answer, and another store's word keeps the intent
+# A binding the served base cannot answer for: the record answers from another store (``store_mismatch``) or its
+# folder differs (``project_root_mismatch``). A first request is settled by either (``removal_not_applied``); a repeat
+# or an addressed read is answered only by the store that took the request — the engine checks the store before the
+# folder, so only ``project_root_mismatch`` is that store's own answer, and another store's word keeps the intent
 # waiting for the original store's return.
 ANSWERED_BY_OWN_STORE = frozenset(("project_root_mismatch",))
 
@@ -795,10 +803,11 @@ def still_owed(drive, project_id, resolution):
 
 
 @contextlib.contextmanager
-def registration_held(drive, gateway, row, resolution=None) -> Iterator[Dict[str, Any]]:
+def registration_held(drive, gateway, row, resolution=None, first_start=False) -> Iterator[Dict[str, Any]]:
     """Hold the project id through START_REQUESTED. A raced resolution needs the engine's current id. A request
     whose workspace (its ``registration_workspace`` as the START row will record it) the engine does not rule out of
-    an unanswered release is refused (``delegate_workspace_hold``)."""
+    an unanswered release is refused (``delegate_workspace_hold``). ``first_start``: the caller's own new start,
+    whose refusal is its fate even when it resolved no registration (an ephemeral scope, ``_first_start_fate``)."""
     from ouroboros.delegate_custody_current import removal_status
     from ouroboros.delegate_custody_usage import project_retirement_lock
     from ouroboros.delegate_invocation import invocation_record
@@ -818,7 +827,7 @@ def registration_held(drive, gateway, row, resolution=None) -> Iterator[Dict[str
         except Exception as exc:
             folder = {"reason": "registration_unconfirmed", "detail": f"The folder could not be confirmed: {exc}. Nothing was sent."}
     if folder or gateway is None or not project_id or scope.get("ephemeral") or not scope.get("root"):
-        yield _first_start_fate(drive, row, resolution, folder)
+        yield _first_start_fate(drive, row, resolution, folder, first_start)
         return
     with contextlib.ExitStack() as held:
         refusal = {}
@@ -864,17 +873,19 @@ def registration_held(drive, gateway, row, resolution=None) -> Iterator[Dict[str
             refusal = {"reason": getattr(exc, "code", "") or ("registration_busy" if isinstance(exc, TimeoutError)
                                                               else "registration_unconfirmed"),
                        "detail": f"Registration could not be confirmed: {exc}. Nothing was sent."}
-        yield _first_start_fate(drive, row, resolution, refusal)
+        yield _first_start_fate(drive, row, resolution, refusal, first_start)
 
 
-def _first_start_fate(drive, row, resolution, refusal):
-    """A refused claim of a start this call resolved and never recorded definitely never ran."""
+def _first_start_fate(drive, row, resolution, refusal, first_start=False):
+    """A refused claim of a start this call resolved, or its caller names its own new start, and never recorded
+    definitely never ran: its folder's hold or registration was not had, so its working folder was not prepared
+    (``workspace_unprepared``). A replay keeps its record, so its refusal never disproves the first POST."""
     from ouroboros.delegate_invocation import invocation_record
 
-    if refusal and resolution is not None:
+    if refusal and (resolution is not None or first_start):
         try:
             if invocation_record(drive, row.get("invocation_id", "")) is None:
-                refusal["definitely_unrun"] = True
+                refusal.update(definitely_unrun=True, workspace_unprepared=True)
         except Exception:
             log.debug("Cannot establish the first start's fate", exc_info=True)
     return refusal
@@ -971,7 +982,7 @@ STARTED_OPTION_FIELDS = ("effort", "processing_preference", "row_effort", "row_p
 # finished run back into the orphan sweep (which would cancel it).
 STARTED_PROGRESS_FLAGS: Tuple[str, ...] = (
     "ledger_recorded", "settled", "containment_disclosed", "unread_disclosed",
-    "output_artifact", "output_complete", "output_sha", "output_consumed", "output_source",
+    "output_artifact", "output_complete", "output_sha", "output_consumed", "output_source", "output_run_dir",
     "patch_captured", "patch_manifest_sha", "patch_disposed", "patch_disposed_by", "patch_result_lost", "patch_apply_pending",
     "superseded_by")
 # The closing facts SETTLED wrote (and the fault CONTAINMENT_FAULT recorded): a later

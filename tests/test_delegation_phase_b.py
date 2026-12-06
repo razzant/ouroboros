@@ -61,8 +61,8 @@ def test_dispatch_note_speaks_only_for_a_configured_session_row():
 
 
 def test_configured_nanny_note_states_the_charter_and_defers_truth_to_receipt():
-    # Fresh work pre-starts the leaf; restored work follows its receipt. Both
-    # reserve the nanny's rounds for judgment and keep children explicit.
+    # The role note names the receipt and the recovery/terminal doors; the
+    # actual start and custody decisions are exercised by the configured-session tests.
     from ouroboros.subagent_dispatch_notes import dispatch_executor_note
 
     lane = SubagentLaneResolution(
@@ -70,13 +70,9 @@ def test_configured_nanny_note_states_the_charter_and_defers_truth_to_receipt():
         resolved_from="main", provenance="configured_subagent",
     )
     note = dispatch_executor_note(_resolution(), lane)
-    assert "For fresh work the host starts the exact leaf before your first round" in note
-    assert "Restored supervision follows its continuation receipt" in note
-    assert "the receipt states custody" in note
-    assert "duplicate of already-paid work" in note
-    assert "cancellation and terminal settlement are verified" in note
-    assert "explicit separate child" in note
-    assert "zero_run_decision=incomplete|unknown" in note
+    assert "For fresh work the host attempts the exact leaf before your first round without waiting; read its receipt." in note
+    assert "delegate_start(retry_of=..., prompt='')" in note
+    assert "contract_kind=delegation_zero_run, zero_run_decision=incomplete|unknown" in note
     assert "delegate everything you can" not in note
     # C03 moved the product's vocabulary to the lowercase "work order"; the
     # meaning is what the check keeps: the nanny note never frames the child's
@@ -287,7 +283,7 @@ def test_nudge_fact_rides_only_completed_native_only_envelopes(tmp_path):
 
 
 def test_a_refused_attempt_after_the_nudge_is_never_an_accusation(tmp_path):
-    """Final-review finding (codex proton0): a nanny that OBEYED the nudge —
+    """Final-review finding (codex pool-0): a nanny that OBEYED the nudge —
     called delegate_start and was refused typed before any run existed — must
     not be disclosed as having finalized "without delegation". Both durable
     attempt shapes count: the pre-mint typed blocker row and a request row

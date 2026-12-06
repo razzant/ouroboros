@@ -147,8 +147,9 @@ def test_a_census_behind_a_retry_lends_the_running_attempt_none_of_its_words(tmp
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (1, 1, 2, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" not in retried and re.search(r"Activity unconfirmed · task · \d+s", retried), retried
-    assert "Working" in steady and re.search(r"· task · \d+ min", steady), steady
+    # The generic type word says nothing (owner 27.11.2026, #4368 item 5): the state is followed by the time alone.
+    assert "Working" not in retried and re.search(r"Activity unconfirmed · \d+s", retried), retried
+    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
@@ -161,8 +162,8 @@ def test_a_queue_behind_a_retry_lends_the_census_words_no_time(tmp_path, monkeyp
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (2, 1, 1, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working · task" in retried and not re.search(r"· \d", retried), retried
-    assert "Working" in steady and re.search(r"· task · \d+ min", steady), steady
+    assert "Working" in retried and not re.search(r"· \d", retried), retried
+    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
@@ -202,11 +203,11 @@ def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_p
         return _rendered_queue_rows(census, queue_body)[kid]['text']
 
     old_phase = row(old, new_queue)
-    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · task · \d+s', old_phase), old_phase
+    assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · \d+s', old_phase), old_phase
     old_clock = row(new, old_queue)
     assert 'Sleeping' in old_clock and not re.search(r'· \d', old_clock), old_clock
     matched = row(new, new_queue)
-    assert 'Sleeping' in matched and re.search(r'· task · \d+s', matched), matched
+    assert 'Sleeping' in matched and re.search(r'· \d+s', matched), matched
     unknown_clock = row(unstamped, old_queue)
     assert 'Sleeping' in unknown_clock and not re.search(r'· \d', unknown_clock), unknown_clock
 

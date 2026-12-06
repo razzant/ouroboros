@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 import ouroboros.llm_fallback as llm_fallback
-from ouroboros._usage_response import UnusableReplyError, reply_usability, usage_reply_usability
+from ouroboros._usage_response import UnusableReplyError, finish_reason_field, reply_usability, usage_reply_usability
 from ouroboros.anthropic_native_custody import (
     context_custody_proxy,
     observability_custody_projection,
@@ -182,6 +182,7 @@ def test_completed_call_reply_keeps_exact_usage_and_unknown_cost_unknown():
     assert usage["output_tokens_details"] == {"reasoning_tokens": 30}  # output already includes reasoning
     assert "cache_write_tokens" not in usage  # the wire's nested zero stays in details
     assert usage["response_finish_reason"] == "tool_calls" and usage["response_status"] == "completed"
+    assert finish_reason_field(usage, message) == {}  # the call is real, a provider finish label was not reported
     assert usage["cost"] is None and usage["cost_final"] is False  # no tariff offline: unknown, never zero
     assert usage_reply_usability(usage, message) == "usable"
 
@@ -234,6 +235,7 @@ def test_completed_commentary_is_healthy_intermediate_progress():
     assert usage_reply_usability(usage, message) == "intermediate"
     final_message, final_usage = _normalize(_body(_message("Answer.", "final_answer")))
     assert final_usage["response_finish_reason"] == "stop"
+    assert finish_reason_field(usage, message) == finish_reason_field(final_usage, final_message) == {}
     assert usage_reply_usability(final_usage, final_message) == "usable"
 
 
@@ -261,7 +263,7 @@ def test_the_light_namer_round_trips_responses_replies_to_the_selected_title(mon
     from ouroboros import project_naming
 
     client = LLMClient(api_key="k")
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: f"openai::{MODEL}")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", f"openai::{MODEL}")  # Light's pair; the explicit lane below is cloud
     sends = _install(monkeypatch, client, [_body(*items) for items, _title in _TITLE_REPLIES])
     got = [project_naming.llm_project_name("Name the harbor map", llm_client=client, use_local=False, single_attempt=True)
            for _items, _title in _TITLE_REPLIES]
@@ -296,7 +298,18 @@ def test_output_limit_incomplete_keeps_the_genuine_cut_semantics():
     message, usage = _normalize(_body(_message("partial", status="incomplete"), status="incomplete",
                                       reason="max_output_tokens"))
     assert usage["response_finish_reason"] == "max_output_tokens"
+    assert finish_reason_field(usage, message) == {"finish_reason": "max_output_tokens"}
     assert usage_reply_usability(usage, message) == "usable"  # the existing cut recovery reads it
+
+
+@pytest.mark.parametrize("details,expected", [({}, {}), ({"reason": None}, {"finish_reason": None}),
+    ({"reason": "other-ending"}, {"finish_reason_unrecognized": True})])
+def test_incomplete_reason_presence_precedes_responses_normalization(details, expected):
+    body = _body(_message("part", status="incomplete"), status="incomplete")
+    body["incomplete_details"] = details
+    message, usage = _normalize(body)
+    assert usage_reply_usability(usage, message) == "unusable"
+    assert finish_reason_field(usage, message) == expected
 
 
 def test_failed_reply_is_a_provider_body_error_with_its_output_retained():
@@ -326,6 +339,25 @@ def test_provider_usage_cannot_spoof_host_terminal_facts():
         {**_target(), "api_surface": "chat_completions"}, skip_cost_fetch=True)
     assert "response_status" not in usage and usage_reply_usability(usage, message) == "usable"
     assert {"capacity_input_tokens", "reported_model", "route_notice"}.isdisjoint(usage)
+
+
+@pytest.mark.parametrize("surface", ["responses", "chat_completions"])
+def test_a_reply_names_its_own_model_beside_the_target_it_is_priced_under(surface):
+    """``reported_model`` is the reply's own outer ``model``, never a usage extension's; ``resolved_model`` stays
+    the request target the price and ledger row are kept under, and a reply that names no model states none."""
+    target = {**_target(), "api_surface": surface}
+
+    def reply(model):
+        body = _body(_message("Done."), usage={**USAGE, "reported_model": "wrong model"}, model=model)
+        if surface == "responses":
+            return body
+        completion, _facts = completion_view(body)
+        return {"choices": completion["choices"], "usage": completion["usage"], "model": model}
+
+    _message_, named = _normalize(reply("vendor/served-2026"), target)
+    assert (named["reported_model"], named["resolved_model"]) == ("vendor/served-2026", f"openai/{MODEL}")
+    _message_, unnamed = _normalize(reply(None), target)
+    assert "reported_model" not in unnamed and unnamed["resolved_model"] == f"openai/{MODEL}"
 
 
 # --- custody -------------------------------------------------------------------------------------------
@@ -629,3 +661,26 @@ def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path,
     assert captured[0]["store"] is False and "messages" not in captured[0]
     assert message["tool_calls"][0]["id"] == "call_1" and RESPONSES_RECEIPT_KEY in message
     assert len(usage["ledger_attempt_ids"]) == 1 and usage["response_status"] == "completed"
+
+
+def test_fallback_assistant_items_normalize_malformed_arguments_without_touching_valid_json():
+    """Fallback Responses history projection normalizes malformed/NaN/non-dict function_call arguments
+    to strict JSON objects while keeping valid JSON objects byte-identical."""
+    from ouroboros.openai_responses import _assistant_items
+
+    valid_raw = '{"b": 1,  "a": 2}'
+    items = _assistant_items({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "f", "arguments": '{"cut": 1'}},
+            {"id": "c3", "type": "function", "function": {"name": "f", "arguments": '{"x": NaN}'}},
+            {"id": "c4", "type": "function", "function": {"name": "f", "arguments": "[1, 2]"}},
+        ],
+    })
+    args = [item["arguments"] for item in items if item.get("type") == "function_call"]
+    assert args[0] == valid_raw
+    assert json.loads(args[1]) == {"raw": '{"cut": 1'}
+    assert json.loads(args[2]) == {"raw": '{"x": NaN}'}
+    assert json.loads(args[3]) == {"value": [1, 2]}

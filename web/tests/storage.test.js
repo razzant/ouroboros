@@ -12,6 +12,7 @@ import {
     storageState,
     whenLabel,
 } from '../modules/storage.js';
+import { NodeStub } from './dashboard_dom_fixture.js';
 
 // renderStorage escapes text through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -156,8 +157,14 @@ test('the footprint leads, free disk is secondary, every folder opens independen
     assert.deepEqual(view.measure, { label: 'Refresh sizes', busy: false });
     const rows = [...view.places.matchAll(/data-storage-place="([^"]+)"/g)].map((match) => match[1]);
     assert.equal(new Set(rows).size, 8);
-    assert.equal((view.places.match(/class="storage-folder-fold"/g) || []).length, 8);
-    assert.doesNotMatch(view.places, /storage-folder-fold"[^>]*\sopen/);
+    // Each folder is the shared disclosure (its caret leads the row and turns as it opens), and every one starts closed:
+    // the rendered details read by selector, whatever order their attributes come in.
+    const rendered = new NodeStub();
+    rendered.innerHTML = view.places;
+    const folds = rendered.querySelectorAll('.storage-folder-fold');
+    assert.equal(folds.length, 8);
+    assert.ok(folds.every((fold) => fold.tagName === 'details' && fold.classList.contains('ui-disclosure')), 'a folder draws no caret of its own');
+    assert.ok(folds.every((fold) => !fold.hasAttribute('open')), 'every folder starts closed');
     const unknown = renderStorage(response({ count: count(), volume: { free_bytes: null } }), { now: NOW });
     assert.match(unknown.places, /Free space on this disk could not be read/);
     assert.match(renderStorage(response({ count: count({ growth_bytes: 0 }) }), { now: NOW }).summary, /No change since/);
@@ -173,7 +180,7 @@ test('rows carry their size, growth, reason and the largest parts; growth never 
     const { places } = renderStorage(response({ count: count() }), { now: NOW });
     const row = (id) => places.split(/(?=data-storage-place=")/).find((chunk) => chunk.startsWith(`data-storage-place="${id}"`));
     assert.match(row('model_calls'), /156 GB[\s\S]*\+20 GB[\s\S]*The exact prompts and answers behind every decision\. Kept; this screen cannot delete them\./);
-    assert.match(row('model_calls'), /<summary[^>]*>Largest parts<\/summary>[\s\S]*blobs[\s\S]*151 GB[\s\S]*and 3 more, 2\.0 GB/);
+    assert.match(row('model_calls'), /<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Largest parts<\/summary>[\s\S]*blobs[\s\S]*151 GB[\s\S]*and 3 more, 2\.0 GB/);
     assert.match(row('engine'), /Run history 76 GB · Account data 59 GB · Engine files 11 GB/);
     assert.match(row('archives'), /16 GB/);
     assert.doesNotMatch(row('archives'), /\+0|−0/);

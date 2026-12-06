@@ -68,6 +68,16 @@ def test_the_second_copy_line_names_the_running_instance_by_its_own_report(tmp_p
     assert lb.other_copy_line(lock, port, new).startswith(f"Ouroboros 7.9.0 is already running from {old.parents[1]}.")
 
 
+def test_an_unstamped_running_server_is_named_without_a_version(tmp_path, monkeypatch):
+    """A server no launcher stamped answers ``app_version: ""``: the line names no version, with one space."""
+    old, new = _copy(tmp_path / "Desktop", "Ouroboros.app"), _copy(tmp_path / "Applications", "Ouroboros.app")
+    lock, port = _running(tmp_path, monkeypatch, *_handed_off(old))
+    unstamped = io.BytesIO(json.dumps({"status": "ok", "app_version": ""}).encode())
+    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda url, timeout: contextlib.nullcontext(unstamped))
+    assert lb.other_copy_line(lock, port, new) == (
+        f"Ouroboros is already running from {old.parents[1]}. Quit it, then open this copy.")
+
+
 def test_copies_whose_paths_hold_spaces_are_told_apart_by_their_whole_paths(tmp_path, monkeypatch):
     """Finder's "Keep Both" copy or a second disk image's ``/Volumes/Ouroboros 1``, a deleted copy included."""
     first, second = _copy(tmp_path / "My Apps", "Ouroboros.app"), _copy(tmp_path / "My Apps", "Ouroboros 2.app")

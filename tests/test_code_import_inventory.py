@@ -106,7 +106,7 @@ def test_warm_public_impact_parses_only_symbol_matching_files(project, monkeypat
             return self.parser.parse(raw)
 
     monkeypatch.setattr(ci, "_ts_parser", lambda grammar: CountingParser(original(grammar)))
-    monkeypatch.setattr(ci, "_file_fact", lambda *args: pytest.fail("unchanged inventory must not rebuild"))
+    monkeypatch.setattr(ci, "_file_fact", lambda *args, **reuse: pytest.fail("unchanged inventory must not rebuild"))
     for _ in range(2):
         parsed.clear()
         result = registry.execute("query_code", {"op": "impact", "query": query, "limit": 200})
@@ -125,9 +125,9 @@ def test_cached_python_relative_submodules_use_current_targets(project, monkeypa
     original = ci._file_fact
     rebuilt = []
 
-    def record(root, path):
+    def record(root, path, **reuse):
         rebuilt.append(path.relative_to(root).as_posix())
-        return original(root, path)
+        return original(root, path, **reuse)
 
     monkeypatch.setattr(ci, "_file_fact", record)
     # Python's existing AST inventory supplies all imports here. No query-time
@@ -206,7 +206,7 @@ def test_old_or_missing_import_projection_rebuilds_once(project, monkeypatch, ve
     assert rebuilt.schema_version == 5
     assert [f.specifier for f in rebuilt.files[0].import_facts] == [".", ".child"]
 
-    monkeypatch.setattr(ci, "_file_fact", lambda *args: pytest.fail("warm cache should be reused"))
+    monkeypatch.setattr(ci, "_file_fact", lambda *args, **reuse: pytest.fail("warm cache should be reused"))
     monkeypatch.setattr(ci, "_ts_parser", lambda *args: pytest.fail("warm imports should not parse"))
     warm = ci.build_code_inventory(repo, drive_root=data)
     assert co.scan_occurrences(warm, None, mode="imports").files_parsed == 0

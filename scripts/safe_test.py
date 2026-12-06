@@ -134,7 +134,7 @@ def main() -> int:
     # The boundary replaces OUROBOROS_DATA_DIR with scratch state. Carry only the
     # caller's data-root fact to stage two so the existing private-copy record can
     # select task-owned evidence; no task data or credentials cross the boundary.
-    owner_data_root = os.environ.get("OUROBOROS_DATA_DIR", "")
+    owner_data_root = os.environ.get("OUROBOROS_DATA_DIR", "") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "")
     # Where stage two looks for the caller's prepared pinned Node, by record only: that value, else the
     # launchers' own default (``launch_roots.data_dir``), read before the boundary replaces HOME.
     node_data_root = owner_data_root or _default_data_root()
@@ -144,8 +144,8 @@ def main() -> int:
             # A person's explicit engine for env-driven UI tests. The hermetic gate keeps scrubbing it.
             "OUROBOROS_UI_BROWSER_ENGINE",
             "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_PREFLIGHT_SERIAL",
-            # CI requires these test dependencies; without them a missing plugin or Node skips.
-            "OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS", "OUROBOROS_PREFLIGHT_REQUIRE_NODE",
+            # CI requires these dependencies so a missing plugin, Node or sshd cannot quietly skip.
+            "OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS", "OUROBOROS_PREFLIGHT_REQUIRE_NODE", "OUROBOROS_REQUIRE_REAL_SSHD",
             "PLAYWRIGHT_BROWSERS_PATH", "OUROBOROS_E2E_DEEP",
             # Playwright's driver Node: an operator's literal choice, or the pinned Node a caller selected (marker
             # beside it); and the pinned Node a caller carried, which lookups inside find by its record. The

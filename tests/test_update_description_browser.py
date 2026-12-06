@@ -824,7 +824,8 @@ def test_the_headline_check_of_a_current_install_describes_what_it_finds(door, m
             status["letter"] = ul.project_letter_for_panel(
                 {"running_sha": BASE, "checked_target_sha": TARGET if offered else BASE}, drive_root=door.root)
             if held and offered:  # status sampled before admission, delivered while its reply is pending
-                status["letter"] = _letter(FIXTURE["small"], "ready")
+                key = {**case["key"], **{name: status[name] for name in ("update_channel", "target_ref")}}
+                status["letter"] = _letter({**case, "key": key, "text": FIXTURE["small"]["text"]}, "ready")
             route.fulfill(content_type="application/json", body=json.dumps(status))
         elif url.path == "/api/update/preflight":
             route.fulfill(json=_preflight(FIXTURE["small"]))
@@ -1438,6 +1439,7 @@ def test_applied_update_button_admits_retained_range(subscription_ui, door, tmp_
     # What the level check recorded: the pair M..N and, for the older text it showed, that its target is inside M.
     level = {"checked_key": {**recent, "base_sha": merge}, "material": {"key": recent, "text_bytes": 123},
              "checked_running_sha": merge, "target_in_running": True, "target_in_for": TARGET}
+    # The older text's own key names the Stable line: with nothing on offer it reads on every channel.
     _offer(door.root, state="ready", text="Older update: widgets and sharing.", revision=23, **level)
     status = {**_status(FIXTURE["small"], {}), "available": False, "check_ok": True,
               "current_sha": merge, "running_sha": merge, "latest_sha": "", "checked_target_sha": NEWER,
@@ -1559,7 +1561,9 @@ def test_late_failed_check_keeps_the_writer_or_text_read_through_ws(subscription
         page.wait_for_timeout(50)
     assert len(held) == 1
     route, answer = held.pop()
-    assert answer.json()["status"] == "check_failed"
+    failed = answer.json()
+    assert failed["status"] == "check_failed" and failed["checked_key"] is None
+    assert failed["update"]["check_ok"] is False
 
     def newer():
         task_id = _request(door, mode="rewrite").json()["task_id"]
@@ -1598,10 +1602,17 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
     from ouroboros import update_letter as ul
     from tests.test_update_description import NEWER, _describe, _finish, _request
 
-    _offer(door.root, state="ready", text="The saved description.", revision=1,
-           request={"task_id": "ended-writer", "mode": "write", "key": _key(), "revision_at_request": 0})
+    target = TARGET if outcome == "current" else NEWER
+    # The newer offer's check judged the described target inside its whole range, though not on its first-parent line
+    # (a merged side branch): the same package grew. The press's own check keeps that judgement without Git.
+    grown = {} if outcome == "current" else {
+        "range_witness": {"base_sha": BASE, "target_sha": NEWER, "inside": {TARGET: True}},
+        "qualification": {"base_sha": BASE, "target_sha": NEWER, "landed_over_review": [],
+                          "commits": [{"sha": NEWER, "subject": "merge the earlier update"}]}}
+    _offer(door.root, state="ready", text="The saved description.", revision=1, checked_key=_key(BASE, target),
+           request={"task_id": "ended-writer", "mode": "write", "key": _key(), "revision_at_request": 0}, **grown)
     _finish(door.root, "ended-writer", "completed")
-    _checked(monkeypatch, target=TARGET if outcome == "current" else NEWER)
+    _checked(monkeypatch, target=target)
     ui, sockets, receipts, posts, held = subscription_ui, [], [], [], []
     fail_status = False
 
@@ -1657,6 +1668,9 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
     page.goto(ui["url"] + "/")
     page.click('[data-nav-page="dashboard"]')
     page.click('[data-dashboard-tab="updates"]')
+    body = page.locator("#updates-letter-body")
+    body.wait_for()
+    assert body.inner_text() == "The saved description."
     page.locator("#updates-letter-action").click()
     for _ in range(100):
         if held:
@@ -1675,15 +1689,29 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
     route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
     page.wait_for_function("document.querySelector('#updates-letter-note').textContent.includes('Current status could not be refreshed')")
     assert receipts[0]["status"] == outcome
+    assert receipts[0]["checked_key"] == _key(BASE, target)
+    # The other window's Rewrite still owns A..B; this press did not turn that writer into A..C.
+    assert receipts[0]["key"] == _key(BASE, TARGET if outcome == "writing" else target)
     assert "Could not check" not in page.locator("#updates-summary").inner_text()
     assert "unknown" not in page.locator("#updates-letter-note").inner_text()
-    assert page.locator("#updates-letter-body").inner_text() == (
-        "Newer text already observed through WS." if newer_first else "The saved description.")
+    assert page.locator("#updates-letter-rewrite").is_hidden()
+    if outcome == "queued" and not newer_first:
+        # This press's own admission replaces the earlier text; the unread status does not bring it back.
+        assert body.is_hidden() and page.locator("#updates-letter-meta").is_hidden()
+    else:
+        # The last observation stays: an exact text, a newer one read meanwhile, or the earlier text that another
+        # window's writer of its own range rewrites (the press under way hid it only while it ran).
+        assert body.is_visible()
+        assert body.inner_text() == (
+            "Newer text already observed through WS." if newer_first else "The saved description.")
+        assert page.locator("#updates-letter-label").inner_text() == "Saved description"
     primary = page.locator("#btn-update-primary")
     only_letter_failed = read_failure == "letter_record"
     assert page.locator("#btn-update-replace").is_disabled() == (not only_letter_failed)
     if only_letter_failed:
         assert primary.get_attribute("data-action") == "update" and primary.is_enabled()
+    else:  # a receipt with a task holds the plain Check; `current` names none, so Check and describe stays
+        assert primary.get_attribute("data-action") == ("describe" if outcome == "current" else "check")
     check = page.locator("#updates-letter-action") if only_letter_failed else primary
     if outcome == "current":
         assert check.inner_text() == "Check and describe" and check.is_enabled()
@@ -1711,13 +1739,15 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
         sockets[-1].send(json.dumps({"type": "log", "data": {"type": "task_done", "task_id": task_id}}))
         page.wait_for_function("document.querySelector('#updates-letter-body').textContent.includes('finished description')")
         assert "could not be refreshed" not in page.locator("#updates-letter-note").text_content()
+        expected_action = "Update description" if outcome == "writing" else "Check and describe"
+        assert page.locator("#updates-letter-action").inner_text() == expected_action
     assert posts == [{"mode": "latest"}] and len(door.pending) == (0 if outcome == "current" else 1)
 
 
 
-def test_channel_choice_keeps_the_existing_description_and_writer(subscription_ui, door, tmp_path):
+def test_channel_choice_hides_the_other_description_but_keeps_its_writer(subscription_ui, door, tmp_path):
     """Real channel control/save/refresh, with backend-shaped unchecked facts for the new selection:
-    known history and the gateway-admitted writer remain visible; the control starts no new work."""
+    old prose is not shown for the unchecked channel; the existing writer stays addressable."""
     from ouroboros import update_letter as ul
     from tests.test_update_description import _request
 
@@ -1755,13 +1785,14 @@ def test_channel_choice_keeps_the_existing_description_and_writer(subscription_u
     page.click('[data-nav-page="dashboard"]')
     page.click('[data-dashboard-tab="updates"]')
     page.locator(f'#updates-letter-task [data-open-task="{task_id}"]').wait_for()
-    page.evaluate("window.keptLetter=document.querySelector('#updates-letter-body').firstChild")
+    assert page.locator("#updates-letter-body").inner_text() == "The saved description remains readable."
     page.locator(f'[data-setting-row="{channel_key}"] [data-setting-value="development"]').click()
     page.wait_for_function("document.querySelector('#updates-summary').textContent.includes('has not been checked')")
     assert posts == [{channel_key: "development"}]
     assert page.locator("#updates-letter").is_visible()
-    assert page.locator("#updates-letter-body").inner_text() == "The saved description remains readable."
-    assert page.evaluate("window.keptLetter === document.querySelector('#updates-letter-body').firstChild")
+    assert page.locator("#updates-letter-body").is_hidden()
+    assert page.locator("#updates-letter-meta").is_hidden()
+    assert page.locator("#updates-letter-rewrite").is_hidden()
     assert page.locator(f'#updates-letter-task [data-open-task="{task_id}"]').is_visible()
     assert f"{BASE[:8]} → {TARGET[:8]}" in page.locator("#updates-letter-note").inner_text()
     assert "selected channel has not been checked" in page.locator("#updates-letter-note").inner_text()

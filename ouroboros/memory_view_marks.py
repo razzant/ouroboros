@@ -3,8 +3,9 @@
 ``_capture_marks`` reads a role's acting marks once per capture (``mark_in_view``: its mark scope; this room's
 late reviews whatever the scope); ``_marks_text`` and ``_late_reviews_text`` draw ``## Marks I keep in view`` and
 ``## Late review feedback (host)`` in the view's block C (``memory_view._room_parts``); ``mark_entry`` names a mark
-the same way where a running focus meets a later change (``mark_anchors``). A late review's full source travels as
-the reader this actor can resolve (``source_reader``). Nothing here writes a mark.
+the same way where a running focus meets a later change (``mark_anchors``) and a result ask names its readings
+(``review_evidence_sections.marks_in_force``, which keeps a late review's entry and advisory framing apart). A late
+review's full source travels as the reader this actor can resolve (``source_reader``). Nothing here writes a mark.
 """
 from __future__ import annotations
 
@@ -27,7 +28,9 @@ def _mark_target(target: Any) -> str:
     if target.get("kind") == "chronicle":
         return f"node {target.get('id')}"
     if target.get("kind") == "chat_row" and target.get("row_sha256"):
-        return chat_chain.format_address(dict(target))
+        return chat_chain.address_text(dict(target))  # an incomplete address reads "?", never breaking the view
+    if target.get("kind") == "chat_row" and not (target.get("path") or target.get("location")):
+        return "?"  # a row named by nothing it can be found by: no digest, path or location
     if target.get("kind") == "task":
         return f"task {target.get('task_id')}"
     location = f" at {target['location']}" if target.get("location") else ""
@@ -48,7 +51,7 @@ def source_reader(target: Mapping[str, Any], source_read: Any = None) -> str:
     return f"memory_read(source_ref={json.dumps(ref, ensure_ascii=False, sort_keys=True)})"
 
 
-def _late_review_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
+def late_review_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
     """A host-kept late review of this room (``late_review_marks``): its words, when it settled, its full source and
     its release. Other rooms' late reviews are no entries: the waiting facts count them (``memory_waiting.measure``)
     and ``memory_read(room_id='late_reviews')`` lists them by room and work."""
@@ -101,15 +104,15 @@ def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., s
     for mark in (mark for mark in marks if mark_in_view(mark, spec)):
         if is_late_review_mark(mark):
             if str(mark.get("room_id")) == spec.room_id:
-                entries.append(_late_review_entry(mark, label))
+                entries.append(late_review_entry(mark, label))
             continue
         entries.append(mark_entry(mark, label))
     return sorted(entries, key=lambda entry: (entry["scope"] == "global", "" if entry["scope"] == "global" else entry["room"]))
 
 
-_LATE_REVIEW_INTRO = ("Reviewer feedback that settled after its work ended, kept here by the host for this room "
-                      "until {who}. It is advice, not a decision or a veto; releasing it says it was dealt with, "
-                      "not that it was agreed with.")
+LATE_REVIEW_INTRO = ("Reviewer feedback that settled after its work ended, kept here by the host for this room "
+                     "until {who}. It is advice, not a decision or a veto; releasing it says it was dealt with, "
+                     "not that it was agreed with.")
 
 
 def _late_reviews_text(marks: List[Dict[str, Any]], role: str, part=_rendered) -> str:
@@ -117,7 +120,7 @@ def _late_reviews_text(marks: List[Dict[str, Any]], role: str, part=_rendered) -
     helper = role in DELEGATED_FOCUS_ROLES
     who = ("the integrating mind releases it; as a delegated helper I report what matters in it" if helper
            else "I release it with my reason")
-    lines = part(["## Late review feedback (host)", "", _LATE_REVIEW_INTRO.format(who=who)])
+    lines = part(["## Late review feedback (host)", "", LATE_REVIEW_INTRO.format(who=who)])
     for mark in marks:
         late = mark["late_review"]
         release = "" if helper else f"; memory_mark(release_ids=['{mark['id']}'], reason=…)"

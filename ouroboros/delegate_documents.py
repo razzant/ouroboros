@@ -9,14 +9,13 @@ document. Each selected staged, non-image input is imported into the engine's st
 ``attachments: [{resourceId}]``, so ``retry_of`` replays the same refs and never
 reselects files. A continuation or replacement inherits no refs: it selects again.
 
-One current import intent exists per input, bound to the engine store it was minted in:
+One current import intent exists per input, bound to its engine store and any recorded remote recipient:
 a host-minted random key, written to this task's custody marks (the ordinary custody
 event log) with that store id, the input's manifest identity and the exact request before
 any network call. Only that fresh intent sends the full declaration, after a durable
 possibly-sent mark; every later attempt (a crash, a lost response, another run) replays
-lookup-only first, before any source read. A default start never changes store: an
-intent or inherited receipt bound to another store refuses typed before any source read
-or import call. A 404 is a retained-binding gap and a cancelled or conflicting key is
+lookup-only first, before any source read. An intent or inherited receipt bound to another
+store or remote recipient refuses typed before any source read or import call. A 404 is a retained-binding gap and a cancelled or conflicting key is
 finished: typed refusals that never mint a key on their own. ``attachment_import='new'``
 is the explicit decision to begin another import in the serving store: one new random
 key per input for that invocation; earlier records stay on the marks row and in the chain.
@@ -252,7 +251,8 @@ def fold_document_import(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
         if record:  # an explicit new intent supersedes; the earlier record stays visible
             previous.append(record)
         record = {name: copy.deepcopy(event[name]) for name in
-                  ("store_id", "import_key", "request", "input", "origin", "intent", "owner_task_id") if name in event}
+                  ("store_id", "import_key", "request", "input", "origin", "intent", "owner_task_id", "engine_ref")
+                  if name in event}
         record["state"] = str(event.get("state") or "send_possible") if event.get("origin") == "inherited" else "minted"
         if previous:
             record["previous"] = previous[-MAX_PREVIOUS_RECORDS:]
@@ -311,7 +311,8 @@ def _fold_owed(owed: Dict[str, Any], material: str, key: str, kind: Any, event: 
     if kind == DOCUMENT_IMPORT_REQUESTED:
         if opens_release(event):
             owed[key] = {"store_id": str(event.get("store_id") or ""), "import_key": key, "material": material,
-                         "request": copy.deepcopy(event["request"]), "state": "minted"}
+                         "request": copy.deepcopy(event["request"]), "state": "minted",
+                         **({"engine_ref": copy.deepcopy(event["engine_ref"])} if "engine_ref" in event else {})}
         return
     entry = dict(owed.get(key) or {})
     if not entry:
@@ -352,7 +353,7 @@ def task_document_imports(drive_root: Any, task_id: str) -> Dict[str, Dict[str, 
 
 
 def carried_receipts(row: Dict[str, Any], records: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The row's own receipts plus its task's observed imports, one per store.
+    """The row's own receipts plus its task's observed imports, one per recipient.
 
     A child copy of the row carries them (``engine_imports``), so its starts replay the
     same key and reuse the same resourceId instead of importing equal bytes again.
@@ -366,6 +367,7 @@ def carried_receipts(row: Dict[str, Any], records: Dict[str, Dict[str, Any]]) ->
         if record and record.get("state") != "minted":
             receipts.append({"store_id": record["store_id"], "import_key": record["import_key"],
                              "request": copy.deepcopy(record["request"]),
+                             **({"engine_ref": copy.deepcopy(record["engine_ref"])} if "engine_ref" in record else {}),
                              **({"resource_id": resource["resourceId"]} if resource.get("resourceId") else {}),
                              **({"state": record["state"]} if record.get("state") != "ready" else {}),
                              **({"owner_task_id": record["owner_task_id"]} if record.get("owner_task_id") else {})})
@@ -592,8 +594,13 @@ def _resource(answer: Dict[str, Any]) -> Dict[str, Any]:
 def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Dict[str, Any],
             new_intent: str, first_start: bool = False, managed: bool = False) -> Dict[str, Any]:
     from ouroboros.contracts.task_contract import normalize_engine_import_receipts
+    from ouroboros.remote_deadline import proven_ref
     from ouroboros.store import StoreError
 
+    binding = _bound_engine(gateway)
+    if binding and (not proven_ref(binding["engine_ref"]) or binding["engine_ref"]["store"] != store):
+        raise _refusal("document_import_recipient_unproven",
+                       "The remote engine did not prove the whole document recipient; nothing was imported or started.")
     material = material_id(row)
     with _import_lock(drive, task_id, material):
         try:
@@ -612,16 +619,17 @@ def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Di
             superseded = str((record or {}).get("import_key") or "")
             # A managed intent's REQUESTED fact is also this task's release obligation (``managed_imports``).
             intent = {"store_id": store, "import_key": f"ouroboros-document-{uuid.uuid4().hex}",
+                      **binding,  # a remote import is reused and released through its recipient alone
                       "request": _request_for(task_id, store, row, managed),
                       **({"owner_task_id": task_id} if managed else {}),
                       **({"intent": new_intent} if new_intent else {})}
-        elif record is None:  # an inherited receipt; one bound to another store is kept, then refused below
-            carried = next((item for item in receipts if item["store_id"] == store), receipts[0])
-            origin, intent = "inherited", {"store_id": carried["store_id"], "import_key": carried["import_key"],
-                                           "request": carried["request"],
-                                           "state": carried.get("state", "send_possible"),
-                                           **({"owner_task_id": carried["owner_task_id"]} if "owner_task_id" in carried
-                                              else {})}
+        elif record is None:  # keep a nonmatching receipt as history, then refuse below
+            in_store = [item for item in receipts if item["store_id"] == store]
+            carried = next((item for item in in_store if _same_import_recipient(item, binding)), (in_store or receipts)[0])
+            origin, intent = "inherited", {name: carried[name] for name in
+                                           ("store_id", "import_key", "request", "engine_ref", "owner_task_id")
+                                           if name in carried}
+            intent["state"] = carried.get("state", "send_possible")
         if intent is not None:
             _emit(drive, DOCUMENT_IMPORT_REQUESTED, {"task_id": task_id, "material": material, **intent,
                                                      "input": _input_identity(row), "origin": origin}, required=True)
@@ -633,6 +641,10 @@ def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Di
                 f"{record.get('store_id')}, not the serving store {store}. A default start never changes store, so "
                 "nothing was read, sent or started; attachment_import='new' explicitly begins an import in this "
                 "store and may create another resource."))
+        if not _same_import_recipient(record, binding):
+            raise _refusal("document_import_recipient_mismatch", (
+                f"The saved import for {row['relpath']} does not prove this document recipient. Nothing was read, "
+                "sent or started; attachment_import='new' explicitly begins another import here."))
         if record.get("state") in FINISHED_STATES:
             raise _refusal("document_import_finished", (
                 f"Import {record['import_key']} for {row['relpath']} is {record['state']} "
@@ -695,6 +707,10 @@ def attach_selected_documents(ctx: Any, gateway: Any, route_id: str, paths: Any,
             rows = task_inputs(ctx, paths)
         except DocumentSelectionError as exc:
             raise _refusal(exc.code, exc.detail) from exc
+        # Nothing new reaches a remote engine before its admission: a continuation holds only its recorded binding,
+        # which admits nothing by itself (``RemoteEngineGateway.admit_new``); the owned engine has no such step.
+        if callable(admit := getattr(gateway, "admit_new", None)):
+            admit()
         store, managed = _admitted_store(gateway, route_id, rows)
         drive = pathlib.Path(custody.custody_root(ctx))
         facts = [_import(gateway, drive, task_id, store, row, new_intent, first_start, managed) for row in rows]
@@ -754,6 +770,7 @@ def _release_one(drive: pathlib.Path, task_id: str, entry: Dict[str, Any], engin
                  observed: Callable[[Dict[str, Any]], None], allowed: Callable[[], str]) -> str:
     """Settle one owed release: ``""`` once settled, else why it still waits."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.remote_deadline import proven_ref
 
     def settle(outcome: str, *, code: str = "", resource: Optional[Dict[str, Any]] = None,
                released_at: Any = "") -> str:
@@ -772,10 +789,17 @@ def _release_one(drive: pathlib.Path, task_id: str, entry: Dict[str, Any], engin
         return settle("released", resource=resource, released_at=entry.get("released_at"))
     if not resource.get("resourceId") and state in _UNASKED:
         return settle(_UNASKED[state])  # never sent, or a key no answer can name a resource for
-    gateway = engine(entry["store_id"])  # the engine whose store holds the import (``execution_domain``)
+    # The engine whose store holds the import (``execution_domain``): a remote one by its recorded connection and
+    # store only, never another engine that happens to serve the same store.
+    binding = {"engine_ref": entry["engine_ref"]} if "engine_ref" in entry else {}
+    if binding and (not proven_ref(binding["engine_ref"]) or binding["engine_ref"]["store"] != entry["store_id"]):
+        return "engine_binding_unproven"
+    gateway = engine(entry["store_id"], **binding)
     why = _release_unusable(gateway, entry["store_id"])
     if why:
         return why
+    if not _same_import_recipient(entry, _bound_engine(gateway)):
+        return "engine_recipient_mismatch"
     try:
         with _import_lock(drive, task_id, entry["material"], timeout_sec=0.0):
             # Discovery and lookup can wait. Recheck closure after each, outside the Keep gate
@@ -815,7 +839,8 @@ def _bind_release(drive: pathlib.Path, task_id: str, entry: Dict[str, Any]) -> s
         current = (marks(drive, task_id).get("managed_imports") or {}).get(entry["import_key"])
         if current is None:
             return "already_settled"
-        if any(current.get(key) != entry.get(key) for key in ("material", "store_id", "request")):
+        if (any(current.get(key) != entry.get(key) for key in ("material", "store_id", "request"))
+                or not _same_import_recipient(current, entry)):
             return "binding_changed"
         if current.get("release_state") == "bound":
             return ""  # an unresolved send reuses the same resource/body or cancellation ID
@@ -833,6 +858,26 @@ def managed_keep_places(root: Any, task_id: str) -> Dict[str, str]:
     places.update({f"managed_import:{key}": ("release_unconfirmed" if entry.get("release_state") == "bound" else "held")
                    for key, entry in (mark.get("managed_imports") or {}).items()})
     return places
+
+
+def _bound_engine(gateway: Any) -> Dict[str, Any]:
+    """Remote evidence, even incomplete; local and work engines keep their store-only format."""
+    from ouroboros.execution_domain import REMOTE_ENGINE
+
+    ref = getattr(gateway, "engine_ref", None)
+    ref = ref if isinstance(ref, dict) else {}
+    if ref.get("kind") == REMOTE_ENGINE or getattr(gateway, "stages_workspace", None) is True:
+        return {"engine_ref": dict(ref)}
+    return {}
+
+
+def _same_import_recipient(record: Dict[str, Any], binding: Dict[str, Any]) -> bool:
+    """Compare remote bindings whole; absent legacy refs can only use the non-remote store path."""
+    from ouroboros.remote_deadline import bound_to
+
+    if "engine_ref" not in record:
+        return "engine_ref" not in binding
+    return bound_to(record, binding.get("engine_ref"))
 
 
 def _release_unusable(gateway: Any, store_id: str) -> str:

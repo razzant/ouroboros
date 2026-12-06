@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import types
@@ -48,6 +49,60 @@ def test_user_files_run_effect_gate():
     assert _user_files_run_had_effect(["x"], ["x"], None, d) is False
 
 
+def test_shallow_listing_reports_ordinary_directory_metadata(tmp_path):
+    """A plain directory is listed with the size and mtime the OS reports for it."""
+    from ouroboros.tools.shell import _shallow_listing
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    observed = []
+    for stamp in (1_600_000_000, 1_600_086_400):
+        os.utime(folder, (stamp, stamp))
+        listing = _shallow_listing(tmp_path)
+        actual = os.stat(folder)
+        assert listing["folder"] == (int(actual.st_mtime_ns), int(actual.st_size))
+        observed.append(actual.st_mtime_ns)
+    assert observed[0] != observed[1]
+
+
+def test_shallow_listing_prefers_current_directory_metadata(tmp_path, monkeypatch):
+    """A plain directory is read by path; a file, a reparse point and the
+    no-follow stat of every entry keep the metadata the listing already has."""
+    import contextlib
+    from ouroboros.tools import shell_effects
+
+    def make_entry(name, attributes, mtime_ns, size):
+        def stat_result(*, follow_symlinks):
+            assert follow_symlinks is False, follow_symlinks
+            return types.SimpleNamespace(
+                st_file_attributes=attributes, st_mtime_ns=mtime_ns, st_size=size)
+        return types.SimpleNamespace(name=name, path=str(tmp_path / name), stat=stat_result)
+
+    entries = [
+        make_entry("folder", stat.FILE_ATTRIBUTE_DIRECTORY, 100, 10),
+        make_entry("file", 0, 300, 30),
+        make_entry("link", stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT, 400, 40),
+    ]
+
+    def fake_scandir(path):
+        assert str(path) == str(tmp_path), path
+        return contextlib.nullcontext(entries)
+
+    def fake_lstat(path):
+        assert str(path) == str(tmp_path / "folder"), path
+        return types.SimpleNamespace(st_mtime_ns=200, st_size=20)
+
+    monkeypatch.setattr(
+        shell_effects, "os",
+        types.SimpleNamespace(scandir=fake_scandir, lstat=fake_lstat),
+    )
+
+    listing = shell_effects._shallow_listing(tmp_path)
+    assert listing["folder"] == (200, 20)   # the by-path reading wins for a plain directory
+    assert listing["file"] == (300, 30)     # a file keeps the enumeration's metadata
+    assert listing["link"] == (400, 40)      # a reparse point keeps it too
+
+
 # ── R1: query_code root=user_files guards ─────────────────────────────────────
 def test_query_code_user_files_empty_path_hard_error():
     from ouroboros.tools.query_code import _query_code
@@ -85,7 +140,7 @@ def test_masked_pass_reconciliation_cannot_use_the_check_text_identity():
     remediation the host prescribes ("drop the masking pipe"). Rule: equal criterion_id
     when the MASKED receipt carries one — a later clean receipt that omits its id does
     not clear it — else ANY later clean grounding."""
-    from ouroboros import outcomes as O
+    from ouroboros import _outcome_receipts as R
     from ouroboros.tools.verify import _check_has_exit_masking
 
     # WHY text identity cannot bind here: remediation necessarily changes the text.
@@ -93,25 +148,25 @@ def test_masked_pass_reconciliation_cannot_use_the_check_text_identity():
     assert _check_has_exit_masking(["sh", "-c", "make test"])[0] is False
 
     masked = {"status": "pass", "check": "sh -c make test | tail", "check_exit_masking": True}
-    assert O.latest_unreconciled_masked_pass([masked]) is not None
+    assert R.unreconciled_masked([masked])
     # the PRESCRIBED remediation (same run, masking pipe dropped) clears it
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "sh -c make test"}]) is None
+    assert not R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "sh -c make test"}])
     # so does any other later clean grounding, as before v6.78.0
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "make lint"}]) is None
+    assert not R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "make lint"}])
     # a later receipt that is ITSELF masked never reconciles
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "make lint | tail", "check_exit_masking": True}]) is not None
+    assert R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "make lint | tail", "check_exit_masking": True}])
     # criterion_id still binds when BOTH receipts carry one
-    assert O.latest_unreconciled_masked_pass([
+    assert not R.unreconciled_masked([
         dict(masked, criterion_id="c1"),
         {"status": "pass", "criterion_id": "c1", "check": "sh -c make test"},
-    ]) is None
-    assert O.latest_unreconciled_masked_pass([
+    ])
+    assert R.unreconciled_masked([
         dict(masked, criterion_id="c1"),
         {"status": "pass", "criterion_id": "c2", "check": "sh -c make test"},
-    ]) is not None
+    ])
 
 
 def test_artifact_observation_class_reconciles_on_its_observed_path_set():
@@ -122,7 +177,6 @@ def test_artifact_observation_class_reconciles_on_its_observed_path_set():
     unreconciled red and a nudge on a task that DID verify itself. The observed path
     SET is that class's real identity."""
     from ouroboros import _outcome_receipts as R
-    from ouroboros import outcomes as O
 
     red = {"status": "fail", "contract_kind": "artifact_observation", "paths": ["report.md"]}
     green = {"status": "observed", "contract_kind": "artifact_observation", "paths": ["report.md"]}
@@ -133,36 +187,36 @@ def test_artifact_observation_class_reconciles_on_its_observed_path_set():
     assert R.receipt_identity(red) == ("artifact_paths", '["report.md"]')
     assert R.receipt_identity({"paths": ["a\nb"]}) != R.receipt_identity({"paths": ["a", "b"]})
     # same path set -> reconciled (order-insensitive; the SET is the identity)
-    assert O.latest_unreconciled_failed_receipt([red, green]) is None
-    assert O.latest_unreconciled_failed_receipt([
+    assert not R.unreconciled_failed([red, green])
+    assert not R.unreconciled_failed([
         {"status": "fail", "paths": ["b.md", "a.md"]},
         {"status": "observed", "paths": ["a.md", "b.md"]},
-    ]) is None
+    ])
     # a DIFFERENT path does not reconcile it
-    assert O.latest_unreconciled_failed_receipt([red, other]) is not None
+    assert R.unreconciled_failed([red, other])
     # a green COMMAND check does not reconcile an observation (different identity)
-    assert O.latest_unreconciled_failed_receipt(
-        [red, {"status": "pass", "check": "ls report.md"}]) is not None
+    assert R.unreconciled_failed(
+        [red, {"status": "pass", "check": "ls report.md"}])
     # criterion_id still wins when present
-    assert O.latest_unreconciled_failed_receipt([
+    assert not R.unreconciled_failed([
         {"status": "fail", "criterion_id": "c1", "paths": ["report.md"]},
         {"status": "observed", "criterion_id": "c1", "paths": ["elsewhere.md"]},
-    ]) is None
+    ])
     # an identity-LESS red keeps the pre-v6.78.0 rule (any later green clears it): it has
     # no identity to protect, and verify.py writes exactly this shape for a malformed
     # `artifact_observation` call with no artifact_paths — under the narrowing that one
     # mistake poisoned `unreconciled_red` for the rest of the task.
     assert R.receipt_identity({}) == ("none", "")
     assert R.receipt_identity({"paths": []}) == ("none", "")
-    assert O.latest_unreconciled_failed_receipt([{"status": "fail"}, {"status": "observed"}]) is None
+    assert not R.unreconciled_failed([{"status": "fail"}, {"status": "observed"}])
     malformed = {"status": "fail", "contract_kind": "artifact_observation",
                  "paths": [], "summary": "no artifact_paths given"}
-    assert O.latest_unreconciled_failed_receipt(
-        [malformed, {"status": "pass", "check": "pytest -q"}]) is None
-    assert O.latest_unreconciled_failed_receipt([malformed]) is not None
+    assert not R.unreconciled_failed(
+        [malformed, {"status": "pass", "check": "pytest -q"}])
+    assert R.unreconciled_failed([malformed])
     # a `declared` escape hatch still does not reconcile it
-    assert O.latest_unreconciled_failed_receipt(
-        [malformed, {"status": "declared", "check": "c"}]) is not None
+    assert R.unreconciled_failed(
+        [malformed, {"status": "declared", "check": "c"}])
 
 
 def test_receipt_identity_and_disclosed_whitespace_flag():

@@ -9,22 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import delegate_result
-
-
-def _settings(*rows):
-    return {
-        "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": list(rows)}),
-    }
-
-
-def _api_row(row_id="api-builder", model="openai/gpt-5.6-sol", effort="high"):
-    return {
-        "subagent_id": row_id,
-        "name": "API builder",
-        "recommended_use": "Exact recursive API actor.",
-        "route": {"kind": "api_model", "target_id": model},
-        "effort": effort,
-    }
+from tests._helper_owner_words_shared import _api_row, _settings
 
 
 def _session_row(row_id="session-builder", target="codex=gpt-5.6-sol", effort="high"):
@@ -863,7 +848,8 @@ def test_actor_first_bootstrap_adopts_existing_handoff_without_new_start(monkeyp
 
 def test_atomic_start_attempt_does_not_trigger_legacy_no_delegate_nudges(tmp_path):
     from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.loop import _forced_delegation_note, _pre_delivery_notice
+    from ouroboros.loop import _forced_delegation_note
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.tools.registry import ToolContext
 
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child1")
@@ -875,7 +861,7 @@ def test_atomic_start_attempt_does_not_trigger_legacy_no_delegate_nudges(tmp_pat
         available_tools=lambda: ["delegate_start", "delegate_wait", "delegate_cancel"],
     )
     # A refused start is no open run: the finish door has nothing to say about it.
-    assert _pre_delivery_notice(tools, tmp_path, "child1", {"tool_calls": []}, []) == ""
+    assert _pre_delivery_facts(tools, tmp_path, "child1", {"tool_calls": []}, [])[0] == ""
     assert _forced_delegation_note(ctx, {"tool_calls": []}) == ""
 
 
@@ -988,9 +974,11 @@ def test_one_shot_checkpoint_is_reasoned_and_consumed(monkeypatch, tmp_path):
     assert coordination_context["parent_intent"]["state"] == "absent"
     assert coordination_context["time"]["state"] == "not_set"
     assert out.pop("sleep")["slept_sec"] == 2.0 and out.pop("leaf_live_input") == "unknown"
+    # The inspection keeps what its read saw: the read's own status beside it; this scripted read served no snapshot.
     assert out == {
         "status": "inspection_checkpoint", "run_id": "run-1",
-        "reason": "inspect a promised artifact", "last_seq": 0,
+        "reason": "inspect a promised artifact", "last_seq": 0, "observed_status": "no_progress",
+        "observed_activity": {"extent": "missing"},
     }
     events = [json.loads(line) for line in custody.event_log_path(tmp_path).read_text().splitlines()]
     assert "delegate_supervision_checkpoint_scheduled" in [event["type"] for event in events]

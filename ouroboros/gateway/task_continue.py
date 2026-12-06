@@ -25,7 +25,7 @@ _NOT_FOUND = frozenset({"predecessor_missing"})
 _UNAVAILABLE = frozenset({"predecessor_record_unreadable", "successor_record_unreadable",
                           "continuation_claim_unwritable", "queue_snapshot_persist_failed",
                           "continuation_unconfirmed", "task_id_lookup_failed", "queue_not_restored",
-                          "continuation_drive_unavailable"})
+                          "continuation_drive_unavailable", "project_routing_fence_lookup_failed"})
 
 
 def _declared_press(request: Request) -> dict:

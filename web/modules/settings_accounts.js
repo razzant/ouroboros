@@ -23,11 +23,12 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { strokeIcon } from './page_icons.js';
+import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
 import { bindSettingRows, doorSign, settingsRow } from './settings_controls.js';
+import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { readSkills } from './settings_extension_forms.js';
 import { registerSettingsPage } from './settings_pages.js';
@@ -194,15 +195,17 @@ function providerHeadHtml(group, facts) {
     </div>`;
 }
 
+// A key with a switch says where its press leads right after its title, so the switch alone ends the row; a fixed
+// key, which has none, keeps its sign at the end.
 function keyHeadHtml(head, busy) {
     const use = head.fixed ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}"${busy ? ' disabled aria-busy="true"' : ''}`, head.enabled);
     return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}">
         <span class="settings-head-glyph" aria-hidden="true">${providerIconHtml(head.card) || KEY_GLYPH}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title" data-i18n-skip>${escapeHtml(head.title)}${chipHtml(head.chip)}</span>
+            <span class="ui-row-title" data-i18n-skip><span>${use ? doorNameHtml(head.title) : escapeHtml(head.title)}</span>${chipHtml(head.chip)}</span>
             <span class="ui-row-meta">${escapeHtml(head.meta)}</span>
         </button>
-        <div class="ui-row-actions">${use}${CHEVRON}</div>
+        <div class="ui-row-actions">${use || CHEVRON}</div>
     </div>`;
 }
 
@@ -233,10 +236,9 @@ export function otherKeyRows(settings = {}, skills = []) {
 
 function mountList(container, { ctx = {} }) {
     const store = claudexorStatus;
-    container.innerHTML = `<p class="settings-page-lead">What Ouroboros signs in with. One subscription or one key is enough to work.</p>
-        <section class="ui-card settings-card">
+    container.innerHTML = `<section class="ui-card settings-card">
             <h3 class="settings-card-title">Subscriptions</h3>
-            <p class="settings-card-lead">Several accounts of one kind take turns, so a spent quota does not stop the work.</p>
+            <p class="settings-card-lead">One subscription or one key is enough to work. Several accounts of one kind take turns, so a spent quota does not stop the work.</p>
             <div class="settings-rows" data-provider-rows></div>
             <p class="settings-card-note harness-model-program" data-programs-unknown hidden></p>
             <p class="settings-card-note accounts-engine"><span class="ui-status" data-accounts-engine></span>
@@ -421,7 +423,8 @@ function mountList(container, { ctx = {} }) {
             if (!mounted) {
                 const node = otherEl.ownerDocument.createElement('div');
                 node.className = 'settings-rows';
-                node.innerHTML = row.control.kind === 'secret' ? secretRowHtml(row) : settingsRow(row);
+                node.innerHTML = row.control.kind === 'secret' ? secretRowHtml(row)
+                    : settingsRow(row, { doorValue: () => '<span class="settings-row-value" data-code-copy></span>' });
                 otherEl.insertBefore(node, otherEl.children[index] || null);
                 mounted = { node, row, handle: bindSettingRows(node, { rows: [row], ask: ctx.ask }),
                     secrets: bindSecretRows(node, { rowOf: () => row, ask: ctx.ask }) };
@@ -433,10 +436,17 @@ function mountList(container, { ctx = {} }) {
             }
             mounted.secrets.paint(settings);
         });
+        // The saved choice; which address Git uses now is read on the copy's own page.
+        const copy = otherEl.querySelector('[data-code-copy]'), repo = String(settings.GITHUB_REPO || '');
+        if (copy && copy.dataset.codeCopy !== (repo || '-')) {
+            copy.dataset.codeCopy = repo || '-';
+            copy.toggleAttribute('data-i18n-authored', Boolean(repo));
+            copy.textContent = repo || 'Not chosen';
+        }
         if (focused >= 0 && !keep.has(before[focused].row.id)) {
             const neighbour = [...before.slice(focused + 1), ...before.slice(0, focused).reverse()]
                 .find(({ row }) => keep.has(row.id));
-            const control = neighbour?.node.querySelector('[data-secret-open]:not([hidden]), [data-setting-control]')
+            const control = neighbour?.node.querySelector('[data-secret-open]:not([hidden]), [data-setting-control], [data-setting-door]')
                 || find(`[data-open-path="${CUSTOM_KEY_PATH}"]`);
             revealNewRow(neighbour?.node, control);
         }
@@ -472,6 +482,7 @@ function mountList(container, { ctx = {} }) {
 
     const onClick = (event) => {
         const hit = (selector) => event.target?.closest?.(selector);
+        if (hit('[data-setting-row="GITHUB_REPO"]')) { ctx.openSettings?.(GITHUB_CODE_PATH); return; }
         if (hit('[data-accounts-check]')) { void store.refresh(); void readPrograms({ fresh: true }); paintProviders(); return; }
         if (hit('[data-program-action="find"]')) { void findPrograms(); return; }
         const install = hit('[data-program-install]');
@@ -508,9 +519,9 @@ function mountList(container, { ctx = {} }) {
     win?.addEventListener?.('ouro:settings-page-shown', onShown);
     win?.addEventListener?.('ouro:settings-updated', onSaved);
     win?.addEventListener?.('ouro:page-shown', onPage);
-    paintProviders();
+    paintProviders();  // the settings are read when the list is shown, as the shell says it is
     const mine = list = {
-        // What a key's page did, said where the key stands (or stood): the head of a key just added takes the caret.
+        // What a key's page did, said where it stands (or stood): the head just added takes the caret.
         say(note, { added = '', other = false, warning = '' } = {}) {
             reveal = added;
             setResult(find(other ? '[data-other-result]' : '[data-entry-result]'),
@@ -586,6 +597,7 @@ const backToList = (ctx, other = false) => (note, added = '', warning = '') => {
 
 function mount(container, { path, row, ctx = {} }) {
     if (path === 'accounts') return mountList(container, { ctx, row });
+    if (path === GITHUB_CODE_PATH) return mountGitHubOrigin(container, ctx);
     if (path === CUSTOM_KEY_PATH) return mountCustomKeyPage(container, { ctx, left: backToList(ctx, true) });
     if (path.startsWith('accounts/key/') || path === 'accounts/key') {
         if (parseKeyPath(path)) {
@@ -600,6 +612,7 @@ function mount(container, { path, row, ctx = {} }) {
 
 function title(path) {
     if (path === 'accounts') return 'Accounts and keys';
+    if (path === GITHUB_CODE_PATH) return 'GitHub code copy';
     if (path === CUSTOM_KEY_PATH) return 'New key';
     if (path.startsWith('accounts/key')) return keyTitle(path);
     return familyLabel(decodeURIComponent(path.split('/')[1] || ''), claudexorStatus.snapshot, { catalogKnown: claudexorStatus.catalogKnown });

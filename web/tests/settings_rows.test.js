@@ -588,6 +588,8 @@ test('a choices row is a radio group of options with their lines; a restart that
     await container.fire('click', { target: options[2] });
     await settle();
     assert.deepEqual(facts(), [['false', -1, ''], ['false', -1, 'Now'], ['true', 0, 'After restart']]);
+    // The name is the option's label and the badge stands beside it, outside (forced colours underline the label alone).
+    assert.deepEqual(options.map((option) => option.querySelector('.settings-choice-label').textContent), ['Light', 'Pro', 'Cyber Pro']);
     assert.equal(container.querySelector('[data-setting-meta]').textContent, 'Running: Pro · after restart: Cyber Pro');
 });
 

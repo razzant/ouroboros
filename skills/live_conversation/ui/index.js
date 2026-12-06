@@ -36,6 +36,7 @@ export function mount(ctx) {
         if (disposed || request !== reading) return;
         config = next;
         for (const room of rooms) room.state(config);
+        for (const handles of settings.values()) for (const handle of handles) handle.refreshAvailability?.(next.catalogs);
     }
     const unregister = ctx.providers.register('conversation', {
         mountRoom(options) {

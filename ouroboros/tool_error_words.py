@@ -88,7 +88,9 @@ def residual_tool_errors_phrase(execution: Any) -> str:
     first = errors[0]
     noun = _TOOL_NOUNS.get(str(first.get("tool") or ""), "A tool step")
     status, code, signal = str(first.get("status") or ""), _int(first.get("exit_code")), first.get("signal")
-    if status == "unknown_tool":
+    if status == "host_error" and first.get("invocation_not_started") is True:
+        subject = f"{noun} could not start"
+    elif status == "unknown_tool":
         subject = "A call named a tool that does not exist"
     elif status == "non_zero_exit" and signal not in (None, ""):
         subject = f"{noun} was stopped by signal {signal}"

@@ -506,6 +506,16 @@ def test_safe_test_retains_its_new_root_and_keeps_the_command_status(tmp_path):
     assert Path(result.stdout.splitlines()[-1]) == root
 
 
+def test_safe_test_keeps_the_ci_sshd_requirement_without_allowing_other_ouroboros_vars(tmp_path):
+    command = [sys.executable, "-c", "import os; assert os.environ.get('OUROBOROS_REQUIRE_REAL_SSHD') == '1'; "
+               "assert 'OUROBOROS_UNKNOWN_TEST_SENTINEL' not in os.environ"]
+    result = subprocess.run(_LAUNCHER + ["--temp-parent", str(tmp_path), "--"] + command,
+                            cwd=REPO, env={**os.environ, "OUROBOROS_REQUIRE_REAL_SSHD": "1",
+                                           "OUROBOROS_UNKNOWN_TEST_SENTINEL": "not allowed"},
+                            text=True, capture_output=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_a_session_under_an_owner_keeps_the_runs_prefix_and_collects_with_gc_paused(tmp_path):
     """Under an owner root (safe_test, the gate) every session reads and hands on the OWNER's warmed bytecode
     prefix (a prefix of its own would start cold), while bare pytest keeps one under its own session root; and

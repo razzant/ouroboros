@@ -1052,13 +1052,30 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # (``ouroboros/sign_in_offers.py``: ``note`` and ``announce``), its own row.
 # 509 -> 513: POSIX letters door dir ``state/peer`` and its ``/tmp/ouroboros-peer-*/*`` fallback (``peer_channel``),
 # plus offline channel queue ``state/peer_links/*/queued`` and ``state/peer_links/*/queued/*.json`` (``peer_channel_queue``).
-EXPECTED_SCAN_PATHS = 513
+# 513 -> 530: the server-engine writers add remote engine, permission, held-file and workspace-return spellings.
+# The mirror spells its run folder and both shelves (final/live) through the tunnel's saved relative root.
+# The parameterized workspace capture no longer spells ``delegated_runs/*/*-*`` here: ``_fetch_manifest_files``
+# still writes before-<n> and after-<n> under the existing inventory row.
+# 530 -> 531: ``archive/*.json``, the legacy bindings file the boot import archived by its digest
+# (``store_bindings._archive``, the ``archive/**`` row).
+# 531 -> 532: the published review price hint ``state/review_price_table.*.json`` (``review_price``), its own row.
+# 532 -> 533: a Reset's built-in landing stamps its staged copy, ``skills/*/.staging/*-*/.seed-origin``
+# (``skill_source_install._land_release``), under the existing ``skills/<bucket>/.staging/<name>-<id>`` row.
+# 533 -> 534: name the routing journal's compaction hint at its writer.
+EXPECTED_SCAN_PATHS = 534
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts
 # plausible. The constant-named files are the stage-2 sentinels: each one was
 # invisible to the scan while non-literal segments collapsed to ``*``.
 SENTINELS = frozenset({
+    "state/peer",
+    "tmp/ouroboros-peer-*/*",
+    "state/peer_links/*/queued",
+    "state/peer_links/*/queued/*.json",
+    "state/remote_engines/_facts/*/*",
+    "state/remote_engines/_facts/*/*/final",
+    "state/remote_engines/_facts/*/*/live",
     "settings.json",
     "state/state.json",
     "state/sign_in/clients.json",
@@ -1089,6 +1106,8 @@ SENTINELS = frozenset({
     "state/skills/*/repair_admission.json",
     "state/skills/*/auth_token.json",
     "logs/chat_annotations.jsonl",
+    "logs/chat_annotations.compaction.json",
+    "archive/*.json",
 })
 
 # The COMPLETE audited set of paths the scan cannot name, and why. A family

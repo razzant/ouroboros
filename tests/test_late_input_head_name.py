@@ -159,7 +159,7 @@ def _lane(root, monkeypatch, coin="", *, hold=None, carrier=True):
     light, namer = _Light(coin, hold), project_naming.llm_project_name
     monkeypatch.setattr(project_naming, "llm_project_name",
                         lambda *args, **kwargs: namer(*args, **{**kwargs, "llm_client": light}))
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: "light-test")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "light-test")
     for send in ("chat", "chat_async"):  # any other model client of the lane sends nothing
         monkeypatch.setattr(f"ouroboros.llm.LLMClient.{send}", lambda *_a, **_k: pytest.fail("no provider call"))
     get_direct_activity_registry().clear()
@@ -448,8 +448,8 @@ def test_a_press_admitted_after_its_card_changed_reads_the_press_it_accepted(tmp
                                      "no words of their own.")
         assert (head.task["suggested_name"], lane.light.requests) == ("Flights", ["Flights Book it"])
     else:
-        assert head.task["text"] == ("[Card input] On a card of task task-1 that can no longer be read, "
-                                     "the owner pressed:\nBook it")
+        assert head.task["text"] == ("[Card input] The accepted submission on task task-1's card is unavailable. "
+                                     "The stored display text does not establish the owner's wording:\nBook it")
         assert (head.task["suggested_name"], lane.light.requests) == ("Book it", ["Book it"])
 
 

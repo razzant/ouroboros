@@ -160,6 +160,32 @@ def test_an_empty_dialogue_store_is_scaffolding_only_to_its_own_reader(layout, m
     assert launch_roots.durable_basis(data)[0] == launch_roots.UNKNOWN_BASIS
 
 
+def test_task_bindings_are_history_to_the_full_reader_and_unread_to_the_stat_only_one(layout, monkeypatch):
+    """The current store holds the task bindings: a row, or a genuine legacy file it imported (an empty one too),
+    proves a supervisor ran; a readable empty table proves nothing; the stat-only fallback, which cannot read rows,
+    stays undecided beside the store (the server's reader decides the unpinned work folders it would otherwise pick)."""
+    from ouroboros import projects_registry, store, store_bindings
+
+    assert launch_roots.CURRENT_STORE_REL == store.STORE_REL, "one name for the store's evidence"
+    data = _use_lab(monkeypatch, layout)
+    store_bindings.prepare(data)  # a store whose bindings table is empty
+    assert witness.supervisor_evidence(data) == ("none", "")
+    assert launch_roots.durable_basis(data)[0] == launch_roots.UNKNOWN_BASIS, "its rows were not read"
+    projects_registry.bind_task_to_project(data, "t1", "alpha", origin={"absent": "system"})
+    assert witness.supervisor_evidence(data) == ("present", str(store.STORE_REL)), "the store that supplied it"
+    from ouroboros import dialogue_store
+
+    talked = layout.home / "talked"
+    dialogue_store.create(talked)
+    dialogue_store.append(talked, "chat", {"ts": "2026-12-01T00:00:00Z", "direction": "in", "chat_id": 1, "text": "hi"})
+    assert witness.supervisor_evidence(talked) == ("present", str(launch_roots.DIALOGUE_STORE_REL))
+    imported = layout.home / "imported-empty"
+    store_bindings.legacy_path(imported).parent.mkdir(parents=True)
+    store_bindings.legacy_path(imported).write_text('{"bindings":{},"_schema_version":1}', encoding="utf-8")
+    store_bindings.prepare(imported)
+    assert not store_bindings.legacy_path(imported).exists() and store_bindings.evidence(imported) is True
+
+
 # --------------------------------------------------------------------------- first boot, interruption, reset
 
 def _confirmed_reset(data):
@@ -486,7 +512,8 @@ def test_a_first_session_that_ends_before_setup_leaves_the_root_new(layout, tmp_
     lambda h: (h / "state").mkdir(parents=True) or (h / "state" / "dialog.sqlite").write_bytes(b""),
     lambda h: h.mkdir(parents=True) or (h / "state").write_text("not a directory"),
     lambda h: (h / "logs").mkdir(parents=True) or (h / "logs" / "chat.jsonl").write_text('{"x":1}\n'),
-], ids=["any-dialogue-store", "unexaminable", "older-live-chat"])
+    lambda h: (h / "state").mkdir(parents=True) or (h / "state" / "current.sqlite").write_bytes(b""),
+], ids=["any-dialogue-store", "unexaminable", "older-live-chat", "unread-current-store"])
 def test_historical_memory_is_probed_conservatively_and_by_name_only(layout, prepare):
     prepare(layout.historical / "data")
     with pytest.raises(launch_roots.AmbiguousDataRoot):

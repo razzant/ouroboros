@@ -21,7 +21,7 @@ from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.depth_evidence import build_depth_summary
 from ouroboros.headless import copy_child_task_result
 from ouroboros.outcome_receipt_store import merge_verification_receipts
-from ouroboros.outcomes import latest_unreconciled_failed_receipt
+from ouroboros._outcome_receipts import unreconciled_failed
 from ouroboros.task_results import (
     STATUS_COMPLETED,
     STATUS_FAILED,
@@ -615,10 +615,10 @@ def test_split_root_receipts_reconcile_in_host_timestamp_order():
     }
     merged = merge_verification_receipts([new_fail], [old_pass])
     assert merged == [old_pass, new_fail]
-    assert latest_unreconciled_failed_receipt(merged) == new_fail
+    assert unreconciled_failed(merged) == [new_fail]
 
     old_fail = {**new_fail, "ts": "2026-01-01T00:00:01+00:00"}
     new_pass = {**old_pass, "ts": "2026-01-01T00:00:02+00:00"}
     merged = merge_verification_receipts([new_pass], [old_fail])
     assert merged == [old_fail, new_pass]
-    assert latest_unreconciled_failed_receipt(merged) is None
+    assert unreconciled_failed(merged) == []

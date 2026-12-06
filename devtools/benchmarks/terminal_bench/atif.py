@@ -46,7 +46,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return rows
-    for line in raw.splitlines():
+    for line in raw.split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -170,7 +170,7 @@ def _journal_final_rows(path: Path) -> list[dict[str, Any]] | None:
     except OSError:
         return None
     final_by_attempt: dict[str, dict[str, Any]] = {}
-    for line in raw.splitlines():
+    for line in raw.split("\n"):
         if not line.strip():
             continue
         try:

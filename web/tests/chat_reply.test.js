@@ -10,6 +10,7 @@ import { createMessageActions } from '../modules/message_actions.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { installDomDouble } from './dom_double.js';
 import { applyPayload } from '../modules/i18n.js';
+import { fluentIcon } from '../modules/page_icons.js';
 
 function fixture({ actions = undefined } = {}) {
     const env = installDomDouble();
@@ -291,6 +292,9 @@ test('a saved row gets Reply beside Copy; a row without an address (an unsaved e
             'one control row: Reply, then Copy');
         assert.ok(actions.children[0].classList.contains('ui-hit-area'), 'Reply gains the shared finger hit area');
         assert.equal(actions.children[0].getAttribute('aria-label'), 'Reply', 'an icon-only control has a name');
+        const replyGlyph = fluentIcon('arrow-reply', 14, 'regular');
+        assert.equal(actions.children[0].innerHTML, replyGlyph);
+        assert.match(replyGlyph, /<path d="[^"]+"/, 'the named Regular glyph actually exists');
         assert.ok(saved.classList.contains('has-reply'));
         const legacy = f.bubble('assistant', 'an answer');
         f.feed.append(legacy);
@@ -360,7 +364,10 @@ test('Reply stages the strip and the next frame carries only the address; Esc or
         assert.deepEqual(f.replies.frameField(), {});
         assert.equal(f.storage.has('ouro_chat_reply'), false);
         saved.querySelector('.chat-message-reply').click();
-        f.strip().querySelector('.chat-quote-cancel').click();
+        const cancel = f.strip().querySelector('.chat-quote-cancel');
+        assert.equal(cancel.getAttribute('aria-label'), 'Cancel reply');
+        assert.equal(cancel.innerHTML, fluentIcon('dismiss', 14, 'regular'));
+        cancel.click();
         assert.equal(f.strip(), null, '× cancels');
         saved.querySelector('.chat-message-reply').click();
         f.replies.clear();

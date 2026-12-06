@@ -237,9 +237,9 @@ def test_bounded_refresh_keeps_unvisited_cache_entries_as_disposable_facts(proje
     assert stored.files == full.files and stored.coverage == full.coverage  # unvisited tail retained
     calls, original = [], ci._file_fact
 
-    def counted(root, path):
+    def counted(root, path, **reuse):
         calls.append(path.name)
-        return original(root, path)
+        return original(root, path, **reuse)
 
     monkeypatch.setattr(ci, "_file_fact", counted)
     again = ci.build_code_inventory(repo, drive_root=data)
@@ -273,9 +273,9 @@ def test_deadline_cut_refresh_keeps_only_walked_unvisited_entries(project, monke
         clock[0] += 44
         return found
 
-    def slow_fact(root, path):
+    def slow_fact(root, path, **reuse):
         clock[0] += 2
-        return file_fact(root, path)
+        return file_fact(root, path, **reuse)
 
     monkeypatch.setattr(ci, "_enumerate_files", slow_walk)
     monkeypatch.setattr(ci, "_file_fact", slow_fact)
@@ -289,9 +289,9 @@ def test_deadline_cut_refresh_keeps_only_walked_unvisited_entries(project, monke
     monkeypatch.setattr(ci, "time", __import__("time"))
     calls = []
 
-    def counted(root, path):
+    def counted(root, path, **reuse):
         calls.append(path.name)
-        return file_fact(root, path)
+        return file_fact(root, path, **reuse)
 
     monkeypatch.setattr(ci, "_file_fact", counted)
     current = ci.build_code_inventory(repo, drive_root=data)
@@ -317,3 +317,106 @@ def test_scoped_and_restricted_bounded_views_never_replace_the_full_cache(projec
         bounded.setattr(ci, "_MAX_ENUMERATION_PATHS", 1)
         ci.build_code_inventory(repo, drive_root=data, parse=False)
     assert cache.read_bytes() == before
+
+
+def test_a_changed_file_is_read_and_hashed_once_per_inventory_pass(project, monkeypatch):
+    """#3742 п.5: the bytes the cache check already resolved are the bytes the parse uses.
+
+    Freshness stays hash-validated, so every file still costs ONE read and ONE hash per pass;
+    that single read is the guarantee, not the defect. What must not happen is a SECOND read or
+    hash of the same just-resolved bytes on the way to parsing a changed file, or of a file a
+    ``name`` search selected. Bytes a cold ``name`` miss discards are never hashed at all:
+    they are read to decide, then dropped. Unchanged files are still not reparsed.
+    """
+    import hashlib
+
+    import ouroboros.work_domain as wd
+
+    class HashProxy:
+        """A module-local sha256 counter: only code_intelligence's own hashing is observed."""
+
+        def __init__(self, original):
+            self._original = original.sha256
+            self.payloads = []
+
+        def sha256(self, data=b"", *args, **kwargs):
+            if isinstance(data, (bytes, bytearray)):
+                self.payloads.append(bytes(data))
+            return self._original(data, *args, **kwargs)
+
+    repo, ctx = project
+    data = ctx.drive_root
+    write(repo, "keep.py", "def keep():\n    pass\n")
+    write(repo, "edit.py", "def before():\n    pass\n")
+    ci.build_code_inventory(repo, drive_root=data)  # warm the cache
+
+    keep_bytes = (repo / "keep.py").read_bytes()
+    reads, original_read = Counter(), wd.read_bytes
+
+    def counted_read(path, **kwargs):
+        reads[path.name] += 1
+        return original_read(path, **kwargs)
+
+    proxy = HashProxy(hashlib)
+    monkeypatch.setattr(ci.work_domain, "read_bytes", counted_read)
+    monkeypatch.setattr(ci, "hashlib", proxy)
+    edited = (repo / "edit.py")
+    new_bytes = b"def after():\n    pass\n"
+    edited.write_bytes(new_bytes)  # same directory, changed content
+    reads.clear()
+    proxy.payloads.clear()
+
+    touched = ci.build_code_inventory(repo, drive_root=data)
+
+    assert reads == Counter({"keep.py": 1, "edit.py": 1}), reads  # no second read of resolved bytes
+    assert proxy.payloads.count(keep_bytes) == 1, proxy.payloads  # unchanged warm file: one hash
+    assert proxy.payloads.count(new_bytes) == 1, proxy.payloads
+    changed = next(file for file in touched.files if file.path == "edit.py")
+    assert changed.sha256 == hashlib.sha256(new_bytes).hexdigest()
+    assert [symbol.name for symbol in changed.symbols] == ["after"]  # the fresh parse really ran
+    assert changed.disposition == "indexed"
+
+    # A file the cache has never seen, whose bytes CAN hold the name: read once, hashed once.
+    cold = repo / "cold.py"
+    cold_bytes = b"def cold_fn():\n    pass\n"
+    cold.write_bytes(cold_bytes)
+    reads.clear()
+    proxy.payloads.clear()
+    cold_view = ci.build_code_inventory(repo, drive_root=data, name="cold_fn")
+    assert reads["cold.py"] == 1, reads  # the name-selected file is not read twice
+    assert proxy.payloads.count(cold_bytes) == 1, proxy.payloads
+    cold_fact = next(file for file in cold_view.files if file.path == "cold.py")
+    assert cold_fact.disposition == "indexed"
+    assert [symbol.name for symbol in cold_fact.symbols] == ["cold_fn"]
+
+    # A cold miss by name: the bytes are read to decide, then discarded — never hashed.
+    reads.clear()
+    proxy.payloads.clear()
+    ci.build_code_inventory(repo, drive_root=data, name="absent_symbol")
+    assert reads["cold.py"] == 1, reads
+    assert proxy.payloads.count(cold_bytes) == 0, proxy.payloads
+
+
+def test_definition_outline_follows_an_ordinary_edit_and_the_old_name_ends_empty(project):
+    """The exact outline row follows the edit; the old name ends as a successful empty answer."""
+    from ouroboros.tools.registry import ToolRegistry
+
+    repo, ctx = project
+    registry = ToolRegistry(repo_dir=repo, drive_root=ctx.drive_root)
+    write(repo, "target.py", "def target_fn():\n    return 1\n")
+    write(repo, "other.py", "VALUE = 2\n")
+    registry.execute("query_code", {"op": "digest"})  # warm the shared inventory cache
+
+    before = registry.execute("query_code", {"op": "definition", "query": "target_fn"})
+    assert "QUERY_CODE_ERROR" not in before
+    assert body(before) == "target.py:1 function target_fn() [outline]", before
+
+    write(repo, "target.py", "def renamed_fn():\n    return 3\n")
+    after = registry.execute("query_code", {"op": "definition", "query": "renamed_fn"})
+    assert "QUERY_CODE_ERROR" not in after
+    assert body(after) == "target.py:1 function renamed_fn() [outline]", after
+
+    stale = registry.execute("query_code", {"op": "definition", "query": "target_fn"})
+    assert "QUERY_CODE_ERROR" not in stale
+    assert "definition `target_fn` — 0 of 0" in stale, stale
+    assert body(stale) == "", stale

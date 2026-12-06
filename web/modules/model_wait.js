@@ -8,6 +8,7 @@ import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, PROCESSING_PREFERENCE_K
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from './connection_labels.js';
 import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
+import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 
 /** Only the provider credential fields and the connection list; no other setting reaches the picker draft. */
 function providerCredentials(settings = {}) {
@@ -101,6 +102,17 @@ export function modelWaitAction(taskId, row, action, fields, requestId) {
 export const sendModelWaitDecision = (body) => jsonPost('/api/decisions', body,
     { rejectOkFalse: true, headers: APP_SETTINGS_ORIGIN });
 
+/** One decision POST. A switch to a model on a server engine is first refused with what would go there; the owner's
+ *  answer in the shared dialog sends the same decision again with it (recipient_disclosure.js), and a declined one
+ *  sends nothing more. `remember(sent)` keeps the request actually sent, for its own retry. */
+export function sendDecision(body, { send = sendModelWaitDecision, confirm, remember = () => {} } = {}) {
+    return withRecipients((confirmation) => {
+        const sent = confirmation ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body;
+        remember(sent);
+        return send(sent);
+    }, confirm ? { ask: confirm } : {});
+}
+
 const requestIdentity = () => globalThis.crypto?.randomUUID?.()
     || `model-wait-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
@@ -128,6 +140,8 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
     onChange = () => {}, openSettings = () => {}, login = startLogin, notify = () => {},
     includeWait = () => true,
     read = fetchJson, send = sendModelWaitDecision,
+    // What a switch to a model on a server engine would send there is confirmed before the claim (remote_recipients).
+    confirm = (preview) => confirmRecipients({ preview, confirmLabel: 'Confirm and switch' }),
     store = claudexorStatus, doc = () => document } = {}) {
     const tasks = new Map();
     const getDoc = typeof doc === 'function' ? doc : () => doc;
@@ -333,7 +347,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         view.error = '';
         onDomWrite(() => paint(taskId));
         try {
-            const answer = await send(body);
+            const answer = await sendDecision(body, { send, confirm, remember: (sent) => { view.lastRequest = sent; } });
             if (destroyed) return;
             if (answer?.ok !== true || !answer.wait) throw new Error('The request was not confirmed. Check the task state before retrying.');
             persisted(answer.saved);

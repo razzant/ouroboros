@@ -162,6 +162,7 @@ def collect_routes(
         api_claudexor_wake,
     )
     from ouroboros.gateway.claudexor_quota import api_claudexor_account_reset, api_claudexor_quota_refresh
+    from ouroboros.gateway.engine_connections import engine_connection_routes
     from ouroboros.gateway.harness_maintenance import harness_maintenance_routes
     from ouroboros.gateway.settings import api_review_pool
     from ouroboros.gateway.mcp import mcp_routes
@@ -228,6 +229,7 @@ def collect_routes(
         api_settings_post,
     )
     from ouroboros.gateway.settings_secrets import api_settings_secret
+    from ouroboros.gateway.github_origin import api_github_origin
     from ouroboros.gateway.places_api import places_routes
     from ouroboros.gateway.peer_letters_api import peer_letter_routes
     from ouroboros.gateway.ws import ws_endpoint
@@ -294,6 +296,7 @@ def collect_routes(
         Route("/api/settings", endpoint=settings_get, methods=["GET"]),
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
+        Route("/api/settings/github-origin", endpoint=api_github_origin, methods=["GET", "HEAD", "POST"]),
         *_ui_client_routes(),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_get, methods=["GET"]),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_post, methods=["POST"]),
@@ -368,7 +371,7 @@ def collect_routes(
         Route("/api/claudexor/status", endpoint=api_claudexor_status, methods=["GET"]),
         Route("/api/claudexor/account-resets", endpoint=api_claudexor_account_reset, methods=["POST"]),
         Route("/api/claudexor/account-resets/{operation_id}", endpoint=api_claudexor_account_reset, methods=["GET"]),
-        *harness_maintenance_routes(),
+        *harness_maintenance_routes(), *engine_connection_routes(),
         Route("/api/claudexor/quota/refresh", endpoint=api_claudexor_quota_refresh, methods=["POST"]),
         Route("/api/claudexor/wake", endpoint=api_claudexor_wake, methods=["POST"]),
         Route("/api/claudexor/restart", endpoint=api_claudexor_restart, methods=["GET", "POST"]),

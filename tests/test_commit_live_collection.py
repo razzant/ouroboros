@@ -246,6 +246,7 @@ def test_live_rejoin_uses_remaining_original_window_and_does_not_refresh_it(live
     f = live
     deadline = f.entry.logical_deadline
     now, waits = [deadline - .15], []
+    expected_window = deadline - now[0]
 
     class ExpiringQueue(queue.Queue):
         def get(self, block=True, timeout=None):
@@ -261,6 +262,7 @@ def test_live_rejoin_uses_remaining_original_window_and_does_not_refresh_it(live
     monkeypatch.setattr(custody, "monotonic_now", lambda slot=None: now[0])
     actor = _collect(f)
     assert sum(waits) == pytest.approx(.15)
+    assert actor["error"].startswith(f"Timeout after {expected_window:g}s;"), actor
     assert actor["operation_id"] == f.entry.operation_id and actor["operation_state"] == "in_flight"
     waits.clear()
     actor = _collect(f)

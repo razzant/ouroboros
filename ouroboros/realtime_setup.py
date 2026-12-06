@@ -125,20 +125,21 @@ def text_input_estimate(messages, tools):
 CONTEXT_CAPACITY_DETAIL = "This room's context and working reserve do not fit this engine's window."
 CALL_ENDED = "Call ended. Its transcript is in this room."
 CALL_ENDED_UNSTARTED = "Call ended before it started."  # the owner's End during preparation: there is no transcript
-_NEEDS = {True: "The call could not start on {engine}: this room needs {need} tokens of input, and the selected model takes "
-                "{takes} on this route today.",
-          False: "The call could not start on {engine}: this room needs at least {need} tokens of input, and the selected "
-                 "model takes {takes} on this route today."}
+_NEEDS, _NEEDS_OPENED = ({measured: f"The call {'on {engine} ended' if opened else 'could not start on {engine}'}: this room "
+                          f"needs {'' if measured else 'at least '}{{need}} tokens of input, and the selected model takes "
+                          "{takes} on this route today." + (" Its transcript is in this room." if opened else "")
+                          for measured in (True, False)} for opened in (False, True))
 _STAGES = {"task_preparation": "Stage: before the engine was reached, while this room's context was prepared for the call.",
            "session_candidate": "Stage: the call's own instructions and tools were added to the room's context, before the "
-                                "session opened."}
+                                "session opened.",
+           "session_renewal": "Stage: the open call's next connection was prepared."}
 
 
 def _limit_credit(limit):
     """Where the window in effect came from (``context_view_facts.window_projection``'s source, basis and date), in a
     person's words, and whether its number is an input limit (the window is then that input plus the reserve) or a
     total."""
-    from ouroboros.context_view_facts import _REFUSAL_BASES, WINDOW_SOURCES
+    from ouroboros.context_view_facts import _REFUSAL_BASES, WINDOW_SOURCES, window_observation_minute
 
     if not isinstance(limit, dict) or limit.get("source") in (None, "", "unknown"):
         return "its source is not recorded with this refusal"
@@ -146,12 +147,12 @@ def _limit_credit(limit):
     number = (f"an input limit of {limit['tokens']:,} plus the reserve" if limit.get("kind") == "input"
               and isinstance(limit.get("tokens"), int) else "a total")
     return (f"{number}; source: {WINDOW_SOURCES.get(limit['source'], limit['source'])}{basis}; "
-            f"observed: {str(limit.get('observed_at') or 'not stated').replace('T', ' ')[:16]}")
+            f"observed: {window_observation_minute(str(limit.get('observed_at') or 'not stated'))}")
 
 
 def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fixed=None, parts=(), extra="", model="",
                     limit=None):
-    """The one System line a call that could not start for lack of room leaves, with its step and Details.
+    """The one System line a call that could not start or continue for lack of room leaves, with its step and Details.
 
     ``engine`` is the engine's name as the call's opening row says it; ``model`` the model id, named in Details.
     ``limit`` is the window in effect as its projection names it (source, basis, date): the catalogue is credited only
@@ -183,7 +184,7 @@ def capacity_notice(engine, facts, *, stage, need, measured, reserve, window, fi
         lines.append("Parts, largest first (estimated tokens): " + "; ".join(f"{name} {size:,}" for name, size in parts) + ".")
     if extra:
         lines.append(extra)
-    text, said = phrase("context_capacity", _NEEDS[bool(measured)], step="open_calls", details="\n".join(lines),
+    text, said = phrase("context_capacity", (_NEEDS_OPENED if stage == "session_renewal" else _NEEDS)[bool(measured)], step="open_calls", details="\n".join(lines),
                         engine=engine, need=f"{need:,}", takes=f"{takes:,}")
     return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
 
@@ -203,15 +204,48 @@ def preparation_refusal_notice(turn, unfit):
 
 
 def session_refusal_notice(host):
-    """Path 2: the session candidate refused before the first connection opened; ``None`` once a session opened."""
+    """Path 2: a connection's session candidate refused, before the first one opened or at a later one (#3206)."""
     refusal = host.trace.get("fit_refusal") or {}
     measurement = (refusal.get("fit") or {}).get("measurement") or {}
-    if host._session_opened or measurement.get("capacity_total_tokens") is None:
+    if measurement.get("capacity_total_tokens") is None:
         return None
     return capacity_notice(getattr(host.turn, "engine", "") or host.turn.native_model, refusal.get("route_facts") or {},
-        model=host.turn.native_model, stage="session_candidate",
+        model=host.turn.native_model,
+        stage="session_renewal" if host._session_opened else "session_candidate",
         need=measurement["estimated_input_tokens"], measured=True, reserve=measurement["response_reserve_tokens"],
         window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"))
+
+
+_REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accepted the call's setup, then refused its "
+                         "input before its first answer.",
+                   False: "The call ended on {engine}: the engine accepted a renewed session's setup, then refused its "
+                          "input before answering. Its transcript is in this room."}
+
+
+def ending_notice(host, reason, detail, refused_fit=None):
+    """The one System line a refused call leaves (with its step and Details), or ``None`` for an ordinary ending."""
+    from ouroboros.host_notice import STEPS, phrase
+
+    if reason == "context_capacity":
+        return session_refusal_notice(host)
+    if reason != "input_refused":
+        return None
+    model = host.turn.native_model
+    # The refused connection's own fit, bound to the exception that ends the call; else the serving view.
+    raw, basis = refused_fit or (
+        getattr(getattr(host, '_connection_view', None) or host, '_selected_raw_estimate', 0),
+        getattr(getattr(getattr(host, '_connection_view', None) or host, '_physical_context', None), 'measurement_basis', None))
+    size = f"the start was {raw:,} estimated tokens (characters / 4), and " if raw else ""
+    cold = (f"An estimate, not what the engine said: {size}the host has no comparable measurement of this engine's "
+            "tokens for a start of this size, so a start this large may be what was refused. Pressing again with the "
+            "same room can meet the same refusal; an answered call of comparable size with a usable text receipt, for "
+            "example from a shorter room, teaches the route." if basis == 'cold_estimate' else "")
+    details = "\n".join((f"Model: {model}.", f"The engine closed the connection after its setup: {detail.rstrip('.')}.",
+        "This close is the engine's generic invalid-argument code: it does not say the input was too large, so no "
+        "window was learned from it, and the call was not retried.", *((cold,) if cold else ())))
+    text, said = phrase("input_refused", _REFUSED_INPUT[not host.completed], step="open_calls", details=details,
+                        engine=getattr(host.turn, "engine", "") or model)
+    return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
 
 
 def call_ending(reason, status, detail="", notice=None, *, opened=True):
@@ -431,12 +465,13 @@ def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evi
     return session, request, sealed, window
 
 
-def _accept_session_candidate(host, plan, rows, options, physical_window, raw):
+def _accept_session_candidate(host, plan, rows, options, physical_window, raw, session):
     """Publish this privately fitted view; the serving canonical prefix changes at adoption."""
     facts = host.model.facts
     complete = [*rows, *([{"role": "system", "content": options.instructions}] if options.instructions else [])]
     host._renewal_window, host._renewal_facts = _renewal_window(physical_window, facts), facts
     host._session_instructions = options.instructions
+    host._engine_input_tokens = getattr(session, 'engine_input_tokens', None)  # one prompt's most, by getattr
     host._selected_text_estimate = text_input_estimate(complete, host.schemas)
     has_media = any(isinstance(row.get('content'), list) and any(
         not isinstance(part, dict) or part.get('type') != 'text' for part in row['content']) for row in complete)
@@ -503,6 +538,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_budget import ContextReclaimRequest, REFUSAL_PASSES
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_renewal import renewal_view, physical_window_cut
+    from ouroboros.review_history_view import materialize_change_parts
     from ouroboros.capability_breakage import _TOLD, write_start_notice
     from ouroboros.tools.tool_discovery import update_resident_notice
 
@@ -604,7 +640,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 host._reselect_tools(schema_mode, selected=schemas)
                 if told is not None:
                     setattr(host.ctx, _TOLD, told)
-            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'])
+            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'],
+                                      session)
             return session, request, evidence
         rung = None if book_only else "floor" if top_up else next(steps, None)
         if rung is not None:
@@ -675,7 +712,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 current, receipt = emergency_address_view(current, reclaim, rung=rung,
                     observation=getattr(host.ctx, '_last_context_observation', None), measure_candidate=measure,
                     drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, usable_input=usable,
-                    replacing_host_kinds=('ouroboros_context_facts',))
+                    replacing_host_kinds=('ouroboros_context_facts',),  # old review rows hand over as in text
+                    hand_over=lambda rows: materialize_change_parts(host.ctx, rows))
             after = measure(current)
             if after < measured:
                 receipts.append({'rung': rung, 'before_tokens': measured, 'after_tokens': after})
@@ -683,6 +721,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
         if room_facts:
             room_facts = False  # refusal evidence names no unpublished prior-view reader
             continue
+        # Sample the hub at the definitive refusal, before recording it or unwinding the lease.
+        owner_ended = host.hub.ended_by_owner
         from ouroboros.observability import persist_physical_candidate
         detail = CONTEXT_CAPACITY_DETAIL
         if book_only:
@@ -698,4 +738,6 @@ def session_candidate(host, factory, options, *, observation_fp=None):
         event = {"type": "call.fit_refused", **evidence, "manifest_ref": receipt["manifest_ref"]}
         host.trace["fit_refusal"] = event
         host.observe("host", canonical_json(event))
-        raise RealtimeSetupError("context_capacity", detail)
+        error = RealtimeSetupError("context_capacity", detail)
+        error.owner_ended_before_refusal = owner_ended
+        raise error

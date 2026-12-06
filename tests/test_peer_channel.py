@@ -1659,3 +1659,62 @@ def test_q7_announce_channel_validates_ack_before_advancing_session(tmp_path, mo
 
             with acting_as(ch.root_a):
                 assert peer_links.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"] == orig_sess
+
+
+@pytest.mark.parametrize("status", [200, 409])
+@pytest.mark.parametrize("extra", [b"", b"x"])
+def test_channel_ack_read_caps_success_and_refusal_bodies(monkeypatch, status, extra):
+    import httpx
+
+    class Blocks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for block in (b"ab", b"cd", extra):
+                yield block
+
+    mock = httpx.MockTransport(lambda _: httpx.Response(status, stream=Blocks()))
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: mock)
+    monkeypatch.setattr(peer_channel, "_CHANNEL_ACK_MAX_BYTES", 4)
+    read = lambda: asyncio.run(peer_channel._bounded_channel_answer(
+        (pathlib.Path("fixture.sock"), {}), {"check": "000000000001"}, check=True, deadline_sec=1,
+    ))
+    if extra:
+        with pytest.raises(peer_links.PeerLinkError) as exc:
+            read()
+        assert (exc.value.code, exc.value.status) == ("channel_body_unreadable", 503)
+    else:
+        assert read() == (status, b"abcd")
+
+
+def test_channel_health_checks_same_session_via_both_forwarders(tmp_path, monkeypatch):
+    with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False) as ch:
+        calls = []
+        real_read = peer_channel._read_channel_answer
+
+        async def record(path, headers, body):
+            calls.append((path, peer_channel.RETURN_CHECK_HEADER in headers, body))
+            return await real_read(path, headers, body)
+
+        def no_delivery(*args, **kwargs):
+            pytest.fail("health checks must not wake delivery")
+
+        monkeypatch.setattr(peer_channel, "_read_channel_answer", record)
+        before = [peer_links.read_registry(root) for root in (ch.root_a, ch.root_b)]
+        session = before[0]["links"][ch.link_id]["channel_session"]
+        forward = peer_channel.opener_socket_path(ch.root_a, ch.link_id)
+        reverse = peer_channel.receiver_socket_path(ch.root_b, ch.link_id, session)
+        with monkeypatch.context() as check_only, acting_as(ch.root_a):
+            check_only.setattr(peer_channel_queue, "trigger_link_flush", no_delivery)
+            ack = peer_channel.check_channel(ch.root_a, ch.link_id, session)
+            assert ack["return_check"] == "verified"
+            assert calls == [(forward, True, {"check": session}), (reverse, False, {"check": session})]
+            ch.fwd_b_to_a.close()  # the forward door remains alive
+            assert peer_channel.check_channel(ch.root_a, ch.link_id, session)["return_check"] == "unavailable"
+            assert calls[2:] == [(forward, True, {"check": session})]
+        assert [peer_links.read_registry(root) for root in (ch.root_a, ch.root_b)] == before
+        new_session, _ = ch.rotate_session()
+        assert new_session > session
+        with monkeypatch.context() as check_only, acting_as(ch.root_a):
+            check_only.setattr(peer_channel_queue, "trigger_link_flush", no_delivery)
+            assert peer_channel.check_channel(ch.root_a, ch.link_id, new_session)["return_check"] == "verified"
+            assert calls[-1] == (peer_channel.receiver_socket_path(ch.root_b, ch.link_id, new_session),
+                                 False, {"check": new_session})

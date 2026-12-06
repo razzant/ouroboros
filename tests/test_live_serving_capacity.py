@@ -50,7 +50,8 @@ def test_legacy_session_needs_no_private_tools_attribute_after_capacity_failure(
     asyncio.run(run())
 
 
-def test_failed_preparation_cannot_flush_a_result_known_not_to_fit_serving_connection(host_world, record_property):
+def test_failed_preparation_writes_a_result_the_estimate_says_overflows_once_on_the_serving_connection(
+        host_world, record_property):
     from ouroboros.context_budget import bound_host_row
     from ouroboros.contracts.realtime import RealtimeSetupError
     from skills.live_conversation.driver import _Call
@@ -87,9 +88,9 @@ def test_failed_preparation_cannot_flush_a_result_known_not_to_fit_serving_conne
         call.deferred_tool_outputs.append((ToolOutputs(tuple(result_rows), tuple(host.schemas)), []))
         await call.check_preparation()
         assert call.delivery_due.is_set()
-        with pytest.raises(RealtimeSetupError, match='context_capacity'):
-            await call.release_serving()  # the connection's delivery worker
-        assert call.deferred_tool_outputs, 'the completed effect retains delivery custody'
+        call.connected.set()
+        await call.release_serving()  # the connection's delivery worker: no fit is coming, the estimate ends nothing
+        assert not call.deferred_tool_outputs, 'custody ends with the successful write'
         record_property('capacity_fallback', json.dumps({
             'window': host.model.facts.conversation_window_tokens,
             'reserve': host.model.facts.working_reserve_tokens,
@@ -98,7 +99,8 @@ def test_failed_preparation_cannot_flush_a_result_known_not_to_fit_serving_conne
             'result_chars': len(text),
             'sent_results': len(sent),
             'preparation_deficit': host.trace['fit_refusal']['deficit_tokens']}))
-        assert not sent, 'a known overflowing withheld body was flushed on the old socket'
+        # No range was saved for this body (it never went through the projector), so it is written whole, once.
+        assert len(sent) == 1 and text in str(sent[0].messages) and not call.renewing
     asyncio.run(host.session(consume, LiveOptions()))
 
 
@@ -157,9 +159,8 @@ def test_changed_canonical_view_during_failed_fit_can_retry(host_world, record_p
 
 @pytest.mark.parametrize('large', [False, True])
 @pytest.mark.parametrize('kind', ['mail', 'offer', 'tools'])
-def test_failed_fit_delivery_uses_serving_room_and_keeps_obligation(host_world, large, kind):
+def test_failed_fit_delivery_is_written_once_with_the_delivered_catalog(host_world, large, kind):
     from types import SimpleNamespace
-    from ouroboros.contracts.realtime import RealtimeSetupError
     from ouroboros.contracts.live_conversation import ContextUpdate
     from ouroboros.realtime_setup import input_from_context_plan
     from skills.live_conversation.driver import _Call
@@ -193,19 +194,15 @@ def test_failed_fit_delivery_uses_serving_room_and_keeps_obligation(host_world, 
         else:
             call.deferred_tool_outputs.append((ToolOutputs(tuple(rows), tuple(host.schemas)), []))
             action = call.release_serving
-        if large:
-            with pytest.raises(RealtimeSetupError, match='context_capacity'):
-                await action()
-            assert not sent
-            assert any(rows[0]['content'] in row.get('content', '') for row in host.messages if isinstance(row.get('content'), str))
-            assert call.pending_context_rows or call.pending_offers or call.deferred_tool_outputs
+        # Large or small, no fit is coming: the serving connection takes it once, its delivered catalog with it.
+        await action()
+        assert len(sent) == 1
+        if kind == 'tools':
+            assert sent[0].tools == old and not call.deferred_tool_outputs
         else:
-            await action()
-            assert len(sent) == 1
-            if kind == 'tools':
-                assert sent[0].tools == old and not call.deferred_tool_outputs
-            else:
-                assert isinstance(sent[0], ContextUpdate) and sent[0].messages == tuple(rows)
+            assert isinstance(sent[0], ContextUpdate) and sent[0].messages == tuple(rows)
+        assert not (call.pending_context_rows or call.deferred_tool_outputs)
+        assert kind != 'offer' or not call.pending_offers  # typed mail keeps only its answer pointer for the next offer
     asyncio.run(run())
 
 
@@ -302,7 +299,7 @@ def test_a_native_resume_serves_with_the_catalog_its_opening_declared(host_world
         handle = await host.session(call.consume, LiveOptions())
         assert handle == 'test-resume-handle' and host.plan.initial_mode == 'low'
         if narrowed:
-            host.model = replace(host.model, facts=gemini.FACTS)  # the route's own 92,000-token window
+            host.model = replace(host.model, facts=gemini.FACTS)  # the route's own catalogue window
         call.peers = resumed
         await host.session(call.consume, LiveOptions(resume_handle=handle))
 
@@ -335,7 +332,7 @@ def test_serving_delivery_prices_its_body_even_after_an_authored_view_shrank(hos
     assert asyncio.run(host.delivery_fits(rows, tuple(host.schemas))) is not large
 
 
-def test_changed_view_gets_fresh_fit_before_old_socket_refuses_deferred_result(host_world, record_property):
+def test_changed_view_gets_fresh_fit_after_the_old_socket_took_the_deferred_result(host_world, record_property):
     from ouroboros.contracts.realtime import RealtimeSetupError
     from skills.live_conversation.driver import _Call
     from tests._context_source_fixtures import _tool
@@ -373,9 +370,13 @@ def test_changed_view_gets_fresh_fit_before_old_socket_refuses_deferred_result(h
         assert not await host.delivery_fits(outputs,tuple(host.schemas))
         try:
             await call.check_preparation()
+            assert call.request_renewal() is False, 'what is owed goes out before another attempt'
+            sent=[];session.send=lambda command: asyncio.sleep(0,sent.append(command))
+            await call.release_serving()  # the old socket takes the result: an estimate never refuses it
+            assert len(sent)==1 and not call.deferred_tool_outputs
             call.request_renewal()
             await asyncio.sleep(0)
-            assert len(attempts)==2
+            assert len(attempts)==2, 'the changed view then gets its fresh fit'
         finally: await call.close_preparation()
     asyncio.run(host.session(consume,LiveOptions()))
 

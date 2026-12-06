@@ -38,6 +38,7 @@ def test_a_request_under_way_reads_a_total_favourably_until_a_refusal_confirms_i
     record = resolve_window(evidence, 65_536, root=tmp_path)
     assert record.usable == 934_464 and record.total_equivalent == 1_000_000  # a start keeps the reserve
     assert record.admitted == admitted and record.admitted_equivalent == admitted + 65_536
+    assert record.admitted_floor == (8_192 if admitted == 991_808 else None)  # the floor it charges; None: the reserve
     # A refusal at the stated number replaces its source; one above it leaves the stated limit as it was declared.
     assert (record.total.source == "refusal") is (refusal in ("total", "total,input")) and record.total.tokens == 1_000_000
     assert resolve_window(evidence, 8_192, root=tmp_path).admitted == 991_808  # Nano's reserve is the floor: one line
@@ -149,6 +150,27 @@ def test_numberless_refusal_bounds_the_window_only_at_a_measured_size(tmp_path, 
     window = resolve_window(evidence, 65_536, root=tmp_path)
     assert (window.usable, window.source.split()[0]) == (911_000, "refusal")
     assert resolve_window(replace(evidence, route_fp="other"), 65_536, root=tmp_path).total.tokens == 872_000
+
+
+def test_a_numberless_refusal_of_a_raised_reply_records_the_whole_request_as_a_total(tmp_path, monkeypatch):
+    """#4522 review (Fable A2): a reply raised past the reserve may alone have overrun the window, so its numberless
+    refusal teaches the route that the whole request was too large, never that its input was (which narrowed every
+    later fit on the route while each raised round was refused again)."""
+    from types import SimpleNamespace
+    from ouroboros.context_anchor import REFUSED_INPUTS_KEY, record_refused_input
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    plan = SimpleNamespace(route_fp="r", window_witness_bound=True, provider="openai", model="model")
+    # Claudexor's engine takes no output field: its logical reserve never explains a refusal, its input stays the size.
+    for provider, reply, refused, kind in (("openai", 131_072, 75_000 + 131_072, "total"), ("openai", 65_536, 75_000, "input"),
+                                           ("claudexor", 131_072, 75_000, "input")):
+        usage = {"_last_llm_provider_message": "Codex reported a failed response.",
+                 "_last_llm_provider_answer": {"basis": "typed"}}
+        candidate = SimpleNamespace(provider=provider, max_completion_tokens=reply)
+        record_refused_input(usage, plan, 75_000, measured=True, candidate=candidate)
+        row = ce._load(tmp_path)["main_windows"]["r"]["observations"][-1]
+        assert (row["refused"], row["kind"]) == (refused, kind)
+        assert bool(usage.get(REFUSED_INPUTS_KEY)) is (kind == "input")  # a raised reply leaves no refused input fact
 
 
 @pytest.mark.parametrize("size,kind,admitted", [

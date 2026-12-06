@@ -6,10 +6,11 @@ not a second context-view store or cleanup loop. Unknown producers stay whole.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from ouroboros.context_layout import TIER0_ALWAYS_FULL
+from ouroboros.context_layout import GLOBAL_NAVIGATION, TIER0_ALWAYS_FULL
 
 log = logging.getLogger(__name__)
 PROTECTED = TIER0_ALWAYS_FULL
@@ -55,6 +56,19 @@ class _ReportSection(HostSection):
 
 def report_text(text: str, family: str) -> HostSection:
     return _ReportSection("", text, report_family=family)
+
+
+@dataclass(frozen=True, eq=False, repr=False, kw_only=True)
+class BindingSection(HostSection):
+    """A section with, beside its text, what that text cannot say of a task tree: the holds admission enforces on it,
+    by their identities, whatever page of its notes is shown (``binds``: ``start_lease.stated_authority``), and where one
+    of the shown notes ends (``notes``: ``start_lease.return_changes``)."""
+
+    binds: Tuple[str, ...] = ()
+    notes: Tuple[str, ...] = ()
+
+    def __new__(cls, section_id, full_text, operative_view=None, reader="", *, binds=(), notes=()):
+        return super().__new__(cls, section_id, full_text, operative_view, reader)
 
 
 def capture_sections(parts: Iterable[str], *, prefix: str) -> tuple[HostSection, ...]:
@@ -131,6 +145,48 @@ def rendered_texts(core: Any, addressed: Mapping[str, str]) -> Any:
                    dynamic_text=render_sections(core.dynamic_sections, core.dynamic_text, addressed))
 
 
+def shown_core(plan: Any, mode: str) -> Optional[str]:
+    """The identity of the capture the view now sent was drawn from: the plan's own, or the one saved with a start
+    that goes out again after a sleep (``start_lease.KeptStart``)."""
+    view = plan.projection(mode) if hasattr(plan, "projection") else None
+    return getattr(view, "drawn_from", None) or getattr(plan, "core_sha256", None)
+
+
+def kept_view(plan: Any) -> tuple[str, Any]:
+    """The field of ``plan`` that holds a start sent again after a sleep (``start_lease.KeptStart``), and that start."""
+    return next(((name, view) for name in ("max_projection", "low_projection", "nano_projection")
+                 if getattr(view := getattr(plan, name, None), "drawn_from", None)), ("", None))
+
+
+def own_view(plan: Any) -> Any:
+    """``plan`` as a view is drawn from it: a start sent again after a sleep stands aside for the view this process
+    captured, with that view's own facts and the marks boundary of its capture. Any other plan is returned as it is."""
+    name, kept = kept_view(plan)
+    if kept is None:
+        return plan
+    own = replace(kept.own, continuation_messages_json=kept.continuation_messages_json, calibration_ratio=kept.calibration_ratio)
+    return replace(plan, core=replace(plan.core, memory_view_sequence=kept.own_marks_at), **{name: own})
+
+
+def redrawn(plan: Any, mode: str, rows: Optional[list], request: int, excess: int, deficit: int,
+            density: float) -> tuple[Any, int, int, int]:
+    """``own_view`` for a fit, with what the sent request measures and owes told of that view: it is another text, and
+    none of the request's ``rows`` completes it, so the size difference (estimator tokens) joins the request, and the
+    excess and the deficit at ``density``."""
+    own = own_view(plan)
+    if own is plan:
+        return plan, request, excess, deficit
+    from ouroboros.context_budget import START_BOUND_KEY
+    from ouroboros.memory_view import json_chars
+
+    def chars(view):
+        told = (row["content"] for row in view.rows_of(rows or []) if START_BOUND_KEY in row)
+        return len(view.system_content_json) + sum(map(json_chars, (view.room_data, *told)))
+
+    grown = math.ceil((chars(own.projection(mode)) - chars(plan.projection(mode))) / 4)
+    return own, request + grown, excess + math.ceil(grown * density), deficit + math.ceil(grown * density)
+
+
 def section_inventory(plan, mode, facts):
     """The captured host forms and their resident prices, for the ordinary view inventory.
 
@@ -192,6 +248,12 @@ def with_program_history(rows, data):
     return tail
 
 
+def stable_roles(handbook: Iterable[Any]) -> Tuple[str, ...]:
+    """The roles of the stable parts ``_system_blocks`` renders, in its order: governance "A", each required handbook
+    "D", identity and story "B" (``llm_messages.BLOCK_ROLE_KEY``); the changing block after them is "C"."""
+    return ("A", *("D" for _ in handbook), "B")
+
+
 def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room: str = "", mode: str = "",
                    addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True,
                    trace: Any = None) -> List[Dict[str, Any]]:
@@ -199,6 +261,12 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # other task spends no breakpoint on it. The mode picks the connections map's form in B. Never create an empty
     # cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
+    # C declares its head (``STABLE_HEAD_KEY``): overview, knowledge, a project's journal and workpad, DESIGN map; and
+    # that head's opening every work repeats (``COMMON_HEAD_KEY``). Installed skills and global marks stay out of it:
+    # in a replay of saved starts skills changed too often to stand there, and marks are one section with the room's.
+    # Every block keeps its role (``BLOCK_ROLE_KEY``), so a send that joins them can say which lies where.
+    from ouroboros.llm_messages import BLOCK_ROLE_KEY  # here, as its sibling keys are: no transport at import time
+
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
@@ -207,7 +275,8 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     shared = "\n\n".join(part for part in (semi, connections) if part)
     stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
-    blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}} for text in stable if text.strip()]
+    blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}, BLOCK_ROLE_KEY: role}
+              for text, role in zip(stable, stable_roles(handbook)) if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
@@ -215,16 +284,87 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
         trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
-    return blocks + [{"type": "text", "text": changing}]
+    tail = {"type": "text", "text": changing, BLOCK_ROLE_KEY: "C"}
+    if head.strip() and len(changing) > len(head):
+        from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+        tail[STABLE_HEAD_KEY] = {"chars": len(head)}
+    # A work keeps the declaration it began with: one resumed from a view without it (a checkpoint of an earlier build)
+    # stays without it, so its requests keep the order their entries were written in.
+    at = next((i for i, part in enumerate(core.dynamic_head_sections) if part.section_id in GLOBAL_NAVIGATION), None)
+    if at is not None and (core.held_note_resume is None or core.held_note_resume.get("common_head")):
+        from ouroboros.llm_messages import COMMON_HEAD_KEY
+
+        opening = render_sections(core.dynamic_head_sections[:at + 1], "", addressed) + "\n\n"
+        if len(opening) < len(changing) and changing.startswith(opening):
+            tail[COMMON_HEAD_KEY] = {"chars": len(opening)}
+    return blocks + [tail]
 
 
-def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts):
+def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
+    """The changing block with its leading ``head`` replaced by ``new_head``; its declared head moves with it.
+    An empty new head takes the blank line that joined it and the declaration away; nothing then stays apart. The
+    declared common opening stays only where its own bytes did."""
+    from ouroboros.llm_messages import COMMON_HEAD_KEY, STABLE_HEAD_KEY
+
+    after = block["text"][len(head):]
+    if head and not new_head:
+        after = after.removeprefix("\n\n")
+    changed = {**block, "text": new_head + after}
+    if isinstance(changed.get(STABLE_HEAD_KEY), dict) and new_head.strip() and len(changed["text"]) > len(new_head):
+        changed[STABLE_HEAD_KEY] = {**changed[STABLE_HEAD_KEY], "chars": len(new_head)}
+    else:
+        changed.pop(STABLE_HEAD_KEY, None)
+    if (common := changed.get(COMMON_HEAD_KEY)) and changed["text"][:common["chars"]] != block["text"][:common["chars"]]:
+        changed.pop(COMMON_HEAD_KEY)
+    return changed
+
+
+@dataclass(frozen=True)
+class RequiredBookPlacement:
+    """The renderer's book block and its own note's text coordinates; never sent."""
+
+    block: int
+    note_span: Optional[Tuple[int, int]]
+
+    def after_rehead(self, delta: int) -> RequiredBookPlacement:
+        if self.note_span is None:
+            return self
+        start, end = self.note_span
+        return replace(self, note_span=(start + delta, end + delta))
+
+    def ordinary_system(self, system: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """An estimator copy, keeping the other blocks and the declared stable head."""
+        from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+        tail = system[-1]
+        if self.note_span is not None:
+            start, end = self.note_span
+            text = tail['text']
+            if start:  # the nonempty part before the note owns a two-newline join
+                start -= 2
+            elif end < len(text):
+                end += 2  # the note was the first part; take its join to the next one
+            tail = {**tail, 'text': text[:start] + text[end:]}
+            if (head := tail.get(STABLE_HEAD_KEY)) and head['chars'] >= len(tail['text']):
+                tail.pop(STABLE_HEAD_KEY)
+        return [*system[:self.block], *system[self.block + 1:-1], tail]
+
+
+def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts,
+                              book_note_chars=0):
     """Render normally and keep its pieces for the selected projection, without opening sources again."""
     from ouroboros.context_assembly_trace import observe_system_layout
 
     live = []
     system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append)
     report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
+    common, handbook, _, _, head, _, _, _, _ = live[0]
+    if handbook and handbook[0].strip():
+        # The room producer appended its note; the system producer joined (head, room, dynamic).
+        end = (len(head) + 2 if head else 0) + len(room)
+        note_span = (end - book_note_chars, end) if book_note_chars else None
+        facts = {**facts, '_book_placement': RequiredBookPlacement(int(bool(common.strip())), note_span)}
     return system, {**facts, '_assembly_layout': report}
 
 
@@ -235,5 +375,6 @@ def projection_fields(system, facts):
     one taken when that view's bytes were rendered, never a reread of the sources or a held renderer string."""
     memory_facts = dict(facts)
     report = memory_facts.pop('_assembly_layout', None)
+    placement = memory_facts.pop('_book_placement', None)
     witnesses = report(system, memory_facts.get('first_contact_preference')) if report is not None else ()
-    return {'memory_facts': memory_facts, 'assembly_witnesses': witnesses or ()}
+    return {'memory_facts': memory_facts, 'assembly_witnesses': witnesses or (), 'book_placement': placement}

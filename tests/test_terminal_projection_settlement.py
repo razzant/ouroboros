@@ -342,19 +342,26 @@ class TestPartialWritesAndRetry:
         assert not clear_terminal_projection_obligation(project_root.root, "root-1", expected, "owed")
         assert load_task_result(project_root.root, "root-1")["canonical_terminal_projection_ready"] == newer
 
-    @pytest.mark.parametrize("filename", ["projects.json", "task_project_bindings.json"])
+    @pytest.mark.parametrize("filename", ["projects.json", "task_bindings"])
     def test_corrupt_membership_is_unknown_not_ineligible(self, project_root, filename):
         from ouroboros import projects_registry as registry
+        from tests._bindings import break_bindings, heal_bindings
 
         _store(project_root.root, _is_direct_chat=True)
-        path = registry._registry_path(project_root.root) if filename == "projects.json" else registry._bindings_path(project_root.root)
         # For the registry case test ordinary task membership; direct turns read
         # their binding first and are positively native in this fixture.
         if filename == "projects.json":
             _store(project_root.root, _is_direct_chat=False)
-        path.write_text("{unreadable", encoding="utf-8")
+            registry._registry_path(project_root.root).write_text("{unreadable", encoding="utf-8")
+        else:
+            break_bindings(project_root.root)  # the bindings rows cannot be read now (a failed import)
         assert settle_terminal_projection(project_root.root, "root-1", task=project_root.task) == SETTLEMENT_DEFERRED
         assert load_task_result(project_root.root, "root-1")["canonical_terminal_projection_ready"]
+        if filename == "task_bindings":  # once they answer, the direct turn is positively native: Main owes nothing
+            heal_bindings(project_root.root)
+            assert settle_terminal_projection(project_root.root, "root-1", task=project_root.task) == SETTLEMENT_SETTLED
+            assert len(_project_rows(project_root.root, "root-1")) == 1 and project_root.queued == []
+            assert load_task_result(project_root.root, "root-1")["canonical_terminal_projection_ready"] is None
 
     def test_concurrent_callbacks_append_and_register_one_projection(self, project_root):
         from concurrent.futures import ThreadPoolExecutor

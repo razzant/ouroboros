@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence, Tuple
 
 from ouroboros.request_wire_attempt import WireUsageDisclosure as WireUsageDisclosure
@@ -16,6 +16,7 @@ from ouroboros.anthropic_native_custody import is_replayed_native_content
 from ouroboros.request_wire_contract import (
     ANTHROPIC_REASONING_FIELDS,
     CACHE_HINT_FIELDS,
+    MESSAGE_REASONING_CONTENT_FIELD,
     NESTED_REASONING_FIELD,
     TOOL_DIALECTS,
     WIRE_REASON_CODES,
@@ -33,6 +34,7 @@ from ouroboros.request_wire_contract import (
     physical_candidate_bytes,
     physical_candidate_sha256,
     rebuild_request_wire_profile,
+    template_effort,
     tool_choice_family,
     tool_choice_names,
     tool_choice_projection_matches,
@@ -429,9 +431,29 @@ def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
             message["content"] = content[0]["text"]
 
 
+def message_reasoning_content_holders(payload: Mapping[str, Any]) -> list:
+    """Assistant rows physically carrying ``reasoning_content`` (key presence, including explicit ``""``)."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [msg for msg in messages if isinstance(msg, dict) and msg.get("role") == "assistant"
+            and "reasoning_content" in msg]
+
+
+def _drop_message_reasoning_content(payload: Dict[str, Any]) -> None:
+    holders = message_reasoning_content_holders(payload)
+    if not holders:
+        raise ValueError("drop action source field is absent")
+    for holder in holders:
+        holder.pop("reasoning_content", None)
+
+
 def _drop_path(payload: Dict[str, Any], path: str) -> None:
     if path in CACHE_HINT_FIELDS:
         _drop_cache_hint(payload, path)
+        return
+    if path == MESSAGE_REASONING_CONTENT_FIELD:
+        _drop_message_reasoning_content(payload)
         return
     current: Any = payload
     parts = path.split(".")
@@ -445,6 +467,8 @@ def _drop_path(payload: Dict[str, Any], path: str) -> None:
 def _set_payload_effort(payload: Dict[str, Any], carrier: str, effort: str) -> None:
     if carrier == "reasoning_effort":
         payload["reasoning_effort"] = effort
+        if effort != "none" and template_effort(payload):  # the switch is none's own form: a level replaces it
+            del payload["extra_body"]["chat_template_kwargs"]
     elif carrier == "reasoning":
         payload["reasoning"]["effort"] = effort
     elif carrier == NESTED_REASONING_FIELD:
@@ -464,6 +488,7 @@ def _project_function_payload_to_openai_custom(
         project_function_tool_request_to_openai_custom,
         project_messages_for_openai_custom,
     )
+    from ouroboros.request_wire_recovery import current_wire_schema_reader
 
     tools = payload.get("tools")
     messages = payload.get("messages")
@@ -472,7 +497,7 @@ def _project_function_payload_to_openai_custom(
     projected = project_function_tool_request_to_openai_custom(tools, canonical_choice)
     physical = copy.deepcopy(dict(payload))
     physical["messages"] = project_messages_for_openai_custom(
-        messages, projected.catalog
+        messages, projected.catalog, tool_choice=projected.tool_choice, schema_reader=current_wire_schema_reader(),
     )
     physical["tools"] = projected.catalog.wire_tools()
     if "tool_choice" in physical:
@@ -585,6 +610,12 @@ def _derive_physical_payload(
             )
         elif infer_tool_dialect(physical_payload) != "openai_chat_custom":
             raise ValueError("requested custom projection source is not function tools")
+    if (str(target.get("provider") or "").strip().lower() == "openai"
+            and infer_tool_dialect(physical_payload) != "openai_chat_custom"
+            and isinstance(physical_payload.get("messages"), list)):
+        from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+
+        physical_payload["messages"] = normalize_replayed_tool_call_arguments(physical_payload["messages"])
     return physical_payload, derived_catalog
 
 
@@ -615,6 +646,24 @@ def _resolved_candidate_effort(
     return resolution.applied_effort, dropped
 
 
+def _continue_bound_field_edit(prefix, *, target, source_payload, source_profile, applications, choice):
+    """Extend an exact codec projection with one validated field action, without rereading visibility."""
+    if (not applications or applications[:-1] != prefix.applied_actions
+            or prefix.source_profile != source_profile
+            or prefix.source_payload_sha256 != physical_candidate_sha256(source_payload)
+            or prefix.custom_catalog is None):
+        raise ValueError("field repair lacks its bound custom prefix")
+    step = applications[-1]
+    physical = prefix.physical_payload()
+    if (step.action.get("kind") not in {"drop_field", "set_value"}
+            or rebuild_request_wire_profile(prefix.accepted_profile, target, physical, tool_choice_override=choice)
+            != prefix.accepted_profile
+            or rebuild_request_wire_profile(step.profile, target, physical, tool_choice_override=choice) != step.profile):
+        raise ValueError("field repair does not extend the bound same-dialect payload")
+    physical, _ = _apply_action_step(step, physical, choice)
+    return physical, prefix.custom_catalog
+
+
 def bind_wire_candidate(
     *,
     target: Mapping[str, Any],
@@ -624,6 +673,7 @@ def bind_wire_candidate(
     requested_effort: str,
     ladder_ordinal: int,
     applied_actions: Sequence[WireAppliedAction] = (),
+    bound_field_prefix: WireCandidateManifest | None = None,
 ) -> WireCandidateManifest:
     """Derive and bind the one exact physical payload from canonical authority."""
     resolved_model = str(target.get("resolved_model") or "").strip()
@@ -665,13 +715,16 @@ def bind_wire_candidate(
             )
         if any(item.action.get("kind") == "replace_dialect" for item in applications):
             raise ValueError("requested custom projection is not a dialect action")
-    physical_payload, derived_catalog = _derive_physical_payload(
-        target=target,
-        source_payload=source_payload,
-        applications=applications,
-        canonical_choice=canonical_choice,
-        requested_projection=requested_projection,
-    )
+    if bound_field_prefix is None:
+        physical_payload, derived_catalog = _derive_physical_payload(
+            target=target, source_payload=source_payload, applications=applications,
+            canonical_choice=canonical_choice, requested_projection=requested_projection,
+        )
+    else:
+        physical_payload, derived_catalog = _continue_bound_field_edit(
+            bound_field_prefix, target=target, source_payload=source_payload, source_profile=source_profile,
+            applications=applications, choice=canonical_choice,
+        )
     accepted_profile = build_request_wire_profile(
         target,
         physical_payload,
@@ -686,6 +739,8 @@ def bind_wire_candidate(
     if expected_effort == "provider_default":
         if final_effort:
             raise ValueError("reasoning-carrier drop is absent from the final payload")
+        # A local server's template switch left beside the dropped carrier still states none, and so does the send.
+        expected_effort = template_effort(physical_payload) or expected_effort
     elif final_effort != expected_effort:
         raise ValueError("final physical effort is not produced by applied actions")
     if candidate_spec.effort == "none" and requested != "none" and not candidate_spec.task_local:
@@ -742,16 +797,56 @@ def bind_wire_candidate(
     )
 
 
+def _reseal_same_route(candidate, *, target, previous_source, source, physical):
+    """Seal a processing or clock edit of the bound twins without running their codec again."""
+    choice = source.get("tool_choice")
+    if (physical_candidate_sha256(previous_source) != candidate.source_payload_sha256
+            or str(target.get("usage_model") or target.get("resolved_model") or "").strip() != candidate.physical_model
+            or rebuild_request_wire_profile(candidate.source_profile, target, source, tool_choice_override=choice)
+            != candidate.source_profile
+            or rebuild_request_wire_profile(candidate.accepted_profile, target, physical, tool_choice_override=choice)
+            != candidate.accepted_profile):
+        raise ValueError("wire rebind is not from the same bound source and route")
+    return replace(candidate, source_payload_sha256=physical_candidate_sha256(source),
+                   candidate_sha256=physical_candidate_sha256(physical),
+                   _physical_payload_json=physical_candidate_bytes(physical).decode("utf-8"),
+                   _binding_token=_CANDIDATE_BINDING_TOKEN)
+
+
+def rebind_clock_candidate(candidate: WireCandidateManifest, *, target: Mapping[str, Any],
+                           source_payload: Mapping[str, Any],
+                           alternating: bool = False) -> Tuple[WireCandidateManifest, Dict[str, Any]]:
+    """Stamp the canonical source and its bound physical twin with one clock sample; ``alternating``: the line's
+    place in the copy a strict chat template accepts (``send_clock.stamp_clock_note``)."""
+    from ouroboros.send_clock import split_clock_note, stamp_clock_note
+
+    layout = {"blocks": candidate.source_profile.api_surface == "messages", "alternating": alternating}
+    source = stamp_clock_note(dict(source_payload), **layout)
+    if source == source_payload:
+        return candidate, source
+    previous = candidate.physical_payload()
+    physical = stamp_clock_note(previous, **layout, same_line_as=source)
+    note, clock_free = split_clock_note(physical, alternating=alternating)
+    if (note != split_clock_note(source, alternating=alternating)[0]
+            or clock_free != split_clock_note(previous, alternating=alternating)[1]):
+        raise ValueError("clock refresh changed unrelated physical input")
+    return _reseal_same_route(candidate, target=target, previous_source=source_payload,
+                              source=source, physical=physical), source
+
+
 def rebind_processing_candidate(
     candidate: WireCandidateManifest, *, target: Mapping[str, Any],
     source_payload: Mapping[str, Any], field_name: str, standard_value: str,
-) -> Tuple[WireCandidateManifest, Dict[str, Any]]:
+) -> Tuple[WireCandidateManifest | None, Dict[str, Any], Dict[str, Any]]:
     """Rebuild a processing-only retry while retaining the canonical tool twin.
 
     Processing is not an effort/dialect downgrade or learned capability action.
-    Reuse the original factory and require the rebuilt send to equal the prior
-    physical body except for its one explicit native processing field.
+    Keep both bodies except for the native processing field. A change to native
+    contract headers starts with the already-prepared body as its native source;
+    compatibility actions attributed to the previous headers are not evidence here.
     """
+    from ouroboros.llm_attempt import processing_contract_headers
+
     provider = candidate.accepted_profile.provider
     if (provider, field_name, standard_value) not in {
         ("openai", "service_tier", "default"),
@@ -761,17 +856,26 @@ def rebind_processing_candidate(
         raise ValueError("unsupported processing-only transition")
     source = copy.deepcopy(dict(source_payload))
     source[field_name] = standard_value
-    rebuilt = bind_wire_candidate(
-        target=target, api_surface=candidate.source_profile.api_surface,
-        source_payload=source, candidate_spec=candidate.candidate_spec,
-        requested_effort=candidate.requested_effort, ladder_ordinal=candidate.ladder_ordinal,
-        applied_actions=candidate.applied_actions,
+    physical = candidate.physical_payload()
+    physical[field_name] = standard_value
+    bound = _reseal_same_route(candidate, target=target, previous_source=source_payload,
+                              source=source, physical=physical)
+    headers = processing_contract_headers(dict(target), physical)
+    if headers == (target.get("contract_headers") or {}):
+        return bound, source, dict(target)
+    # Only Anthropic Messages changes its native headers for this transition.
+    if provider != "anthropic" or candidate.accepted_profile.api_surface != "messages":
+        raise ValueError("unexpected contract-header change on a processing retry")
+    standard_target = {**target, "contract_headers": headers}
+    effort = payload_effort(physical)
+    if not effort:  # A previous repair removed the carrier; use normal carrierless accounting.
+        return None, physical, standard_target
+    rebound = bind_wire_candidate(
+        target=standard_target, api_surface="messages", source_payload=physical,
+        candidate_spec=WireCandidateSpec(infer_tool_dialect(physical), effort, "requested_wire_form"),
+        requested_effort=effort, ladder_ordinal=1,
     )
-    expected = candidate.physical_payload()
-    expected[field_name] = standard_value
-    if rebuilt.physical_payload() != expected:
-        raise ValueError("processing retry changed unrelated physical input")
-    return rebuilt, source
+    return rebound, physical, standard_target
 
 
 def wire_semantic_kind_allowed(

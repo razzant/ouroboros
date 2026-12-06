@@ -46,7 +46,11 @@ class PhysicalAttemptContext:
     no_memory_tokens: Optional[int] = None
     # What this request did to its route's cached start, read from the host's own earlier sends on that route
     # (``transcript_prefix.attempt_prefix_fact``): never the provider's verdict, which is the row's measured counts.
-    # None on rows written before it existed and on sends without a Main candidate.
+    # Its ``sent`` is how a send with cache breakpoints laid that start out (``llm_attempt._sent_start``), on each send
+    # with a context: a task loop's, a helper task's too, and a call outside a loop on a route whose window is known,
+    # whose helper context (``view_kind`` "helper") then holds ``sent`` alone. None on rows written before it existed,
+    # on a send without a context (a native subscription lane, a Settings test, an unknown window) and on one with
+    # neither a fact nor a mark.
     prefix: Optional[dict] = field(default=None, compare=False)
     # The capture's prompt-file witness (``ContextCore.base_prompt_source``), unverified until the send seam matches
     # it against the leading system content (``model_send_seal``). Carried beside the record, never in it: it is no
@@ -67,13 +71,14 @@ class PhysicalAttemptContext:
     bible_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
     assembly_witnesses: InitVar[tuple] = ()
     contribution_input: InitVar[Optional[tuple]] = None
+    planned_api_surface: InitVar[str] = ""  # the direct OpenAI fit, not a transport override or ledger field
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple]) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -95,10 +100,17 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "assembly_witnesses", assembly_witnesses)
         if contribution_input is not None:
             object.__setattr__(self, "contribution_input", contribution_input)
+        if planned_api_surface:
+            object.__setattr__(self, "planned_api_surface", planned_api_surface)
 
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:
     return replace(context, dispatch_account=account) if context is not None and account else context
+
+
+def with_sent_start(context: Optional[PhysicalAttemptContext], sent: dict) -> Optional[PhysicalAttemptContext]:
+    """``context`` whose ``prefix`` also says how this send's beginning went out; as it is without a breakpoint."""
+    return replace(context, prefix={**(context.prefix or {}), "sent": sent}) if context is not None and sent else context
 
 
 _WIRE_ADMISSION = contextvars.ContextVar("physical_wire_admission", default=None)

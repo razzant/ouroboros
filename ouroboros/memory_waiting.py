@@ -17,11 +17,6 @@ WAITING_CLASSES = MappingProxyType({
               "reader": "memory_read(room_id='notes', start=0)",
               "act": "chronicle_write(kind='page', room_id=..., covers={'note_ids': [...]})",
               "focus": "integrating", "moment": "when folding"},
-    "projects": {"subject": "open projects", "action": "close_project",
-                 "parameter": ("project_id",),
-                 "reader": "list_projects(closed=false, oldest_first=true)",
-                 "act": "close_project(project_id=..., note=...)",
-                 "focus": "integrating", "moment": "when folding"},
     "drafts": {"subject": "helper drafts awaiting my decision", "action": "chronicle_write",
                "parameter": ("accepted",),
                "reader": "memory_read(room_id=<room>, members=true) in each room named",
@@ -43,10 +38,10 @@ def mind_notes(notes):
     return [(room, note) for room, items in notes.items() for note in items if note.get("author_kind") == "mind"]
 
 
-def measure(marks, notes, projects, conversations=(), drafts=None):
-    """Captured active marks, unsealed notes, registry view (None when its census is unavailable), my other
-    conversations (``memory_view_conversations.capture``'s groups: what of them no page holds, no extra read) and
-    the acting helper drafts no decision has met (``ChronicleStore.waiting_drafts``; None: not read)."""
+def measure(marks, notes, conversations=(), drafts=None):
+    """Captured active marks, unsealed notes, my other conversations (``memory_view_conversations.capture``'s
+    groups: what of them no page holds, no extra read) and the acting helper drafts no decision has met
+    (``ChronicleStore.waiting_drafts``; None: not read). An open project awaits nothing by being open."""
     from ouroboros.memory_view_conversations import owed
 
     reviews, unsealed, debts = late_reviews(marks), mind_notes(notes), owed(conversations)
@@ -63,8 +58,6 @@ def measure(marks, notes, projects, conversations=(), drafts=None):
                              "unrecorded": sum(1 for outcome in outcomes if outcome is None)},
             "notes": {**facts(unsealed, lambda item: item[1].get("date")),
                       "rooms": sorted(rooms.items(), key=lambda item: (-item[1], item[0]))[:3]},
-            "projects": (facts(projects, lambda project: project.get("last_active_at")) if projects is not None
-                         else {"count": "unknown", "oldest": "unknown"}),
             **({"drafts": {**facts(drafts, lambda item: item[1][:10]),  # each draft labelled there, folded ones too
                            "rooms": [list(i) for i in sorted(Counter(room for room, _ts in drafts).items(),
                                                              key=lambda i: (-i[1], i[0]))[:3]],  # lists: the frame is JSON
@@ -80,7 +73,7 @@ def text(waiting):
     lines = []
     for name, cls in WAITING_CLASSES.items():
         facts = waiting.get(name)
-        if facts is None:  # a view captured before this class existed
+        if facts is None:  # a view captured before this class existed (a retired class's saved facts are not read)
             continue
         rooms = ", ".join([*(f"room {room}: {count}" for room, count in facts.get("rooms", ())),
                            *(f"{label} ~{chars} chars" for label, chars in facts.get("largest", ()))])
@@ -95,7 +88,7 @@ def text(waiting):
                 if facts.get("count") and "clean_pass" in facts else "")
         lines.append(f"{cls['subject']} {facts['count']}{where}, oldest {facts['oldest']}{told}"
                      + (f", most in {rooms}" if rooms else "") + f"; {cls['reader']}; act {cls['act']}")
-    return "; waiting for me at the start: " + " | ".join(lines)
+    return "; waiting for me at the start: " + " | ".join(lines) if lines else ""
 
 
 def owed_listing(groups):

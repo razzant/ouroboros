@@ -303,9 +303,14 @@ def test_lens_over_cap_origins_emit_disclosed_omission_note(tmp_path):
     notes = [m for m in view if m.get("system_type") == "origin_omission"]
     assert len(notes) == 1
     assert "2 more" in notes[0]["text"]
-    # Where the copies are kept is the notice's detail, not a word of its line (DESIGN principle 7).
-    assert "project_task_bindings.json" not in notes[0]["text"]
-    assert "project_task_bindings.json" in notes[0]["notice"]["details"] and notes[0]["notice"]["line"] == notes[0]["text"]
+    # Where the copies are kept (this room's rows of the current store) is the notice's detail, not a word of its
+    # line (DESIGN principle 7); the bindings file that no longer exists is named nowhere.
+    details, line = notes[0]["notice"]["details"], notes[0]["text"]
+    assert "task_bindings" not in line and "binding_texts" not in line and "query_data" not in line
+    assert "task_bindings" in details and "binding_texts" in details and "query_data db='current'" in details
+    assert f"project_chat_id={int(project['chat_id'])}" in details
+    assert "project_task_bindings.json" not in details and "project_task_bindings.json" not in line
+    assert notes[0]["notice"]["line"] == line
 
 
 # ---------------------------------------------------------------- attachment-bearing origins

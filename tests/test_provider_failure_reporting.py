@@ -1006,7 +1006,7 @@ def test_dispatched_unknown_outcome_is_not_retried(tmp_path):
     msg, _cost = call_llm_with_retry(
         llm, [{"role": "user", "content": "hi"}], "openai/gpt-5.5",
         None, "medium", 3, tmp_path, "task-unknown", 1, None, usage,
-        "task", False, transport_death_retries=2,
+        "task", False,
     )
 
     assert msg is None

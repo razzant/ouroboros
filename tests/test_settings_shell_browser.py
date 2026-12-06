@@ -20,7 +20,7 @@ TEST_PAGE = """async () => {
     window.testChanges = [];
     window.testShown = [];
     addEventListener('ouro:settings-page-shown', (event) => window.testShown.push(event.detail.path));
-    for (const [path, title] of [['computer', 'This computer'], ['rules', 'Your rules'], ['appearance', 'Appearance']]) {
+    for (const [path, title] of [['computer', 'Host computer'], ['rules', 'Your rules'], ['appearance', 'Appearance']]) {
         if (!settingsPageFor(path)) registerSettingsPage(path, { title, mount(body) { body.innerHTML = '<p>Stand-in</p>'; } });
     }
     registerSettingsPage('test-shell', {
@@ -111,7 +111,7 @@ def test_home_opens_a_page_and_every_way_back_returns_one_level(subscription_ui,
     assert level.evaluate("node => getComputedStyle(node).touchAction") == touch
     back = page.locator("#page-settings > .app-page-header [data-shell-back]")
     assert back.get_attribute("aria-label") == back.get_attribute("title") == "Back to Settings"
-    assert page.locator("#page-settings [data-settings-lead-name]").inner_text().strip() == "This computer"
+    assert page.locator("#page-settings [data-settings-lead-name]").inner_text().strip() == "Host computer"
     assert _focused(page, '[data-settings-page="computer"]')
     assert _menu_visible(page)
     assert len(page.evaluate(SETTINGS_LAYERS)) == 1, "a narrow level is one layer of the shell's stack"

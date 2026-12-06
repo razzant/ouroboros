@@ -13,9 +13,11 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
+from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
     OwnerChatProcessingRequest, OwnerChatProcessingResponse,
+    RecipientChecker, RecipientConfirmation, RecipientEngine, RecipientRoute, RecipientsPreview,  # server engines
 )
 
 try:  # Python 3.11+
@@ -31,6 +33,8 @@ class ServedUiState(TypedDict):
 
     source: Literal["builtin", "directory", "none"]
     error: NotRequired[str]
+    # Builtin only: first 8 characters of the commit its files come from, "" when unknown; absent on older cores.
+    revision: NotRequired[str]
 
 
 class SetupStep(TypedDict):
@@ -40,6 +44,21 @@ class SetupStep(TypedDict):
     railCopy: str
     copy: str
     footer: str
+
+
+class OnboardingSubagentsPreviewResponse(TypedDict):
+    """Read-only canonical actor draft returned to Settings/onboarding."""
+
+    ok: bool
+    model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
+    available_subagents: Dict[str, Any]
+    computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
+    processing_preference: NotRequired[str]  # the roster's inherited preference
+    assignments_if_unchanged: NotRequired[Dict[str, str]]  # only where this preview read the saved roster itself
+    known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
+    partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
+    source: str
+    diagnostics: list[Dict[str, Any]]
 
 
 class SetupProviderField(TypedDict):
@@ -148,6 +167,7 @@ class SetupInitialState(TypedDict):
     localPreset: str
     localSource: str
     localFilename: str
+    localPort: int
     localContextLength: int
     localGpuLayers: int
     localChatFormat: str
@@ -157,6 +177,7 @@ class SetupInitialState(TypedDict):
     processingPreference: str
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
+    localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
 
 
 class SetupConsciousnessOffer(TypedDict):
@@ -197,9 +218,10 @@ class OnboardingBootstrapResponse(TypedDict):
 
 
 class SettingsSaveRequest(TypedDict, total=False):
-    """Open partial settings document; the two control fields are never stored."""
+    """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored."""
     if_unchanged: Dict[str, str]
     unset: List[str]
+    recipient_confirmation: RecipientConfirmation
 
 
 class SettingsChange(TypedDict, total=False):
@@ -239,12 +261,29 @@ class SettingsReadResponse(TypedDict, total=False):
     _meta: _contracts.SettingsMeta
 
 
+class SettingsPolicyAxis(TypedDict, total=False):
+    """Configured/effective owner policy values shown by Settings."""
+
+    configured: str
+    effective: str
+    current_process: str
+    next_task: str
+    source: Literal["saved", "environment", "default", "legacy", "deployment_policy", "unknown"]
+    after_legacy_upgrade: str
+    without_legacy_upgrade: str
+    active_task_snapshot: bool
+    restart_required: bool
+    pending: bool
+    applies: Literal["restart", "next_task"]
+
+
 class SettingsPolicyState(TypedDict):
     """``_meta.policy_state`` of ``GET /api/settings``: configured versus effective Access and Supervisor
     (``gateway.settings._build_policy_state``), plus what a managed deployment's policy fixes."""
 
-    access: _contracts.SettingsPolicyAxis
-    supervisor: _contracts.SettingsPolicyAxis
+    access: SettingsPolicyAxis
+    supervisor: SettingsPolicyAxis
+    consciousness_supervisor: NotRequired[SettingsPolicyAxis]
     running_task_snapshot: bool
     deployment: NotRequired[SettingsDeploymentPolicy]  # absent outside a managed deployment
 
@@ -309,6 +348,7 @@ class SettingsWriteRefusal(TypedDict):
     saved: Optional[bool]
     code: NotRequired[str]
     post_commit_failed: NotRequired[str]
+    recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
 
 
 class AuthLoginRequest(TypedDict):
@@ -415,8 +455,11 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 
 
 class OwnerSafetyModelRequest(TypedDict):
+    """An Agents form may include its computer map with the roster; both keys need read tokens."""
+
     settings: Dict[str, Any]
     if_unchanged: NotRequired[Dict[str, str]]
+    recipient_confirmation: NotRequired[RecipientConfirmation]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -622,7 +665,7 @@ class PlaceSummary(TypedDict):
     peer: NotRequired[Optional[Dict[str, bool]]]
     peer_effective: NotRequired[Dict[str, Any]]
     peer_facts: NotRequired[str]
-    link: NotRequired[Optional[Dict[str, Any]]]
+    link: NotRequired[Optional[PeerLinkView]]
     # The owner's GET /api/places only (place_projection.peer_works): the work this link's letters started here whose
     # record changed last, not the latest acceptance. {task_id, title, status, phase, from, room_chat_id}: phase
     # is the stored outcome projection (or paused; empty means unknown), from is the label recorded at acceptance,
@@ -719,7 +762,8 @@ class ProjectListResponse(TypedDict):
     """``GET /api/projects``: up to 200 active/deleting projects by newest message (``?all=1``: all).
     ``?id=`` selects an active/deleting project, ``?chat_id=`` the room's active project; no match returns none.
     Same compact rows as ``GET /api/state``: id, name, pinned, chat_id, working_dir, provenance, last_active_at,
-    last_message_at, lifecycle, optional closed, routing_generation, visible_revision, delete_error, has_thread_activity."""
+    last_message_at with last_message_source, lifecycle, optional closed, routing_generation, visible_revision,
+    delete_error, has_thread_activity."""
 
     projects: List[ProjectEntry]
     complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence
@@ -761,6 +805,20 @@ class ProjectFromTaskRequest(TypedDict):
     objective_hint: NotRequired[str]  # legacy input; ignored for naming
 
 
+class _ProjectTaskSourceInput(TypedDict, total=False):
+    """This binding's retained card-answer facts, not its display text. Old records can omit facts."""
+
+    source: str
+    content: str
+    source_task_id: str
+    quiz_id: str
+    card_id: str
+    pressed: str
+    submitted_values: Dict[str, Any]
+    entered_fields: List[str]
+    form: Optional[bool]  # true: form; false: button; null or absent: kind not established
+
+
 class ProjectTaskBinding(TypedDict, total=False):
     """The task's immutable binding to its project."""
 
@@ -775,7 +833,7 @@ class ProjectTaskBinding(TypedDict, total=False):
     source_attachments: List[Dict[str, Any]]
     source_channel: str
     source_text_placeholder: bool
-    source_input: Dict[str, str | Dict[str, Any]]  # bound card kind, asker, label and exact submitted content/fields
+    source_input: _ProjectTaskSourceInput
 
 
 class ProjectFromTaskResponse(TypedDict):
@@ -792,7 +850,7 @@ class ProjectFromTaskResponse(TypedDict):
 
 
 class FileBrowserEntry(TypedDict):
-    """One ``GET /api/files/list`` row; directories come first."""
+    """One ``GET /api/files/list`` row; the folder's own before its hidden dot entries, directories first in each."""
 
     name: str
     path: str  # relative to the file-browser root, as every other files route takes it
@@ -803,8 +861,9 @@ class FileBrowserEntry(TypedDict):
 
 class FileBrowserListResponse(TypedDict):
     """``GET /api/files/list``: one directory of the file-browser root, at most 500 entries
-    (``truncated``). The root is the configured file-browser folder; a loopback request without
-    one browses the home folder, a remote one is refused (400)."""
+    (``truncated``); ``?filter=`` keeps the names that contain it, ignoring case, before that cap
+    (``filter`` says what was matched, ``""`` for none). The root is the configured file-browser
+    folder; a loopback request without one browses the home folder, a remote one is refused (400)."""
 
     root_path: str
     path: str
@@ -813,6 +872,7 @@ class FileBrowserListResponse(TypedDict):
     breadcrumb: List[Dict[str, str]]  # {name, path}
     entries: List[FileBrowserEntry]
     truncated: bool
+    filter: str
     default_path: str
     default_display_path: str
 
@@ -975,12 +1035,13 @@ __all__ = [
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
-    "SettingsReadResponse", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
+    "SettingsReadResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
     "MainBindingConditions", "MainChatChoice",
-    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
+    "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse",
+    "RecipientChecker", "RecipientConfirmation", "RecipientEngine", "RecipientRoute", "RecipientsPreview", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
     "RecentWake", "RecentWakeCheck", "RecentWakesView",
     "PlaceConnectRequest", "PlaceIcon", "PlaceReadiness", "PlaceModelRoute", "PlaceSummary", "PlaceDisconnectRequest",
     "PlaceOwnerAccountRequest", "PlaceUpdateRequest", "PlaceCircleChoice", "PlaceDescription",

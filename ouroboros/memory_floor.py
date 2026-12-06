@@ -33,7 +33,7 @@ from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
 from ouroboros.section_floor import (PROTECTED, capture_system_projection, predicted_section, projection_fields,
-                                     relocated_text, render_governance, retain_section, section_views)
+                                     own_view, relocated_text, render_governance, retain_section, section_views)
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 2
+FORMS_VERSION = 3
 
 
 def program_history_head(snapshot):
@@ -253,12 +253,13 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governan
     stable = sent(core.semi_stable_sections, "subagents", "always_on_skills")  # the stable block's skills and subagents
     skills = sent(core.dynamic_sections, "installed_skills")
     design = sent(core.dynamic_head_sections, "design_bible")  # my human's DESIGN slice by the form the request carries
+    world = sent(core.dynamic_sections, "world")  # my map rides the changing block; still my core's, by its served form
     mine = {"knowledge": view_tokens(core.dynamic_head_text) - design, "design bible": design,
             "source registry": sent(core.dynamic_sections, "registry"),
             "scratchpad": sent(core.dynamic_sections, "scratchpad"), "held note heads": sent(core.dynamic_sections, "held_note:")}
     parts = {"body map": max(0, sum(map(view_tokens, governance)) - base),
-             "core": max(0, base + view_tokens(core.semi_stable_text) - stable),
-             "runtime facts": max(0, view_tokens(core.dynamic_text) - skills - sum(  # the changing block's other sections
+             "core": max(0, base + view_tokens(core.semi_stable_text) + world - stable),
+             "runtime facts": max(0, view_tokens(core.dynamic_text) - skills - world - sum(  # the changing block's other sections
                  mine[name] for name in ("source registry", "scratchpad", "held note heads"))),
              **{name: tokens for name, tokens in {**mine, "skills and subagents": stable + skills}.items() if tokens},
              **({"connections": view_tokens(core.connections[0])} if core.connections[0] else {})}  # Max's map (``_system_blocks``)
@@ -483,17 +484,12 @@ def required_book_note(*, lowered: bool, book_tokens: int, free: Optional[int], 
 
 def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, window, window_record, mode, work, lowered,
                       note_window, admit, optional_map, opening_address, cold_return=False):
-    """Render the selected room as system and program data; price the book and note beside both.
-
-    A cold return preserves the read view for rebind; refuse early only if the book itself exceeds its admitted room.
-
-    Each retry takes the next yield from ``optional_map`` (optional attachments, then an unread integrating Low
-    start's Body Map) until none remains or the fixed price stops shrinking. The book does not set the reply
-    allowance. Return the last frame's costs for a refusal; without a memory snapshot there is no floor receipt.
-    """
+    """Price the required book beside the selected room. A start yields optional maps while their price shrinks.
+    A cold return preserves the read view for rebind; only the book alone can exceed its admitted input here.
+    The book does not set the reply allowance. Without a memory snapshot there is no floor receipt."""
     room, room_data = shown.model_parts(opening_address) if shown.level is not None else ("", "")
     if not book:
-        return room, room_data, 0, None
+        return room, room_data, 0, None, 0
     # The fitted envelope already priced the program history header and its row shape.
     data_chars = mv.json_chars(room_data) - mv.json_chars(PROGRAM_HISTORY_HEAD) if room_data else 0
     story_tokens = view_tokens(shown.story)
@@ -505,19 +501,21 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
         presented = "\n\n".join(filter(None, (room, note)))
         note_tokens = view_tokens("\n\n" + note) if note else 0
         if not admit:
-            return presented, room_data, note_tokens, None
+            return presented, room_data, note_tokens, None, len(note)
         reply = context_budget.reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano",
             owner_nano=False, input_tokens=math.ceil(ordinary * ratio), raw_input_tokens=ordinary,
             window_tokens=window, window_record=window_record)
         memory = story_tokens + tokens_of(mv.json_chars(presented) + data_chars)
         held = max(reserve, reply)
-        input_room = (window_record.admitted if cold_return else window_record.input_room(reply)) if window_record else None
-        if math.ceil((book if cold_return else fixed + book + memory) * ratio) <= (
-                window - held if input_room is None else input_room):
-            return presented, room_data, note_tokens, None
+        room_left, limit, charged = (window_record.input_bound(0 if cold_return else reply, under_way=cold_return)
+                                     if window_record else (None, None, 0))
+        available = window - held if room_left is None else room_left
+        if math.ceil((book if cold_return else fixed + book + memory) * ratio) <= available:
+            return presented, room_data, note_tokens, None, len(note)
         smaller = None if cold_return else optional_map()
         if smaller is None or smaller >= fixed:
-            return presented, room_data, note_tokens, {"fixed_tokens": fixed + book, "memory_tokens": memory, "reserve_tokens": held}
+            return presented, room_data, note_tokens, {"fixed_tokens": fixed + book, "memory_tokens": memory,
+                "reserve_tokens": held, "book_bound": (available, limit, charged if limit else held) if cold_return else None}, len(note)
         fixed = smaller
 
 
@@ -724,6 +722,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
 
     if plan is None or getattr(plan, "core", None) is None or not plan.core.memory_view_json:
         raise ValueError("This actor has no captured memory view")
+    plan = own_view(plan)
     snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
     shown = plan.projection(mode)
     level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note)
@@ -756,7 +755,8 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
         section_views(sections, receipts), receipts, mv.story_is_whole(level), shown=selected,
         facts=view_receipt(snapshot, story, room, facts, room_data=data))
     tokens = _request_tokens(system, shown.user_content_json or plan.user_content_json,
-                            current_messages=plan.messages_for(mode), room_data=data)
+                            current_messages=plan.messages_for(mode), room_data=data,
+                            provider=plan.provider, base_url=plan.route_base_url)
     projection = dataclasses.replace(shown, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
         estimated_tokens=tokens, calibrated_tokens=int(tokens * shown.calibration_ratio),
         room_data=data, **projection_fields(system, observation))
@@ -1122,7 +1122,8 @@ BOOK_MAPS = ("body_map",)
 
 def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, root, task_id, allowance=None,
                 shortest=None, budget_mode=None, slack=0, bare=None, retain=None, window_bound=None, told=None,
-                held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=()):
+                held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=(),
+                map_held=False):
     """First steps of mode_views, using the same physical allowance as memory.
 
     Producers own meaning; this walk selects only explicit smaller views. Retained
@@ -1158,6 +1159,8 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     Map also yields before ``TELLING_SPARED`` and ``OPTIONAL_STEPS`` sections (``map_first``), which are priced again
     beside its parts and step only where even those leave them no room;
     ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
+    ``map_held`` (a numberless refusal's first pass, #4321): the Map stays as shown and yields for nothing there, neither
+    its own test nor a returned word or optional excerpt; the next refusal's books rung takes its parts.
     Held heads yield last (``held_notes.head_steps``). A map frame that holds them passes ``held_least(addressed,
     physical)``, the request beside these host forms with memory at its shortest forms (``shortest``'s measure, for a
     view already sent too), and ``held_bound``, the window's own bound for a head: a start's keeps its work room, a
@@ -1207,15 +1210,15 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         where one of them would step beside the whole Map, the Map takes its parts and that section is priced again
         beside them. Tokens the Map's step saved, 0 where it had none to take (no such test, no reader, already taken)."""
         return sum(_address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
-                   for part in sections if maps_told and part.section_id in BOOK_MAPS and part.section_id not in addressed
-                   and (rooted or part.reader))
+                   for part in sections if maps_told and not map_held and part.section_id in BOOK_MAPS
+                   and part.section_id not in addressed and (rooted or part.reader))
 
     if measure is None or not window or not rooted:
         if optional_fits is not None:  # the only reference forms reachable without a measured window or a reader
             addressed = section_views(sections, receipts)
             # With no window fact the Map answers its own test first: only the owner's target presses there.
             for part in sorted(sections, key=lambda p: p.section_id not in BOOK_MAPS):
-                mapped = part.section_id in BOOK_MAPS and maps_told and not window and (rooted or part.reader)
+                mapped = part.section_id in BOOK_MAPS and maps_told and not (window or map_held) and (rooted or part.reader)
                 if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
                     continue
                 whole = maps_told(addressed) if mapped else keeps(part, addressed)
@@ -1230,7 +1233,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     candidates = [part for part in sections if part.section_id not in addressed
                   and part.section_id not in PROTECTED and not isinstance(part, HeldNoteSection)
                   and part.operative_view is not None and len(part.operative_view) < len(part.full_text)
-                  and (rooted or part.section_id in BOOK_MAPS and part.reader)]
+                  and (rooted or part.section_id in BOOK_MAPS and part.reader) and not (map_held and part.section_id in BOOK_MAPS)]
     if not candidates:
         return finish(saving)
     # No step reaches a shorter form (a pointer follows the operative view) and memory only adds to a request.
@@ -1329,10 +1332,9 @@ def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
     mode, schemas, reserves and the book stay as chosen."""
     root, task_id = core.section_root, core.section_task_id
     stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
-    if len(stepped) > len(receipts):
-        return stepped
-    lowered = lowered_maps(sections, core, stepped, retain=retain) if maps else stepped
-    return lowered if len(lowered) > len(stepped) else None
+    if len(stepped) == len(receipts) and maps:
+        stepped = lowered_maps(sections, core, stepped, retain=retain)
+    return stepped if len(stepped) > len(receipts) else None
 
 
 def lowered_maps(sections, core, receipts, *, retain=None):
@@ -1392,7 +1394,7 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     core, or its shown view is not this capture's rendering. Only the yielded section's text changes: memory, its
     notes, mode, schemas and reserves stay as the start chose them."""
     from ouroboros.context_fit import _governance_blocks, _request_tokens
-    from ouroboros.section_floor import render_sections
+    from ouroboros.section_floor import reheaded, render_sections
 
     core = getattr(plan, "core", None)
     if (core is None or mode not in ("low", "nano") or getattr(plan, f"{mode}_projection", None) is None
@@ -1414,16 +1416,20 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     if (stepped is None or len(system) < 2 or system[0]["text"] != common_text
             or not system[-1]["text"].startswith(head)):
         return None
-    new = [{**system[0], "text": after}, *system[1:-1], {**system[-1], "text": new_head + system[-1]["text"][len(head):]}]
+    new = [{**system[0], "text": after}, *system[1:-1], reheaded(system[-1], head, new_head)]
     tail = json.loads(shown.continuation_messages_json) if shown.continuation_messages_json is not None else None
     old, size = (_request_tokens(blocks, shown.user_content_json or plan.user_content_json, current_messages=tail,
                                  supplementary_messages_json=core.supplementary_messages_json,
-                                 room_data=shown.room_data) for blocks in (system, new))
+                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url)
+                 for blocks in (system, new))
     if size >= old:
         return None
     return dataclasses.replace(plan, **{f"{mode}_projection": dataclasses.replace(
         shown, system_content_json=json.dumps(new, ensure_ascii=False, sort_keys=True), estimated_tokens=size,
-        calibrated_tokens=int(size * shown.calibration_ratio), memory_facts={**shown.memory_facts, "host_sections_addressed": stepped})})
+        calibrated_tokens=int(size * shown.calibration_ratio),
+        book_placement=(shown.book_placement.after_rehead(len(new[-1]['text']) - len(system[-1]['text']))
+                        if shown.book_placement is not None else None),
+        memory_facts={**shown.memory_facts, "host_sections_addressed": stepped})})
 
 
 # --- a pairwise start fit of other memories in one captured frame ------------------------------------------------
@@ -1466,7 +1472,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
         return {"measured": False, "missing": missing}
     if core.held_note_resume is not None:  # a cold return's held frame, receipts and listed maps are its own, never a fresh start's
         core = dataclasses.replace(core, held_note_resume=None)
-    schemas, ratio = json.loads(plan.start_tool_schemas_json), float(plan.max_projection.calibration_ratio)
+    shape, schema_count = cf.counterfactual_start_shape(plan)
     governance = {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}
     rescues, last = rescued_inputs(plan)
     started, cause = plan.start or ("", "")
@@ -1489,12 +1495,12 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
         def fit(user_content_json: str, snapshot=snapshot) -> Tuple[Dict[str, Any], str]:
             return cf._view_projections(
                 dataclasses.replace(core, memory_view_json=mv.snapshot_json(snapshot)), governance,
-                user_content_json, preferred=plan.preferred_mode, tool_schemas=schemas,
+                user_content_json, preferred=plan.preferred_mode,
                 window_tokens=record.total_equivalent, known_window=record.usable is not None,
-                output_reserve=plan.output_reserve_tokens, window_record=record, ratio=ratio,
+                output_reserve=plan.output_reserve_tokens, window_record=record,
                 working_reserve_tokens=plan.working_reserve_tokens, work_room_levels=snapshot.spec.work_room_levels,
                 retain=predicted_section, provider=plan.provider, nano_base=getattr(plan, "start_nano_base", None),
-                reasoning_effort=getattr(plan, "start_reasoning_effort", ""))
+                reasoning_effort=getattr(plan, "start_reasoning_effort", ""), base_url=getattr(plan, "route_base_url", ""), **shape)
         rescued = False
         try:
             try:
@@ -1519,9 +1525,9 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                           if unfit.physical and not unfit.required_book_tokens and not rescues else {"refused": str(unfit)})
             continue
         except Exception as exc:  # the read keeps its other answers; this arm is unknown, never a mode
-            if not isinstance(exc, _UncapturedRescue):
+            if not (uncaptured := isinstance(exc, (_UncapturedRescue, cf.UncapturedStartToolShape))):
                 log.warning("pairwise start fit of %s not measured", name, exc_info=True)
-            arms[name] = {"unmeasured": str(exc) if isinstance(exc, _UncapturedRescue) else type(exc).__name__}
+            arms[name] = {"unmeasured": str(exc) if uncaptured else type(exc).__name__}
             continue
         facts = contents[mode][1]
         deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
@@ -1530,8 +1536,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                 "host_sections_addressed", ())], **({"input": "rescued"} if rescued else {}),
             **({"local_admission_deferred": True} if deferred else {})}
     frame = {"core": plan.core_sha256[:12], "preferred": plan.preferred_mode, "window": record.total_equivalent,
-             "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": ratio,
-             "schemas": len(schemas or ()), "started": started,  # the start's own mode
+             "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": shape["ratio"],
+             "schemas": schema_count, "started": started,  # the start's own mode
              "unmeasured": (started, cause) == ("max", "unmeasured"),
              "maps": physical_maps or (started == "low" and cause == cf.FIRST_CONTACT_START["maps"]),
              "advised": advised}
@@ -1567,7 +1573,7 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
     lines = ["", head, (
         f"frame: core {f['core']}, owner mode {f['preferred']}, window {f['window']:,}"
         f"{'' if f['known'] else ' (not known: no window bound applies)'}, reply reserve {f['reserve']:,}, density "
-        f"{f['ratio']:.3f}, {f['schemas']} tool schemas as this task's start priced them; my story, its status and this "
+        f"{f['ratio']:.3f}, tool schemas for this fit: {f['schemas'] if f['schemas'] is not None else 'unmeasured'}; my story, its status and this "
         "room's retold records read now, everything else as this task captured it. "
         + ("This task's original start is not known: its continuation did not carry it."
            if f["started"] == "unknown" else f"This task started in {started} (its start projection, a separate "

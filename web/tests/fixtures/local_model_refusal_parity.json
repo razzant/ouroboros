@@ -1,0 +1,126 @@
+{
+  "purpose": "One model file, from the loader's own words to the page. `log` is what llama-cpp-python's server left on stderr when its start ended: the first case is 0.3.19 refusing a header without weights (2026-12-01; paths shortened, the tensor is the one issue 3264 reports), the second has 0.3.38's words, the third is 0.3.19's for a cut file. tests/test_local_server_launch.py sends it through the launch's own pipe, drain and health wait, on a deployment its administrator manages when `managed`, and GET /api/local-model/status must answer `answer`; web/tests/settings_tools_models.test.js gives the Local model page that answer and it must show `shown`. `missing` is what every door says of a runtime that is not installed, by `runtime_install`, `unloadable` of one whose import failed otherwise, and `unchecked` when the import check itself did not run or finish. `after_refusal` is what the status answers once an install that followed the first case's refusal ended, by its `runtime_status`: the install's own state, none of that start's error.",
+  "cases": [
+    {
+      "name": "a missing tensor",
+      "log": [
+        "load_tensors: layer   1 assigned to device CPU, is_swa = 0",
+        "llama_model_load: error loading model: missing tensor 'blk.64.ssm_conv1d.weight'",
+        "llama_model_load_from_file_impl: failed to load model",
+        "Traceback (most recent call last):",
+        "  File \"/opt/python/lib/python3.10/runpy.py\", line 196, in _run_module_as_main",
+        "    return _run_code(code, main_globals, None,",
+        "  File \"/opt/python/lib/python3.10/runpy.py\", line 86, in _run_code",
+        "    exec(code, run_globals)",
+        "  File \"/opt/ouroboros/ouroboros/local_model_server.py\", line 172, in <module>",
+        "    main()",
+        "  File \"/opt/ouroboros/ouroboros/local_model_server.py\", line 166, in main",
+        "    server.main()",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/server/__main__.py\", line 86, in main",
+        "    app = create_app(",
+        "  File \"/opt/ouroboros/ouroboros/local_model_server.py\", line 164, in <lambda>",
+        "    server.create_app = lambda *args, **kwargs: with_measurement_route(create_app(*args, **kwargs))",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/server/app.py\", line 150, in create_app",
+        "    set_llama_proxy(model_settings=model_settings)",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/server/app.py\", line 70, in set_llama_proxy",
+        "    _llama_proxy = LlamaProxy(models=model_settings)",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/server/model.py\", line 31, in __init__",
+        "    self._current_model = self.load_llama_from_model_settings(",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/server/model.py\", line 250, in load_llama_from_model_settings",
+        "    _model = create_fn(",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/llama.py\", line 381, in __init__",
+        "    internals.LlamaModel(",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/_internals.py\", line 59, in __init__",
+        "    raise ValueError(f\"Failed to load model from file: {path_model}\")",
+        "ValueError: Failed to load model from file: /models/fixture.gguf",
+        "Exception ignored in: <function LlamaModel.__del__ at 0x100000000>",
+        "Traceback (most recent call last):",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/_internals.py\", line 87, in __del__",
+        "    self.close()",
+        "  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/_internals.py\", line 79, in close",
+        "    if self.sampler is not None:",
+        "AttributeError: 'LlamaModel' object has no attribute 'sampler'"
+      ],
+      "managed": false,
+      "answer": {
+        "status": "error",
+        "error": "Server process exited during startup (code 1): the model loader could not read this file (missing tensor 'blk.64.ssm_conv1d.weight'). Its log ends: le: {path_model}\")\nValueError: Failed to load model from file: /models/fixture.gguf\nException ignored in: <function LlamaModel.__del__ at 0x100000000>\nTraceback (most recent call last):\n  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/_internals.py\", line 87, in __del__\n    self.close()\n  File \"/home/owner/.local/lib/python3.10/site-packages/llama_cpp/_internals.py\", line 79, in close\n    if self.sampler is not None:\nAttributeError: 'LlamaModel' object has no attribute 'sampler'",
+        "runtime_status": "model_refused",
+        "runtime_install": "offered",
+        "error_summary": "Server process exited during startup (code 1): the model loader could not read this file (missing tensor 'blk.64.ssm_conv1d.weight')."
+      },
+      "shown": {
+        "button": "Update runtime and start model again",
+        "note": "update"
+      }
+    },
+    {
+      "name": "an architecture the loader does not know, on a managed deployment",
+      "log": [
+        "llama_model_load: error loading model: unknown model architecture: 'fixture-arch'",
+        "llama_model_load_from_file_impl: failed to load model",
+        "ValueError: Failed to load model from file: /models/fixture.gguf"
+      ],
+      "managed": true,
+      "answer": {
+        "status": "error",
+        "error": "Server process exited during startup (code 1): the model loader could not read this file (unknown model architecture: 'fixture-arch'). Its log ends: llama_model_load: error loading model: unknown model architecture: 'fixture-arch'\nllama_model_load_from_file_impl: failed to load model\nValueError: Failed to load model from file: /models/fixture.gguf",
+        "runtime_status": "model_refused",
+        "runtime_install": "managed",
+        "error_summary": "Server process exited during startup (code 1): the model loader could not read this file (unknown model architecture: 'fixture-arch')."
+      },
+      "shown": {
+        "button": "",
+        "note": "managed"
+      }
+    },
+    {
+      "name": "a file cut off before its tensors end",
+      "log": [
+        "llama_model_load: error loading model: tensor 'token_embd.weight' data is not within the file bounds, model is corrupted or incomplete",
+        "llama_model_load_from_file_impl: failed to load model",
+        "ValueError: Failed to load model from file: /models/missing tensor 'blk.0'/fixture.gguf"
+      ],
+      "managed": false,
+      "answer": {
+        "status": "error",
+        "error": "Server process exited during startup (code 1): llama_model_load: error loading model: tensor 'token_embd.weight' data is not within the file bounds, model is corrupted or incomplete\nllama_model_load_from_file_impl: failed to load model\nValueError: Failed to load model from file: /models/missing tensor 'blk.0'/fixture.gguf",
+        "runtime_status": "ok",
+        "runtime_install": "offered",
+        "error_summary": "Server process exited during startup (code 1): tensor 'token_embd.weight' data is not within the file bounds, model is corrupted or incomplete"
+      },
+      "shown": {
+        "button": "",
+        "note": ""
+      }
+    }
+  ],
+  "missing": {
+    "offered": "The local runtime is not installed. Install it in Settings › Models › Local model.",
+    "managed": "The local runtime is not installed. Only your organization’s administrator can install it."
+  },
+  "unloadable": {
+    "offered": "The local runtime could not be loaded. Updating it in Settings › Models › Local model may help.",
+    "managed": "The local runtime could not be loaded. Only your organization’s administrator can update it."
+  },
+  "unchecked": {
+    "offered": "The local runtime could not be checked. Start the model to check it again.",
+    "managed": "The local runtime could not be checked. Start the model to check it again."
+  },
+  "after_refusal": {
+    "install_ok": {
+      "status": "offline",
+      "error": null,
+      "runtime_status": "install_ok",
+      "pending_start": null,
+      "stoppable": false
+    },
+    "install_error": {
+      "status": "offline",
+      "error": null,
+      "runtime_status": "install_error",
+      "pending_start": null,
+      "stoppable": false
+    }
+  }
+}

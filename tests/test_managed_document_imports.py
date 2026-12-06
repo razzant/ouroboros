@@ -30,9 +30,8 @@ from ouroboros.delegate_documents import (
 from ouroboros.delegate_pending import store_facts
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
-from tests.test_delegate_documents import (  # noqa: F401
-    IMPORT_DESCRIPTOR, STORE, DocumentEngine, _chain, _child, _record, _start, docs,
-)
+from tests._delegate_documents_shared import IMPORT_DESCRIPTOR, STORE, DocumentEngine
+from tests.test_delegate_documents import _chain, _child, _record, _start, docs  # noqa: F401
 from tests.test_review_thread_retention import KEEP, SEAT, C, R, S, _own_thread, _publish_queue, _row
 
 RELEASE_DESCRIPTOR = {"id": "post:resources.release", "method": "POST", "path": "/v2/resources/:id/release",

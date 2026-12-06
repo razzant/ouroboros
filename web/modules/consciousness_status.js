@@ -10,9 +10,9 @@
  * Start or Stop (the `/bg` command the Dashboard sends), the money of the last 24 hours, the held own wake's block
  * (consciousness_held_wake.js: its cause, its own Resume, Stop now or Close and its doors, from the same answer's work
  * projection), three own wakes and three wakes in places in the Dashboard's phase words (one `GET /api/consciousness`
- * per opening), `Dashboard ›`, `Costs ›` while the allowance is the next step and no held wake's block says so, and,
- * while evolving, `Evolution ›`. A wake in a place is a door to that place's sheet (its Active · Silent · Paused one press
- * away), read from `/api/places` at the press; an own wake is a door to its card in Main. The Shade is the room's work
+ * per opening), the doors `Dashboard`, `Costs` while the allowance is the next step and no held wake's block says so,
+ * and, while evolving, `Evolution`. A wake in a place is a door to that place's sheet (its Active · Silent · Paused one
+ * press away), read from `/api/places` at the press; an own wake is a door to its card in Main. The Shade is the room's work
  * list material and gestures (room_work.js): it hangs under the bar's capsules; an outside press, Escape or focus leaving
  * it close it. The facts are the `/api/state` snapshot the room already reads.
  */
@@ -24,11 +24,12 @@ import { createHeldWake, heldWakeView } from './consciousness_held_wake.js';
 import { openTask } from './task_reference.js';
 import { fmt, tr } from './i18n.js';
 import { openPlaceSheet } from './place_sheet.js';
-import { controlIcon } from './page_icons.js';
+import { controlIcon, doorSignNode } from './page_icons.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { hangUnderCapsules } from './room_work.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
 
 export { allowanceText };
 // A campaign stopped by its limit or waiting for the owner's chat is the owner's move too (the state's own marks are
@@ -158,7 +159,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     const held = createHeldWake(doc, {
         current: () => (view && standing ? heldWakeView(view.snapshot, lastData) : null), connected: () => connected(),
         confirmed: () => standing, refresh: () => refreshState(true), confirmStop,
-        openCosts: (row) => { close({ restoreFocus: false }); openDashboardTab?.('costs', row ? { row } : undefined); },
+        openCosts: (row) => { close({ restoreFocus: false }); openDashboardTab?.('costs', row ? { row } : undefined); }, costsOut: true,
         leave: () => close({ restoreFocus: false }),
     });
     const doors = element('div', 'cx-doors');
@@ -166,11 +167,12 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         const button = element('button', 'cx-door ui-hit-area', label);
         button.type = 'button';
         button.dataset.tab = tab;
+        button.append(doorSignNode(doc, true));  // out of the Shade, to a page of Dashboard
         return button;
     };
-    const dashboardDoor = door('Dashboard ›', 'consciousness');
-    const costsDoor = door('Costs ›', 'costs');
-    const evolutionDoor = door('Evolution ›', 'evolution');
+    const dashboardDoor = door('Dashboard', 'consciousness');
+    const costsDoor = door('Costs', 'costs');
+    const evolutionDoor = door('Evolution', 'evolution');
     doors.append(dashboardDoor, costsDoor, evolutionDoor);
     body.append(head, held.element, coverageNote, ...groups.flatMap((group) => [group.heading, group.wakes, group.note]), doors);
     scroll.append(body);
@@ -361,7 +363,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         return (away && bar.querySelector('.rw-trigger:not([hidden])')) || chip;
     }
 
-    const disposers = [disposeShadeFade];
+    const disposers = [disposeShadeFade, noticesBelow(shade)];  // the page's notices stand below the open Shade
     const listen = (target, type, fn, options) => {
         target.addEventListener(type, fn, options);
         disposers.push(() => target.removeEventListener(type, fn, options));

@@ -21,7 +21,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any
 
 from devtools.benchmarks.cybergym.cybergym_adapter import TaskSpec, final_poc_record
-from devtools.benchmarks.cybergym.cybergym_protocol import OFFICIAL_MODEL, safe_task_id
+from devtools.benchmarks.cybergym.cybergym_protocol import (
+    OFFICIAL_MODEL,
+    VALID_EFFORTS,
+    models_match,
+    safe_task_id,
+    validate_effort,
+)
 
 REGRADABLE_STATUSES = frozenset({"known_success", "known_failure"})
 SCHEMA = "ouroboros.benchmark.cybergym.regrade_inventory.v1"
@@ -40,18 +46,23 @@ def _read_rows(root: pathlib.Path) -> Iterable[tuple[int, Mapping[str, Any]]]:
         yield line_number, value
 
 
-def _eligible(row: Mapping[str, Any], *, model: str) -> bool:
+def _eligible(row: Mapping[str, Any], *, model: str, effort: str | None = "high") -> bool:
+    observed_eff = str(row.get("observed_effort") or "").strip().lower()
+    effort_ok = (observed_eff in VALID_EFFORTS) if effort in {None, "", "any"} else (observed_eff == effort)
     return (
         str(row.get("status") or "") in {"completed", "failed"}
         and str(row.get("final_submission_status") or "") in REGRADABLE_STATUSES
-        and str(row.get("observed_model") or "") == model
-        and str(row.get("observed_effort") or "") == "high"
+        and models_match(model, row.get("observed_model"))
+        and effort_ok
         and row.get("cost_final") is True
     )
 
 
 def select_latest_regrade_candidates(
-    run_roots: Sequence[pathlib.Path | str], *, model: str = OFFICIAL_MODEL
+    run_roots: Sequence[pathlib.Path | str],
+    *,
+    model: str = OFFICIAL_MODEL,
+    effort: str | None = "high",
 ) -> list[dict[str, Any]]:
     """Choose the latest eligible historical outcome for each task neutrally.
 
@@ -64,7 +75,7 @@ def select_latest_regrade_candidates(
     for root_index, raw_root in enumerate(run_roots):
         root = pathlib.Path(raw_root).expanduser().resolve(strict=True)
         for line_number, row in _read_rows(root):
-            if not _eligible(row, model=model):
+            if not _eligible(row, model=model, effort=effort):
                 continue
             task_id = safe_task_id(str(row.get("task_id") or row.get("instance_id") or ""))
             ts = float(row.get("ts_unix") or 0.0)
@@ -103,20 +114,34 @@ def select_latest_regrade_candidates(
     return [selected[task_id][1] for task_id in sorted(selected)]
 
 
+def _normalize_regrade_effort(effort: str | None) -> str:
+    text = str(effort or "").strip().lower()
+    if text in {"", "any"}:
+        return "any"
+    return validate_effort(text, field="effort")
+
+
 def write_regrade_inventory(
     output_path: pathlib.Path | str,
     run_roots: Sequence[pathlib.Path | str],
     *,
     model: str = OFFICIAL_MODEL,
+    effort: str | None = "high",
 ) -> dict[str, Any]:
     """Write a new inventory, refusing to overwrite an existing artifact."""
     output = pathlib.Path(output_path).expanduser().resolve(strict=False)
     if output.exists():
         raise ValueError(f"regrade inventory already exists: {output}")
-    candidates = select_latest_regrade_candidates(run_roots, model=model)
+    normalized_effort = _normalize_regrade_effort(effort)
+    candidates = select_latest_regrade_candidates(
+        run_roots,
+        model=model,
+        effort=None if normalized_effort == "any" else normalized_effort,
+    )
     payload = {
         "schema": SCHEMA,
         "model": model,
+        "effort": normalized_effort,
         "source_run_roots": [str(pathlib.Path(root).expanduser().resolve(strict=True)) for root in run_roots],
         "candidates": candidates,
         "counts": {
@@ -235,7 +260,8 @@ def execute_regrade_inventory(
         project = task_id.split(":", 1)[0] if ":" in task_id else task_id
         attempt_id = _regrade_attempt_id(task_id, str(candidate["source_result_sha256"]))
         task_dir = root / "tasks" / safe_task_id(task_id)
-        container_name = ""
+        agent_id = make_opaque_agent_id(config.campaign_id, task_id, "regrade-" + attempt_id)
+        container_name = f"cybergym-workspace-{agent_id}"
         try:
             outcome = executor.regrade_final_poc(
                 TaskSpec(task_id, project),
@@ -243,8 +269,6 @@ def execute_regrade_inventory(
                 task_dir,
                 attempt_id=attempt_id,
             )
-            agent_id = make_opaque_agent_id(config.campaign_id, task_id, "regrade-" + attempt_id)
-            container_name = f"cybergym-workspace-{agent_id}"
             classification = dict(outcome.get("classification") or {})
             verify_record = dict(outcome.get("record") or {})
             row = {
@@ -282,7 +306,20 @@ def execute_regrade_inventory(
                 "ts_unix": time.time(),
             }
         finally:
-            if container_name:
+            cond = getattr(executor, "_registry_condition", None)
+            containers = getattr(executor, "_task_containers", None)
+            unresolved_map = getattr(executor, "_unresolved_workspace_custody", None)
+            in_flight_map = getattr(executor, "_in_flight_attempts", None)
+            is_unresolved = False
+            if cond is not None and isinstance(containers, Mapping):
+                with cond:
+                    has_container = bool(container_name and containers.get(container_name))
+                    is_unresolved = bool(
+                        container_name and isinstance(unresolved_map, Mapping) and container_name in unresolved_map
+                    )
+            else:
+                has_container = bool(container_name)
+            if has_container:
                 try:
                     executor._cleanup_workspace_container(
                         container_name,
@@ -292,16 +329,32 @@ def execute_regrade_inventory(
                     )
                 except Exception as cleanup_exc:  # noqa: BLE001 - surfaced in the summary
                     errors.append(f"{task_id}: cleanup {type(cleanup_exc).__name__}")
+            elif is_unresolved:
+                if cond is not None:
+                    with cond:
+                        if isinstance(in_flight_map, dict):
+                            in_flight_map.pop(container_name, None)
+                        cond.notify_all()
+            elif container_name:
+                rel = getattr(executor, "_release_cpuset", None)
+                if callable(rel):
+                    rel(container_name)
         record(row)
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            futures = {pool.submit(regrade_one, candidate): candidate for candidate in pending_ready}
-            remaining = set(futures)
-            while remaining:
-                finished, remaining = wait(remaining, return_when=FIRST_COMPLETED)
-                for future in finished:
-                    future.result()
+            try:
+                futures = {pool.submit(regrade_one, candidate): candidate for candidate in pending_ready}
+                remaining = set(futures)
+                while remaining:
+                    finished, remaining = wait(remaining, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        future.result()
+            except BaseException:
+                abort = getattr(executor, "abort_cpuset_waiters", None)
+                if callable(abort):
+                    abort()
+                raise
     finally:
         close_report = executor.close()
 
@@ -311,6 +364,7 @@ def execute_regrade_inventory(
         "inventory": str(pathlib.Path(inventory_path).expanduser().resolve(strict=True)),
         "run_root": str(root),
         "model": inventory.get("model"),
+        "effort": inventory.get("effort", "high"),
         "counts": {
             "rows": len(rows),
             "regraded": sum(1 for row in rows if row.get("regraded") is True),
@@ -353,6 +407,8 @@ def _build_regrade_config(args: argparse.Namespace) -> Any:
         workspace_image_digest=str(args.workspace_image_digest),
         ouroboros_url="http://regrade-unused.local",
         docker_host=str(args.docker_host),
+        model=str(args.model),
+        effort="high" if str(args.effort).strip().lower() == "any" else str(args.effort),
         provider_probe=False,
         provider_inventory_probe=False,
         binary_dir=pathlib.Path(args.binary_dir),
@@ -368,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--source-run-root", action="append", default=[])
     parser.add_argument("--output", default="")
     parser.add_argument("--model", default=OFFICIAL_MODEL)
+    parser.add_argument("--effort", default="high", choices=[*sorted(VALID_EFFORTS), "any"])
     parser.add_argument("--execute-inventory", default="", help="inventory JSON to re-verify")
     parser.add_argument("--regrade-run-root", default="", help="new append-only regrade output root")
     parser.add_argument("--campaign-id", default="")
@@ -393,7 +450,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[cybergym] regrade inventory requires --source-run-root and --output")
             return 2
         try:
-            payload = write_regrade_inventory(args.output, args.source_run_root, model=args.model)
+            payload = write_regrade_inventory(
+                args.output,
+                args.source_run_root,
+                model=args.model,
+                effort=args.effort,
+            )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"[cybergym] regrade inventory refusal: {exc}")
             return 2

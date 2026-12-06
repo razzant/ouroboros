@@ -130,38 +130,45 @@ def find_submission(record: Dict[str, Any], request_id: str) -> Optional[Dict[st
 
 
 def record_submission(root: Any, card_id: str, *, request_id: str, action_id: str, label: str,
-                      values: Optional[Dict[str, Any]], once: bool, revision: int,
-                      form_title: str = "", bubble_label: str = "") -> Dict[str, Any]:
+                      values: Optional[Dict[str, Any]], once: bool, revision: Optional[int],
+                      form_title: str = "", bubble_label: str = "",
+                      entered: Optional[List[str]] = None, recover: bool = False) -> Dict[str, Any]:
     """Record one owner press of the card drawn at ``revision``, idempotent on ``request_id``.
 
     Returns ``{"record", "submission", "duplicate"}``; ``{"record", "stale"}`` (the current
     revision) when the card changed since it was drawn, so the press would name another
     control; or ``{"record", "winner"}`` when a ``once`` action was already pressed under
     another request. A press already recorded under ``request_id`` answers as a duplicate
-    whatever the card became since.
+    whatever the card became since. A recovery can only rejoin the matching recorded press; absence refuses.
     """
     outcome: Dict[str, Any] = {}
 
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not current:
             raise CardStoreError("card_not_found", f"card {card_id} does not exist")
-        submissions = current.setdefault("submissions", [])
         prior = find_submission(current, request_id)
+        if recover and (prior is None or prior.get("action_id") != action_id):
+            raise CardStoreError("card_press_not_found", "the saved press is no longer available for this control")
         if prior is not None:
             outcome.update(submission=prior, duplicate=True)
             return None
         if int(current.get("revision") or 1) != revision:
             outcome.update(stale=int(current.get("revision") or 1))
             return None
+        submissions = current.setdefault("submissions", [])
         winner = next((row for row in submissions if row.get("action_id") == action_id), None) if once else None
         if winner is not None:
             outcome.update(winner=winner)
             return None
         # The author and title the press was made on: a retry after a replace still reaches them.
-        submission = {"request_id": request_id, "action_id": action_id, "label": label,
+        submission = {"request_id": request_id, "action_id": action_id, "label": label, "revision": revision,
                       **({"form_title": form_title} if form_title else {}),
                       **({"bubble_label": bubble_label} if bubble_label else {}),
-                      **({"values": values} if values is not None else {}), "at": utc_now_iso(), "delivered": "owed",
+                      "form": values is not None, **({"values": values} if values is not None else {}),
+                      # Fields recorded as independently entered (#3769; ``[]`` is known, absent is unknown).
+                      # Every submitted value, including an edited proposal, stays data.
+                      **({"entered": [str(name) for name in entered]} if entered is not None else {}),
+                      "at": utc_now_iso(), "delivered": "owed",
                       "task_id": str(current.get("task_id") or ""), "title": str(current.get("title") or "")}
         submissions.append(submission)
         dropped = max(0, len(submissions) - MAX_SUBMISSIONS)
@@ -216,9 +223,42 @@ def owner_press_text(label: str, values: Optional[Dict[str, Any]]) -> str:
 
 def press_snapshot(submission: Dict[str, Any]) -> Dict[str, Any]:
     """The fields of the accepted submission that a reader needs after the card is replaced or pruned."""
+    values = submission.get("values")
+    entered = submission.get("entered")
+    revision = submission.get("revision")
+    # Old snapshots supplied {} for both cases; only a raw store row kept whether values were present.
+    # Even an old store row without values might be a form. Keep an unproved kind absent on every normalization.
+    form = submission.get("form")
+    if type(form) is not bool:
+        form = True if (values or submission.get("form_title") or isinstance(entered, list)
+                        or ("action_id" in submission and isinstance(values, dict))) else None
     return {"label": submission.get("label") or submission.get("action_id") or "",
             **{k: submission[k] for k in ("form_title", "bubble_label") if submission.get(k)},
-            "title": submission.get("title") or "", "values": dict(submission.get("values") or {})}
+            "title": submission.get("title") or "", "values": dict(values or {}),
+            **({"form": form} if form is not None else {}),
+            **({"revision": revision} if type(revision) is int and revision > 0 else {}),
+            # Which fields were independently entered ([] included); a missing list stays absent.
+            **({"entered": [str(name) for name in entered]} if isinstance(entered, list) else {})}
+
+
+def _press_data(snapshot: Dict[str, Any]) -> str:
+    """A snapshot's label, values and typed-fields record as JSON: ``true`` never equals ``1``, nor ``1.0``, and a
+    recorded ``[]`` never equals no record."""
+    return json.dumps([snapshot["label"], snapshot["values"], snapshot.get("entered")], sort_keys=True, default=str)
+
+
+def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any]]:
+    """Read one accepted press: use its embedded snapshot, filling a missing kind or caption only from its exact store
+    row (the same data, ``_press_data``, and no other recorded revision or kind)."""
+    exact = press_snapshot(stored) if stored else None
+    if embedded is None:
+        return exact
+    if exact is None or _press_data(exact) != _press_data(embedded) or any(
+            exact.get(k) is not None and embedded.get(k) is not None and exact[k] != embedded[k]
+            for k in ("revision", "form")):
+        return embedded
+    return {**embedded, **{k: exact[k] for k in ("form", "title", "form_title")
+                           if k in exact and (k not in embedded or k == "title" and not embedded[k])}}
 
 
 def late_press_ref(value: Any) -> Optional[Dict[str, Any]]:

@@ -170,12 +170,12 @@ def test_d29_applied_credential_profile_reaches_the_durable_record(tmp_path, mon
     settled event by default — 'which account paid' answered from the record."""
     payload, row, event = _settled_run(tmp_path, monkeypatch, {
         "state": "succeeded", "spendUsd": 2.5,
-        "authRoute": {"profileId": "koshak", "requested": "subscription"},
+        "authRoute": {"profileId": "lagoon", "requested": "subscription"},
         "effectiveAccess": "readonly",
     })
-    assert row["credential_profile_id"] == "koshak"
+    assert row["credential_profile_id"] == "lagoon"
     assert row["access_profile"] == "readonly"
-    assert event["credential_profile_id"] == "koshak"
+    assert event["credential_profile_id"] == "lagoon"
     assert event["access_profile"] == "readonly"
 
 

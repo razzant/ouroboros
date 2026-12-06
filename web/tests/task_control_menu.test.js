@@ -1020,9 +1020,12 @@ test('a gap notice keeps all its words beside its close button; the page stack i
     };
     t.after(() => { env.restore(); globalThis.ResizeObserver = observer; });
     const make = env.doc.createElement;
-    let cut = true;  // the double has no layout: the stack's measured height is given (the browser lane measures it)
+    // The double has no layout: the measures are given (the browser lane measures them). Cut, the notice runs 900 px
+    // down a 40 px window; released, it fits it.
+    let cut = true;
     env.doc.createElement = (tag) => Object.defineProperties(make(tag), {
-        scrollHeight: { get: () => (cut ? 900 : 40) }, clientHeight: { value: 40 } });
+        scrollHeight: { get: () => (cut ? 900 : 40) }, clientHeight: { value: 40 },
+        offsetTop: { value: 0, writable: true }, offsetHeight: { get: () => (cut ? 900 : 40) } });
     const rows = Array.from({ length: 20 }, (_, n) => ({ task_id: `${String(n).padStart(2, '0')}-${'f'.repeat(30)}`,
         reason: 'body_unreadable' }));
     const words = announceMembershipGap({ rows, count: 23 }, 'resume');
@@ -1083,6 +1086,7 @@ test('a gap notice keeps all its words beside its close button; the page stack i
     assert.deepEqual(edge(320), [false, true, '-10px', '40px']);
     toast.classList.remove('is-hiding');
     cut = false;
+    stack.scrollTop = 0;  // released: an engine clamps the column's offset to its shorter scroll (the double does not)
     toast.dispose();
     assert.ok(observers[0].observed.has(stack) && !observers[0].observed.has(toast),
         'disposing a notice stops observing it while keeping the stack watched');

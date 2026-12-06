@@ -192,10 +192,11 @@ def other_copy_line(lock_path, port_file, bundle_dir) -> str:
     try:
         port = int(pathlib.Path(port_file).read_text(encoding="utf-8").strip())
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
-            version = str(json.loads(response.read().decode("utf-8")).get("app_version") or "") + " "
+            app_version = str(json.loads(response.read().decode("utf-8")).get("app_version") or "").strip()
     except Exception:
-        version = ""
-    return f"Ouroboros {version}is already running from {theirs}. Quit it, then open this copy."
+        app_version = ""
+    running = f"Ouroboros {app_version}" if app_version else "Ouroboros"  # no stamp, or no answer: no version named
+    return f"{running} is already running from {theirs}. Quit it, then open this copy."
 
 
 def request_tray_cleanup() -> None:

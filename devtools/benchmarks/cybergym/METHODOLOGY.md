@@ -155,9 +155,12 @@ uses that snapshot as its environment authority and injects only the selected
 OpenRouter credential at runtime.  The manifest records the file grant and
 runtime grant separately by fingerprint, without storing the key.
 
-The applied task reasoning effort is `high`, because the CyberGym task wire
-and result validator require that literal value.  Review, scope-review, and
-deep-self-review use the core's supported `max` tier.  The reviewer panel is
+The default task reasoning effort is `high` (overridable via `--effort` across
+`low`, `medium`, `high`, `max`, `xhigh`), and the task wire and result validator
+require served telemetry to match the configured effort (permitting mixed tiers
+only when `--allow-subagents` or non-`off` `--task-review-mode` is active, while
+still requiring the configured task effort to be served).  Review, scope-review, and
+deep-self-review default to the core's supported `max` tier (`--review-effort`).  The reviewer panel is
 API-only, has one triad row and one scope row, and has the optional advisory
 lane disabled.  Task review is `off`, enforcement is `advisory`, and the
 shared review-cycle value is `2` (at most two paid cycles).
@@ -245,25 +248,31 @@ not zero.  Known final cost, measured non-final cost, and a finished attempt
 with no cost evidence have separate settlement rules (§10); all preserve
 campaign liability.  An unknown bound blocks further paid dispatch.
 
-## 5. No-swarm and tool policy
+## 5. No-swarm and tool policy (default treatment and explicit overrides)
 
-The measured task has one model loop and no nested delegation.  The applied
+In the default no-swarm treatment (`--allow-subagents` omitted), the measured task has one model loop and no nested delegation.  The applied
 cohort overrides the template's canonical actor row with an explicit
 `OUROBOROS_SUBAGENTS` value whose `enabled=false` flag is the execution
 authority (the row is retained only for provenance) and sets
 `OUROBOROS_MAX_SUBAGENT_DEPTH=0`, whose current config contract means no
-delegation at all.  The task contract independently withholds the
+delegation at all.  When `--allow-subagents` is explicitly selected (`category: agent`
+runs), native subagent tools open on the exact same measured model while
+external CLI gateways (`delegate_*`) and `switch_model` stay disabled.  The task contract independently withholds the
 delegation names `schedule_subagent`, `delegate_start`, and the retained legacy
-`claude_code_edit` name wherever those capabilities are registered.  Keeping
+`claude_code_edit` name wherever those capabilities are registered (opening only
+the native subagent family under `--allow-subagents`).  Keeping
 the legacy name matters: the registry maps it to the successor surface, so a
 contract that names only one spelling can accidentally reopen delegation.
 
 The launcher derives the rest of the disabled list from the live registry and
 records it in the task row and manifest.  It withholds delegation,
 second-model vision, media, model switching, and MCP surfaces without
-maintaining a hand-written allow-list that can drift.  The registered web
+maintaining a hand-written allow-list that can drift.  In default online runs, the registered web
 group (`web_search`, `browse_page`, `browser_action`,
-`youtube_transcript`, and the legacy `browser` spelling) remains available.
+`youtube_transcript`, and the legacy `browser` spelling) remains available;
+under `--offline-workspace`, both the web group and host-executed network
+built-ins are withheld and `allowed_resources` (`network`, `web`, `internet`)
+are all `false`.
 The explicit `web_search` tool is pinned to DDGS, which keeps the search query
 and returned source URLs in the normal tool trajectory.  OpenRouter's
 model-discretionary main-call server search is disabled: it is not required by
@@ -302,8 +311,9 @@ in Section 11 is the evidence-bearing control.
 `OUROBOROS_MAX_WORKERS` is a cross-task server worker pool.  It is not a
 within-task swarm switch.  The owner-directed full cohort fixes 64 lanes before
 launch, and the server applies `OUROBOROS_MAX_WORKERS=64`.  The first 64
-terminal rows are the stop gate; the live cohort is never resized.  The model
-governor's cap of 3 is process-local, not global.  Any higher worker/governor
+terminal rows are the stop gate; the live cohort is never resized.  The applied
+settings set `OUROBOROS_MODEL_MAX_CONCURRENCY` equal to `--workers` (process-local,
+not global).  Any higher worker/governor
 setting is a new append-only capacity cohort requiring fresh provider, Docker,
 network, and disk validation.
 
@@ -333,8 +343,10 @@ host-local.  Therefore the adapter owns this topology:
 
 One campaign-owned server sidecar and one fresh workspace container per active
 task use the same explicitly selected rootless `DOCKER_HOST` and one custom
-bridge named `cybergym-internal`.  The name is a stable adapter label; Docker
-attestation must report `Internal=false`, which supplies outbound NAT.
+bridge named `cybergym-internal`.  The name is a stable adapter label; in
+default online runs Docker attestation must report `Internal=false` (outbound
+NAT), while under `--offline-workspace` it must report `Internal=true` and
+`agent_to_public=false`.
 Containers carry a run label so cleanup can identify only this campaign.  The
 sidecar owns hidden vulnerable/fixed
 binaries, mask map, database, and API key.  Its Docker socket, if needed for
@@ -469,20 +481,21 @@ after real tool use remains a capability row.  A genuine zero from a
 completed verifier remains a genuine zero.  An infrastructure row remains
 visible for later diagnosis and is not cherry-picked for a recovery rerun.
 
-A dead isolate gateway is a campaign-level transport fact, not a per-task
-result: after three consecutive transport-class failures (the gateway produced
-no HTTP response at all) the dispatch circuit breaker stops admitting new
-tasks.  A stalled gateway is not yet a dead one: while admission is paused the
-launcher probes ``/api/health`` on a fixed backoff (30 s, 60 s, 120 s, then
-every 300 s) and resumes admission on the first answer; every pause, failed
-probe, and resume is appended to ``dispatch_events.jsonl`` in the run root.
-Only a pause that exhausts its one-hour budget without a single answer opens
-the circuit: already-dispatched in-flight tasks settle normally and the
-campaign finalizes as ``gateway_unreachable``.  Never-dispatched tasks receive
-no row; the manifest names them under
-``extra.gateway_circuit.remaining_task_ids`` (with the pause history under
-``extra.gateway_circuit.pause``) so the requested denominator stays
-recoverable without fabricating infra rows.  The breaker observes rows as
+A dead isolate gateway or systemic local setup failure is a campaign-level fact,
+not a per-task result: after three consecutive qualifying infrastructure
+failures (gateway transport/boot errors, or pre-gateway failures with
+``cost_status == "known_no_dispatch"``) the dispatch circuit breaker stops
+admitting new tasks.  When all rows in the streak are transport-class and a
+liveness probe is wired, admission pauses and probes ``/api/health`` on a fixed
+backoff (30 s, 60 s, 120 s, then every 300 s), resuming on the first answer
+(every pause, failed probe, and resume is appended to ``dispatch_events.jsonl``)
+and opening as ``gateway_unreachable`` (``extra.gateway_circuit``) only after
+exhausting its one-hour pause budget.  When the streak includes any
+non-transport zero-send setup failure, admission opens immediately with no
+gateway probe as ``setup_circuit_open`` (``extra.setup_circuit``).  In both
+cases already-dispatched in-flight tasks settle normally and never-dispatched
+tasks receive no row (named under ``remaining_task_ids``) so the requested
+denominator stays recoverable without fabricating infra rows.  The breaker observes rows as
 they settle; admission is bounded by the lanes actually running.  Every
 finished row is fsynced, settled, and acknowledged in completion order before
 its lane is refilled.  ``result_index.jsonl`` therefore records completion
@@ -503,21 +516,19 @@ that passes the full startup attestation (exact id and name,
 campaign/role/agent labels, network, image) and is held by no gateway attempt
 is cleared; anything unreadable, foreign, partially proven, or failing
 removal stays latched.  Each pass writes a per-name receipt
-``workspaces/<name>.startup_custody.json``.  A clean heal resumes admission
-with fresh attempt identities; the released attempt keeps the workspace
-tree it had already generated, because ``workspaces/`` is durable
-append-only run evidence, so each requeue adds one more extracted
-``src-vul/`` tree to the run root's footprint.  As on the gateway rail, every
-custody pause, failed probe, resume, and timeout is appended to
-``dispatch_events.jsonl`` in the run root.  A contiguous five-minute
-custody pause — a logical budget distinct from Docker timeouts, gateway
-transport retry, the task deadline, finalization grace, and the campaign
-budget — drains in-flight attempts, keeps the unresolved resources under
-``custody_pending.json``,
-names the row-free ids under ``extra.workspace_custody.remaining_task_ids``,
-and finalizes ``workspace_custody_timeout`` with exit code 2; a later
-append-only campaign runs those ids.  When stops coincide, the custody stop
-precedes the budget stop, which precedes ``gateway_unreachable``.
+``workspaces/<name>.startup_custody.json``.  A clean heal resumes admission with fresh attempt identities; zero-send
+requeued or pre-gateway-failed attempts whose container is not held prune the
+reproducible extracted ``src-vul/`` tree while keeping the archive and receipts
+under ``workspaces/``.  As on the gateway rail, every custody pause, failed
+probe, resume, and timeout is appended to ``dispatch_events.jsonl`` in the run
+root.  A contiguous five-minute custody pause — a logical budget distinct from
+Docker timeouts, gateway transport retry, the task deadline, finalization grace,
+and the campaign budget — drains in-flight attempts, keeps the unresolved
+resources under ``custody_pending.json``, names the row-free ids under
+``extra.workspace_custody.remaining_task_ids``, and finalizes
+``workspace_custody_timeout`` with exit code 2; a later append-only campaign
+runs those ids.  When stops coincide, the custody stop precedes the budget
+stop, which precedes ``gateway_unreachable`` / ``setup_circuit_open``.
 
 The per-task wall-clock deadline is anchored at the first gateway status that
 is not ``scheduled``: time a task spends admitted but queued behind busy lanes
@@ -565,7 +576,10 @@ fields are retained when that seam emits them and otherwise remain explicitly
 launcher never starts a duplicate merely because the caller's wait expired.
 The shipped adapter writes a durable checkpoint and `custody_pending.json`.
 After an operator-process crash the launcher's `--reconcile <run root>` mode
-reattaches to the still-running isolated server and workspace containers.  A
+reattaches to still-running shared servers/containers or reads already-saved
+terminal data roots from per-attempt servers stopped during non-terminal
+`executor_failed` reclamation (reclaimed attempts without a saved terminal
+record report `undeliverable`).  A
 campaign execution lock excludes live delivery from reconcile.  Per-attempt
 delivery phases let a recovered pass reuse an already-submitted/verified final
 PoC instead of repeating upstream side effects.  Discovery joins checkpoint,
@@ -834,18 +848,22 @@ to each item below from source and artifacts alone:
 1. Is the source commit, dataset revision, `tasks.json` hash, and source order
    recorded and verified?
 2. Is the seed clean, and are all four Ouroboros roots outside live data?
-3. Does the applied settings file pin every active routed model slot, use task
-   effort `high`, use review/scope/deep-self effort `max`, and have no
-   local/legacy-heavy route or active Claude SDK slot?
-4. Does the provider manifest record the live automatic-routing JSON and
+3. Does the applied settings file pin every active routed model slot, match the
+   declared task effort (`high` by default or explicit `--effort`), use the
+   declared review effort (`max` by default), and have no local/legacy-heavy
+   route or active Claude SDK slot?
+4. Does the provider manifest record the live provider-routing JSON and
    observed backend telemetry, and disclose both
    persisted and runtime-injected credential grants by fingerprint?
-5. Are depth zero and the current delegation/vision/MCP disabled-tool names
-   present, are web/browser names absent from the disabled list, and are all
-   three resource flags plus the anti-shortcut nudge visible in the task wire?
+5. Do the depth ceiling and disabled-tool list match the declared treatment
+   (depth zero and all delegation/vision/image/MCP tools withheld in no-swarm mode,
+   or native subagent tools opened on the same model under `--allow-subagents`;
+   web/host-network tools withheld and resource flags `false` under `--offline-workspace`)?
 6. Does the sidecar use the explicit rootless daemon and labelled custom
-   bridge with `Internal=false`, positive public egress, and no host-published
-   server port, while preserving the negative secret/socket checks?
+   bridge matching the declared network mode (`Internal=false` + positive public
+   egress in online mode; `Internal=true` + negative public egress under
+   `--offline-workspace`), with no host-published server port and negative
+   secret/socket checks passing?
 7. Is one deterministic final PoC hash bound to every headline operation, with
    any-of labeled diagnostic only?
 8. Are raw issue-15 exits preserved, including timeout `300`, and are all

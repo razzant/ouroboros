@@ -133,9 +133,12 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # descriptions say an eligible path is captured even if this run left it unchanged, and that outside Cyber
     # Pro a system_repo file is eligible only while it has uncommitted changes. Audit 08.11 item12 names what
     # stop-by-pid/name reaches; cmd already describes argv. Result review adds capture after failure only for
-    # outputs the command created or changed. This pin covers both contributions' composed descriptions.
+    # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
+    # completed service_teardown=keep tasks also outlive the task. This pin covers both contributions' composed descriptions.
+    # Rolled for #4798: run_script gains the Node-only module_format choice ('esm' -> .mjs, 'commonjs' -> .cjs) and
+    # three description sentences; removing exactly those restores 316712582f….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "5616a38354c302a9e984fa2ca29446ff44a1b224335598ff30770ee1931ead0b"
+        "469aa0b1541fcb57bfb90dad302d61b3cdb5b63eede5f83cfc7fc37b2201fce1"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -143,17 +146,18 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
         schema["parameters"]["properties"]["outputs"]["description"] = (
             "Generated file paths to copy/register into the task artifact store after success."
         )
+    original[1]["parameters"]["properties"].pop("module_format")  # #4798's addition, like env_from_settings
     original[1]["description"] = (
         "Run a short task-scoped temporary script with a declared interpreter. "
         "Use for multi-line diagnostics or harness helpers; generated script files live under the task drive. "
         "The underlying command result echoes the resolved cwd."
     )
     # The reconstruction keeps run_command's CURRENT description (the 2A background-child
-    # sentence and its local-POSIX limit, the process-stop fact of audit 08.11 item 12), so this
+    # sentence and its local-POSIX limit, the service_teardown=keep clause, the process-stop fact of audit 08.11 item 12), so this
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "626c01b93f859e8487d972665c5aed91fce33dd52f35b523ecfae59a7cdc2186"
+        "5a787f4e06fc55a5d659e2fd924b796e498fa28785536e5a252d49b36aaa8598"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

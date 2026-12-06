@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { composerMarkup, createPlusMenu } from '../modules/composer.js';
 import { applyPayload } from '../modules/i18n.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -65,6 +66,8 @@ test('"+" stands where the paperclip stood; the voice and chips slots are empty,
     const plus = tag(/<button class="chat-plus-btn[ "][^>]*>/);
     for (const attr of ['ui-hit-area', 'id="chat-plus"', 'type="button"', 'data-composer-plus', 'aria-label="More actions"',
         'aria-haspopup="menu"', 'aria-expanded="false"']) assert.ok(plus.includes(attr), attr);
+    const plusBody = markup.slice(markup.indexOf(plus) + plus.length).split('</button>', 1)[0].trim();
+    assert.equal(plusBody, fluentIcon('add', 18, 'regular'));
     assert.doesNotMatch(markup, /chat-attach-btn|id="chat-attach"/, 'no paperclip beside it');
     assert.match(markup, /<span class="chat-voice-slot" data-composer-voice hidden><\/span>/);
     assert.match(markup, /<span class="chat-composer-chips" data-composer-chips hidden><\/span>/);
@@ -85,7 +88,7 @@ const KIMI = 'moonshotai/kimi-k3';
 const COGNITION = { context_mode: 'max', subagents_mode: 'auto', effort_range: { min: 'low', recommended: 'high', max: 'max' } };
 
 /* A Project room whose Model capsule can be worked: its saves wait in `saves` to be answered (`reply`), the recent
-   models are the rows its sheet offers, and `pick(model)` presses one of them as a pointer would. */
+   models are the rows its sheet offers, and `pick(model)` presses one of them as a pointer would (null: Main's row). */
 function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA, use_local: false }, staged = null } = {}) {
     const saves = [];
     const history = [];  // the rows the room's next history read answers with
@@ -111,8 +114,8 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         for (const fn of capsule.querySelector('.chat-model-head').listeners.get('click')) fn({ detail: 1 });
         await tick(); await tick();  // the sheet's own read of the recent models
         const list = document.body.children.find((made) => made.classList.contains('model-sheet')).querySelector('.model-sheet-list');
-        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === `route|${model}`);
-        assert.ok(row, `a row for ${model}`);
+        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === (model ? `route|${model}` : 'main'));
+        assert.ok(row, `a row for ${model || 'Main'}`);
         for (const fn of list.listeners.get('click')) fn({ target: { closest: (selector) => (selector === '.chat-model-row' ? row : null) } });
     };
     const press = (text) => {
@@ -123,8 +126,8 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     };
     const type = (text) => { input.value = text; for (const listener of input.listeners.get('input') || []) listener({ target: input }); };
     const reply = (index, body, ok = true, status = 200) => saves[index].resolve({ ok, status, json: async () => body });
-    const saved = (index, model, token) => reply(index, { ok: true, project_id: 'p7', model_choice: { kind: 'model', model, use_local: false },
-        previous_model_choice: own, choice_token: token });
+    const saved = (index, model, token) => reply(index, { ok: true, project_id: 'p7',
+        model_choice: model ? { kind: 'model', model, use_local: false } : { kind: 'main' }, previous_model_choice: own, choice_token: token });
     const fire = (event, message) => { for (const fn of handlers[event] || []) fn(message); };
     // The host's saved row of the `n`-th frame this room sent, taken as new work or not; `delivered: false` is a row a
     // host process took and ended with (neither dispatch fact).
@@ -231,6 +234,53 @@ test('after a pick of another model Send and the empty field say the next messag
         assert.deepEqual([r.frames.at(-1).new_work, said()], ['token-sol', ORDINARY]);
         r.echo(r.frames.length);  // a repeated row without the mark is no second word
         assert.deepEqual(said(), ORDINARY);
+    } finally { r.close(); }
+});
+
+/* A room that follows Main (Sol) pins Sol, the model it runs already: Send stays an ordinary one. */
+async function pinnedSol() {
+    const r = modelRoom({ own: { kind: 'main' } });
+    await r.pick(SOL);
+    r.saved(0, SOL, 'token-sol');
+    await tick(); await tick();
+    assert.equal(r.send.textContent, 'Send', 'the pin moved no model');
+    return r;
+}
+const mainOnKimi = (r, choice) => r.instance.hydrateStateSnapshot({ ...r.state(choice), main_route: { model: KIMI, use_local: false } });
+
+for (const words of ['', 'start the report']) {
+    test(`a room pinned to the model Main had says New task for the one Main moved to, ${words ? 'its own message in between' : 'nothing sent from this window'}`, async () => {
+        // Work may run on the pin without a word from here (`start_task`, another window): the room's saved model decides.
+        const r = await pinnedSol();
+        try {
+            if (words) { r.press(words); await tick(); }
+            mainOnKimi(r, { kind: 'model', model: SOL, use_local: false });
+            assert.deepEqual([r.value(), r.send.textContent], ['gpt-6.1-sol', 'Send'], 'Main\'s move is not the room\'s');
+            await r.pick(KIMI);
+            r.saved(1, KIMI, 'token-kimi');
+            await tick(); await tick();
+            assert.deepEqual([r.send.textContent, r.send.title], ['New task', 'Send as a new task on kimi-k3']);
+            r.press('and this on Kimi');
+            await tick();
+            assert.deepEqual([r.frames.at(-1).content, r.frames.at(-1).new_work], ['and this on Kimi', 'token-kimi']);
+        } finally { r.close(); }
+    });
+}
+
+test('back to following Main on the model it had, a follow-up after Main moved is an ordinary message', async () => {
+    // No model was picked here since the first message went: its work is the follow-up's, and only new work takes Kimi.
+    const r = await pinnedSol();
+    try {
+        r.press('start the report');
+        await tick();
+        await r.pick(null);
+        r.saved(1, null, 'token-main');
+        await tick(); await tick();
+        mainOnKimi(r, { kind: 'main' });
+        assert.deepEqual([r.value(), r.send.textContent], ['kimi-k3', 'Send']);
+        r.press('and add the totals');
+        await tick();
+        assert.deepEqual([r.frames.at(-1).content, r.frames.at(-1).new_work], ['and add the totals', undefined]);
     } finally { r.close(); }
 });
 

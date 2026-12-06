@@ -283,3 +283,65 @@ def test_a_delegated_plan_thread_on_a_minted_root_is_ephemeral_from_the_thread_f
             "thread_id": "thread-1"}
         assert created[-1]["scope"] == {
             "kind": "project", "root": "/w/copy", **(scope if allowed else {})}
+
+
+@pytest.mark.parametrize("start", ["fresh", "replay"])
+def test_a_minted_roots_start_refused_at_its_folder_claim_says_it_never_ran_only_when_it_is_new(tmp_path, monkeypatch,
+                                                                                                start):
+    """A writer's private copy is host-minted, so its start resolves no registration (``scope.ephemeral``); an
+    unanswered release that reaches its folder between that resolution and the claim refuses it there. A new start,
+    recorded nowhere and sent nowhere, says it definitely never ran and that its working folder was not prepared, and
+    the child it started ends unrun at $0 with that cause, never a paid wake. A replay refused at the same claim keeps
+    its pending token: its refusal cannot disprove that the first POST was sent."""
+    from ouroboros import delegate_workspace_hold as hold
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.agent_dispatch import executor_blocked_outcome
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.subagent_worktrees import _put_record
+    from ouroboros.subagents import SubagentExecutorResolution
+    from ouroboros.tools import delegate
+    from tests.test_delegate_continuation import _start as _stub_start
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))  # this test's own copy registry
+    _put_record({"path": str(tmp_path.parent / f"wt-{tmp_path.name}")}, tmp_path / "data")  # a host-minted copy
+    resolved, refuse = [], [False]
+    real_resolve, real_fence = delegate.resolve_for_start, hold.fence_refusal
+    monkeypatch.setattr(delegate, "resolve_for_start", lambda *a, **k: resolved.append(real_resolve(*a, **k))
+                        or resolved[-1])
+    monkeypatch.setattr(hold, "fence_refusal", lambda *a, **k: (
+        ("registration_unconfirmed", "An earlier release of this folder is unanswered.") if refuse[0]
+        else real_fence(*a, **k)))
+    token = ""
+    if start == "replay":  # the first POST's answer is lost: its invocation stays pending, its outcome unknown
+        _request, lost, _ctx, calls = _stub_start(tmp_path, monkeypatch, acting=True, run_id="run-late",
+                                                  start_error=ClaudexorUnavailable("daemon_unreachable", "lost"))
+        token = lost["pending_invocation_id"]
+        assert len(calls) == 1 and custody.invocation_record(tmp_path, token)["state"] == "pending", lost
+    refuse[0] = True
+    _request, payload, _ctx, calls = _stub_start(tmp_path, monkeypatch, acting=True, run_id="run-never",
+                                                 **({"prompt": "", "start_kwargs": {"retry_of": token}} if token else {}))
+    assert payload["reason"] == "registration_unconfirmed", payload
+    if start == "replay":
+        assert (payload["pending_invocation_id"], calls) == (token, []), "refused before its replay was sent"
+        assert not {"definitely_unrun", "workspace_unprepared"} & set(payload), "a replay cannot disprove its send"
+        assert custody.invocation_record(tmp_path, token)["state"] == "pending"
+        from ouroboros.delegate_start_claims import PENDING_START_RETRY, claim_refusal_fields
+
+        stamped = {"reason": "registration_busy", "detail": "busy", "definitely_unrun": True, "workspace_unprepared": True}
+        assert claim_refusal_fields(stamped, token) == ("registration_busy", "busy", {
+            "pending_invocation_id": token, "retry_hint": PENDING_START_RETRY}), "however stamped, a replay keeps neither"
+        return
+    *_registration, ephemeral, resolution = resolved[-1]
+    assert (ephemeral, resolution, calls) == (True, None, []), "a minted copy resolved no registration; nothing sent"
+    assert (payload["definitely_unrun"], payload["workspace_unprepared"]) == (True, True), payload
+    assert "pending_invocation_id" not in payload and not [
+        row for row in custody.custody_rows(tmp_path) if row.get("type") == custody.START_REQUESTED]
+    refused = delegate.delegate_result(payload)
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_k: refused)
+    monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives", lambda _selected: [{"subagent_id": "b"}])
+    child, task = type("Child", (), {"task_id": "child"})(), {"configured_subagent": {"selected_subagent_id": "a"}}
+    assert subagent_bootstrap._pre_start_leaf(child, task, {}) == "", "a definite refusal: the child ends unrun"
+    text, usage = executor_blocked_outcome(SubagentExecutorResolution("harness", "blocked", reason=payload["reason"]),
+                                           availability=task["subagent_availability"], task_id="child")
+    assert ("could not prepare its working folder (registration_unconfirmed), so no request to start its model was "
+            "sent") in text and usage["reason_code"] == "subagent_workspace_unprepared", (text, usage)

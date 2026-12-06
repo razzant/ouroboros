@@ -215,6 +215,26 @@ def test_delete_failure_stays_fenced_with_visible_error(tmp_path, isolated_proje
     assert isolated_project_queue.broadcasts[-1] == ("stuck", project["chat_id"])
 
 
+def test_bindings_the_store_cannot_read_fail_the_deletion_instead_of_tombstoning_over_a_running_task(
+        tmp_path, isolated_project_queue):
+    """A queued task bound to the room (its row's own copy names no Project) keeps the deletion fenced while the
+    bindings cannot be read now: unavailable is never "nothing bound". Readable again, the census finds it."""
+    from ouroboros.projects_registry import (begin_project_deletion, bind_task_to_project, create_project,
+                                             get_reserved_project)
+    from tests._bindings import break_bindings, heal_bindings
+
+    project = create_project(tmp_path, "busy-room", name="Busy room")
+    bind_task_to_project(tmp_path, "bound-root", "busy-room", origin={"absent": "system"})
+    isolated_project_queue.pending.append({"id": "bound-root"})  # the binding is the only membership fact
+    begin_project_deletion(tmp_path, "busy-room")
+    break_bindings(tmp_path)
+    isolated_project_queue.lifecycle.run_project_deletion(tmp_path, "busy-room", project["chat_id"])
+    row = get_reserved_project(tmp_path, "busy-room")
+    assert row["lifecycle"] == "deleting" and "StoreMigrating" in row["delete_error"]
+    heal_bindings(tmp_path)
+    assert isolated_project_queue.lifecycle._live_project_task_ids(tmp_path, "busy-room") == ["bound-root"]
+
+
 def test_supervisor_retries_deleting_project_with_prior_error(
     tmp_path, isolated_project_queue, monkeypatch,
 ):

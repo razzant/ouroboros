@@ -534,6 +534,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     if decision_id.split(":", 1)[0] == "model_wait":
         from ouroboros.gateway.task_model_wait import answer_model_wait_decision
 
+        if source != "web":  # a relayed tap never saw what a server engine would receive: it confirms none of it
+            body = {key: value for key, value in body.items() if key != "recipient_confirmation"}
         return await answer_model_wait_decision(drive_root, body, request=request)  # its saved choice's origin
     if decision_id.split(":", 1)[0] == "card":  # its own fields (values) and its own per-press semantics
         from ouroboros.gateway.card_decision import answer_card_decision

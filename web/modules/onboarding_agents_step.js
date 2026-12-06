@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
 import { harnessIdentityMarkup } from './harness_presentation.js';
@@ -24,6 +24,9 @@ const REVIEW_CAPABLE_AGENT_HARNESSES = new Set(['claude', 'codex', 'cursor']);
 // transport blip into a proven cancel; anything longer stops being a blip.
 const LOGIN_RELEASE_RETRIES = 2;
 const LOGIN_RELEASE_RETRY_MS = 600;
+
+// A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
+// it stands for a draft edited while it was out, and only a status change or Retry asks again.
 
 // The three rungs, in the owner's own logic. `tone` is the one-word verdict the
 // eye lands on first; `title` is the action; `body` is the honest consequence.
@@ -166,7 +169,7 @@ export function onboardingSettingsDraft({
         LOCAL_MODEL_SOURCE: clean(state.localSource),
         LOCAL_MODEL_FILENAME: clean(state.localFilename),
         LOCAL_MODEL_CONTEXT_LENGTH: Number(state.localContextLength || 0),
-        LOCAL_MODEL_N_GPU_LAYERS: Number(state.localGpuLayers || 0),
+        LOCAL_MODEL_N_GPU_LAYERS: String(state.localGpuLayers ?? '').trim() === '' ? -1 : Number(state.localGpuLayers),
         LOCAL_MODEL_CHAT_FORMAT: clean(state.localChatFormat),
         LOCAL_ROUTING_MODE: clean(state.localSource)
             ? (clean(state.localRoutingMode) || 'cloud') : 'cloud',
@@ -179,6 +182,21 @@ export function onboardingSettingsDraft({
         ...(state.modelProcessingPreferences !== undefined ? { [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences } : {}),
         OUROBOROS_RUNTIME_MODE: clean(state.runtimeMode) || 'advanced',
     };
+}
+
+/** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
+ *  a draft names it untouched in `propose_models` until an edit types, picks, adds or removes a Fallback route (the roles
+ *  editor's `route`). From then on its text is the owner's, that very label included; it is never told by the text. */
+export const keptLocalFallback = (state) => (state.localFallbackOnly === true ? ['OUROBOROS_MODEL_FALLBACKS'] : []);
+
+/** While it is kept, the Fallback shown is what the server reads from the choice (server_runtime.local_fallback_only):
+ *  Main's local label while the Fallback lane runs local (`localOn`), the saved blank once it does not, never a key's
+ *  default. `adopt(patch)` puts a changed one into the shown roles editor. */
+export function followKeptFallback(state, localOn, adopt) {
+    if (state.localFallbackOnly !== true) return;
+    const main = String(state.mainModel || '').trim();
+    const value = main && localOn ? (main.endsWith(' (local)') ? main : `${main} (local)`) : '';
+    if (value !== state.fallbackModel) adopt({ OUROBOROS_MODEL_FALLBACKS: (state.fallbackModel = value) });
 }
 
 export const UNCONFIRMED_COMPLETION_TEXT =
@@ -234,6 +252,8 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
                 // already landed. Both spellings are read so a stored or proxied
                 // older body is not silently dropped.
                 stage: String(body.post_commit_failed || body.stage || ''),
+                // What a server engine would receive, to confirm on the same Start (remote_recipients).
+                ...(body.recipients && typeof body.recipients === 'object' ? { recipients: body.recipients } : {}),
             },
         };
     }
@@ -613,6 +633,7 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
  * @param {Function} [options.onChange]   called with the connected harness list
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
+ * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
  * @param {Function} [options.onSubagentsChange] receives the editable canonical list
  * @param {object}   [options.providerProfiles] setup-contract provider names
  * @returns {object} controller
@@ -625,6 +646,7 @@ export function createAgentsStep({
     onChange = () => {},
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
+    heldPreview = () => null,
     onSubagentsChange = () => {}, readApiCatalog, apiCatalogAllowed, supportsScopes,
     providerProfiles = {},
     onSetupPreview = () => {},
@@ -645,6 +667,7 @@ export function createAgentsStep({
         accountChoice: {},
         previewAppliedSignature: '',
         previewPending: false,
+        previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
     };
@@ -703,10 +726,13 @@ export function createAgentsStep({
         baseline: 'generated',
     });
 
+    // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
+    const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
+
     function previewRequest({ includeVisibleRoster = false } = {}) {
         return {
             ...(previewPayload() || {}),
-            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting } : {}),
+            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting, ...assignmentGuard() } : {}),
             ...subscriptionDeclaration({
                 connected: state.connected,
                 skipPresets: state.skipPresets,
@@ -724,12 +750,24 @@ export function createAgentsStep({
         const signature = JSON.stringify(payload);
         if (!force && signature === state.previewAppliedSignature && subagents.loaded) return true;
         state.previewPending = true;
+        state.previewRetryAfter = null;
         state.previewFailure = null;
         const generation = ++state.previewGeneration;
         onPreviewStatus();
         try {
-            const response = await previewTransport(payload);
+            let response = await previewTransport(payload);
             if (state.disposed || generation !== state.previewGeneration) return false;
+            // A different compiled draft supplies proposals only. Ask once for the held draft, keeping the same
+            // generation, and adopt the original proposals only together with a roster and limits for that draft.
+            const held = heldPreview(payload, response);
+            if (held) {
+                const final = await previewTransport(held);
+                if (state.disposed || generation !== state.previewGeneration) return false;
+                if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
+                    throw new Error('Setup suggestions no longer match the models shown. Try again.');
+                }
+                response = { ...final, model_settings: response.model_settings };
+            }
             const result = replaceReviewers ? subagents.applyOwnerPreview(response)
                 : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
             if (!result.applied) {
@@ -742,20 +780,34 @@ export function createAgentsStep({
             state.previewAppliedSignature = currentPreviewSignature();
             return true;
         } catch (error) {
-            if (state.disposed || generation !== state.previewGeneration) return false;
-            state.previewFailure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
+            if (state.disposed) return false;
+            const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error) };
+            // A refusal that settles after a model edit is dropped and the edited draft asked again, unless the engine did
+            // not answer: that one stands for the edited draft too (engineUnanswered), and nothing is asked on its account.
+            const standing = generation !== state.previewGeneration;
+            if (standing && (state.previewRetryAfter !== generation || !engineUnanswered(failure.code))) return false;
+            if (standing) state.previewRetryAfter = null;
+            state.previewFailure = failure;
             subagents.setPreviewFailure(error);
+            if (standing) onPreviewStatus();
             return false;
         } finally {
             if (generation === state.previewGeneration) {
                 state.previewPending = false;
                 if (!state.disposed) onPreviewStatus();
+            } else if (!state.disposed && state.previewRetryAfter === generation) {
+                state.previewRetryAfter = null;
+                if (isVisible()) void refreshSubagentsPreview();
             }
         }
     }
 
-    function invalidateGeneratedPreview() {
+    function invalidateGeneratedPreview({ refresh = false } = {}) {
+        // Never adopt roster/limits calculated from the old draft. An edit while a preview was in flight asks once more
+        // when it settles, unless a newer preview, another kind of draft edit or an engine that did not answer stands.
+        if (!refresh) state.previewRetryAfter = null;
+        else if (state.previewPending) state.previewRetryAfter = state.previewGeneration;
         state.previewGeneration += 1;
         state.previewAppliedSignature = '';
         state.previewPending = false;
@@ -971,6 +1023,9 @@ export function createAgentsStep({
         adoptCatalog: subagents.adoptCatalog, adoptSources: subagents.adoptSources, refreshCatalogs: subagents.refreshCatalogs,
         resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
+        get seats() { return subagents.seats; },  // each reviewer's seat, from the editor's rows and its one preview
+        get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
+        reloadSavedAgents() { subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },
         get allowEmptyReviewPool() { return subagents.allowEmptyReviewPool; },
         setProcessingPreference(value) { subagents.setProcessingPreference(value); },
         /** Re-derive the provider list after the owner edits Accounts. */

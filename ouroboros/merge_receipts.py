@@ -60,7 +60,10 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import review_ledger
+from ouroboros.review_state import review_participation
 from ouroboros.review_doctrine import public_commit_landings
+from ouroboros.review_execution_projection import commit_preflight_fact, commit_preflight_words
+from ouroboros.review_projection import merge_panel_words, panel_observations
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
 from ouroboros.update_qualification import commit_summary, merge_qualification
@@ -483,11 +486,12 @@ def review_settlement_words(receipts: List[Dict[str, Any]], room_id: Optional[st
         pr = f"PR #{receipt['number']}" if receipt.get("number") else "PR (number unrecorded)"
         settlement = f", {revision} at settlement" if revision is not None else ""
         label, sentence = coverage_reading(receipt)
+        detail = " ".join(filter(None, (label + "." if label else "", sentence)))
         lines.append(f"{location}{pr} was already merged as "
             f"{outcome.get('merge_sha') or 'unrecorded commit'} at {outcome.get('merged_at') or 'unrecorded time'} "
             f"(receipt revision {receipt.get('revision', 'unrecorded')}; "
-            f"review revision {review.get('revision', 'unrecorded')} at merge{settlement}). {sentence or label + '.'} "
-            f"Coverage: {(receipt.get('coverage') or {}).get('status', 'unknown')}.")
+            f"review revision {review.get('revision', 'unrecorded')} at merge{settlement}). {detail} "
+            f"Coverage: {_read_coverage(receipt).get('status', 'unknown')}.")
     return lines
 
 
@@ -539,17 +543,27 @@ def load_review_record(drive_root: Any, record_id: str) -> Optional[Dict[str, An
         raise TypeError(f"the review record is a {type(record).__name__}, not a mapping")
     subject, verdict, panel = (record.get(key) if isinstance(record.get(key), dict) else {}
                                for key in ("subject", "verdict", "panel"))
+    current_models, answers = panel_observations(record)
+    panel = {**panel, **current_models}
+    if "additional_seats" not in panel and isinstance(panel.get("assigned"), list) and isinstance(panel.get("additional"), list):
+        # Written before the counted seats and the advisers were counted apart (``seats`` held both): its rosters do.
+        panel.update(seats=len(panel["assigned"]), additional_seats=len(panel["additional"]))
     questions = verdict.get("per_question") if isinstance(verdict.get("per_question"), dict) else {}
     landed = [{key: row[key] for key in _PORTABLE_LANDING} for row in public_commit_landings(record)]
     return {"record_id": str(record.get("record_id") or record_id),
             "revision": record.get("revision") if isinstance(record.get("revision"), int) else None,
             "state": str(record.get("state") or "unknown"),
+            "participation": review_participation(record),
             "subject": {"root_kind": str(subject.get("root_kind") or ""), "root": str(subject.get("root") or ""),
                         "kind": str(subject.get("kind") or ""), "base": _sha(subject.get("base")),
-                        "head": _sha(subject.get("head")), "tree_sha": _sha(subject.get("tree_sha"))},
+                        "head": _sha(subject.get("head")), "tree_sha": _sha(subject.get("tree_sha")),
+                        **({"diff_sha": digest} if (digest := _diff_digest(subject.get("diff_sha"))) else {})},
             "verdict": {"aggregate": str(verdict.get("aggregate") or "unknown"),
                         "per_question": {str(q): str(v) for q, v in questions.items()}},
-            "panel": {"seats": _count(panel.get("seats")), "distinct_models": _count(panel.get("distinct_models"))},
+            "panel": {"seats": _count(panel.get("seats")), "distinct_models": _count(panel.get("distinct_models")),
+                      **{k: _count(panel[k]) for k in ("additional_seats", "observed_unknown_seats") if k in panel},
+                      **answers},
+            **({"preflight": commit_preflight_fact(record)} if record.get("surface") == "commit_gate" else {}),
             **({"commit_landings": landed} if landed else {})}
 
 
@@ -562,7 +576,12 @@ def _count(value: Any) -> Any:
 
 def record_approves(record: Optional[Dict[str, Any]]) -> bool:
     """A record reads green only once settled with an aggregate PASS (a fact, never a gate)."""
-    return bool(record) and record.get("state") == "settled" and (record.get("verdict") or {}).get("aggregate") == "PASS"
+    return bool(record and record.get("state") == "settled" and (record.get("verdict") or {}).get("aggregate") == "PASS"
+                and review_participation(record) == "answered")
+
+
+def _diff_digest(value: Any) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else ""
 
 
 def landing_relation(record: Dict[str, Any], head_sha: str) -> tuple:
@@ -596,6 +615,9 @@ def review_coverage(declared: Optional[Dict[str, Any]], observed: List[Dict[str,
     Every gap is named, never filled: a committed ``base..head`` record covers its head; an
     index/worktree record only through its exact landing of this head (``landing``), else its
     kind is a gap whatever its ``subject.head``; a declaration stays one even beside completed tasks.
+    Different commit ids alone show no other code (``reviewed_head_differs``, unknown until the
+    trees compare in ``_coverage``), and a declared ``delta`` scope stays ``delta_only`` with those
+    head facts as its gaps, never whole-PR coverage.
     """
     gaps = [f"review_task_{row['status'] or 'unknown'}:{index}"
             for index, row in enumerate(observed) if row.get("status") != "completed"]
@@ -612,23 +634,25 @@ def review_coverage(declared: Optional[Dict[str, Any]], observed: List[Dict[str,
         return {"status": "not_declared", "gaps": gaps + ["no_review_declared"]}
     else:
         reviewed = _sha(declared.get("reviewed_head_sha"))
-    if not record and declared.get("scope") == "delta":
-        status = "delta_only"  # a delta review never certifies the whole PR
-    elif landing:
+    if landing:
         status = "covers_head" if landing == "same" else "changes_after_review"
     elif record and not committed:
         status = "unknown"
     elif not reviewed:
         status = "unknown"
         gaps.append("reviewed_head_not_recorded" if record else "reviewed_head_not_declared")
-    elif head_sha and (head_sha.startswith(reviewed) or reviewed.startswith(head_sha)):
-        status = "covers_head"
+    elif not (_FULL_SHA_RE.fullmatch(reviewed) and _FULL_SHA_RE.fullmatch(head_sha)):
+        status = "unknown"
+        gaps.append("reviewed_head_comparison_unavailable")
     else:
-        status = "changes_after_review"
+        status = "covers_head" if head_sha == reviewed else "unknown"
+        gaps += [] if head_sha == reviewed else ["reviewed_head_differs"]
     if not record:
         gaps.append("no_host_observed_review_record")
     if status == "covers_head" and gaps:
         status = "unknown"
+    if (declared or {}).get("scope") == "delta":
+        status = "delta_only"  # a delta review never certifies the whole PR; the head facts stay its gaps
     return {"status": status, "gaps": gaps, **({"landing": landing} if landing else {})}
 
 
@@ -689,7 +713,7 @@ def outcome_note(receipt: Dict[str, Any]) -> str:
 def public_block(receipt: Dict[str, Any]) -> str:
     """The cleaned PR-body block: typed facts only — no task ids, paths, accounts or prompts."""
     review, outcome = receipt.get("review") or {}, receipt.get("outcome") or {}
-    declared, coverage = review.get("declared") or {}, receipt.get("coverage") or {}
+    declared, coverage = review.get("declared") or {}, _read_coverage(receipt)
     observed, record = review.get("host_observed") or [], review.get("record") or {}
     note = outcome_note(receipt)
     lines = [f"<!-- ouroboros:merge-receipt {receipt['receipt_id']} -->", "### Ouroboros merge receipt", "",
@@ -702,16 +726,24 @@ def public_block(receipt: Dict[str, Any]) -> str:
     current = receipt.get("observed_after") or receipt.get("observed_before") or {}
     lines.append(f"- Observed PR head `{current.get('head_sha') or 'unavailable'}`, "
                  f"base `{current.get('base_sha') or 'unavailable'}`")
+    participation = review_participation(record)
     if record:
         subject, verdict, panel = (record.get(key) or {} for key in ("subject", "verdict", "panel"))
         questions = ", ".join(f"{q} {v}" for q, v in (verdict.get("per_question") or {}).items())
-        lines.append(f"- Review record (host review ledger): `{subject.get('kind') or 'unknown'}` subject, "
+        lines.append(f"- Review record (host review ledger): `{subject.get('kind') or 'unknown'}` subject"
+                     + (" prepared" if participation != "answered" else "") + ", "
                      f"head `{subject.get('head') or 'not recorded'}`, base `{subject.get('base') or 'not recorded'}`, "
                      f"tree `{subject.get('tree_sha') or 'not recorded'}`; verdict "
                      f"**{verdict.get('aggregate') or 'unknown'}**" + (f" ({questions})" if questions else "")
                      + ("" if record.get("state") == "settled" else f", record {record.get('state') or 'unknown'}")
-                     + f"; panel {panel.get('seats', 'unknown')} seats, "
-                     f"{panel.get('distinct_models', 'unknown')} distinct models")
+                     + f"; {merge_panel_words(panel)}")
+        if participation != "answered":
+            lines.append(f"- {_PARTICIPATION_WORDS[participation]}.")
+        if subject.get("kind") == "index" or "preflight" in record:
+            lines.append(f"- Commit preflight: {commit_preflight_words(record)}.")
+        if digest := _diff_digest(subject.get("diff_sha")):
+            name = "Reviewed" if participation == "answered" else "Prepared"
+            lines.append(f"- {name} diff digest: `{digest}` (review input, not a comparison of diffs)")
     if declared:
         lines.append(f"- Declared review: head `{declared.get('reviewed_head_sha') or 'not stated'}`, "
                      f"base `{declared.get('reviewed_base_sha') or 'not stated'}`, "
@@ -720,16 +752,25 @@ def public_block(receipt: Dict[str, Any]) -> str:
     elif not record:
         lines.append("- ⚠️ **No review was declared for this merge.**")
     done = sum(1 for row in observed if row.get("status") == "completed")
-    lines += [f"- Host-observed review tasks: {done} completed of {len(observed)} named",
-              f"- Coverage: **{coverage.get('status', 'unknown')}**"
+    if observed:
+        lines.append(f"- Host-observed review tasks: {done} completed of {len(observed)} named")
+    if coverage.get("tree_relation") == "same":
+        name = "reviewed" if participation == "answered" else "prepared"
+        lines.append(f"- Merged tree matches the {name} tree. This comparison alone does not establish diff coverage.")
+    lines += [f"- Coverage: **{coverage.get('status', 'unknown')}**"
+              + (f" (declared scope; record subject: {coverage['record_relation']})" if "record_relation" in coverage else "")
               + (f" (through the review record's landing of this head: {coverage['landing']} tree)"
                  if coverage.get("landing") else "")
               + (f" — gaps: {', '.join(g.split(':')[0] for g in coverage.get('gaps') or [])}" if coverage.get("gaps") else ""),
               f"- CONTRIBUTING checklist in this PR: {review.get('contributor_evidence', 'absent')}",
               "- A review record is evidence, not approval; merges from a shell or the web UI leave no receipt.",
               "<!-- /ouroboros:merge-receipt -->"]
-    if receipt.get("qualification"):
-        lines.insert(-1, commit_summary(receipt["qualification"]))
+    if qualification := receipt.get("qualification"):
+        submitted = qualification.get("review") or {}
+        declared_only = not record and submitted.get("relation") == "covers_head"
+        if declared_only:
+            qualification = {**qualification, "review": {**submitted, "relation": "unknown"}}
+        lines.insert(-1, commit_summary(qualification).rsplit("\n", 1)[0] if declared_only else commit_summary(qualification))
     if receipt.get("commit_receipt") == "no_merge_commit_for_rebase":
         lines.insert(-1, "- Rebase creates no merge commit; this receipt is retained in the PR and task only.")
     return "\n".join(lines)
@@ -738,40 +779,80 @@ def public_block(receipt: Dict[str, Any]) -> str:
 def upsert_body(body: str, block: str) -> str:
     """Replace any earlier receipt block, keep every other byte of the body, append this one."""
     body = str(body or "")
-    if _BODY_BLOCK_RE.search(body):
-        first = True
-
-        def replace(match: Any) -> str:
-            nonlocal first
-            result = block if first else ""
-            first = False
-            return result
-
-        return _BODY_BLOCK_RE.sub(replace, body)
-    return body + ("\n\n" if body else "") + block + "\n"
+    blocks = iter((block,))
+    updated, replaced = _BODY_BLOCK_RE.subn(lambda _: next(blocks, ""), body)
+    return updated if replaced else body + ("\n\n" if body else "") + block + "\n"
 
 
-# The card's head says a short coverage label unless the review passed exactly what merged; a sentence that says
-# more than the label is the row's second line, inside the card's Details (DESIGN principle 7, owner 04.11 1A).
-# A label names a known state: no review declared, only the latest changes reviewed, other code than the reviewed
-# tree as earlier code (DESIGN "Reviews inside task cards", owner 29.10 A), a named review that sent nobody as not
-# reviewed whatever the trees; every other gap leaves the coverage unknown, which a gap's sentence need not repeat.
+# The card head labels known coverage states: no declaration, declared delta, earlier tree, refusal before
+# dispatch, or the verdict. A gap that does not establish one leaves coverage unknown. When a label needs
+# explaining, the longer sentence goes into Details (DESIGN principle 7, owner 04.11 1A; "Reviews inside
+# task cards", owner 29.10 A). A PASS covering exactly what merged needs no warning label.
 _EARLIER, _UNKNOWN = "earlier version reviewed", "review coverage unknown"
 _REJECTED, _NO_VERDICT = "review rejected it", "no review verdict"
-_UNDECLARED, _LATEST_ONLY = "no review declared", "only latest changes reviewed"
+_UNDECLARED, _LATEST_ONLY = "no review declared", "declared review scope: latest changes only"
 _REFUSED = "not reviewed: refused before sending"
+_PARTICIPATION_WORDS = {"refused": _REFUSED, "paused": "review paused before sending", "prepared": "review prepared but not sent",
+                        "sent": "review sent, no readable answer recorded", "unknown": "review dispatch unconfirmed"}
 # The coverage gap a card says when several are named, first match wins (codes: ``review_coverage``,
 # ``_recompute_coverage``): earlier code, then what the review read, the record, the base, its named tasks; any
 # other gap is an unrecorded fact.
 _GAP_WORDS = (
-    ({"merged_tree_differs_from_reviewed_head", "merged_head_differs"},
+    ({"merged_tree_differs_from_reviewed_head"},
      _EARLIER, "This review was for earlier code; it does not cover {what}."),
+    ({"merged_head_differs"}, _UNKNOWN, "GitHub reported a different PR head."),
     ({"subject_kind_not_committed"}, _UNKNOWN, "The review read uncommitted files."),
     ({"reviewed_head_not_recorded", "reviewed_head_not_declared"}, _UNKNOWN,
      "The review did not record which version it read."),
     ({"no_host_observed_review_record"}, _UNKNOWN, "A review was declared; Ouroboros holds no record of it."),
     ({"reviewed_base_differs", "base_changed_since_review"}, _UNKNOWN, "The review read it against a different base."),
+    ({"reviewed_head_differs"}, _UNKNOWN, "The reviewed head is another commit."),
+    ({"reviewed_landing_differs"}, _UNKNOWN, "The PR head landed under this review with another tree than it read."),
 )
+
+
+def _read_coverage(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Project saved comparisons without promoting a request or its declaration to a review of the merge."""
+    coverage = dict(receipt.get("coverage") or {})
+    review, outcome = receipt.get("review") or {}, receipt.get("outcome") or {}
+    record, declared = review.get("record") or {}, review.get("declared") or {}
+    gaps = list(coverage.get("gaps") or [])
+    status = coverage.get("status", "unknown")
+    final = outcome.get("status") == "merged"
+    head = outcome.get("observed_head_sha") if final else (
+        receipt.get("observed_after") or receipt.get("observed_before") or {}).get("head_sha")
+    tree = _sha(outcome.get("merge_tree"))
+    source = _sha((record.get("subject") or {}).get("tree_sha")) if record else (
+        _head_tree(receipt) if _FULL_SHA_RE.fullmatch(str(head or "")) and head == declared.get("reviewed_head_sha") else "")
+    compared = final and _FULL_SHA_RE.fullmatch(tree) and _FULL_SHA_RE.fullmatch(source)
+    differs = "merged_tree_differs_from_reviewed_head"
+    if compared and tree != source and differs not in gaps:
+        gaps.append(differs)
+    elif differs in gaps and not (compared and tree != source):
+        gaps.remove(differs)
+        if not compared and "tree_comparison_unavailable" not in gaps:
+            gaps.append("tree_comparison_unavailable")
+    if record and declared.get("scope") == "delta":
+        subject = review_coverage(None, review.get("host_observed") or [], head or "", record)
+        status, gaps = subject["status"], list(dict.fromkeys([*gaps, *subject["gaps"]]))
+    if status == "changes_after_review" and not (compared and tree != source) and (
+            final or coverage.get("landing") != "different"):
+        status = "unknown"
+        gap = "reviewed_landing_differs" if coverage.get("landing") == "different" else "reviewed_head_differs"
+        gaps += [] if gap in gaps else [gap]
+    if record and differs in gaps and "reviewed_head_differs" in gaps:
+        status = "changes_after_review"
+    if declared and not record and "no_host_observed_review_record" not in gaps:
+        gaps.append("no_host_observed_review_record")
+    if (declared and not record) or (status == "covers_head" and (gaps or not record)):
+        status = "unknown"
+    if declared.get("scope") == "delta":
+        if record:
+            coverage["record_relation"] = status
+        status = "delta_only"
+    coverage.pop("tree_relation", None)
+    return {**coverage, "status": status, "gaps": gaps,
+            **({"tree_relation": "same"} if record and compared and tree == source else {})}
 
 
 def coverage_reading(receipt: Dict[str, Any]) -> Tuple[str, str]:
@@ -779,53 +860,74 @@ def coverage_reading(receipt: Dict[str, Any]) -> Tuple[str, str]:
     exactly what it covers) and the row's second line (``""`` when the label says it all). The codes stay in the
     receipt, the PR body and the merging agent's tool result. ``{what}`` is what merged, else the head this request
     named."""
-    outcome, coverage = receipt.get("outcome") or {}, receipt.get("coverage") or {}
+    outcome, coverage = receipt.get("outcome") or {}, _read_coverage(receipt)
     record = (receipt.get("review") or {}).get("record") or {}
     what = "what merged" if outcome.get("status") == "merged" else "this head"
     gaps = [str(gap).split(":")[0] for gap in coverage.get("gaps") or ()]
     status = "unknown" if gaps and coverage.get("status") == "covers_head" else coverage.get("status")
     verdict = (record.get("verdict") or {}).get("aggregate") if record.get("state") == "settled" else ""
-    if verdict == "NOT_DISPATCHED":  # no reviewer read any tree, so no tree difference speaks for it
-        return _REFUSED, ""
+    if not record and (receipt.get("review") or {}).get("declared"):
+        scope = "full " if receipt["review"]["declared"].get("scope") == "full" else ""
+        detail = f"A {scope}review was declared; Ouroboros holds no record of it."
+        if "merged_tree_differs_from_reviewed_head" in gaps:
+            detail += " The merged tree differs from the declared head's tree."
+        elif "merged_head_differs" in gaps:
+            detail += " GitHub reported a different PR head."
+        return (_LATEST_ONLY if status == "delta_only" else _UNKNOWN), detail
+    delta = status == "delta_only"
+    status = coverage.get("record_relation", status)
+    participation = review_participation(record)
+    if record and participation != "answered":
+        scope = _LATEST_ONLY + "." if delta else ""
+        head = "The head in the review record is another commit." if "reviewed_head_differs" in gaps else ""
+        return _PARTICIPATION_WORDS[participation], " ".join(filter(None, (scope, head)))
     reading = {
-        # Only a host record can cover a head; a receipt stored before that rule may hold a declaration's.
-        "covers_head": ((_UNKNOWN, "A review was declared; Ouroboros holds no record of it.") if not record
-                        else ("", "The review passed exactly {what}.") if record_approves(record)
+        "covers_head": (("", "The review passed exactly {what}.") if record_approves(record)
                         else (_REJECTED, "") if verdict == "FAIL" else (_NO_VERDICT, "")),
         "changes_after_review": (_EARLIER, "This review was for earlier code; it does not cover {what}."),
-        "delta_only": (_LATEST_ONLY, ""),
         "not_declared": (_UNDECLARED, ""),
     }.get(str(status))
-    for codes, label, sentence in _GAP_WORDS if reading is None else ():
-        if codes & set(gaps):
-            reading = label, sentence
-            break
+    same_tree = coverage.get("tree_relation") == "same"
+    named = next(((label, sentence) for codes, label, sentence in _GAP_WORDS
+                  if codes & set(gaps) and not (same_tree and label == _EARLIER)), None)
+    reading = reading or named
     task = next((gap for gap in gaps if gap.startswith("review_task_")), "")
     if reading is None and task:
         reading = _UNKNOWN, f"A named review task did not complete ({task.removeprefix('review_task_')})."
     label, sentence = reading or (_UNKNOWN, "Whether the review covers {what} is not recorded.")
+    if same_tree and status != "covers_head":
+        sentence = f"The same tree merged. {sentence}".rstrip()
     if verdict == "FAIL" and label != _REJECTED:  # a merge over a failed panel stays loud on the card head (BIBLE P3)
         label = f"{label} · FAIL"
+    if delta:
+        label = f"{_LATEST_ONLY} · {label}" if label else _LATEST_ONLY
+        kind = (record.get("subject") or {}).get("kind") or "unknown"
+        sentence = f"Recorded {kind} review ({verdict or 'no settled verdict'}). {sentence}".rstrip()
     return label, sentence.format(what=what)
 
 
 def coverage_codes(receipt: Dict[str, Any]) -> str:
     """The same coverage in its typed codes, with the review source: the merging agent's tool result."""
-    coverage, review = receipt.get("coverage") or {}, receipt.get("review") or {}
+    coverage, review = _read_coverage(receipt), receipt.get("review") or {}
     record = review.get("record") or {}
     if record:
         source = f"; review source: record, verdict {(record.get('verdict') or {}).get('aggregate') or 'unknown'}" + (
             "" if record.get("state") == "settled" else f" ({record.get('state') or 'unknown'})")
     else:
         source = "; review source: declaration" if review.get("declared") else ""
+    participation = review_participation(record)
+    name = "reviewed" if participation == "answered" else "prepared"
     return (f"review coverage {coverage.get('status', 'unknown')}"
+            + (f"; scope declared delta; record subject {coverage['record_relation']}" if "record_relation" in coverage else "")
+            + (f"; {_PARTICIPATION_WORDS[participation]}" if record and participation != "answered" else "")
+            + (f"; merged tree matches {name} tree" if coverage.get("tree_relation") == "same" else "")
             + (f" ({', '.join(coverage['gaps'])})" if coverage.get("gaps") else "") + source)
 
 
 def card_row_text(receipt: Dict[str, Any], *, codes: bool = False, later_review: Optional[Dict[str, Any]] = None) -> str:
     """The merge's card row: its outcome and coverage label on the first line, the coverage sentence on the next,
     which the card shows below the head (``codes``: the agent's own result, one line with the typed codes)."""
-    outcome, coverage = receipt.get("outcome") or {}, receipt.get("coverage") or {}
+    outcome, coverage = receipt.get("outcome") or {}, _read_coverage(receipt)
     record = (receipt.get("review") or {}).get("record") or {}
     # Green needs observed approval: a settled PASS record covering the merged head.
     loud = "⚠️ " if (coverage.get("status") != "covers_head" or coverage.get("gaps") or no_effect_request(receipt)
@@ -1117,9 +1219,11 @@ def _confirms_over(result: Any, read: Any, stored: Any) -> bool:
 def _coverage(receipt: Dict[str, Any], head_tree: str = "") -> Dict[str, Any]:
     """Coverage of the receipt's recorded facts: it follows the observed subject, never the earlier requested head.
 
-    A bound host record supplies the reviewed base and tree itself; a declaration is compared with ``head_tree``,
-    the tree GitHub reports for the merged head (``""``: not read). Nothing is fetched, so the receipt lock derives
-    a merged receipt's coverage from the commit facts it joined.
+    A bound host record supplies the reviewed base and tree itself; a declaration of the merged head itself is
+    compared with ``head_tree``, the tree GitHub reports for it (``""``: not read), and a declaration of another
+    head has no tree to compare. Only a merged tree other than the reviewed one shows earlier code; with the trees
+    unread, different commit ids stay unknown. Nothing is fetched, so the receipt lock derives a merged receipt's
+    coverage from the commit facts it joined.
     """
     review, requested = receipt.get("review") or {}, receipt.get("requested") or {}
     declared, record = review.get("declared") or {}, review.get("record") or {}
@@ -1137,11 +1241,14 @@ def _coverage(receipt: Dict[str, Any], head_tree: str = "") -> Dict[str, Any]:
             parents = outcome.get("merge_parents") or []
             base = parents[0] if parents and requested.get("method") != "rebase" else ""
             tree = outcome.get("merge_tree")
-            reviewed_tree = _sha(subject.get("tree_sha") if record else head_tree)
-            if not tree or not reviewed_tree:
+            reviewed_tree = _sha(subject.get("tree_sha") if record else (
+                head_tree if _sha(declared.get("reviewed_head_sha")) == head else ""))
+            if not (_FULL_SHA_RE.fullmatch(str(tree or "")) and _FULL_SHA_RE.fullmatch(reviewed_tree)):
                 gaps.append("tree_comparison_unavailable")
             elif tree != reviewed_tree:
                 gaps.append("merged_tree_differs_from_reviewed_head")
+                if coverage["status"] == "unknown" and "reviewed_head_differs" in gaps:
+                    coverage["status"] = "changes_after_review"  # the trees show what the commit ids could not
             coverage["observed_tree"] = tree or ""
             coverage["reviewed_head_tree"] = reviewed_tree
         reviewed_base = _sha(subject.get("base") if record else declared.get("reviewed_base_sha"))
@@ -1156,17 +1263,17 @@ def _coverage(receipt: Dict[str, Any], head_tree: str = "") -> Dict[str, Any]:
         gaps.append("merged_head_differs")
     if coverage["status"] == "covers_head" and gaps:
         coverage["status"] = "unknown"
-    return coverage
+    return _read_coverage({**receipt, "coverage": coverage})
 
 
 def _recompute_coverage(receipt: Dict[str, Any], gh_api: Gh) -> None:
-    """Coverage for this receipt's readback. A commit's tree never changes: the merged head's tree a declaration is
-    compared with is read once, and only while the receipt's coverage lacks it."""
+    """Read a missing tree only for the head the declaration actually names."""
     review, outcome = receipt.get("review") or {}, receipt.get("outcome") or {}
     head_tree, head = _head_tree(receipt), outcome.get("observed_head_sha")
     match = _PR_URL_RE.match(str((receipt.get("repo") or {}).get("url") or ""))
     if (outcome.get("status") == "merged" and review.get("declared") and not review.get("record")
-            and not head_tree and head and match):
+            and not head_tree and _FULL_SHA_RE.fullmatch(str(head or ""))
+            and head == review["declared"].get("reviewed_head_sha") and match):
         result = gh_api(["api", f"repos/{match.group(2)}/{match.group(3)}/commits/{head}",
                          "--hostname", match.group(1)], timeout=30)
         try:

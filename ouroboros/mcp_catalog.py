@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -148,6 +149,12 @@ def note_call(cfg: Any, *, ok: bool, code: str = "", method: str = "") -> None:
 # message, for which the SDK makes its own error ("Session terminated") that no server sent (``http_transport``).
 _HTTP_STANDINS: ContextVar = ContextVar("mcp_http_standins", default=None)
 
+# A notification POST its HTTP transport answered with an error status (#2528): the SDK's post writer
+# swallows its own ``raise_for_status`` error for a notification and closes the connection's streams, so
+# the operation that fails next names neither step nor status. One slot per listing or call, in that
+# coroutine's context (``carrying_http_rejection``); each connection starts the record empty.
+_HTTP_REJECTION: ContextVar = ContextVar("mcp_http_rejection", default=None)
+
 
 def answering_session(base: Any) -> Any:
     """``base`` (the SDK's ``ClientSession``) noting when its ``tools/call`` was answered: the server's JSON-RPC
@@ -193,33 +200,53 @@ def with_answer(session: Any, exc: BaseException) -> BaseException:
 
 
 _POST_BODY = "ouroboros_mcp_post_body"  # a POST's own JSON body in ``httpx.Request.extensions``, which a redirect copies
+_POST_EXCHANGE = "ouroboros_mcp_post_exchange"  # opaque identity; follows this POST across redirects and auth replay
 
 
 def http_transport(opener: Any) -> Any:
     """``opener`` (the SDK's Streamable HTTP or SSE transport) for one connection whose HTTP client notes each
     ``tools/call`` POST answered with HTTP 404 (``_HTTP_STANDINS``, read by that connection's session), also at
     the end of a same-origin 307/308 chain: the first hop keeps its body in its extensions, which every hop of the
-    chain carries while the redirected body is a stream httpx cannot read again."""
+    chain carries while the redirected body is a stream httpx cannot read again, and notes a notification POST
+    answered with an error status for ``carrying_http_rejection`` to join to a failure of the closed-stream
+    family (``_HTTP_REJECTION``)."""
     @contextlib.asynccontextmanager
     async def opened(*args: Any, httpx_client_factory: Any, **kwargs: Any) -> Any:
         standins: set = set()
+        slot = _HTTP_REJECTION.get()
+        if slot is not None:
+            slot.clear()  # each connection explains only its own exchange; an older record is not this failure's cause
 
         def factory(*client_args: Any, **client_kwargs: Any) -> Any:
             client = httpx_client_factory(*client_args, **client_kwargs)
 
             async def keep(request: Any) -> None:
-                if request.method == "POST" and _POST_BODY not in request.extensions:
+                if request.method != "POST":
+                    return
+                if _POST_EXCHANGE not in request.extensions:
+                    request.extensions[_POST_EXCHANGE] = object()
+                elif slot and slot.get("exchange") is request.extensions[_POST_EXCHANGE]:
+                    # httpx is resending this POST (e.g. StoredBearer refreshed). Its earlier
+                    # response is no longer the transport's final response to this notification.
+                    slot.clear()
+                if _POST_BODY not in request.extensions:
                     with contextlib.suppress(Exception):  # a body that is already a stream keeps no copy
                         request.extensions[_POST_BODY] = request.content
 
             async def note(response: Any) -> None:
-                if response.status_code == 404 and response.request.method == "POST":
-                    try:
-                        sent = json.loads(response.request.extensions.get(_POST_BODY) or b"{}")
-                    except Exception:  # noqa: BLE001 - an unreadable body names no call
-                        return
-                    if isinstance(sent, dict) and sent.get("method") == "tools/call":
+                if response.request.method != "POST" or response.status_code < 400:
+                    return
+                try:
+                    sent = json.loads(response.request.extensions.get(_POST_BODY) or b"{}")
+                except Exception:  # noqa: BLE001 - an unreadable body names neither call nor stage
+                    return
+                if not isinstance(sent, dict):
+                    return
+                if response.status_code == 404:
+                    if sent.get("method") == "tools/call":
                         standins.add(sent.get("id"))
+                    return
+                _note_rejected_notification(response, sent)
             client.event_hooks["request"].append(keep)
             client.event_hooks["response"].append(note)
             return client
@@ -232,6 +259,56 @@ def http_transport(opener: Any) -> Any:
             with contextlib.suppress(ValueError):  # a generator closed from another context keeps its value
                 _HTTP_STANDINS.reset(token)
     return opened
+
+
+# A standard notification stage name: the observed fact kept for the failure note is only a stage
+# name and a status number, never free text (``_note_rejected_notification``).
+_NOTIFICATION_STAGE = re.compile(r"notifications/[a-z0-9_-]{1,60}\Z")
+
+
+def _note_rejected_notification(response: Any, sent: dict) -> None:
+    """Record a notification POST the server answered with an error status (#2528). The SDK's post
+    writer swallows its own ``raise_for_status`` error for a notification and closes the
+    connection's streams, so the failing operation names neither step nor status; 404 is the SDK's
+    own tolerated exception and never records. Only the observed standard stage and HTTP status are
+    kept — never a body, header or URL; a method that is not a plain standard name records nothing."""
+    slot = _HTTP_REJECTION.get()
+    method = sent.get("method")
+    if slot is None or "id" in sent or not isinstance(method, str) or not _NOTIFICATION_STAGE.fullmatch(method):
+        return
+    slot.update(method=method, status=int(response.status_code), exchange=response.request.extensions[_POST_EXCHANGE])
+
+
+def _rejection_note(slot: dict) -> str:
+    """The observed exchange as one sentence: which standard stage, which HTTP status. No cause is
+    asserted; the failing operation's own description stands beside it."""
+    if "method" not in slot or "status" not in slot:
+        return ""
+    return f"MCP server answered HTTP {slot['status']} to {slot['method']}"
+
+
+@contextlib.contextmanager
+def carrying_http_rejection():
+    """A failure leaving this block carries what its transport's hook saw: the standard stage and
+    HTTP status of a notification POST the server answered with an error status (#2528) — an answer
+    the SDK's post writer swallows before closing the connection, so the failing operation names
+    neither. The note joins only a failure of the closed-stream family (what the SDK raises after
+    that swallow); any other failure keeps its own cause alone."""
+    slot: dict = {}
+    token = _HTTP_REJECTION.set(slot)
+    try:
+        yield
+    except BaseException as exc:
+        said = _rejection_note(slot)
+        if said:
+            import anyio  # the SDK's companion: the closed-stream family it raises after the swallow
+
+            if any(isinstance(error, (anyio.BrokenResourceError, anyio.ClosedResourceError))
+                   for error in _leaves(exc)):
+                exc.mcp_http_rejection = said
+        raise
+    finally:
+        _HTTP_REJECTION.reset(token)
 
 
 def _leaves(exc: BaseException) -> list:

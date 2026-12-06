@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ouroboros.gateway.attachment_contracts import QuizAnswerFile
+from ouroboros.gateway.work_contracts import RecipientConfirmation, RecipientsPreview
 
 try:
     from typing import Literal, NotRequired, TypedDict
@@ -34,7 +35,13 @@ class DecisionRequest(TypedDict):
     A card press carries ``revision`` (the card revision it was drawn from; a newer card
     answers 409 ``card_stale`` with the current ``revision``) and ``values`` only for a
     form action (keys are the form's field names; JSON scalars, text at most 4000
-    characters, at most 50).
+    characters, at most 50) and, beside them, ``entered``: which fields were independently
+    entered into an initially blank draft (#3769; ``[]``: no independently entered fields).
+    The host keeps only nonblank strings from text-entry controls in that revision. All values,
+    including edited proposals and numbers, stay data. An omitted ``entered`` leaves wording
+    unrecorded; a present value must be a list. A recorded card press can be recovered by its
+    ``request_id`` with ``recover: true`` and no new values or entered fields. Recovery needs no
+    revision and never creates a press if the saved one is unavailable.
     Each ingress validates its own closed field set before effects.
     """
 
@@ -50,7 +57,10 @@ class DecisionRequest(TypedDict):
     credential_profile_id: NotRequired[str]
     use_local: NotRequired[bool]
     persist_role: NotRequired[bool]
+    recipient_confirmation: NotRequired[RecipientConfirmation]  # model wait: the owner's answer about a server engine
     values: NotRequired[Dict[str, Any]]  # card: form field values
+    entered: NotRequired[List[str]]  # card: independently entered fields ([]: none recorded as independent)
+    recover: NotRequired[Literal[True]]  # card: rejoin an existing press only
 
 
 class DecisionResponse(TypedDict, total=False):
@@ -122,6 +132,7 @@ class DecisionResponse(TypedDict, total=False):
     card_id: str
     revision: int
     winner: Dict[str, Any]  # {request_id, at, delivery}
+    recipients: RecipientsPreview  # model-wait 409: what would go to a server engine
 
 
 class SecretRequestField(TypedDict):

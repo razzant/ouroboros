@@ -270,7 +270,8 @@ def test_failed_physical_route_and_reported_zero_reach_error_row_and_card(monkey
     assert card["provider"] == (sent_provider or "unknown") and record["rows"][0]["usd"] == 0.0
 
 
-_SWITCHED = {"resolved_model": "anthropic/claude-opus-5.5", "provider": "openrouter"}
+_SWITCHED = {"resolved_model": "anthropic/claude-opus-5.5", "reported_model": "anthropic/claude-opus-5.5-20261120",
+             "provider": "openrouter"}
 
 
 @pytest.mark.parametrize(("served", "cash", "kind", "card_cost"), [
@@ -281,8 +282,9 @@ _SWITCHED = {"resolved_model": "anthropic/claude-opus-5.5", "provider": "openrou
 ], ids=["charged", "measured-zero", "unconfirmed", "route-not-named"])
 def test_a_reply_served_on_another_route_keeps_its_charge_beside_the_requested_row(tmp_path, monkeypatch, served, cash, kind, card_cost):
     """A subscription row whose answer the model wait served on an API route: Settings, the review
-    record and the card name the route that answered and its money; the configured row stays the
-    request. The route comes from the reply's own usage, never from the amount."""
+    record and the card name the route that answered, the model its reply named and its money; the
+    configured row stays the request. The route comes from the reply's own usage, never from the amount,
+    and a reply that names no model shows none, never the configured label."""
     from ouroboros import reviewer_slot_config as cfg
     from ouroboros.review_projection import ledger_record_panel
     from ouroboros.review_substrate import ReviewActorRecord, ReviewSlot
@@ -294,7 +296,7 @@ def test_a_reply_served_on_another_route_keeps_its_charge_beside_the_requested_r
     executions = cfg.record_reviewer_slot_executions("commit_gate", [actor], {"seat": ReviewSlot("seat", configured)})
     row = executions["seat"]
     assert row["requested"]["model"] == configured and row["requested"]["route_kind"] == "api_chat"
-    assert row["effective"]["model"] == (served.get("resolved_model") or configured)
+    assert row["effective"]["model"] == served.get("reported_model", "")
     assert row["effective"].get("provider") == served.get("provider")
     assert (row["cost_kind"], row["cost_usd"]) == (kind, cash)
     # Settings reads the same row (GET /api/review-pool ``last_executions``).
@@ -311,9 +313,31 @@ def test_a_reply_served_on_another_route_keeps_its_charge_beside_the_requested_r
     assert (seat["cost_kind"], seat["cost_usd"], seat["usd"]) == (kind, cash, cash)
     [card] = ledger_record_panel(record)["actors"]
     assert card["requested_model"] == configured and card["cost"] == card_cost
-    assert card["executions"] == [{"kind": "api", "model": row["effective"]["model"]}]
+    assert card["executions"] == [{"kind": "api", **({"model": served["reported_model"]} if served else {})}]
     if served:
-        assert card["provider"] == served["provider"]
+        assert (card["provider"], card["observed_model"]) == (served["provider"], served["reported_model"])
+
+
+def test_settings_last_review_reads_legacy_api_targets_without_naming_the_reply(tmp_path, monkeypatch):
+    from ouroboros import reviewer_slot_config as cfg
+    from ouroboros.utils import atomic_write_json
+
+    path = tmp_path / "last.json"
+    monkeypatch.setattr(cfg, "_last_execution_path", lambda: path)
+    configured = {"route_kind": "api_chat", "model": "requested"}
+    effective = {"route": "api_chat", "model": "pricing-target", "physical_dispatch_observed": True}
+    old = {"requested": configured, "effective": effective, "status": "ok", "cost_usd": 0.0, "cost_kind": "measured"}
+    atomic_write_json(path, {"unnamed": old, "named": {**old, "reported_model": "reply-name"},
+                             "failure": {**old, "status": "error"},
+                             "refusal": {**old, "status": "error", "effective": {"route": "", "model": "requested"}},
+                             "session": {**old, "effective": {"route": "agent_session:codex", "model": "engine-reply"}}})
+    stored = cfg.reviewer_slot_last_executions()
+    shown = cfg.public_slot_executions(stored)
+    assert [shown[key]["effective"]["model"] for key in ("unnamed", "named", "failure", "refusal", "session")] == [
+        "", "reply-name", "pricing-target", "", "engine-reply",
+    ]
+    assert shown["unnamed"]["requested"] == configured and shown["unnamed"]["cost"] == {"kind": "usd", "usd": 0.0}
+    assert stored["unnamed"]["effective"] == effective
 
 
 def test_an_unsent_seat_stays_unexecuted_and_keeps_its_requested_row():

@@ -297,7 +297,7 @@ def test_legacy_units_counted_while_the_lineage_store_was_busy_are_recounted_onc
     store, fresh = ChronicleStore(tmp_path), _legacy_units_fresh(tmp_path)
     for key in [key for key in pr._TASK_LINEAGE if key[0] == str(tmp_path)]:
         del pr._TASK_LINEAGE[key]  # t1's lineage is not remembered yet, so the busy store decides its room
-    pr._ROOM_ANSWERS.pop(str(pr._bindings_path(tmp_path)), None)
+    pr._ROOM_ANSWERS.pop(str(tmp_path), None)  # the room rule's remembered answers for this data root
     with monkeypatch.context() as busy:
         attempts = []
         busy.setattr(pr, "_read_lineage", lambda *_args, **_kwargs: attempts.append(1))  # None: the store cannot answer now

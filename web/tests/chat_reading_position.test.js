@@ -1558,6 +1558,69 @@ test('geometry nothing waits on changes at rest: no finger, no held scrollbar, n
     assert.equal(ran.length, 5, 'a room away changes nothing of its geometry');
 });
 
+test('a primary button held on what the feed shows holds the rest until released or cancelled; another button does not', t => {
+    const f = fixture(t);
+    f.ready(); f.reading.position(); f.frame(); f.frame();
+    f.reading.bindGestures(() => {});
+    const ran = [], text = { inFeed: true };
+    f.reading.whenResting(() => { ran.push('press'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: text });
+    assert.equal(f.reading.resting, false, 'the mouse held on the text read (selecting it, say)');
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.deepEqual(ran, [], 'nothing changes under it');
+    f.gesture({ type: 'pointerup', button: 0, target: text });
+    assert.equal(f.reading.resting, true);
+    f.frame(); f.frame();
+    assert.deepEqual(ran, ['press'], 'released, the next two quiet frames run it');
+    f.reading.whenResting(() => { ran.push('cancelled'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: text });
+    f.frame(); f.frame();
+    f.gesture({ type: 'pointercancel', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual(ran, ['press', 'cancelled'], 'a press the engine cancels (a drag it took over) lets it go too');
+    f.reading.whenResting(() => { ran.push('menu'); });
+    f.gesture({ type: 'pointerdown', button: 2, target: text });
+    f.frame(); f.frame();
+    assert.deepEqual(ran.at(-1), 'menu', 'another button (a context menu) holds nothing');
+    f.gesture({ type: 'pointerup', button: 2, target: text });
+    f.reading.whenResting(() => { ran.push('outside'); });
+    f.gesture({ type: 'pointerdown', button: 0, target: {} });
+    f.frame(); f.frame();
+    assert.deepEqual(ran.at(-1), 'outside', 'nor does a press outside the feed');
+    // Two pointers at once (a touchscreen computer): a finger that taps and lifts while the mouse stays held lets go
+    // of nothing; the mouse's own release does.
+    f.reading.whenResting(() => { ran.push('mouse'); });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.gesture({ type: 'touchstart', touches: [{ clientX: 10, clientY: 100 }], target: text });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 2, pointerType: 'touch', target: text });
+    f.gesture({ type: 'pointerup', button: 0, pointerId: 2, pointerType: 'touch', target: text });
+    f.gesture({ type: 'touchend', touches: [], target: text });
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['outside', false], 'the finger lifted, the mouse still holds it');
+    f.gesture({ type: 'pointerup', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.equal(ran.at(-1), 'mouse', 'the mouse let go, the next quiet frames run it');
+    // A press the engine turns into a native drag (a link, an image): WebKit sends dragstart and dragend but neither
+    // pointerup nor pointercancel, so the drag's start lets the press go.
+    f.reading.whenResting(() => { ran.push('dragged'); });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['mouse', false], 'pressed on a link, it waits');
+    f.gesture({ type: 'dragstart', target: text });
+    f.gesture({ type: 'dragend', target: text });
+    f.frame(); f.frame();
+    assert.equal(ran.at(-1), 'dragged', 'the drag took the press: the next quiet frames run it');
+    // A context menu takes it over the same way: a Ctrl+click on macOS WebKit sends pointerdown and contextmenu, then
+    // neither pointerup, pointercancel nor dragstart.
+    f.reading.whenResting(() => { ran.push('ctrl-click'); });
+    f.gesture({ type: 'pointerdown', button: 0, ctrlKey: true, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['dragged', false], 'a Ctrl+click holds it as any primary press');
+    f.gesture({ type: 'contextmenu', button: 0, ctrlKey: true, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['ctrl-click', true], 'the menu took the press: the next quiet frames run it');
+});
+
 test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
     const feed = { scrollTop: 1000, scrollHeight: 3000, clientHeight: 600, clientWidth: 400, offsetHeight: 600,
         contains: () => true, getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }) };

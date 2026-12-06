@@ -452,8 +452,16 @@ test('a relay row the room decorates is dressed as a note in its room; a bubble 
             sender: { name: 'Main', chat_id: 1 }, target: { task_id: 't1', title: 'Receiving work' } };
         replies.decorate(relayRow, { row_address: 'row:1@a#1', role: 'assistant', text: 'words', relay });
         replies.decorate(plain, { row_address: 'row:2@a#2', role: 'assistant', text: 'words', relay });
-        feed.append(relayRow, plain);
+        const selected = make({ systemType: 'relay_entry' });
+        const selection = { text: 'Order tea', input_source: 'owner_press', form: true,
+            card_id: 'card_tea', submitted_values: { size: 'large' }, entered_fields: [],
+            source: { chat_id: 1, label: 'Main', address: 'row:1@tea#1' } };
+        replies.decorate(selected, { role: 'assistant', text: 'One order',
+            relay: { relay_id: 'r-tea', ...selection, quotes: [selection] } });
+        feed.append(relayRow, plain, selected);
         await settle();
+        assert.equal(selected.querySelector('.chat-quote').dataset.relayAct, '1', 'the selection draws a panel without owner words');
+        assert.equal(selected.querySelector('.chat-relay-from').textContent, 'Another work', 'the quoted form’s room is not the sender');
         assert.equal(relayRow.classList.contains('chat-relay-note'), true);
         assert.equal(relayRow.querySelector('.chat-relay-gist').textContent, 'Tells the work what to check');
         assert.equal(relayRow.querySelector('.chat-relay-from').textContent, 'Another Main work', 'the room (Main) reached the deck');

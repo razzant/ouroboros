@@ -261,14 +261,31 @@ def test_get_task_review_mode_clamps_invalid(monkeypatch):
 
 
 def test_context_mode_default_in_config():
-    """OUROBOROS_CONTEXT_MODE defaults to max (today's behavior)."""
-    assert SETTINGS_DEFAULTS.get("OUROBOROS_CONTEXT_MODE") == "max"
+    """OUROBOROS_CONTEXT_MODE ships low for brand-new installs; existing unauthored files keep max."""
+    from ouroboros.settings_scales import EXISTING_DOCUMENT_DEFAULTS, defaults_for_settings_document
+
+    assert SETTINGS_DEFAULTS.get("OUROBOROS_CONTEXT_MODE") == "low"
+    assert EXISTING_DOCUMENT_DEFAULTS.get("OUROBOROS_CONTEXT_MODE") == "max"
+    assert defaults_for_settings_document(False)["OUROBOROS_CONTEXT_MODE"] == "low"
+    assert defaults_for_settings_document(True)["OUROBOROS_CONTEXT_MODE"] == "max"
 
 
-def test_get_context_mode_clamps_invalid(monkeypatch):
-    """get_context_mode() clamps to the closed low/max enum (default max)."""
+def test_get_context_mode_clamps_invalid(monkeypatch, tmp_path):
+    """get_context_mode() reads low on a brand-new install, max on an existing silent file, and clamps invalid."""
+    from ouroboros import config as cfg
+
+    missing = tmp_path / "missing-settings.json"
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", missing, raising=True)
     monkeypatch.delenv("OUROBOROS_CONTEXT_MODE", raising=False)
+    monkeypatch.delenv("OUROBOROS_CONTEXT_MODE_AUTO_LOW", raising=False)
+    assert get_context_mode() == "low"
+    assert cfg.get_owner_context_mode() == "low"
+
+    existing = tmp_path / "settings.json"
+    existing.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", existing, raising=True)
     assert get_context_mode() == "max"
+    assert cfg.get_owner_context_mode() == "max"
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "low")
     assert get_context_mode() == "low"
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "MAX")

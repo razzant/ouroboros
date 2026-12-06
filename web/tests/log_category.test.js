@@ -140,7 +140,11 @@ test('a delegated run\'s progress reads from its typed words; its run, path and 
     assert.equal(view.phase, 'progress');
     assert.equal(view.headline, '', 'its words name it: no name repeats them');
     assert.equal(view.body, 'The execution root matches.');
-    assert.equal(view.markdown, true);
+    // Its words are plain text already: an executor's message loses Markdown's marks where it is projected, a problem
+    // never does (delegated_activity.js).
+    assert.equal(view.markdown, false);
+    const marked = { ...activity, parts: [{ ...activity.parts[0], text: 'The execution root **matches** `main`.' }] };
+    assert.equal(summarizeLogEvent({ ...evt, delegated_activity: marked }).body, 'The execution root matches main.');
     assert.deepEqual(view.meta, [], 'no attempt id and no category word among its facts');
     assert.doesNotMatch(JSON.stringify(view), /run-3771bc6bc76d|artifact_store|source:|@seq|🛰|💬|f8d21e8a/);
     assert.equal(categorizeLogEvent(evt, view), 'tasks');

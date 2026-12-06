@@ -5,7 +5,7 @@
 // live, after a reload and reconnect, whatever ranges the observations covered.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { summarizeChatLiveEvent } from '../modules/log_events.js';
+import { summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
 import {
     delegatedActivityBodyHtml, delegatedActivityView, delegatedHeadline, delegatedLineView, reconcileDelegatedItems,
 } from '../modules/delegated_activity.js';
@@ -68,6 +68,54 @@ test('root and child frames project the typed observation, never the joined labe
         'claude · a01 · technical activity · run-1', 'else by the run latest speaker');
 });
 
+test('Logs says a typed problem by its message and technical events by their count; raw words and kinds stay in its whole text', () => {
+    const envelope = '{"type":"TOOL_ERROR","message":"file does not exist"}';
+    const view = (parts, extra = {}) => delegatedActivityView(frame(activity(0, 3, parts, extra)), { seq: false });
+    const problem = view([{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: envelope, seq: 2 }]);
+    assert.equal(problem.logBody, 'file does not exist');
+    assert.ok(problem.logFull.includes(envelope), 'the envelope as written stays in the whole text');
+    assert.equal(problem.body, envelope, 'the card row keeps its own line');
+    const logged = summarizeLogEvent(frame(activity(0, 3, [{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: envelope, seq: 2 }])));
+    assert.deepEqual([logged.body, logged.full.includes(envelope)], ['file does not exist', true], 'the Logs row reads both');
+    // A malformed envelope, one without a type, an empty message and plain words stay as written.
+    for (const text of ['{"type":"TOOL_ERROR","message":', '{"message":"no type"}', '{"type":"X","message":"  "}', 'exit 1: 2 failed']) {
+        assert.equal(view([{ kind: 'problem', actor: 'a', label: 'Bash', text, seq: 2 }]).logBody, text, text);
+    }
+    // An executor's message is authored words: one shaped like an envelope is said as written.
+    assert.equal(view([{ kind: 'message', actor: 'a', text: envelope, seq: 1, last_seq: 1 }]).logBody, envelope);
+    // Technical events: how many, in words, on the line; their kinds as the producer named them in the whole text.
+    const counted = view([], { technical: { count: 2, labels: [['file_change', 1], ['budget.quota_pressure', 1]], seqs: [[1, 2]] } });
+    assert.equal(counted.logBody, '2 technical events');
+    assert.match(counted.logFull, /^2 technical events · file_change ×1 · budget\.quota_pressure ×1$/);
+    assert.equal(view([], { technical: { count: 1, labels: [['Read', 1]], seqs: [[1, 1]] } }).logBody, '1 technical event');
+});
+
+test('Logs keeps a problem as its executor wrote it and reads only an executor\'s message without Markdown\'s marks', () => {
+    // A tool's own error text keeps its backticks, globs, links and tildes, on the line and in the whole text.
+    const marked = '{"type":"TOOL_ERROR","message":"cannot open `foo.py` or *bar* (see [docs](http://example.com) ~~old~~)"}';
+    const words = 'cannot open `foo.py` or *bar* (see [docs](http://example.com) ~~old~~)';
+    const problem = frame(activity(0, 3, [{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: marked, seq: 2 },
+        { kind: 'problem', actor: 'claude/a01', label: 'Bash', text: 'glob *test* failed in `src/`', seq: 3 }]));
+    const logged = summarizeLogEvent(problem);
+    assert.equal(logged.markdown, false, 'the Logs row is plain text already');
+    assert.equal(logged.body, words);
+    assert.ok(logged.full.includes(marked) && logged.full.includes('glob *test* failed in `src/`'), logged.full);
+    // An executor's message is authored prose: its marks go, on the line and in the whole text, beside a problem as written.
+    const mixed = summarizeLogEvent(frame(activity(0, 3, [{ kind: 'message', actor: 'a', text: 'Checking the **Telegram** `consumer`.', seq: 1, last_seq: 1 },
+        { kind: 'problem', actor: 'a', label: 'Bash', text: 'exit 1: `npm test` failed', seq: 2 }])));
+    assert.equal(mixed.body, 'Checking the Telegram consumer.');
+    assert.deepEqual(mixed.full.split('\n\n'), ['Checking the Telegram consumer.', 'exit 1: `npm test` failed']);
+    // A quiet frame (no message, no problem) parses nothing: there is no envelope to read.
+    const parse = JSON.parse;
+    let parsed = 0;
+    JSON.parse = (...args) => { parsed += 1; return parse(...args); };
+    try {
+        summarizeLogEvent(frame(activity(0, 3, [], { technical: { count: 2, labels: [['Read', 2]], seqs: [[1, 2]] } })));
+        summarizeLogEvent(frame(activity(0, 3, [{ kind: 'problem', actor: 'a', label: 'Bash', text: 'exit 1: 2 failed', seq: 2 }])));
+    } finally { JSON.parse = parse; }
+    assert.equal(parsed, 0, 'no text that cannot open a JSON object is parsed');
+});
+
 test('messages lead, thinking sits behind one labelled disclosure, problems, counts and the source stay reachable', () => {
     const view = delegatedLineView({ activity: burst });
     const html = delegatedActivityBodyHtml(view);
@@ -82,7 +130,7 @@ test('messages lead, thinking sits behind one labelled disclosure, problems, cou
     const counts = (options) => delegatedActivityView(frame(activity(0, 4, [], { technical: burst.technical })), options).body;
     assert.equal(counts(), '4 technical events since seq 1 · Read ×2 · Bash ×2');
     assert.equal(counts({ seq: false }), '4 technical events · Read ×2 · Bash ×2');
-    assert.ok(!html.includes('chat-delegated-events'), 'the ordered technical detail waits for the row Expand');
+    assert.ok(!html.includes('chat-delegated-events'), 'the ordered technical detail waits for the row\'s Details');
     const expanded = delegatedActivityBodyHtml(view, { expanded: true });
     assert.match(expanded, /<ol class="chat-delegated-events"><li><span class="chat-delegated-seq">#1<\/span> Read — chat.js<\/li>/);
     const link = expanded.match(/<a class="chat-delegated-source" href="([^"]+)" download="([^"]+)">Full source · seq 1–8 · 8 events · 10 bytes \(JSONL\)<\/a>/);
@@ -113,7 +161,7 @@ test('a bounded preview links its complete original; unread ranges are stated by
     assert.match(windowHtml, /Bounded timeline window of run run-1 \(stream_not_listed\); exact originals stay on the run/);
 });
 
-test('after the engine refused the journal a row promises no later read or journal copy, its code and range in Expand', () => {
+test('after the engine refused the journal a row promises no later read or journal copy, its code and range in its Details', () => {
     const APOS = "(?:'|&#39;)";
     const PROMISES = /reads them|holds it whole|stays on the run|on the run(?:'|&#39;)s journal|originals stay|remain on run/;
     const html = (activity, expanded) => delegatedActivityBodyHtml(delegatedLineView({ activity }), { expanded });
@@ -168,7 +216,7 @@ test('after the engine refused the journal a row promises no later read or journ
     assert.match(live, new RegExp(`The rest is read at the run${APOS}s next advance or its end\\.`));
 });
 
-test('the row renders its words without a second Expand and keeps Expand for the detail', () => {
+test('the row renders its words without a second disclosure and keeps Details for the detail', () => {
     const view = summarizeChatLiveEvent(frame(burst));
     const record = { items: [], expandedLineKeys: new Set(), groupId: 'child' };
     updateLiveTimelineItem(record, view, { ts: '12:00', rawTs: '2026-09-27T12:00:00Z', syntheticKey: view.dedupeKey, headline: view.headline, inPlaceByKey: false });

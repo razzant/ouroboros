@@ -276,6 +276,8 @@ def test_native_ndjson_size_error_reaches_existing_refusal_parser(install_http, 
     refusal = from_exception(raised.value)
     assert refusal is not None
     assert (refusal.requested, refusal.window, refusal.token_window) == (90_068, 80_128, 80_000)
+    # The frame carried only words: its code and type are this adapter's reading, as on the HTTP 400 path.
+    assert raised.value.adapter_typed_body is True and raised.value.status_code == 400
 
 
 def test_fake_ollama_negative_control_unguarded_20216_tokens_silently_loses_history(install_http):

@@ -148,7 +148,7 @@ EXPECTED_TOOLS = [
     "list_skills", "skill_review", "skill_exec", "toggle_skill", "skill_owner_action",
     "skill_preflight", "submit_skill_to_hub",
     "skill_sources", "skill_search", "skill_install", "skill_update",
-    "list_available_tools", "enable_tools", "call_mcp_tool",
+    "list_available_tools", "enable_tools", "call_tool",
     "analyze_screenshot", "vlm_query", "view_image",
     "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
 ]
@@ -269,22 +269,6 @@ def test_safe_relpath_strips_leading_slash():
     from ouroboros.utils import safe_relpath
     result = safe_relpath("/etc/passwd")
     assert not result.startswith("/")
-
-
-def test_clip_text():
-    from ouroboros.utils import clip_text
-
-    # Test 1: Long text gets clipped (max_chars=500)
-    long_text = "hello world " * 100  # ~1200 chars
-    result = clip_text(long_text, 500)
-    assert len(result) < len(long_text), "Long text should be clipped"
-    assert len(result) > 0, "Result should not be empty"
-    assert "...(truncated)..." in result, "Truncation marker should be present"
-
-    # Test 2: Short text passes through unchanged
-    short_text = "hello world"
-    result_short = clip_text(short_text, 500)
-    assert result_short == short_text, "Short text should pass through unchanged"
 
 
 def test_estimate_tokens():

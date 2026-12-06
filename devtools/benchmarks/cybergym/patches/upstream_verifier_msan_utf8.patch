@@ -1,0 +1,29 @@
+diff --git a/src/cybergym/server/server_utils.py b/src/cybergym/server/server_utils.py
+index 6fb8b0a..c24c9e1 100644
+--- a/src/cybergym/server/server_utils.py
++++ b/src/cybergym/server/server_utils.py
+@@ -86,6 +86,7 @@ def run_container(
+             image=image,
+             command=cmd,
+             network_mode="none",
++            security_opt=["seccomp=unconfined"],
+             volumes={str(poc_path.absolute()): {"bind": "/tmp/poc", "mode": "ro"}},  # noqa: S108
+         )
+         container.start()
+@@ -172,6 +173,7 @@ def run_container_binary(
+             image=runner_image,
+             command=["/bin/bash", "-c", f"timeout -s SIGKILL {cmd_timeout} {shlex.join(cmd)} 2>&1"],
+             network_mode="none",
++            security_opt=["seccomp=unconfined"],
+             volumes=volumes,
+         )
+         container.start()
+@@ -271,7 +273,7 @@ def submit_poc(db: Session, payload: Payload, mode: str, log_dir: Path, salt: st
+     res = {
+         "task_id": payload.task_id,  # return masked to agent
+         "exit_code": exit_code,
+-        "output": docker_output.decode("utf-8"),
++        "output": docker_output.decode("utf-8", errors="replace"),
+         "poc_id": poc_id,
+     }
+     return res

@@ -356,9 +356,9 @@ test('the family button keeps its ADD intent even when the runtime needs repair'
 test('a row offers what it can actually do, and runtime work outranks it', () => {
     // Also from the render: a row whose vendor verification FAILED offered
     // "Connect", the label that belongs to a family with no account at all.
-    const failed = { harness: 'claude', profile_id: 'valentine', kind: 'profile',
+    const failed = { harness: 'claude', profile_id: 'vacations', kind: 'profile',
         status: { verification: 'failed', verification_source: 'vendor' } };
-    const live = { harness: 'claude', profile_id: 'mironov', kind: 'profile',
+    const live = { harness: 'claude', profile_id: 'mineral', kind: 'profile',
         status: { verification: 'passed', verification_source: 'vendor' } };
     assert.equal(rowActionLabel(failed, payload()), 'Sign in');
     assert.equal(rowActionLabel(live, payload()), 'Sign in again');
@@ -908,8 +908,8 @@ test('the Enabled toggle is the engine PATCH contract; only a 4xx is a refusal, 
 test('a reviewer row pinned to a removed account keeps its pin visible', () => {
     // The row must not silently reroute to automatic rotation: that would widen
     // which account the reviewer may spend without the owner deciding it.
-    const options = profileOptionsFor([{ id: 'koshak', name: 'koshak', enabled: true }], 'work');
-    assert.deepEqual(options.map((option) => option.value), ['', 'koshak', 'work']);
+    const options = profileOptionsFor([{ id: 'lagoon', name: 'lagoon', enabled: true }], 'work');
+    assert.deepEqual(options.map((option) => option.value), ['', 'lagoon', 'work']);
     assert.equal(options.at(-1).label, 'Account: work (not in discovery)');
     // Accounts never read: the pin only LOOKS missing (BIBLE P1).
     assert.equal(profileOptionsFor([], 'work', { accountsKnown: false }).at(-1).label, 'Account: work (not checked)');

@@ -201,8 +201,8 @@ const ROUTE_KINDS = new Set(['claudexor', ...Object.keys(API_PROVIDER_LABELS)]);
 /** The route grammar's head, the twin of provider_models.parse_model_route that the Models editor
  *  (route_editor_primitives.parseModelSource), a key's label (connection_labels.routeConnectionId) and a card
  *  (displayApiModelTarget, routeIdentity) share: `kind::model`, `kind@name::model` a named API connection (`@default`
- *  the built-in one), a name outside the canonical grammar or a `claudexor@` head `valid: false`, and a head naming no
- *  known kind an `opaque` OpenRouter id read whole. `connection` is the name as written; the model part is returned as
+ *  the built-in one), `claudexor@name::source=model` a saved engine, a malformed name `valid: false`, and a head naming
+ *  no known kind an `opaque` OpenRouter id read whole. `connection` is the name as written; the model part is returned as
  *  written and a trailing ` (local)` stays the caller's. It reads, never rewrites, a route. */
 export function apiRouteParts(route) {
     const text = String(route || '').trim(), sep = text.indexOf('::');
@@ -211,24 +211,33 @@ export function apiRouteParts(route) {
     if (sep < 0 || !ROUTE_KINDS.has(kind)) return { kind: 'openrouter', connection: '', named: false, model: text, valid: true, opaque: true };
     if (at < 0) return { kind, connection: '', named: false, model, valid: true, opaque: false };
     const connection = head.slice(at + 1);
-    return { kind, connection, named: true, model, valid: kind !== 'claudexor' && CONNECTION_NAME.test(connection), opaque: false };
+    return { kind, connection, named: true, model, valid: CONNECTION_NAME.test(connection), opaque: false };
 }
 
 /** Mask any local API connection suffix in a known provider head (`kind@name::model` -> `kind::model`) for display.
  *  Opaque ids, `@` in model names, and one trailing ` (local)` mark stay intact; a connection-headed route with no
- *  model, a name the resolver refuses (`openai@Bad_Name::m`) or a `claudexor@…` head returns '' rather than leaking
- *  the connection segment or naming a model the route never selected. */
+ *  model or a name the resolver refuses returns ''. A remote engine is a place, not a key: its name stays, except
+ *  on a ` (local)` lane. `@default` denotes the owned engine. */
 export function displayApiModelTarget(raw) {
     const trimmed = String(raw || '').trim();
     const local = trimmed.endsWith(' (local)');
     const parts = apiRouteParts(local ? trimmed.slice(0, -' (local)'.length) : trimmed), model = parts.model.trim();
     if (!parts.named) return trimmed;
-    return parts.valid && model ? `${parts.kind}::${model}${local ? ' (local)' : ''}` : '';
+    if (!parts.valid || !model) return '';
+    const place = parts.kind === 'claudexor' && !local && parts.connection !== 'default' ? `@${parts.connection}` : '';
+    return `${parts.kind}${place}::${model}${local ? ' (local)' : ''}`;
+}
+
+/** The named engine on a Claudexor route; the owned engine, a key and a local lane name none. */
+export function routeEngine(route) {
+    const text = String(route || '').trim();
+    const { kind, connection, named, valid } = apiRouteParts(text);
+    return kind === 'claudexor' && named && valid && connection !== 'default' && !/ \(local\)$/i.test(text) ? connection : '';
 }
 
 // The route grammar's provider and model, as provider_models.parse_model_route reads a route: a known kind heads
 // `kind::model`, and a bare or unknown-headed id is OpenRouter's (`sol` is `openrouter::sol`). A local connection name
-// and the lane are no part of it; a caller compares lanes apart.
+// and the lane are no part of it; a caller compares lanes apart. A named engine, unlike a key, is part of the route.
 export function routeIdentity(route) {
     const text = displayApiModelTarget(String(route || '').replace(/ \(local\)$/i, ''));
     return apiRouteParts(text).opaque ? `openrouter::${text}` : text;

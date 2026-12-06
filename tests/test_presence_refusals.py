@@ -13,7 +13,7 @@ import pytest
 import ouroboros.loop_llm_call as call_mod
 from ouroboros import loop, usage_accounting as ua
 from ouroboros.gateway import host_service
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.presence_admission import PresenceAdmissionError
 from ouroboros.presence_runner import PresenceTurnError
 from ouroboros.presence_runner import PresenceTurnGate, presence_turn_task_id, presence_retry_proof, run_presence_turn
@@ -558,7 +558,7 @@ _UNKNOWN_FENCE = pytest.mark.parametrize("usage", [
     # A round still holding a transport-death record forbids the resend whatever the later sticky kind.
     {"execution_status": "infra_failed", "reason_code": "provider_unavailable", "terminal_origin": "model_final",
      "_best_effort_extracted": True, "_last_llm_error_kind": "server_error",
-     TRANSPORT_DEATHS_KEY: {"round_id": "round-1", "count": 1, "backoff_sec": 2.0}},
+     RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "round-1"}},
 ], ids=["host_fallback", "salvaged_draft", "death_record"])
 
 
@@ -745,7 +745,7 @@ def test_inline_turn_recovers_lost_response_without_replaying_event(tmp_path, mo
     usage, trace = captured["usage"], captured["trace"]
     assert usage["transport_recovery"]["previous_attempt"]["physical_attempt_id"] == attempts[0]["attempt_id"]
     assert captured["text"] == "done" and trace.get("forced_finalization") is None
-    assert TRANSPORT_DEATHS_KEY not in usage and "_last_llm_error_kind" not in usage  # the usable response cleared both
+    assert RESTORED_UNKNOWN_ROUND_KEY not in usage and "_last_llm_error_kind" not in usage  # the usable response cleared both
     assert usage.get("reason_code") is None and usage.get("execution_status") != "infra_failed"
     assert presence_unknown_outcome(usage) == {}
     # The durable row the Host reads back is a completed turn, not an unknown outcome: no marker,

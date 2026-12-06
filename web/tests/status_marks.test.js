@@ -111,7 +111,6 @@ const MARK_PAINT = /(?:^|;|\{)\s*(color|background(?:-color|-image)?|border-colo
 const CUTOUTS = { 'style.css': {
     'html[data-layout="stack"] .mobile-nav-toggle > .status-mark': '0 0 0 2px var(--bg-primary)',
     '.nav-ouro-ava > .nav-ava-mark': '0 0 0 2px var(--nav-ouro-fill)',
-    '.nav-ouro:not(.active):hover .nav-ouro-ava > .nav-ava-mark': '0 0 0 2px var(--tone-quiet-hover), 0 0 0 2px var(--nav-ouro-fill)',
 } };
 
 /** The source without its comments, which may name what was retired and why. */

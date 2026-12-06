@@ -92,7 +92,7 @@ def test_resident_composition_is_bounded_while_exact_reader_retains_twenty_four_
         assert block.count("memory_read(") == 1
         assert f"memory_read(node_id='{account}')" in block
         assert f"shown by selection {selection}" in block
-        assert f"2026-10-01 10:00 → 2026-10-{count:02d} 10:00" in block
+        assert f"2026-10-01 10:00Z → 2026-10-{count:02d} 10:00Z" in block
         exact, _pages = _read_all(root, account)
         for source, row in zip(pages, rows):
             assert f"source page {source} (room {row['chat_id']}): revision {source} used" in exact

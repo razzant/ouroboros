@@ -8,6 +8,7 @@ import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
+import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 
 // A feed holding only chrome has no conversation: the history control, the typing
 // indicator, Main's empty-state greeting and an ephemeral notice (Restart
@@ -294,8 +295,7 @@ export function insertTimelineNode(messages, node, typing = null, kept = null) {
     // Only a mounted row that moves can lose the focus, caret or selection in it; a new row is just inserted. A page
     // that moves many rows passes the selection it read once (`kept`).
     const saved = node.isConnected ? kept || keepSelection(doc) : null;
-    if (target) messages.insertBefore(node, target);
-    else messages.appendChild(node);
+    insertWithReviewReadingPlace(messages, node, target);
     if (saved) restoreSelection(doc, node, saved);
     return { before };
 }
@@ -327,11 +327,11 @@ export function liveCardProjectionChanged(before, record) {
 
 // The expanded state belongs to the card's one disclosure, the "Details" button; the summary band
 // above it is reading content and states nothing (a Main portal hides the button: work_portal.js).
-// Its word stays; `aria-expanded` and the turned chevron say open or closed.
+// Its word stays, the install's (its lines' Details code); `aria-expanded` and the turned chevron say open or closed.
 export function syncLiveCardToggle(record) {
     if (!record?.toggleEl) return;
     const expanded = record.root.dataset.expanded === '1';
-    const text = 'Details';
+    const text = tr('chat.live.details', 'Details');
     const ariaExpanded = expanded ? 'true' : 'false';
     if (record.toggleEl.textContent !== text) record.toggleEl.textContent = text;
     if (record.disclosureEl && record.disclosureEl.getAttribute('aria-expanded') !== ariaExpanded) {

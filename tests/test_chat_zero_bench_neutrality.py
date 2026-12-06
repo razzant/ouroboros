@@ -131,11 +131,12 @@ def test_the_degraded_reason_change_moves_no_benchmark_classification():
     """
     index = (REPO / "devtools/benchmarks/common/result_index.py").read_text(encoding="utf-8")
     harbor = (REPO / "devtools/benchmarks/terminal_bench/harbor_installed_agent.py").read_text(encoding="utf-8")
+    runner = (REPO / "devtools/benchmarks/terminal_bench/container_task_runner.py").read_text(encoding="utf-8")
 
-    assert '"degraded_reason"' in index and '"degraded_reason"' in harbor
+    assert '"degraded_reason"' in index and '"degraded_reason"' in runner
     # The classification inputs are independent of the reason string.
-    assert 'infra_failed' in harbor and 'truncated' in harbor
-    for line in harbor.splitlines():
+    assert 'infra_failed' in runner and 'truncated' in runner
+    for line in (harbor + "\n" + runner).splitlines():
         if ("infra_failed" in line or "truncated" in line) and "=" in line:
             assert "degraded_reason" not in line, (
                 "a benchmark bucket must not be derived from the degraded reason: " + line.strip()

@@ -183,6 +183,8 @@ def test_a_read_only_native_child_may_no_longer_name_a_capture_footprint(tmp_pat
 
 @pytest.mark.parametrize("kind,options", [
     ("api_model", {}), ("agent_session", {}), ("agent_session", {"directory_strategy": "copy", "scope_paths": ["."]}),
+    # The parent's own spelling reaches the start as written; the start sends the engine's (test_delegated_directory).
+    ("agent_session", {"directory_strategy": "copy", "scope_paths": ["./docs"]}),
 ])
 def test_directory_options_survive_schedule_result_dispatch_and_bootstrap(
     tmp_path, monkeypatch, kind, options,

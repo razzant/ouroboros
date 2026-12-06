@@ -67,7 +67,7 @@ class HealthResponse(TypedDict):
     status: Literal["ok"]
     version: str
     runtime_version: str
-    app_version: str
+    app_version: str  # the launching app's stamp (OUROBOROS_APP_VERSION); "" when none was set
     abi_version: NotRequired[str]  # schema.GATEWAY_ABI_VERSION; absent on cores older than GET /api/contract
     boot: NotRequired[BootDocument]  # absent on cores older than the boot phases
     # Owner decision 2A: turns this process ran on its own threads (the degraded carrier, a live call):

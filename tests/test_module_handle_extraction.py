@@ -107,8 +107,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
-        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION",
-        "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
+        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
+        "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text",
+        "persist_queue_snapshot",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "FINALIZATION_GRACE_SEC", "HEARTBEAT_STALE_SEC", "PENDING",
@@ -223,8 +224,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
-        "_git_network_bounded", "_has_remote", "configure_remote",
-        "ensure_official_update_remote", "git_capture",
+        "_git_network_bounded", "_has_remote", "_managed_remote_name", "configure_remote",
+        "ensure_official_update_remote", "git_capture", "managed_update_remote_url",
     })),
     "supervisor/git_ops_rescue.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "DRIVE_ROOT", "REPO_DIR", "_atomic_write_bytes",
@@ -243,22 +244,23 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_clear_bootstrap_pin_marker", "_clear_update_intent",
         "_collect_repo_sync_state", "_compute_ref_ahead_count",
         "_create_rescue_snapshot", "_git_dir", "_guard_live_repo_destructive_git",
-        "_bootstrap_git_markers", "_has_remote", "_import_failure", "_is_launcher_managed_repo",
+        "_bootstrap_git_markers", "_has_remote", "_import_failure", "_recovery_point_checkout",
         "_maybe_repair_git_index", "_restart_keeps_checkout", "_pin_to_bundle_sha_on_bootstrap",
         "_preserve_branch_for_official_reset", "_read_managed_repo_meta",
         "_read_update_intent", "_ref_points_at_ref", "_rescue_untracked_incomplete",
-        "_run_git_resilient", "_update_source", "append_jsonl", "git_capture",
+        "_run_git_resilient", "_update_checkout", "_update_source", "append_jsonl", "git_capture",
         "checkout_and_reset", "current_drive_root", "current_repo_dir", "import_test",
         "preserve_local_ref_branch", "rescue_git_capture", "update_state",
         "sync_runtime_dependencies", "utc_now_iso",
     })),
     "supervisor/git_ops_updates.py": ("supervisor/git_ops.py", "_go", frozenset({
-        "BRANCH_DEV", "OFFICIAL_UPDATE_REMOTE_URL", "_collect_repo_sync_state",
+        "BRANCH_DEV", "MANAGED_REPO_META_NAME", "OFFICIAL_UPDATE_REMOTE_URL", "UPDATE_INTENT_MARKER_NAME",
+        "_collect_repo_sync_state",
         "_compute_ref_ahead_count", "_create_rescue_snapshot", "_git_network_bounded",
         "_has_remote", "_list_remotes", "_managed_remote_name",
         "_managed_update_target", "_read_managed_repo_meta",
         "_rescue_untracked_incomplete", "_resolve_managed_update_target",
-        "_write_update_intent", "append_jsonl", "current_drive_root",
+        "_write_update_intent", "advance_recovery_point", "append_jsonl", "current_drive_root", "current_repo_dir",
         "ensure_official_update_remote", "git_capture", "git_fetch_bounded", "load_state",
         "managed_branch_defaults", "managed_update_remote_url",
         "preserve_local_ref_branch", "utc_now_iso",
@@ -273,7 +275,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # control_subagent_spec/control_task_results leaves carry no handle reads
     # and stay off this table (D08 control-leaf precedent).
     "ouroboros/delegate_custody_reconcile.py": ("ouroboros/delegate_custody.py", "_custody", frozenset({
-        "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
+        "CANCEL_CONFIRMED", "RECONCILED", "RunCustody", "START_FAILED", "_reconcile_one", "admitted_store_id",
         "cancel_and_verify", "close_absent_run", "daemon_says_absent", "emit",
         "is_terminal", "names_another_run", "output_disposition", "pending_invocations",
         "record_containment_fault", "record_settled_unread",
@@ -347,20 +349,18 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_emit_round_progress", "_delivery_evidence_state", "_replace_delivery_candidate",
     })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
-        'DeliveryCandidate', 'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
+        'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
         '_append_or_merge_user_message', '_arm_delivery_control', '_begin_task_acceptance_fence',
         '_child_disposition_state', '_claim_pre_delivery_notice', '_compute_subagent_handoff',
-        '_current_delivery_candidate',
         '_delivery_evidence_state', '_disclose_service_finalization',
         '_drain_incoming_messages', '_emit_checkpoint_event',  # a held completion's diagnostic row
         '_end_task_acceptance_fence', '_enforce_plan_gate', '_extract_plain_text_from_content',
         '_finalize_forced_services', '_finalize_task_services', '_plan_gate_disclosure',
         '_forced_fallback_result', '_forced_orphan_note', '_handle_text_response',
-        '_latch_final_answer_marker', '_live_delivery_candidate', '_load_direct_child_results',
+        '_latch_final_answer_marker', '_load_direct_child_results',
         '_maybe_early_finalize', '_maybe_inject_finalization_nudges',
         '_merge_finalization_trace', '_no_tool_final_answer', '_project_child_result_dispositions',
-        '_publish_delivery_candidate', '_replace_delivery_candidate', '_resolve_delivery_control',
-        '_service_finalization_evidence',
+        '_resolve_delivery_control',
         # The fold: the result review is its own tool, so the leaf reads no acceptance
         # decision, binding or review mode; the seal's owner follow-up names its new home.
         '_owner_generation_changed', '_release_for_owner_followup',
@@ -378,7 +378,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         'provider_no_call_source',
         '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
-        '_server_web_allowed_by_task', '_service_finalization_evidence',
+        '_server_web_allowed_by_task',
         'call_llm_with_retry',
         '_rebind_context_fit_plan',  # fit the forced candidate's acting route before pricing or sending
         'last_physical_attempt_capture',  # a usable wrap-up answers its own send's start hint (#3896)
@@ -391,6 +391,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_measure_round_main_fit",
         # #1748/#1129: the round's one tree observation and its round limit.
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_loop_tree_accounting", "_resolve_loop_max_rounds",
+        # A size-refused round's retry is marked once its rows are final, beside the facts row it must stand before.
+        "seal_task_transcript",
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",
@@ -418,9 +420,6 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # projection-only review_records leaf carries no handle reads and stays
     # off this table (D07/D08 precedent). The state custody leaf is a NEW
     # owner (post-cutoff upstream growth, decision 5.3=B one-cut).
-    "ouroboros/review_evidence_sections.py": ("ouroboros/review_evidence.py", "_ev", frozenset({
-        "truncate_review_artifact", "truncate_within_limit",
-    })),
     "ouroboros/review_projection.py": ("ouroboros/review_substrate.py", "_sub", frozenset({
         "DIALOGUE_STATUS_VALUES", "HARDNESS_ADVISORY_VISIBLE", "HARDNESS_HARD_GATE",
         "MAX_PROJECTED_ACTOR_FINDINGS", "OUTCOME_TIER_BEST_EFFORT", "OUTCOME_TIER_BLOCKED",

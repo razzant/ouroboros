@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.browser_policy import browser_url_block_reason
+from ouroboros.browser_policy import browser_request_block_reason, browser_url_block_reason
 from ouroboros.server_process import record_service_binding
 
 _blocked = partial(browser_url_block_reason, restricted=True)
@@ -108,6 +108,54 @@ def test_integer_port_file_is_not_an_invented_live_service(live_bindings, monkey
     assert _blocked("http://127.0.0.1:9100", _ctx())
 
 
+@pytest.mark.parametrize("body,owner_only", [
+    ('{"action": "connect", "target": "example/code"}', False),
+    ('{"action": "create_private", "target": "code", "confirmation": ""}', False),
+    ('{"action": "connect", "target": "example/code", "confirmation": "binding"}', True),
+    ('{"action": "local_only"}', True),
+    ('{"action": "future"}', True),
+    ('{"action": "connect", "target": "example/code", "extra": true}', True),
+    ('["not a request object"]', True),
+    ('not JSON', True),
+    ('', True),
+    (None, True),
+])
+def test_confirming_a_code_copy_is_the_owners_press(body, owner_only, live_bindings):
+    record_service_binding(live_bindings, "main", "127.0.0.1", 8900, pid=os.getpid())
+    request = SimpleNamespace(method="POST", url="http://127.0.0.1:8900/api/settings/github-origin",
+                              post_data=body, body_present=True)
+
+    def decided(mode):
+        return browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode=mode)
+
+    assert ("OWNER_CONTROL" in decided("pro")) is owner_only
+    assert "OWNER_CONTROL" not in decided("cyber_pro")
+
+
+@pytest.mark.parametrize("body,saved,owner_only", [
+    ('{"GITHUB_REPO":""}', "", True),
+    ('{"unset":["GITHUB_REPO"]}', "", True),
+    ('{"GITHUB_REPO":"", "TOTAL_BUDGET":250}', "", False),
+    ('{"GITHUB_REPO":"", "TOTAL_BUDGET":250}', "example/old-copy", False),
+    ('{"GITHUB_REPO":""}', "example/old-copy", True),
+])
+def test_legacy_copy_clears_follow_the_owner_boundary(body, saved, owner_only, live_bindings, monkeypatch):
+    import json
+
+    from ouroboros import config
+
+    path = live_bindings / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("GITHUB_REPO", "example/old-copy")
+    path.write_text(json.dumps({"GITHUB_REPO": saved}), encoding="utf-8")
+    record_service_binding(live_bindings, "main", "127.0.0.1", 8900, pid=os.getpid())
+    request = SimpleNamespace(method="POST", url="http://127.0.0.1:8900/api/settings",
+                              post_data=body, body_present=True)
+    assert ("OWNER_CONTROL" in browser_request_block_reason(
+        request, _ctx(), restricted=False, runtime_mode="pro")) is owner_only
+    assert not browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode="cyber_pro")
+
+
 def test_owner_settings_post_blocked_in_browser():
     """A browser POST /api/settings carrying an owner-only self-modification toggle
     (the click+Save bypass) must be blocked for every browser session."""
@@ -130,6 +178,38 @@ def test_owner_settings_post_blocked_in_browser():
     assert _is_owner_settings_self_elevation_post(req("POST", base, '{"TOTAL_BUDGET":"25"}')) is False
     assert _is_owner_settings_self_elevation_post(
         req("POST", "http://127.0.0.1:8765/api/tasks", '{"OUROBOROS_POST_TASK_EVOLUTION":"true"}')) is False
+
+
+def test_remote_owner_actions_use_the_existing_browser_control_boundary(monkeypatch):
+    import json
+
+    from ouroboros import browser_policy as policy
+
+    monkeypatch.setattr(policy, "browser_url_block_reason", lambda *args, **kwargs: "")
+    monkeypatch.setattr(policy, "runtime_service_kind", lambda url, _ctx: "main" if ":9100" in url else "")
+
+    def reason(path, body=None, *, method="POST", port=9100, mode="pro"):
+        request = SimpleNamespace(url=f"http://127.0.0.1:{port}{path}", method=method,
+                                  post_data=json.dumps(body) if body is not None else None)
+        return policy.browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode=mode)
+
+    for path in ("/api/engine-connections/orchard/install", "/api/engine-connections/orchard/test-session",
+                 "/api/engine-connections/orchard/disconnect", "/api/remote-sessions/run-fixture/permission",
+                 "/api/remote-sessions/run-fixture/release-copy"):
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path)
+        assert not reason(path, method="GET")
+        assert not reason(path, port=9101)
+        assert not reason(path, mode="cyber_pro")
+    assert not reason("/api/engine-connections/orchard/preflight")
+    assert not reason("/api/engine-connections/orchard/check")
+    assert not reason("/api/engine-connections/orchard/catalog", method="GET")
+    for key in ("OUROBOROS_ENGINE_CONNECTIONS", "OUROBOROS_ENGINE_TRUST", "OUROBOROS_SUBAGENT_COMPUTERS",
+                "OUROBOROS_NEW_SESSIONS_COMPUTER"):
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason("/api/settings", {key: ""})
+    paths = (("/api/settings", {}), ("/api/decisions", {"decision_id": "model_wait:fixture"}))
+    for path, data in paths:
+        assert "BROWSER_OWNER_CONTROL_BLOCKED" in reason(path, {**data, "recipient_confirmation": {"fingerprint": "a" * 32}})
+        assert not reason(path, {**data, "recipient_confirmation": {"preview": True}})
 
 
 def test_vlm_and_screenshot_available_to_subagents():

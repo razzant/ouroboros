@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.projects_registry import _load_bindings, _save_bindings, create_project
+from ouroboros.projects_registry import create_project
+from tests._bindings import load_bindings, save_bindings
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.project_journal import _update_focus, may_publish_focus
 from tests._budget_pause_exact_helpers import _install_queue
@@ -51,9 +52,9 @@ def _ctx(env, task, *, bind=True):
     """The live pooled root a worker would hold: its host metadata, RUNNING with this attempt, bound to a Project."""
     if bind:
         project = create_project(env.root, "report-research", name="Report research")
-        bindings = _load_bindings(env.root, fresh=True)
+        bindings = load_bindings(env.root)
         bindings["bindings"][task["id"]] = {"project_id": "report-research", "project_chat_id": project["chat_id"], "chat_id": project["chat_id"]}
-        _save_bindings(env.root, bindings)
+        save_bindings(env.root, bindings)
     env.workers.PENDING[:] = [row for row in env.workers.PENDING if row["id"] != task["id"]]
     owner = {"kind": "pooled", "task_id": task["id"], "attempt": 1}
     write_task_result(env.root, task["id"], "running", task_attempt=1, execution_owner=owner)

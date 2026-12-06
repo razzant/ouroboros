@@ -87,7 +87,12 @@ def test_a_helper_the_host_could_not_start_says_why_in_words_on_its_card():
                for reason in ("daemon_unreachable", "delegate_tools_invisible", "delegate_visibility_unverified")}
     stamped.add(executor_blocked_outcome(SubagentExecutorResolution("native", "blocked", reason="credentials_unavailable"),
                                          availability={"route_kind": "api_model"})[1]["reason_code"])
-    assert stamped == {"subagent_executor_unavailable", "delegate_tools_invisible", "delegate_visibility_unverified"}
+    # Its producer's word that the working folder, or else the input files, were not prepared.
+    for word, reason in (("workspace_unprepared", "registration_busy"), ("inputs_unprepared", "readonly_inputs_unavailable")):
+        stamped.add(executor_blocked_outcome(SubagentExecutorResolution("harness", "blocked", reason=reason),
+                                             availability={word: True})[1]["reason_code"])
+    assert stamped == {"subagent_executor_unavailable", "subagent_workspace_unprepared", "subagent_inputs_unprepared",
+                       "delegate_tools_invisible", "delegate_visibility_unverified"}
     twin = TWIN.read_text(encoding="utf-8")
     unstarted = twin.split("export const UNSTARTED_REASONS = new Set([", 1)[1].split("]", 1)[0]
     for code in sorted(stamped):

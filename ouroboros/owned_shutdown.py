@@ -709,21 +709,23 @@ def _stop_budget_sec() -> float:
 
 
 def _memory_owners(root: pathlib.Path, deadline: float) -> List[tuple]:
-    """This process's in-memory owners: Popen handles and service logs no record carries. Each returns
-    what it left unconfirmed, or None."""
+    """In-memory owners (Popen handles, service logs, SSH holders); each returns unconfirmed or None."""
     def commands() -> Optional[Dict[str, Any]]:
         from ouroboros.tools.shell import kill_all_tracked_subprocesses
-
         return kill_all_tracked_subprocesses(deadline=deadline)
 
     def services() -> Optional[Dict[str, Any]]:
         from ouroboros.tools.services import kill_all_services
-
         kept = [str(item.get("service_id") or item.get("name") or "unknown")
                 for item in kill_all_services(root, wait=True, durable=False) if item.get("stop_failed")]
         return {"state": "unconfirmed", "services": kept} if kept else None
 
-    return [("commands", commands), ("services", services)]
+    def peer_ssh() -> Optional[Dict[str, Any]]:
+        from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+        left = stop_all_for_shutdown(timeout_sec=max(0.2, deadline - time.monotonic()))
+        return {"state": "unconfirmed", "pids": left} if left else None
+
+    return [("commands", commands), ("services", services), ("peer_ssh", peer_ssh)]
 
 
 def _run_stop(root: pathlib.Path, deadline: float) -> Dict[str, Any]:

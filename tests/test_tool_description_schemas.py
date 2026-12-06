@@ -92,6 +92,7 @@ def test_schedule_readonly_choice_survives_custom_projection(tmp_path, constrain
 @pytest.mark.parametrize("name,arguments,invalid_field,invalid_value", [
     ("schedule_subagent", {"subagent_id": "actor-1", "objective": "Inspect interfaces",
                           "expected_output": "Findings", "role": "", "write_surface": "read_only",
+                          "computer": "local", "computer_confirmation": "q1",
                           "knowledge_notes": [{"topic": "interfaces", "scope": "global"}]},
      "write_surface", "invented_surface"),
     ("plan_task", {"goal": "Repair interfaces", "plan": "Inspect and verify", "affected_paths": [],
@@ -102,6 +103,10 @@ def test_schedule_readonly_choice_survives_custom_projection(tmp_path, constrain
                         "continue_from": "settled-run", "continue_carrier": "packet",
                         "knowledge_notes": [{"topic": "notes/changes"}]},
      "continue_carrier", "restart"),
+    ("delegate_start", {"prompt": "New evidence", "subagent_id": "actor-1",
+                        "computer": "local", "computer_confirmation": "q1",
+                        "knowledge_notes": [{"topic": "notes/changes"}]},
+     "computer_confirmation", 1),
     ("query_data", {"op": "jsonl", "kind": "events_log", "tail": 20}, "max_rows", 0),
 ])
 def test_edited_description_schemas_keep_representative_call_shapes(
@@ -142,14 +147,16 @@ _SQL_ONLY = "db, query, max_rows, snapshot and timeout_sec are op=sql only"
 # disjoint item shapes under anyOf.
 # Both starts add optional knowledge_notes (array of {topic, scope?}); removing that field recovers
 # the previous hashes in every profile, without changing previously published structure.
+# Both starts add optional computer (where a new session runs, only when my human named it, remote_placement);
+# without it: delegate_start f08b11bb73f9a737 / 722bc912841f2df4, schedule_subagent f770c5c50794d5a2 / 89f5c5b9ba37c901.
 _STRUCTURE = {
     "query_data": {"full": "d7100565e686c951", "readonly": "d7100565e686c951", "acting": "d7100565e686c951"},
-    "delegate_start": {"full": "f08b11bb73f9a737", "readonly": "722bc912841f2df4", "acting": "722bc912841f2df4"},
+    "delegate_start": {"full": "f4e4295d5c48857e", "readonly": "28495bc74dbc3f5a", "acting": "28495bc74dbc3f5a"},
     "delegate_wait": {"full": "a5b3b83441b79479", "readonly": "a5b3b83441b79479", "acting": "a5b3b83441b79479"},
     "wait_tasks": {"full": "50667317e4bef21f", "readonly": "50667317e4bef21f", "acting": "50667317e4bef21f"},
     # readonly prunes write_surface, write_root, protected_paths_grant and external_tool_grants, and the
     # write-side geometry workspace, directory_strategy and scope_paths (before those three: 89f5c5b9ba37c901).
-    "schedule_subagent": {"full": "f770c5c50794d5a2", "readonly": "6ba2052cf7a10ece", "acting": "f770c5c50794d5a2"},
+    "schedule_subagent": {"full": "2bb58993832cf642", "readonly": "0577ce360cb9e221", "acting": "2bb58993832cf642"},
 }
 
 
@@ -169,7 +176,13 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
     schemas = {tool["function"]["name"]: tool for tool in registry.schemas()}
     for name in _STRUCTURE:
         function = schemas[name]["function"]
-        structure = json.dumps(_without_prose(function["parameters"]), sort_keys=True, separators=(",", ":"))
+        stripped = _without_prose(function["parameters"])
+        if name in {"delegate_start", "schedule_subagent"}:
+            raw_field = function["parameters"]["properties"]["computer_confirmation"]
+            assert isinstance(raw_field.get("description"), str) and raw_field["description"].strip()
+            assert "computer_confirmation" not in stripped.get("required", ())
+            assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
+        structure = json.dumps(stripped, sort_keys=True, separators=(",", ":"))
         assert hashlib.sha256(structure.encode()).hexdigest()[:16] == _STRUCTURE[name][profile], name
         catalog = project_function_tools_to_openai_custom([schemas[name]])
         custom = catalog.wire_tools()[0]["custom"]["description"]

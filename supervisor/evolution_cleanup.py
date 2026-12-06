@@ -329,7 +329,7 @@ def _owe_card_row(root: pathlib.Path, tx: Dict[str, Any], task_id: str, fact: Di
     from ouroboros.task_results import load_task_result
     from supervisor.message_bus import notification_chat_route
     from supervisor.state import load_state
-    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome, lineage_chat_id
+    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome, send_address
 
     try:
         task = load_task_result(root, task_id, strict=True) or {}  # absent: a task that names no room
@@ -342,7 +342,7 @@ def _owe_card_row(root: pathlib.Path, tx: Dict[str, Any], task_id: str, fact: Di
             return
     # The reaper's incident order (C4): its Project room, else the room the task names (0, the hidden
     # partition, is a room and never Main), else the owner's chat for a task that names none.
-    chat_id = notification_chat_route(lineage_chat_id(root, task, task_id) or None, task.get("chat_id"))
+    chat_id = notification_chat_route(send_address(root, task, task_id) or None, task.get("chat_id"))
     if chat_id is None:  # an absent or 0 owner chat is "not configured", never the hidden partition
         chat_id = notification_chat_route(int(load_state().get("owner_chat_id") or 0) or None)
     if chat_id is None:

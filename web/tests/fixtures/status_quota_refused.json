@@ -28,7 +28,7 @@
       {
         "profile": {
           "harness_id": "codex",
-          "profile_id": "koshak",
+          "profile_id": "lagoon",
           "enabled": true
         },
         "status": {
@@ -48,7 +48,7 @@
         "harness_id": "codex",
         "next_up": {
           "kind": "profile",
-          "profileId": "koshak"
+          "profileId": "lagoon"
         }
       }
     ]

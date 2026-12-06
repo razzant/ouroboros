@@ -1,10 +1,11 @@
 """When a connection cannot be fitted or reopened, the call says so; it never says something false to keep going.
 
-A batch that finishes on a later conversation has no native lane: only a fresh fit can hold it, and its pointer claims that
-fit. If the fit is refused the call ends typed ``context_capacity``, the whole result canonical and nothing repeated, and no
-pointer ever reached the serving model. A conversation that issued the call keeps its range fallback. A replacement that
-cannot be opened ends typed ``reconnect_failed``, with no retry of its own. The fake port forces the ordering; the real host
-and adapters show the same ending under the forced refusal existing tests use. No organic capacity failure is produced here.
+A batch that finishes on a later conversation has no native lane: a fresh fit holds it, and its pointer claims that fit. If
+the fit is refused the serving connection gets one host fact with the batch (names, exact arguments, results), never a
+native output or a pointer to a fit that never was; the result stays canonical and nothing is repeated. A conversation that
+issued the call keeps its range fallback, past the window too. A replacement that cannot be opened ends typed
+``reconnect_failed``, with no retry of its own. The fake port forces the ordering; the real host and adapters show the same
+under the forced refusal existing tests use. No organic capacity failure is produced here.
 """
 import asyncio
 import json
@@ -33,6 +34,11 @@ def outputs(session):
     return [command for command in session.sent if isinstance(command, ToolOutputs)]
 
 
+def earlier_facts(session):
+    return [command for command in session.sent if isinstance(command, ContextUpdate)
+            and 'requested on an earlier connection' in str(command.messages)]
+
+
 def refused_at(revision):
     error = RealtimeSetupError('context_capacity', 'protected remainder does not fit')
     error.source_revision = revision
@@ -53,11 +59,13 @@ async def fresh_while_it_runs(host, task, first):
     return second
 
 
-def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_ends_typed_and_tells_no_lie():
-    """Opus's P5: the serving room would pass its guard, so the old path sent a pointer no fit or output stood behind."""
+@pytest.mark.parametrize('silent', [False, True])
+def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_writes_one_host_fact_and_tells_no_lie(silent):
+    """Opus's P5: the old path sent a pointer no fit or output stood behind. Now the serving connection gets one host
+    fact carrying the batch; it asks for an answer unless the batch was all silent."""
     async def scenario():
         host = Host()
-        gate, host.batch_running, _ = held_batch(host)
+        gate, host.batch_running, batches = held_batch(host, silent=silent)
         attempts = []
 
         async def prepare(options):
@@ -69,12 +77,22 @@ def test_a_refused_fit_for_a_batch_from_an_earlier_conversation_ends_typed_and_t
             return True
         host.delivery_fits = fits
         task, first = await started(host)
-        second = await fresh_while_it_runs(host, task, first)
-        gate.set()
-        with pytest.raises(RealtimeSetupError, match='context_capacity'):
-            await asyncio.wait_for(task, 5)
-        assert len(attempts) == 1 and len(host.sessions) == 2
-        assert not pointers(second) and not outputs(second), 'neither a pointer to a fit that never was, nor an orphan output'
+        try:
+            second = await fresh_while_it_runs(host, task, first)
+            gate.set()
+            await until(lambda: earlier_facts(second))
+            await asyncio.sleep(.05)
+            assert len(attempts) == (0 if silent else 1) and len(host.sessions) == 2 and not task.done() and batches == [['work']]
+            assert not pointers(second) and not outputs(second), 'neither a pointer to a fit that never was, nor an orphan output'
+            [fact] = earlier_facts(second)
+            text = fact.messages[0]['content']
+            assert text.startswith('[Host fact; not owner words]') and 'slow_tool({}): Done.' in text
+            assert fact.respond is not silent and ('You may continue' in text) is not silent
+            assert 'work' not in json.dumps(fact.messages[0].get('content')), 'no native call id in what the engine reads'
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 5)
     asyncio.run(scenario())
 
 
@@ -95,11 +113,15 @@ def test_a_changed_view_gets_its_fit_before_the_refusal_counts():
             return True
         host.delivery_fits = fits
         task, first = await started(host)
-        second = await fresh_while_it_runs(host, task, first)
-        gate.set()
-        with pytest.raises(RealtimeSetupError, match='context_capacity'):
-            await asyncio.wait_for(task, 5)
-        assert len(attempts) == 2 and not pointers(second)
+        try:
+            second = await fresh_while_it_runs(host, task, first)
+            gate.set()
+            await until(lambda: earlier_facts(second))
+            assert len(attempts) == 2 and not pointers(second) and len(earlier_facts(second)) == 1
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 5)
     asyncio.run(scenario())
 
 
@@ -172,7 +194,7 @@ def test_a_native_resume_before_the_fit_keeps_waiting_for_it():
 
 
 @pytest.mark.parametrize(("engine", "serving"), [('openai', 'has-room'), ('gemini', 'full')])
-def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(host_world, monkeypatch, engine, serving):
+def test_real_refused_fit_after_a_reconnection_writes_the_batch_as_one_host_fact(host_world, monkeypatch, engine, serving):
     """Under the forced refusal existing tests use. ``has-room`` is the order that used to send the false pointer."""
     from tests._live_stack import stack
     slow = Held(monkeypatch, text=BODY)
@@ -199,8 +221,13 @@ def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(
                     host._serving_history_at_receipt = host._serving_history_estimate()
             finally:
                 slow.release.set()
-            await asyncio.wait_for(asyncio.shield(live.running), 60)
-        assert live.result[1]['reason_code'] == 'context_capacity' and live.result[1]['execution_status'] == 'infra_failed'
+            fact = 'requested on an earlier connection'
+            await live.wait(lambda: any(fact in json.dumps(frame) for frame in second.sent), 60)
+            await live.quiet()
+            assert not live.running.done() and live.wire is second
+            [written] = [json.dumps(frame, ensure_ascii=False) for frame in second.sent if fact in json.dumps(frame)]
+            assert 'list_available_tools({})' in written and ('Result from one completed effect.' in written)
+        assert live.result[1]['execution_status'] == 'ok', live.result
         assert not any(POINTER in json.dumps(frame) for frame in second.sent), 'no fit stood behind it'
         assert not any('large' in json.dumps(frame) and ('functionResponses' in json.dumps(frame) or 'function_call_output' in json.dumps(frame))
                        for frame in second.sent)
@@ -209,8 +236,11 @@ def test_real_refused_fit_after_a_reconnection_ends_typed_with_the_result_whole(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('held', ['edge', 'past'])
 @pytest.mark.parametrize('engine', ['openai', 'gemini'])
-def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(host_world, monkeypatch, engine):
+def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(host_world, monkeypatch, engine, held):
+    """At the edge the result is written; far past the window the serving connection gets its saved range view only
+    with a reader for its omitted middle on the serving catalog, else the whole result (EDGEREV2 Astra 3.8)."""
     from tests._live_stack import stack
     slow = Held(monkeypatch, text=BODY)
 
@@ -227,7 +257,7 @@ def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(h
                 monkeypatch.setattr(host, 'prepare_session', refuse)
                 window = host._renewal_window.total_equivalent if host._renewal_window else host.model.facts.conversation_window_tokens
                 reserve = host._renewal_window.reserve if host._renewal_window else host.model.facts.working_reserve_tokens or 0
-                host._held_input = window - reserve - 1200
+                host._held_input = window - reserve - 1200 if held == 'edge' else 2 * window
                 host._history_at_receipt = host._history_estimate()
                 host._serving_history_at_receipt = host._serving_history_estimate()
             finally:
@@ -235,6 +265,11 @@ def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(h
             await live.wait(lambda: 'large' in first.outputs or any('functionResponses' in json.dumps(frame) and 'large' in json.dumps(frame)
                                                                      for frame in first.sent), 60)
             assert not live.running.done()
+            written = [json.dumps(frame) for frame in first.sent if 'large' in json.dumps(frame)
+                       and ('functionResponses' in json.dumps(frame) or 'function_call_output' in json.dumps(frame))]
+            assert len(written) == 1
+            if held == 'past':  # this catalog loads no reader: a range's omitted middle would be unreachable, the whole goes
+                assert BODY in written[0] and 'truncated from' not in written[0]
         assert live.result[1]['reason_code'] == 'finished' and slow.effects == ['list_available_tools']
         assert any(row.get('tool_call_id') == 'large' and BODY in str(row.get('content')) for row in host.messages)
     asyncio.run(scenario())
@@ -338,7 +373,9 @@ def test_only_a_replacement_opening_takes_that_reason(subtests):
 
 @pytest.mark.parametrize('failure', ['none', 'no-route', 'handshake-timeout'])
 def test_stale_prepared_successor_then_replacement_open(host_world, monkeypatch, failure):
-    """A prepared fit can stale when a tool finishes: its replacement uses the same opening-error boundary."""
+    """A prepared fit can stale when a tool finishes. While the incumbent serves, a failed fresh candidate ends nothing:
+    the incumbent writes the result. Only the incumbent's own loss makes the replacement compulsory, and that replacement
+    keeps the same opening-error boundary and words."""
     from tests._live_stack import stack
     from tests.test_live_tool_continuity import Held, POINTER
     from tests.test_live_tool_continuity_stack import fitted, native_output
@@ -371,11 +408,21 @@ def test_stale_prepared_successor_then_replacement_open(host_world, monkeypatch,
                 await live.wait(lambda: any(POINTER in json.dumps(row) for row in live.wire.sent), 60)
                 await live.quiet()
                 assert live.wire is not prepared
+                assert opens == [failure]
+                assert not any(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections)
             else:
+                # The incumbent is alive: the stale candidate is settled and ONE fresh candidate is asked for the current
+                # history; its open fails, it is settled too, and the incumbent takes the result natively (it issued it).
+                await live.wait(lambda: native_output(first, 'finishes-after-fit'), 60)
+                await live.quiet()
+                assert opens == [failure]  # 1: the fresh candidate after the stale one; no retry until something changes
+                assert not live.running.done() and live.call.connected.is_set() and live.call.session is not None
+                assert sum(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections) == 1
+                # Only when the incumbent itself is lost does the compulsory replacement run, fail and end the call.
+                await first.websocket.close(**RESTART)
                 await asyncio.wait_for(asyncio.shield(live.running), 60)
-            assert opens == [failure]
+                assert opens == [failure, failure]  # 2: the compulsory replacement after the incumbent's loss
             assert any(row.get('tool_call_id') == 'finishes-after-fit' for row in live.host.messages)
-            assert not any(native_output(wire, 'finishes-after-fit') for wire in live.provider.connections)
             assert slow.effects == ['list_available_tools']
         assert live.result[1]['reason_code'] == ('finished' if failure == 'none' else 'reconnect_failed')
         if failure == 'none':  # the owner ended a call that opened: its transcript is in the room
@@ -440,14 +487,85 @@ def test_a_session_setup_refusal_before_the_first_connection_says_the_call_did_n
     assert state['reason'] == 'context_capacity' and state['action'] == 'settings' and state['detail'] == row['text']
 
 
-def test_a_capacity_refusal_after_the_session_opened_keeps_the_call_ended_words(host_world, monkeypatch):
-    """A call that served and then could not renew ended a real call: its words keep the transcript pointer."""
-    from ouroboros.realtime_setup import CONTEXT_CAPACITY_DETAIL, call_ending
+@pytest.mark.parametrize('owner_end', ['before', 'after', None])
+def test_a_capacity_refusal_after_the_session_opened_says_why_the_call_ended(host_world, monkeypatch, owner_end):
+    """The serving socket is lost; the required replacement does not fit locally (#3206)."""
+    from dataclasses import replace
 
-    words, usage, _host, state = _run_call(host_world, monkeypatch, _refusing_handler(host_world, opened=True),
-                                           window=11_000)
-    assert (words, usage) == call_ending('context_capacity', 'infra_failed', CONTEXT_CAPACITY_DETAIL)
-    assert 'host_notice_row' not in usage and 'action' not in state
+    from ouroboros import realtime_setup
+    from ouroboros.host_notice import STEPS
+    from tests._live_stack import stack
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'openai') as live:
+            # Stack waits for the synthetic greeting to finish before yielding the serving connection.
+            host, first = live.host, live.wire
+            assert host._session_opened and live.call.connected.is_set() and live.call.preparing is None
+            facts = replace(host.model.facts, conversation_window_tokens=11_000,
+                            accepted_input_tokens=None, acceptance_can_raise=False)
+            monkeypatch.setattr(host, 'model', replace(host.model, facts=facts))
+            peer, = host.hub.peers()
+            fit = realtime_setup.session_candidate
+
+            def replacement(*args, **kwargs):
+                if owner_end == 'before':
+                    host.hub.receive_control(peer.peer_id, {'type': 'bye'})
+                try:
+                    return fit(*args, **kwargs)
+                except RealtimeSetupError as exc:
+                    assert exc.code == 'context_capacity'
+                    if owner_end == 'after':
+                        host.hub.receive_control(peer.peer_id, {'type': 'bye'})
+                    raise
+
+            monkeypatch.setattr(realtime_setup, 'session_candidate', replacement)
+            await first.websocket.close(**RESTART)
+            await asyncio.wait_for(asyncio.shield(live.running), 60)
+
+        assert live.provider.connections == [first]
+        events = [(entry['connection'], json.loads(entry['raw'])) for entry in live.journal()
+                  if entry['direction'] == 'host']
+        [(opened_on, opened)] = [(n, event) for n, event in events if event['type'] == 'call.prepared']
+        [(refused_on, refused)] = [(n, event) for n, event in events if event['type'] == 'call.fit_refused']
+        assert (opened_on, refused_on) == (1, 2)
+        assert refused['wire_sha256'] != opened['wire_sha256'] and refused['refusal']['free_tokens'] < 0
+        measured = refused['fit']['measurement']
+        assert measured['capacity_total_tokens'] == 11_000
+
+        words, usage, trace = live.result
+        assert trace['fit_refusal'] == refused
+        if owner_end == 'before':
+            assert (words, usage) == realtime_setup.call_ending('finished', 'ok', opened=True)
+            assert host.hub._state['reason'] == 'finished' and not host.hub._state.get('action')
+            assert [e['reason'] for e in live.events.queue if isinstance(e, dict) and e.get('type') == 'conversation_finished'] == ['finished']
+            return
+        assert usage['reason_code'] == 'context_capacity' and usage['execution_status'] == 'infra_failed'
+        row = usage['host_notice_row']
+        notice = row['notice']
+        assert (notice['code'], notice['step']) == ('context_capacity', 'open_calls')
+        assert notice['values']['need'] == f"{measured['estimated_input_tokens']:,}"
+        takes = max(0, measured['capacity_total_tokens'] - measured['response_reserve_tokens'])
+        assert notice['values']['takes'] == f'{takes:,}'
+        assert "Stage: the open call's next connection was prepared." in notice['details']
+        for key in ('estimated_input_tokens', 'response_reserve_tokens', 'capacity_total_tokens'):
+            assert f'{measured[key]:,}' in notice['details'], key
+        assert row['text'].startswith(f'The call on {host.turn.engine} ended: ')
+        assert row['text'].endswith('Its transcript is in this room.')
+        assert words == row['record'] == f"{row['text']} {STEPS['open_calls']}"
+        assert [event['reason'] for _, event in events if event['type'] == 'call.ended'] == ['context_capacity']
+        # One ending, said where it lasts: the hub's closed state and the room's conversation_finished. The page reads
+        # it only if its socket still stands: a frame that meets the ended call closes the socket (`call_closed`)
+        # and the queued state may never leave, so any closed state the page did get is this one, and no other.
+        ending = live.host.hub._state
+        assert (ending['state'], ending['reason'], ending['action'], ending['detail']) == (
+            cp.STATE_CLOSED, 'context_capacity', 'settings', row['text'])
+        assert [event['reason'] for event in list(live.events.queue)
+                if isinstance(event, dict) and event.get('type') == 'conversation_finished'] == ['context_capacity']
+        received = [(event['reason'], event.get('action'), event.get('detail')) for event in live.page.controls
+                    if event.get('type') == 'state' and event.get('state') == cp.STATE_CLOSED]
+        assert received in ([], [('context_capacity', 'settings', row['text'])]), received
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('opened', [False, True])

@@ -7,9 +7,21 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Mapping
-from ouroboros.places import (AUTHOR_OWNER, STATE_SILENT, PlaceError, confirmed_elsewhere, connect_place,
-                              is_wake_signal, place_records, place_summary, note_identity, migration_problems)
+
+from ouroboros.places import (
+    AUTHOR_OWNER,
+    STATE_SILENT,
+    PlaceError,
+    confirmed_elsewhere,
+    connect_place,
+    is_wake_signal,
+    migration_problems,
+    note_identity,
+    place_records,
+    place_summary,
+)
 from ouroboros.places_migration import declared_wake_facts, matching_declarations, merged_declared_facts, wake_review
 
 log = logging.getLogger(__name__)
@@ -112,35 +124,147 @@ def said_once(label: str) -> str:
     return " · ".join(part for index, part in enumerate(parts) if not index or part != parts[index - 1])
 
 
-def switch_state(root) -> str:
+def switch_state(root, *, require_stop_source: bool = False) -> str:
     """The switch as a place's quiet line names it, from the reading intake folds (``presence_admission.switch_cause``:
     ``on`` | ``off`` | ``panic`` | ``unknown``), so the words why a place is quiet follow its admission. A read that
     fails is ``unknown``: no claim (intake stays closed on it, the view says nothing)."""
     from ouroboros.presence_admission import switch_cause
     try:
-        return switch_cause(root)
+        return switch_cause(root, require_stop_source=True) if require_stop_source else switch_cause(root)
     except Exception:
         log.warning("Consciousness switch unreadable for the place views", exc_info=True)
         return "unknown"
 
 
+def _switch_states_for_links(root) -> tuple[str, str]:
+    from ouroboros.presence_admission import switch_causes
+
+    try:
+        return switch_causes(root, include_channel=True)
+    except Exception:
+        log.warning("Consciousness switch unreadable for the linked place views", exc_info=True)
+        return "unknown", "unknown"
+
+
 _NO_WORK_READ = object()  # place_view's default: no work or room read, and no ``peer_work`` / ``peer_room`` field
+_PEER_CHANGE_LOCK = threading.Lock()
+_PEER_CHANGES: set[tuple[str, str]] = set()
+
+
+def queue_peer_channel_change(root, link_id: str) -> None:
+    """Coalesce holder transitions before asking open Circles views to read the latest facts."""
+    key = (str(root), link_id)
+    with _PEER_CHANGE_LOCK:
+        if key in _PEER_CHANGES:
+            return
+        _PEER_CHANGES.add(key)
+
+    def publish() -> None:
+        from ouroboros import peer_channel, peer_links
+        from ouroboros.gateway.ws import broadcast_ws_sync
+
+        with _PEER_CHANGE_LOCK:
+            _PEER_CHANGES.discard(key)
+        if not peer_channel.door_status(root)["listening"]:
+            return  # the owning server has already released the door
+        try:
+            link = peer_links.read_registry(root)["links"].get(link_id)
+            if link and (place_id := link.get("place_id")):
+                broadcast_ws_sync({"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+                                   "data": {"place_id": place_id}})
+        except Exception:
+            log.debug("Could not invalidate the peer place view for %s", link_id, exc_info=True)
+
+    timer = threading.Timer(0.05, publish)
+    timer.daemon = True
+    try:
+        timer.start()
+    except RuntimeError:
+        with _PEER_CHANGE_LOCK:
+            _PEER_CHANGES.discard(key)
+        log.debug("Could not queue a peer place view invalidation", exc_info=True)
+
+
+def peer_channel_view(
+    root, link_id: str, row: Mapping[str, Any] | None, *, records=None, switch: str | None = None,
+    owner_retry: Any = None, holder=None, pairing_expires_at: float = 0.0, last_check_detail: str = "",
+) -> dict[str, Any] | None:
+    """Project a place's channel status without constructing a holder or probing the network."""
+    from ouroboros import peer_channel, peer_links
+
+    def state(name: str, reason: str = "", *, since: str = "", detail: str = "") -> dict[str, Any]:
+        return {"state": name, "since": since, "reason": reason, "subreason": "", "detail": detail,
+                "next_retry_at": None}
+
+    if row is None:
+        try:
+            row = peer_links.read_registry(root)["links"].get(link_id)
+        except peer_links.PeerLinkError:
+            return None
+    if not isinstance(row, Mapping) or not peer_channel.is_channel_link(row):
+        return None
+    role = row.get("channel_role")
+    if role not in (peer_channel.ROLE_RECEIVER, peer_channel.ROLE_OPENER):
+        return None
+    door = peer_channel.door_status(root)
+    if not door["listening"]:
+        if door.get("registered"):
+            return {**state("stopped", "door_not_running", detail=door["error"]), "error_code": door["error_code"]}
+        return state("unknown", "not_owner_process")
+    if role == peer_channel.ROLE_RECEIVER:
+        return state("listening")
+    if revoked := row.get("revoked_at"):
+        return state("stopped", "revoked", since=str(revoked))
+    if remote_unknown := row.get("remote_unknown_at"):
+        return state("stopped", "link_unknown", since=str(remote_unknown))
+    pending = not row.get("code_confirmed_at")
+    if holder is not None and (snap := holder.status()).state != "stopped":
+        keys = ("state", "since", "reason", "subreason", "detail", "next_retry_at")
+        observed = {key: getattr(snap, key) for key in keys}
+        if snap.state == "up":
+            if check := getattr(snap, "remote_code_check", ""):
+                observed["remote_code_check"] = check
+            if last_check := getattr(snap, "last_check", ""):
+                # The holder stays up with its process and last observation; the latest authenticated
+                # check was unreadable, and its specific error travels beside the mark (absent on
+                # older holders: no check has failed). A channel that left the up state carries its
+                # own reason instead: the mark and its detail never leak there.
+                observed["last_check"] = last_check
+                if last_check_detail:
+                    observed["last_check_detail"] = last_check_detail[:300]
+        if pending:
+            observed["reason"] = "code_check_pending"
+        return observed
+
+    records = place_records(root, persist_import=False) if records is None else records
+    place = records.places.get(str(row.get("place_id") or ""))
+    switch = switch_state(root, require_stop_source=True) if switch is None else switch
+    # The manager's own rule (``_owner_retry_admits``) for an earlier Reconnect, so what is shown is what its sync does.
+    if switch in {"panic", "unknown"} and not (owner_retry and owner_retry(place)):
+        return state("stopped", "panic" if switch == "panic" else "switch_unreadable")
+    if pairing_expires_at and time.monotonic() >= pairing_expires_at:
+        return state("stopped", "pairing_expired")
+    if pending:
+        return state("stopped", "code_check_pending", since=str(row.get("created_at") or ""))
+    if not str(row.get("ssh_alias") or "").strip():
+        return state("unknown", "not_checked")
+    return state("stopped", "disconnected" if place is None else "not_started")
 
 
 def place_view(root, place, *, declarations: list[dict] | None = None, allowance: dict | None = None,
                brief: bool = False, records=None, facts=None, switch: str | None = None,
-               peer_work: Any = _NO_WORK_READ, peer_room: Any = _NO_WORK_READ) -> dict[str, Any]:
+               channel_switch: str | None = None, peer_work: Any = _NO_WORK_READ,
+               peer_room: Any = _NO_WORK_READ) -> dict[str, Any]:
     """Stored facts for status/launch; the owner surface also resolves connector capabilities. ``records`` is one
     ``places.place_records`` read shared by a list; its circle and description facts join the place here, the
     circle's words only in a brief view (the list names them once, ``places_view``). ``switch`` is one
-    ``switch_state`` read shared by a list (read here when absent): a full view says why the place is quiet now as
-    ``quiet`` (``consciousness_view.place_quiet``: derived on every read, never stored). A linked Ouroboros's place
+    plain switch read shared by a list (read here when absent); only the link's channel uses the strict reading.
+    A full view says why the place is quiet now as ``quiet`` (``consciousness_view.place_quiet``: never stored). A linked Ouroboros's place
     also carries ``peer_effective`` (``peer_links.effective_permissions``), likewise derived. ``facts`` is one
     ``place_arrivals.place_facts`` read shared by a list (rooms only for a brief one; read here when absent)."""
     from ouroboros.consciousness_allowance import allowance_window
     from ouroboros.place_arrivals import place_facts
     from ouroboros.places import place_model_route
-    from ouroboros.route_choice import following_route
     if allowance is None and not brief:
         allowance = allowance_window(root, allow_stale=True)
     records = place_records(root, persist_import=False) if records is None else records
@@ -150,9 +274,12 @@ def place_view(root, place, *, declarations: list[dict] | None = None, allowance
                        for i, n in enumerate(result["notes"])]
     circle = records.circle_context(place.place_id)
     model, layer = place_model_route(place, circle)
-    # No model of its own follows consciousness; the aliases are roles. Each resolves by its slot's one rule.
-    model, local = following_route(model or "consciousness") if model in ("", "main", "light") else (model, False)
-    result["model_route"] = {"value": model, "layer": layer, "local": local}
+    from ouroboros.remote_recipients import resolve_place_model
+    routed, local, _stamped, code, message = resolve_place_model(model)
+    route = {"value": routed or model, "layer": layer, "local": local}
+    if code:
+        route.update(unavailable=True, reason_code=code, reason=message)
+    result["model_route"] = route
     result["circle"] = circle if brief or circle is None else {
         key: circle[key] for key in ("circle_id", "placed_by", "placed_at")}
     result["description"] = records.description(place.place_id)
@@ -162,10 +289,14 @@ def place_view(root, place, *, declarations: list[dict] | None = None, allowance
         # (no key). A paused, unconfirmed, unmarked or revoked link keeps its choices and reads as refusing here.
         from ouroboros.peer_links import link_card, peer_facts_line, place_permissions
 
-        peer, switch = records.peer(place.place_id), switch_state(root) if switch is None else switch
+        peer = records.peer(place.place_id)
+        if switch is None or channel_switch is None:
+            plain, strict = _switch_states_for_links(root)
+            switch = plain if switch is None else switch
+            channel_switch = strict if channel_switch is None else channel_switch
         linked = place_permissions(root, place, peer, switch=switch)
         result.update(peer=peer, peer_effective=linked, peer_facts=peer_facts_line(peer, linked),
-                      link=link_card(root, place.place_id))
+                      link=link_card(root, place.place_id, records=records, switch=channel_switch))
     cause = "place:" + place.place_id
     spend = next((item.get("usd") for item in (allowance or {}).get("spend_by_cause") or []
                   if item.get("cause") == cause), None)
@@ -262,15 +393,16 @@ def places_view(root, *, owner_reading: bool = False) -> dict:
     from ouroboros.consciousness_allowance import allowance_window
     from ouroboros.place_arrivals import place_facts
     allowance = allowance_window(root, allow_stale=True) or {}
-    switch = switch_state(root)
+    peers = [p for p in records.places.values() if p.connector == "ouroboros"]
+    switch, channel_switch = _switch_states_for_links(root) if peers else (switch_state(root), None)
     facts = place_facts(root, records.places.values())
-    linked = [p for p in records.places.values() if p.connector == "ouroboros"] if owner_reading else []
+    linked = peers if owner_reading else []
     works = peer_works(root, [p.place_id for p in linked]) if linked else {}
     talks = peer_rooms(root, [p for p in linked if not (facts.get(p.place_id) or {}).get("rooms")]) if linked else {}
     from ouroboros.consciousness_view import connect_note
     return {"migration_problems": migration_problems(root, records), "connect_note": connect_note(switch),
             "places": [place_view(root, p, declarations=declarations, allowance=allowance, records=records,
-                                  facts=facts, switch=switch,
+                                  facts=facts, switch=switch, channel_switch=channel_switch,
                                   **({"peer_work": works.get(p.place_id), "peer_room": talks.get(p.place_id)}
                                      if owner_reading and p.connector == "ouroboros" else {}))
                        for p in records.places.values()],

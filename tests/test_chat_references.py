@@ -8,6 +8,7 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_references import reference_from_row, resolve_reply
 from supervisor import message_bus
 from tests import _dialogue as dialogue_test
+from tests._bindings import save_bindings
 from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests.test_chat_attachments import _history, _web_bridge
 
@@ -1331,10 +1332,10 @@ def test_a_checksum_only_legacy_binding_selects_the_main_original_in_its_project
     legacy_ref = build_owner_message_ref(chat_id=1, client_message_id="", ts="", text=original["text"])
     bindings = {"legacy": {"project_id": project["id"], "project_chat_id": project["chat_id"],
                            "source_ref": legacy_ref, "source_text": original["text"]}}
-    (tmp_path / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": bindings}), encoding="utf-8")
+    save_bindings(tmp_path, {"bindings": bindings})
     quote = visible_source_reply(tmp_path, legacy_ref, project["chat_id"])
     assert quote["snippet"] == "Count the seedlings" and quote["role"] == "user"
     assert quote["address"] == format_address(row_address(original))
     bindings["legacy"]["source_ref"] = {**legacy_ref, "chat_id": 2}  # another source room: not admitted
-    (tmp_path / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": bindings}), encoding="utf-8")
+    save_bindings(tmp_path, {"bindings": bindings})
     assert visible_source_reply(tmp_path, legacy_ref, project["chat_id"]) == {}

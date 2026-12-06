@@ -84,6 +84,10 @@ export function catalogReadFailed(data = {}) {
     return data?.read_state ? true : !Array.isArray(data.items);
 }
 
+/** A read its note says came short (failed, answered in part, or only the last one known): Read again may answer it
+ *  anew. A read not answered yet is still on its way, and a successful empty list is an answer. */
+export const catalogReadRetryable = (data = {}) => ['failed', 'transport', 'partial', 'stale'].includes(catalogReadState(data));
+
 /** Enrich the existing editor state; a read gap cannot erase last-known choices. `current` is the answer this read
  *  itself gave (null when it listed nothing): what a gap keeps from an earlier read is shown and proves nothing of
  *  what an account or a transport serves now (chat_model_routes.js `tiers`). */
@@ -122,7 +126,9 @@ export function modelSlotCatalogQuery(source, profile = '') {
 }
 
 /** The catalogs read by one editor. Only an answer for the same source/account can replace its evidence.
- * A superseding refresh or a discarded draft retires its in-flight reads. Nothing here publishes a whole catalog. */
+ * A superseding refresh or a discarded draft retires its in-flight reads. Nothing here publishes a whole catalog.
+ * `read(query, { force: 'unanswered' })` reads again only what has no answer of its own yet: a scope's own read that
+ * answered stays, while a view of the general list (an older core's) is always drawn from it anew. */
 export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = () => {},
     supportsScopes = () => true, legacyCatalog = () => null } = {}) {
     const snapshots = new Map();
@@ -162,8 +168,11 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
         read(query, { force = false, joinPending = false } = {}) {
             const key = String(query);
             const pending = requests.get(key);
-            if (pending && (!force || joinPending)) return pending.promise;
-            if (!force && snapshots.has(key)) return Promise.resolve(snapshots.get(key));
+            // For what is unanswered, a scope's own read that is out joins and one that answered stays; a view stays fresh.
+            const own = force === 'unanswered' && (supportsScopes() || new URLSearchParams(key).has('source_id'));
+            if (pending && (!force || joinPending || own)) return pending.promise;
+            const answered = own && catalogReadState(snapshots.get(key) ?? {}) === 'ok';
+            if ((!force || answered) && snapshots.has(key)) return Promise.resolve(snapshots.get(key));
             pending?.controller.abort();
             const controller = new AbortController();
             let timer;
@@ -272,8 +281,10 @@ export function summarizeReadErrors(errors = []) {
  * cause, so a shared vendor limit reads as one sentence instead of a list.
  * `compact` is the per-row form under a section banner that already lists the
  * failed reads: one short sentence, never the error list repeated per row.
+ * `retryHere`: the reader draws its own Read again beside the note, so the note
+ * sends nobody to Models for one.
  */
-export function catalogReadNote(data = {}, { compact = false } = {}) {
+export function catalogReadNote(data = {}, { compact = false, retryHere = false } = {}) {
     const state = catalogReadState(data);
     if (state === 'ok') return '';
     if (compact) {
@@ -293,7 +304,7 @@ export function catalogReadNote(data = {}, { compact = false } = {}) {
         : errors.length ? `Model catalog could not be read: ${clauses}.`
             : state === 'stale' ? 'Model catalog is last known.' : state === 'partial' ? 'Some account model lists could not be read.'
                 : ['failed', 'transport'].includes(state) ? 'Model catalog could not be read.' : 'Model catalog has not been read yet.';
-    return `${reason} Existing suggestions and your selection are kept. To retry, press Read again in Models.`;
+    return `${reason} Existing suggestions and your selection are kept.${retryHere ? '' : ' To retry, press Read again in Models.'}`;
 }
 
 // The catalog's result beside its Refresh button (ui.css .ui-action-row): a count ends by itself, a gap stays.

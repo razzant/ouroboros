@@ -217,6 +217,56 @@ def test_unconfigured_task_still_binds_main(acting):
     assert acting.gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "main-only"}
 
 
+@pytest.mark.parametrize("case", ["dispatched", "deadline", "helper_then_refused", "proven_unsent", "other_input"])
+def test_a_forced_final_carries_mains_held_capability_row_only_once_its_request_is_dispatched(acting, monkeypatch, case):
+    """A round that ended before any dispatch leaves Main's held capability change row unsent. A forced final tells
+    Main's copy only once the ledger dispatched its own request (bound to Main's round) and no release proved it
+    unsent; its deadline, a helper's send beside its refused request or a proven-unsent send leave the row."""
+    import time
+
+    from ouroboros import capability_breakage as breakage, loop
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched
+
+    acting.tools._ctx.task_metadata = {}
+    acting.ctx.messages = [{"role": "user", "content": "finish"}]
+    monkeypatch.setattr(breakage, "read_facts", lambda *_a, **_k: breakage.Observed(
+        working={"mcp:demo": "a call answered at 2026-12-02T10:05:00+00:00"}))
+    told = {"facts": {"mcp:demo": "calls not answered (synthetic)"}, "mcp": True, "skills": True, "main": True}
+    setattr(acting.tools._ctx, breakage._TOLD, told)
+    assert breakage.append_change_row(acting.ctx, held=True) and told[breakage._UNSENT]  # its round never sent it
+    copy = breakage._main_path(acting.tools._ctx)
+    acting.ctx.accumulated_usage["execution_id"] = "exec"
+    main, helper = SimpleNamespace(round_id="exec:round:2"), SimpleNamespace(round_id="")  # a helper's names no round
+    on_wire = case in {"dispatched", "other_input"}
+    if on_wire:
+        # Hold only the fit's round identity constant; the real adapter seals and sends to the fixture gateway.
+        fit = PhysicalAttemptContext("owner_max", "max", "cold_estimate", "synthetic", main.round_id, None, None, False, False)
+        monkeypatch.setattr(forced, "_forced_physical_context", lambda *_: fit)
+    elif case == "deadline":
+        acting.ctx.deadline_ts = time.time() - 1
+    else:
+        ledger = ([("dispatched", "caption-1", helper), ("released", "forced-1", main)] if case == "helper_then_refused" else
+                  [("dispatched", "forced-1", main), ("released", "forced-1", main)])
+        def call(_llm, rows, *_a, **_k):  # this call's sends as the ledger publishes them (``execute_physical_attempt``)
+            assert any(row.get(HOST_CONTEXT_KIND_KEY) == breakage.CHANGE_KIND for row in rows)  # its request carries the row
+            for state, attempt, context in ledger:
+                dispatched(SimpleNamespace(state=state, attempt_id=attempt, candidate_raw_sha256=attempt,
+                                           physical_context=context))
+            return None, None
+        monkeypatch.setattr(loop, "call_llm_with_retry", call)
+    initial = [{"role": "user", "content": "An earlier input"}] if case == "other_input" else None
+    assert forced._call_forced_model_once(acting.ctx, initial_messages=initial) == ("Ответ 🐍" if on_wire else "")
+    carried = case == "dispatched"
+    if on_wire:
+        assert len(acting.gateway.creates) == 1
+        sent = acting.gateway.uploads[0][0]["messages"]
+        assert any(row.get("content") == acting.ctx.messages[1]["content"] for row in sent) == carried
+    assert (breakage._UNSENT in told) == (not carried) and copy.is_file() == carried
+    if carried:
+        assert json.loads(copy.read_text(encoding="utf-8"))["facts"] == {}
+
+
 def test_task_binding_priority_is_role_then_plan_then_frozen_actor(acting):
     task = {"task_metadata": acting.tools._ctx.task_metadata}
     plan = SimpleNamespace(model_role="fallback:0", model_route={"credentialProfileId": "observed-only"})

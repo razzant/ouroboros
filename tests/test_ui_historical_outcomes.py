@@ -175,15 +175,19 @@ def test_routing_destination_address_survives_annotation_live_and_history(tmp_pa
     assert not chat_annotations.chat_annotation_receipt(tmp_path, "owner-row", "token")
 
 
-def test_existing_malformed_bindings_keep_activity_coverage_unknown(tmp_path):
+def test_unreadable_bindings_keep_activity_coverage_unknown(tmp_path):
     from ouroboros.gateway.state import _task_bindings_safe
+    from tests._bindings import break_bindings, heal_bindings
 
-    (tmp_path / "state").mkdir()
-    (tmp_path / "state" / "project_task_bindings.json").write_text("malformed")
+    break_bindings(tmp_path)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)))
     availability = {"complete": True}
     assert _task_bindings_safe(request, availability=availability) == {}
     assert availability["complete"] is False
+    heal_bindings(tmp_path)  # readable and empty: no binding, and the coverage stays complete
+    availability = {"complete": True}
+    assert _task_bindings_safe(request, availability=availability) == {}
+    assert availability["complete"] is True
 
 
 def test_task_get_distinguishes_unreadable_result_from_absence(tmp_path, monkeypatch):

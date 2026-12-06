@@ -294,24 +294,44 @@ def door(monkeypatch, tmp_path):
 @pytest.mark.parametrize("peer,headers,admitted", DOOR_CASES)
 def test_the_recall_door_admits_only_a_raw_loopback_peer_and_is_never_more_open_than_history(
         monkeypatch, door, trust, password, peer, headers, admitted):
+    import ipaddress
+
     from ouroboros.server_auth import RECALL_CLOSED
 
     gate, reads, _started = door
+    monkeypatch.delenv("OUROBOROS_NETWORK_PASSWORD", raising=False)  # the gate reads the env directly
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", trust)
     monkeypatch.setattr(server_auth, "get_configured_network_password", lambda: password)
     client = TestClient(_served(gate), client=(peer, 50000))
-    for given in (headers, {**headers, "x-ouroboros-password": "pw"}):  # a valid password does not open the door
+    # The exact status the password gate owes an anonymous admitted neighbour on this interpreter: a
+    # configured password asks a credential of every peer the public stdlib ipaddress property does
+    # not call loopback, so that property is the oracle (Python versions differ on the IPv4-mapped
+    # literal), never the implementation or the companion route.
+    expected_anonymous = None
+    if admitted:  # admitted peers are numeric literals; named and non-IP cases are never evaluated
+        expected_anonymous = 200 if not password or ipaddress.ip_address(peer).is_loopback else 401
+    # a valid password does not open the door
+    for given, credentialed in ((headers, False), ({**headers, "x-ouroboros-password": "pw"}, True)):
         reads.clear()
         response = client.get("/api/recall?words=x", headers=given)
-        history = client.get("/api/chat/history", headers=given)
         if admitted:
-            assert response.status_code == 200 and reads == [[("words", "x")]]
-            assert history.status_code == 200
+            # the synthetic valid credential succeeds wherever the door is admitted
+            expected = 200 if credentialed else expected_anonymous
+            history = client.get("/api/chat/history", headers=given)
+            assert history.status_code == expected, (peer, headers, history.status_code)
+            assert response.status_code == expected, (peer, headers, response.status_code)
+            assert reads == ([[("words", "x")]] if expected == 200 else [])
         else:
             assert response.status_code == 403 and response.json() == RECALL_CLOSED and reads == []
             assert response.headers["cache-control"] == "no-store"
+    reads.clear()
     malformed = client.get("/api/recall?words=a&row=b&count=x", headers=headers)  # closed before any parse
-    assert malformed.status_code == (200 if admitted else 403)
+    if admitted:  # the same gate decides first: it answers these headers exactly as it answered history
+        assert malformed.status_code == expected_anonymous, (peer, headers, malformed.status_code)
+        if expected_anonymous == 401:
+            assert reads == []
+    else:
+        assert malformed.status_code == 403 and reads == []
 
 
 def test_the_peer_is_read_before_proxy_headers_and_the_handler_requires_the_admission(monkeypatch, door):

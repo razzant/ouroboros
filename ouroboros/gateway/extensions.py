@@ -13,7 +13,7 @@ from typing import Any, Dict
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ouroboros.extension_loader import list_routes, snapshot
+from ouroboros.extension_registry_state import EXPECTED_GENERATION_HEADER, list_routes, publication_matches, snapshot
 from ouroboros.deployment_extensions import discloses_failure, failure_words
 from ouroboros.gateway.contributions import contribution_catalog
 from ouroboros.gateway._helpers import (
@@ -69,6 +69,7 @@ def _passive_submit_hub(
             "disabled": True,
             "state": "hard_block",
             "reason": "",
+            "needs_key": "",
         }
     source = str(getattr(loaded, "source", "") or "")
     if source.lower() in PUBLISHABLE_SOURCES and github_token_configured is None:
@@ -340,6 +341,9 @@ def _build_extensions_index(drive_root, repo_path):
     # Request-invariant too: one settings read and one in-memory MCP status for every skill declaring servers.
     mcp_facts = _skill_mcp_card_facts(skills)
 
+    from ouroboros.tool_policy import configured_standing_tools, known_builtin_names, skill_name_is_reserved_pin, skill_schemas_at_start, skill_standing_pin_token
+    standing_configured = configured_standing_tools()
+    builtin_names = known_builtin_names()
     for s in skills:
         payload_root = ""
         try:
@@ -435,11 +439,16 @@ def _build_extensions_index(drive_root, repo_path):
             "health_regressed": bool((health or {}).get("regressed")),
             "last_known_good": (health or {}).get("last_known_good"),
             "health_observations": (health or {}).get("observations", {}),
+            "tool_count": _live_tool_count(s.name),
             "dispatch_live": bool(
                 _live_tool_count(s.name)
                 or _live_route_count(s.name)
                 or _live_ws_count(s.name)
             ),
+            **({"schemas_at_start": skill_schemas_at_start(s.name, configured=standing_configured, builtin_names=builtin_names),
+                "standing_pin_token": skill_standing_pin_token(s.name),
+                "standing_name_collides": skill_name_is_reserved_pin(s.name, builtin_names=builtin_names)}
+               if s.manifest.is_extension() else {}),
             "review_findings": list(s.review.findings or []),
             "skill_review": skill_review_ui_projection(drive_root, s.name),
             "secret_config": _secret_config(s),
@@ -601,6 +610,13 @@ async def api_extension_settings_section(request: Request) -> JSONResponse:
     return JSONResponse({"skill": skill_name, "sections": sections})
 
 
+def _names_live_publication(request: Request, mount: str) -> bool:
+    """A request naming a generation (``EXPECTED_GENERATION_HEADER``) is served only by the route live at ``mount``
+    now, read again after every await: never the snapshot read before them. Other requests always pass."""
+    expected = request.headers.get(EXPECTED_GENERATION_HEADER)
+    return expected is None or publication_matches(list_routes().get(mount) or {}, expected)
+
+
 async def api_extension_dispatch(request: Request) -> Response:
     """Dispatch an extension route after reconciling live loader state."""
     from ouroboros.config import get_skills_repo_path, load_settings
@@ -613,20 +629,9 @@ async def api_extension_dispatch(request: Request) -> Response:
     repo_path = get_skills_repo_path()
     spec = list_routes().get(mount)
     if spec is None and skill:
-        state = await asyncio.to_thread(
-            runtime_state_for_skill_name,
-            skill,
-            drive_root,
-            repo_path=repo_path,
-        )
+        state = await asyncio.to_thread(runtime_state_for_skill_name, skill, drive_root, repo_path=repo_path)
         if state.get("desired_live"):
-            state = await asyncio.to_thread(
-                reconcile_extension,
-                skill,
-                drive_root,
-                load_settings,
-                repo_path=repo_path,
-            )
+            state = await asyncio.to_thread(reconcile_extension, skill, drive_root, load_settings, repo_path=repo_path)
             spec = list_routes().get(mount)
             if spec is None and state.get("action") == "extension_load_error":
                 return json_error(f"extension {skill!r} failed to go live", 409, state=state)
@@ -634,20 +639,10 @@ async def api_extension_dispatch(request: Request) -> Response:
             return json_error(f"extension {skill!r} not live: {state.get('reason')}", 409, state=state)
     if spec is None:
         return json_error(f"no extension route registered for {mount!r}", 404)
-    state = await asyncio.to_thread(
-        runtime_state_for_skill_name,
-        str(spec.get("skill") or skill),
-        drive_root,
-        repo_path=repo_path,
-    )
+    state = await asyncio.to_thread(runtime_state_for_skill_name, str(spec.get("skill") or skill), drive_root,
+                                    repo_path=repo_path)
     if not state.get("desired_live") or not state.get("live_loaded"):
-        state = await asyncio.to_thread(
-            reconcile_extension,
-            skill,
-            drive_root,
-            load_settings,
-            repo_path=repo_path,
-        )
+        state = await asyncio.to_thread(reconcile_extension, skill, drive_root, load_settings, repo_path=repo_path)
         spec = list_routes().get(mount)
         if state.get("action") == "extension_load_error":
             return json_error(f"extension {skill!r} failed to go live", 409, state=state)
@@ -656,8 +651,9 @@ async def api_extension_dispatch(request: Request) -> Response:
         )
     if not state.get("desired_live") or not state.get("live_loaded"):
         return json_error(f"extension {skill!r} not live: {state.get('reason')}", 409, state=state)
-    if spec is None:
-        return json_error(f"no extension route registered for {mount!r}", 404)
+    if spec is None or not publication_matches(spec, request.headers.get(EXPECTED_GENERATION_HEADER)):
+        return (json_error(f"no extension route registered for {mount!r}", 404) if spec is None else
+                json_error(f"extension {skill!r} is not the publication this request names", 409))
     method = request.method.upper()
     allowed = {m.upper() for m in spec.get("methods", ("GET",))}
     if "GET" in allowed:
@@ -672,6 +668,8 @@ async def api_extension_dispatch(request: Request) -> Response:
                 body = await _read_child_dispatch_body(request)
             except ValueError as exc:
                 return json_error(str(exc), 413)
+            if not _names_live_publication(request, mount):
+                return json_error(f"extension {skill!r} is not the publication this request names", 409)
             headers = [
                 (key, value)
                 for key, value in request.headers.items()
@@ -713,6 +711,8 @@ async def api_extension_dispatch(request: Request) -> Response:
     except Exception as exc:
         log.error("extension cost disclosure failure: %s", mount, exc_info=discloses_failure(skill))
         return json_error(f"model-cost disclosure failed: {failure_words(skill, exc)}", 502)
+    if not _names_live_publication(request, mount):  # the last read before the call; a publisher thread may follow
+        return json_error(f"extension {skill!r} is not the publication this request names", 409)
     try:
         if inspect.iscoroutinefunction(handler):
             result = await handler(request)

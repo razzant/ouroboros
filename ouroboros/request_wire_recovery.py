@@ -37,13 +37,15 @@ import functools
 import inspect
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import CustomToolProjectionError
 from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
+    MESSAGE_REASONING_CONTENT_FIELD,
     NESTED_REASONING_FIELD,
+    NESTED_TEMPLATE_FIELD,
     OPTIONAL_REQUEST_FIELDS,
     OPTIONAL_SAMPLING_FIELDS,
     PendingWireAction,
@@ -55,16 +57,20 @@ from ouroboros.request_wire_contract import (
     payload_effort,
     physical_candidate_sha256,
     read_wire_action_records,
+    template_effort,
     wire_action_identity,
 )
 from ouroboros.request_wire_receipts import (
     WireAppliedAction,
     WireCandidateManifest,
     WireCandidateSpec,
+    _drop_message_reasoning_content,
     bind_wire_candidate,
     bind_wire_compatibility_receipt,
     cache_hint_holders,
+    message_reasoning_content_holders,
     observe_wire_semantics,
+    rebind_clock_candidate,
 )
 from ouroboros.request_wire_resolution import resolve_wire_actions
 from ouroboros.request_wire_temperature import allowed_temperatures, structured_temperatures
@@ -92,6 +98,9 @@ _CAPABILITY_REJECTION_MARKERS = (
     "no endpoints found",
 )
 _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
+# A Go or serde decoder's refusal of one field it does not know (``json: unknown field "x"``, ``unknown field `x```):
+# it names that field, and serde then lists every field it expects, so the wording implicates the named field alone.
+_UNKNOWN_FIELD = re.compile(r"\bunknown field\W+([a-z_][a-z0-9_]*)")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
@@ -103,6 +112,7 @@ _NON_REASONING_OPTIONAL_FIELDS = tuple(
     if field not in {"reasoning_effort", "reasoning", "output_config", "thinking"}
 )
 _HINT_WITHDRAWAL = {"kind": "drop_field", "fields": ["temperature"], "reason_code": HINT_WITHDRAWAL_REASON}
+SchemaReader = Callable[[set[str]], Optional[set[str]]]
 
 
 @dataclass(frozen=True)
@@ -122,6 +132,9 @@ class _WireCallState:
     disclosures: Tuple[Mapping[str, Any], ...] = ()
     physical_payload: Optional[Mapping[str, Any]] = None
     logical_payload_sha256: str = ""
+    speculative_cache_drop: bool = False
+    suppress_commit: bool = False
+    schema_reader: Optional[SchemaReader] = None
 
 
 _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVar(
@@ -130,21 +143,32 @@ _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVa
 
 
 @contextlib.contextmanager
-def request_wire_call_scope() -> Iterator[None]:
-    """Isolate candidate/disclosure custody for one sync or async LLM call."""
-    token = _WIRE_CALL_STATE.set(_WireCallState(active=True))
+def request_wire_call_scope(schema_reader: Optional[SchemaReader] = None) -> Iterator[None]:
+    """Own one call's candidates and its explicit schema reader. A new call inherits neither."""
+    token = _WIRE_CALL_STATE.set(_WireCallState(active=True, schema_reader=schema_reader))
     try:
         yield
+    except Exception as error:
+        capture = getattr(error, "physical_attempt_capture", None)
+        if _WIRE_CALL_STATE.get().current and getattr(capture, "provider_status_code", None) in (400, 422):
+            from ouroboros.size_refusal import request_parameter_refusal
+
+            _, field = request_parameter_refusal(error)
+            if field and (limit := output_limit_evidence(field, capture)):
+                error.refused_output_limit = limit
+        raise
     finally:
         _WIRE_CALL_STATE.reset(token)
 
 
-def request_wire_scoped(function: Any) -> Any:
-    """Decorator form keeps production transport call sites thin."""
+def request_wire_scoped(function: Any = None, *, independent: bool = False) -> Any:
+    """An entry may own a fresh call; otherwise transport wrappers share the caller's scope."""
+    if function is None:
+        return functools.partial(request_wire_scoped, independent=independent)
     if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
         async def _async(*args: Any, **kwargs: Any) -> Any:
-            if _WIRE_CALL_STATE.get().active:
+            if not independent and _WIRE_CALL_STATE.get().active:
                 return await function(*args, **kwargs)
             with request_wire_call_scope():
                 return await function(*args, **kwargs)
@@ -152,11 +176,15 @@ def request_wire_scoped(function: Any) -> Any:
 
     @functools.wraps(function)
     def _sync(*args: Any, **kwargs: Any) -> Any:
-        if _WIRE_CALL_STATE.get().active:
+        if not independent and _WIRE_CALL_STATE.get().active:
             return function(*args, **kwargs)
         with request_wire_call_scope():
             return function(*args, **kwargs)
     return _sync
+
+
+def current_wire_schema_reader() -> Optional[SchemaReader]:
+    return _WIRE_CALL_STATE.get().schema_reader
 
 
 def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
@@ -266,11 +294,14 @@ def _candidate_spec_for_action(
         effort = apply_effort_action(effort, action)
     elif action.get("kind") == "drop_field":
         fields = set(action.get("fields") or ())
-        # A withdrawal composes after an earlier dropped carrier, whose payload states no effort.
+        # Dropping the carrier leaves what the rest states: a local server's template switch still says none, else the
+        # provider's default. After an earlier dropped carrier a withdrawal composes, and so does the switch's own drop;
+        # other carrier-less drops stay non-durable (``plan_nonlearning_optional_retry``).
         if fields & {
             "reasoning_effort", "reasoning", "thinking", "output_config", NESTED_REASONING_FIELD,
-        } or (not effort and action.get("reason_code") == HINT_WITHDRAWAL_REASON):
-            effort = "provider_default"
+        } or (not effort and (action.get("reason_code") == HINT_WITHDRAWAL_REASON
+                              or fields & {NESTED_TEMPLATE_FIELD, MESSAGE_REASONING_CONTENT_FIELD, *CACHE_HINT_FIELDS})):
+            effort = ("" if NESTED_TEMPLATE_FIELD in fields else template_effort(payload)) or "provider_default"
     return WireCandidateSpec(
         dialect,
         effort,
@@ -287,6 +318,7 @@ def _bind_with_applications(
     applications: Sequence[WireAppliedAction],
     fixed_spec: Optional[WireCandidateSpec] = None,
     fixed_ordinal: Optional[int] = None,
+    bound_field_prefix: WireCandidateManifest | None = None,
 ) -> WireCandidateManifest:
     if fixed_spec is not None:
         effort = requested_effort
@@ -318,6 +350,14 @@ def _bind_with_applications(
             requested_effort=requested_effort,
             ladder_ordinal=fixed_ordinal or 1,
             applied_actions=applications,
+            bound_field_prefix=bound_field_prefix,
+        )
+    if bound_field_prefix is not None:
+        spec = _candidate_spec_for_action(bound_field_prefix.physical_payload(), applications[-1].action)
+        return bind_wire_candidate(
+            target=target, api_surface=api_surface, source_payload=source_payload,
+            candidate_spec=spec, requested_effort=requested_effort, ladder_ordinal=len(applications) + 1,
+            applied_actions=applications, bound_field_prefix=bound_field_prefix,
         )
     if applications:
         current = bind_wire_candidate(
@@ -534,37 +574,55 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str) -> Dict[str, Any]:
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
     Recognition precedes stamping: a projected custom-tool payload is not the
-    source from which its effort/dialect actions were derived. Rebuild through
-    the original factory and prove that only this call's clock changed. Same
-    invocation rejoins never enter this preparation seam.
+    source from which its effort/dialect actions were derived. Stamp the bound
+    physical body and source with the same line. Same invocation rejoins never
+    enter this preparation seam. ``alternating``: the line's place in the copy a
+    strict template accepts (``send_clock.stamp_clock_note``).
     """
-    from ouroboros.send_clock import split_clock_note, stamp_clock_note
+    from ouroboros.send_clock import stamp_clock_note
 
-    digest = physical_candidate_sha256(payload)
-    registered = next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
-                       if item.candidate.candidate_sha256 == digest), None)
+    registered = _registered(physical_candidate_sha256(payload))
     if registered is None:
-        return stamp_clock_note(payload, blocks=api_surface == "messages")
-    source = stamp_clock_note(dict(registered.source_payload), blocks=api_surface == "messages")
-    if source == registered.source_payload:
+        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating)
+    refreshed, source = rebind_clock_candidate(registered.candidate, target=registered.target,
+                                               source_payload=registered.source_payload, alternating=alternating)
+    if refreshed is registered.candidate:
         return payload  # no Main policy, or the clock sample is byte-identical
+    register_wire_candidate(refreshed, source_payload=source, target=registered.target)
+    return refreshed.physical_payload()
+
+
+def _registered(digest: str) -> Optional[_RegisteredCandidate]:
+    return next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
+                 if item.candidate.candidate_sha256 == digest), None)
+
+
+def _rebind(registered: _RegisteredCandidate, source: Mapping[str, Any]) -> WireCandidateManifest:
+    """``registered``'s wire form bound again from ``source``: its candidate spec and the actions already applied."""
     prior = registered.candidate
-    refreshed = bind_wire_candidate(
+    return bind_wire_candidate(
         target=registered.target, api_surface=prior.source_profile.api_surface,
         source_payload=source, candidate_spec=prior.candidate_spec,
         requested_effort=prior.requested_effort, ladder_ordinal=prior.ladder_ordinal,
         applied_actions=prior.applied_actions,
     )
-    physical = refreshed.physical_payload()
-    note, clock_free = split_clock_note(physical)
-    if note != split_clock_note(source)[0] or clock_free != split_clock_note(payload)[1]:
-        raise ValueError("clock refresh changed unrelated physical input")
-    register_wire_candidate(refreshed, source_payload=source, target=registered.target)
-    return physical
+
+
+def rebind_registered_source(payload: Mapping[str, Any], transform: Any) -> Optional[Dict[str, Any]]:
+    """The registered wire form of ``payload`` bound again from ``transform(its source)``, the repairs already applied
+    to it kept (``applied_actions``: a learned one is learned again on success), registered; None for a payload no
+    registration holds (a carrierless send). A strict template's turn order (``local_role_order``) is repaired here."""
+    registered = _registered(physical_candidate_sha256(payload))
+    if registered is None:
+        return None
+    source = transform(copy.deepcopy(dict(registered.source_payload)))
+    rebound = _rebind(registered, source)
+    register_wire_candidate(rebound, source_payload=source, target=registered.target)
+    return rebound.physical_payload()
 
 
 def prepare_wire_payload_for_send(
@@ -632,6 +690,22 @@ def prepare_wire_payload_for_send(
 def current_wire_candidate() -> Optional[WireCandidateManifest]:
     current = _WIRE_CALL_STATE.get().current
     return current.candidate if current is not None else None
+
+
+def output_limit_evidence(field: str, attempt: Any) -> dict:
+    """Read the already-bound wire, not a requested cap, a stale candidate or a new route hash."""
+    state = _WIRE_CALL_STATE.get()
+    candidate = state.current.candidate if state.current else None
+    if candidate is None or candidate.candidate_sha256 != getattr(attempt, "candidate_raw_sha256", None):
+        return {}
+    cap = (state.physical_payload or {}).get(field)
+    if type(cap) is not int or cap <= 0 or cap != attempt.max_completion_tokens:
+        return {}
+    profile, context = candidate.accepted_profile, attempt.physical_context
+    return {"attempt_id": getattr(attempt, "attempt_id", None), "field": field, "value": cap,
+            "binding": [attempt.model, profile.provider, profile.model, profile.endpoint_sha256, profile.api_surface,
+                        profile.contract_headers_sha256, profile.provider_routing_sha256,
+                        getattr(context, "window_observation_fp", ""), getattr(context, "dispatch_account", "")]}
 
 
 def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
@@ -703,6 +777,14 @@ def _wire_rejection(error: Any) -> _WireRejection:
         status = None
     message = str(node.get("message") or str(error or "")).lower()
     param = typed_param = str(node.get("param") or getattr(error, "param", "") or "").lower()
+    if not param and isinstance(body.get("detail"), list):
+        locs = [
+            ".".join(str(p) for p in (d["loc"][1:] if str(d["loc"][0]).lower() == "body" else d["loc"])).lower()
+            for d in body["detail"] if isinstance(d, Mapping) and isinstance(d.get("loc"), list) and d["loc"]
+        ]
+        locs = [loc for loc in locs if loc]
+        if locs and len({loc.rsplit(".", 1)[-1] for loc in locs}) == 1:
+            param = typed_param = locs[0]
     code = str(node.get("code") or getattr(error, "code", "") or "").lower()
     metadata = node.get("metadata") if isinstance(node.get("metadata"), Mapping) else {}
     routing_step = str(metadata.get("failed_routing_step") or "").strip().lower()
@@ -765,11 +847,6 @@ def _wire_rejection(error: Any) -> _WireRejection:
                           str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param)
 
 
-def _status_and_message_from_exception(exc: BaseException) -> Tuple[Optional[int], str]:
-    evidence = _wire_rejection(exc)
-    return evidence.status, evidence.message
-
-
 def _context_overflow_evidence(error: Any) -> bool:
     from ouroboros.llm_attempt import is_size_refusal  # the shared recognition; that module imports this one
 
@@ -779,10 +856,12 @@ def _context_overflow_evidence(error: Any) -> bool:
 def _field_is_present(payload: Mapping[str, Any], field: str) -> bool:
     if field in CACHE_HINT_FIELDS:
         return bool(cache_hint_holders(payload, field))
-    if field != NESTED_REASONING_FIELD:
+    if field == MESSAGE_REASONING_CONTENT_FIELD:
+        return bool(message_reasoning_content_holders(payload))
+    if field not in (NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         return field in payload
     extra = payload.get("extra_body")
-    return isinstance(extra, Mapping) and isinstance(extra.get("reasoning"), Mapping)
+    return isinstance(extra, Mapping) and isinstance(extra.get(field.removeprefix("extra_body.")), Mapping)
 
 
 def _error_tokens(message: str) -> frozenset[str]:
@@ -852,16 +931,18 @@ def _classify_action(
     candidate = registered.candidate
     profile = candidate.accepted_profile
     payload = candidate.physical_payload()
-    hint = _named_cache_hint(payload, evidence, low)
+    hint = (_named_cache_hint(payload, evidence, low)
+            or _named_message_reasoning_content(payload, evidence, low, provider=profile.provider))
     if hint:  # before every value guard: a refused part echoes its marker as the refused value
         return PendingWireAction(profile, _field_drop(hint))
     thinking_refused = (profile.reasoning_carrier == "reasoning_effort" and not evidence.param
                         and bool(_THINKING_REFUSAL.search(low)))
-    if not low or not (evidence.value_constraint or thinking_refused or any(marker in low for marker in (
-        *_VALUE_REJECTION_MARKERS,
-        *_CAPABILITY_REJECTION_MARKERS,
-        *_MANDATORY_MARKERS,
-    ))):
+    unknown = _UNKNOWN_FIELD.search(low)
+    refused = evidence.param or (unknown.group(1) if unknown else "")  # the refused field, when the refusal names one
+    unknown_field = bool(unknown) and refused == unknown.group(1)  # counts only where it names that same field
+    markers = (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS, *_MANDATORY_MARKERS)
+    if not low or not (evidence.value_constraint or thinking_refused or unknown_field
+                       or any(marker in low for marker in markers)):
         return None
     current_effort = payload_effort(payload)
     if _parameter_filter_refusal(evidence):
@@ -891,11 +972,12 @@ def _classify_action(
         aliases.update({"reasoning", "effort"})
     aliases.discard("")
     named_paths = set(re.findall(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*", low))
-    effort_implicated = evidence.param in aliases if evidence.param else bool(aliases & named_paths)
+    effort_implicated = refused in aliases if refused else bool(aliases & named_paths)
     if effort_implicated and evidence.rejected_value is not None and evidence.rejected_value != current_effort:
         return None
     named_effort_value = _names_exact_effort_value(low, current_effort)
-    value_implicated = _value_implicated(evidence, low)
+    # serde's "expected one of" after an unknown field lists the fields it knows, not values of the refused one.
+    value_implicated = not unknown_field and _value_implicated(evidence, low)
     if (
         profile.provider == "anthropic"
         and profile.reasoning_carrier == "anthropic.disabled"
@@ -951,14 +1033,14 @@ def _classify_action(
         return None
     if effort_implicated and value_implicated:
         return None
-    if effort_implicated and current_effort in error_tokens:
+    if effort_implicated and current_effort in error_tokens and "extra_forbidden" not in low:  # pydantic echoes inputs
         return None
     named = []
     compact = low.replace(".", "_")
-    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD):
+    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         # Responses names its carrier's tier, not the object: a refused ``reasoning.effort`` drops ``reasoning``.
         aliases = {field, field.replace(".", "_"), field.split(".")[-1], *(("reasoning.effort",) if field == "reasoning" else ())}
-        implicated = (evidence.param in aliases if evidence.param else
+        implicated = (refused in aliases if refused else
                       field in error_tokens if field in {"stream", "stream_options"}
                       else any(alias in low or alias in compact for alias in aliases)
                       or (field == "reasoning_effort" and thinking_refused))
@@ -974,9 +1056,27 @@ def _classify_action(
     if "stream" in named and "stream_options" in payload and "stream_options" not in named:
         named.append("stream_options")
     if not named:
-        hint_free = _field_less_hint_drop(payload, evidence, low)
+        hint_free = _field_less_hint_drop(payload, evidence, low, provider=profile.provider)
         return PendingWireAction(profile, hint_free) if hint_free is not None else None
     return PendingWireAction(profile, _field_drop(*named))
+
+
+def _named_message_reasoning_content(
+    payload: Mapping[str, Any], evidence: _WireRejection, low: str, *, provider: str = "",
+) -> str:
+    """Strict compatible refusal naming assistant ``reasoning_content``; ignores foreign fields & value errors."""
+    if (provider != "openai-compatible" or evidence.status not in {400, 422}
+            or not _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
+        return ""
+    unknown, tp = _UNKNOWN_FIELD.search(low), evidence.typed_param
+    valid_tp = bool(tp and re.fullmatch(r"(?:messages(?:\[\d+\]|\.\d+)\.)?reasoning_content", tp))
+    if (unknown and unknown.group(1) != "reasoning_content") or (tp and not valid_tp):
+        return ""
+    named = valid_tp or (unknown is not None and unknown.group(1) == "reasoning_content") or "reasoning_content" in _error_tokens(low)
+    if not named or (not unknown and not any(m in low for m in _HINT_REFUSAL_MARKERS)):
+        return ""
+    extra = "extra_forbidden" in low or "extra inputs" in low
+    return MESSAGE_REASONING_CONTENT_FIELD if (unknown or not _value_implicated(evidence, low) or extra) else ""
 
 
 # A refusal of a request field, said of a cache hint the message or its path names.
@@ -986,13 +1086,11 @@ _SCHEMA_VALIDATION_MARKERS = ("extra inputs", "extra_forbidden", "input should b
 
 
 def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low: str) -> str:
-    """The narrowest prompt-cache hint carrier a refusal names and the request carries, else "".
-
-    A ``ttl`` beside ``cache_control`` names only the ttl keys, a ``tools.N.cache_control`` path
-    only the tool markers, any other ``cache_control`` every marker. A drop that still fails
-    composes into the next one inside the same call; ``prompt_cache_key`` is an ordinary
-    optional field of the loop in ``_classify_action``.
-    """
+    """The narrowest prompt-cache hint carrier a refusal names and the request carries, else ""."""
+    unknown = _UNKNOWN_FIELD.search(low)
+    if (unknown and unknown.group(1) not in {"cache_control", "ttl"}) or (
+            evidence.typed_param and "cache_control" not in evidence.typed_param):
+        return ""
     named = f"{evidence.param} {low}"
     if "cache_control" not in named or not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
         return ""
@@ -1006,14 +1104,19 @@ def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low:
     return ""
 
 
-def _field_less_hint_drop(payload: Mapping[str, Any], evidence: _WireRejection, low: str) -> Optional[Dict[str, Any]]:
+def _field_less_hint_drop(
+    payload: Mapping[str, Any], evidence: _WireRejection, low: str, *, provider: str = "",
+) -> Optional[Dict[str, Any]]:
     """One marker-free retry for a schema-validation refusal that names no field of ours while
-    the request carries markers (a strict server refusing the one-part text list a marked row
-    became, say). Like every reactive drop it is learned only if that retry succeeds; when it
-    fails too, the markers are gone and the provider's own error stands."""
-    if (evidence.status in {400, 422} and any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS)
-            and _field_is_present(payload, "cache_control")):
+    the request carries markers or assistant reasoning_content."""
+    if evidence.status not in {400, 422} or not any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS):
+        return None
+    if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param.split(".")):
         return _field_drop("cache_control")
+    if (provider == "openai-compatible" and not evidence.typed_param and not _UNKNOWN_FIELD.search(low)
+            and not _value_implicated(evidence, low)
+            and _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
+        return _field_drop(MESSAGE_REASONING_CONTENT_FIELD)
     return None
 
 
@@ -1096,6 +1199,14 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             for item in existing
         ):
             return None
+        # Track speculative blind cache_control drops so any subsequent repair never promotes
+        # unattributed Round-1 cache speculation to durable storage while keeping disclosure honest.
+        phys_cur = registered.candidate.physical_payload()
+        speculative_cache = (
+            pending.action.get("fields") == ("cache_control",)
+            and not _named_cache_hint(phys_cur, evidence, evidence.message.lower())
+        )
+        compound_blind = state.speculative_cache_drop
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
         applications = (*existing, applied)
         if len(applications) > _MAX_COMPOSED_ACTIONS:
@@ -1103,6 +1214,8 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
         from ouroboros.openai_chat_dispatch import is_direct_openai_ladder_candidate
 
         direct_rung = is_direct_openai_ladder_candidate(registered.candidate)
+        bound_field_prefix = (registered.candidate if registered.candidate.custom_catalog is not None
+                              and pending.action.get("kind") in {"drop_field", "set_value"} else None)
         candidate = _bind_with_applications(
             target=registered.target,
             api_surface=registered.candidate.source_profile.api_surface,
@@ -1111,12 +1224,25 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             applications=applications,
             fixed_spec=(registered.candidate.candidate_spec if direct_rung else None),
             fixed_ordinal=(registered.candidate.ladder_ordinal if direct_rung else None),
+            bound_field_prefix=bound_field_prefix,
         )
         register_wire_candidate(
             candidate,
             source_payload=registered.source_payload,
             target=registered.target,
         )
+        if speculative_cache or compound_blind:
+            _WIRE_CALL_STATE.set(replace(
+                _WIRE_CALL_STATE.get(),
+                speculative_cache_drop=state.speculative_cache_drop or speculative_cache,
+                suppress_commit=state.suppress_commit or compound_blind,
+            ))
+        if template_effort(registered.candidate.physical_payload()) and (
+                pending.action.get("kind") == "set_value"
+                or {"reasoning_effort", NESTED_TEMPLATE_FIELD} & set(pending.action.get("fields") or ())):
+            from ouroboros.llm_attempt import grant_host_repair_send
+
+            grant_host_repair_send()  # none's local form is the host's: its repair costs a one-send caller no send
         return candidate.physical_payload()
     except (TypeError, ValueError):
         # CustomToolProjectionError (a ValueError) is included by DESIGN here,
@@ -1201,43 +1327,27 @@ def plan_wire_retry_from_exception(exc: BaseException) -> Optional[Dict[str, Any
 
 
 def plan_nonlearning_optional_retry(
-    payload: Mapping[str, Any],
-    *,
-    error: Any,
-    body_error: bool = False,
+    payload: Mapping[str, Any], *, error: Any, body_error: bool = False,
+    target: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Keep carrier-less optional-field recovery closed and non-durable."""
-    if payload_effort(payload):
+    if payload_effort(payload) or _context_overflow_evidence(error):
         return None
-    if _context_overflow_evidence(error):
-        return None
-    if body_error:
-        if not isinstance(error, Mapping):
-            return None
-        raw_status = error.get("status_code", error.get("status", error.get("code")))
-        message = str(error.get("message") or "")
-        try:
-            status = int(raw_status) if raw_status is not None else None
-        except (TypeError, ValueError, OverflowError):
-            status = None
-    else:
-        if not isinstance(error, BaseException):
-            return None
-        status, message = _status_and_message_from_exception(error)
-    if (
-        status is None
-        or not 400 <= status < 500
-        or status in _NON_COMPATIBILITY_4XX
-    ):
-        return None
-    low = message.lower()
-    if not any(marker in low for marker in (
-        *_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS,
-    )):
-        return None
-    if _value_evidence(low):
+    if not isinstance(error, Mapping if body_error else BaseException):
         return None
     evidence = _wire_rejection(error)
+    status, low = evidence.status, evidence.message
+    if (status is None or not 400 <= status < 500 or status in _NON_COMPATIBILITY_4XX
+            or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
+        return None
+    provider = str((target or {}).get("provider") or "").strip().lower()
+    if (_named_message_reasoning_content(payload, evidence, low, provider=provider)
+            or (_field_less_hint_drop(payload, evidence, low, provider=provider) or {}).get("fields") == [MESSAGE_REASONING_CONTENT_FIELD]):
+        repaired = copy.deepcopy(dict(payload))
+        _drop_message_reasoning_content(repaired)
+        return repaired
+    if not any(m in low for m in (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS)) or _value_evidence(low):
+        return None
     if _parameter_filter_refusal(evidence):
         filtered = _parameter_filter_drop(payload, evidence)
         if filtered is None:
@@ -1304,13 +1414,15 @@ def _processing_retry(payload: Mapping[str, Any], error: Any,
         current[field] = standard
         return current
     try:
-        candidate, source = rebind_processing_candidate(
+        candidate, source, send_target = rebind_processing_candidate(
             registered.candidate, target=route, source_payload=registered.source_payload,
             field_name=field, standard_value=standard,
         )
     except (TypeError, ValueError):
         return None  # The original provider refusal remains the caller's fact.
-    register_wire_candidate(candidate, source_payload=source, target=route)
+    if candidate is None:
+        return source
+    register_wire_candidate(candidate, source_payload=source, target=send_target)
     return candidate.physical_payload()
 
 
@@ -1362,6 +1474,7 @@ def plan_next_wire_retry(
         current,
         error=error,
         body_error=body_error,
+        target=target,
     )
     if repaired is None and registered is None and target is not None and not overflow:
         if _refuses_hint(target, current, evidence):
@@ -1396,6 +1509,8 @@ def finalize_wire_response(
         _WIRE_CALL_STATE.set(state)
     except (TypeError, ValueError):
         _WIRE_CALL_STATE.set(replace(state, settled=None))
+        return
+    if state.suppress_commit:
         return
     try:
         observation = observe_wire_semantics(

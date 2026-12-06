@@ -7,6 +7,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as acorn from './vendor/acorn.mjs';
+import { EXTERNAL_LINK_MARK } from '../modules/page_icons.js';
+import { externalLinkHtml } from '../modules/skill_presentation.js';
+import { mountSkillSignIn, signInEditorHtml } from '../modules/skill_sign_in.js';
 import {
     applyPayload, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
@@ -113,6 +116,87 @@ test('tr treats a code whose English moved since generation as a stale miss', as
     sent.length = 0;
     await flushMisses();
     assert.equal(sent[0].items[0].context.stale, true);
+    applyPayload(EN);
+});
+
+// A template keyed apart from its English reads a generated entry only while it translates that English: its `source`,
+// else the text key itself, which is what a phone's batch under the key wrote (#3889/#3992). Pins render as written.
+test('fmt reads a generated entry under its key only while it translates the same English', async () => {
+    const behind = 'behind “{name}”';
+    const memory = (entry) => applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: entry } });
+    memory({ text: 'после «{name}»', provenance: 'generated' });
+    assert.equal(fmt(behind, { name: 'Atlas' }), 'после «Atlas»', 'the same English reads the words the phone bought');
+    assert.deepEqual(pendingMisses(), []);
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'queued after Atlas');
+    assert.deepEqual(pendingMisses(), [behind]);
+    sent.length = 0;
+    await flushMisses();
+    const { source, params, stale } = sent[0].items[0].context;
+    assert.deepEqual({ source, params, stale }, { source: 'queued after {name}', params: ['name'], stale: true });
+    memory({ text: 'в очереди за {name}', provenance: 'generated', source: 'queued after {name}' });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'в очереди за Atlas');
+    assert.equal(fmt(behind, { name: 'Atlas' }), 'behind “Atlas”', 'and the key\'s own English asks again');
+    assert.deepEqual(pendingMisses(), [behind]);
+    for (const [provenance, text, shown] of [['owner', '', ''], ['imported', 'за {name}', 'за Atlas']]) {
+        memory({ text, provenance, source: 'queued after {name}' });
+        assert.equal(fmt(behind, { name: 'Atlas' }), shown, provenance);
+    }
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
+});
+
+// A store written before text keys kept their source holds the template's words with only its hash. The host leaves
+// such a row out of the payload (gateway/ui_i18n._readable); one an older host still hands over reads as the key's
+// English, so the template is a stale miss until the source the hash proves is named (ui_translation._name_sources).
+test('fmt reports an older entry without a source as stale until the host names it', async () => {
+    const behind = 'behind “{name}”';
+    const hash = 'sha256:0123456789abcdef01234567';
+    const older = { text: 'в очереди за {name}', provenance: 'generated', source_hash: hash };
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: older } });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'queued after Atlas');
+    sent.length = 0;
+    await flushMisses();
+    const { source, stale } = sent[0].items[0].context;
+    assert.deepEqual({ source, stale }, { source: 'queued after {name}', stale: true });
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: { ...older, source: 'queued after {name}' } } });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'в очереди за Atlas');
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
+});
+
+// A door's sign is drawn after its words, never typed into them (#4373 item 8). A memory saved before that keeps the
+// doors' earlier labels ("All {n} ›", "Read more ›") and translations that end in the mark. Pinned words, the owner's or
+// an import's, answer the bare label and show without the mark, so the drawn sign is the only one; a generated entry is
+// left to go stale, its door shows English and asks again, as any reworded English does.
+test("a door's words saved with a typed sign: pinned words answer the bare label without it, generated ones are asked again", () => {
+    const memory = (provenance, words) => ({ language: 'fr', english: false, revision: 3, entries: {
+        'All {n} ›': { text: words[0], provenance, source: 'All {n} ›' },
+        'Read more ›': { text: words[1], provenance, source: 'Read more ›' },
+        [CODE_PREFIX + 'places.notes.all']: { text: words[2], provenance, source: 'All notes ›' },
+    } });
+    const doors = () => {  // a template, a literal the overlay reads in the page, a stable code
+        const root = el('div', {}, el('button', {}, 'Read more'));
+        createTranslator().applyTo(root);
+        return [fmt('All {n}', { n: 4 }), root.childNodes[0].childNodes[0].nodeValue, tr('places.notes.all', 'All notes')];
+    };
+    for (const provenance of ['owner', 'imported']) {
+        applyPayload(memory(provenance, ['Mes {n} conversations', 'Lire la suite ›', 'Mes notes ›']));
+        assert.deepEqual(doors(), ['Mes 4 conversations', 'Lire la suite', 'Mes notes'], provenance);
+        // What tr wrote is a translation: the overlay walking the page over it asks for nothing.
+        const shown = el('div', {}, el('button', {}, tr('places.notes.all', 'All notes')));
+        createTranslator().applyTo(shown);
+        assert.equal(shown.childNodes[0].childNodes[0].nodeValue, 'Mes notes', provenance);
+        assert.deepEqual(pendingMisses(), [], `${provenance}: nothing is asked again`);
+    }
+    applyPayload(memory('generated', ['Les {n} fils ›', 'Lire la suite ›', 'Toutes les notes ›']));
+    assert.deepEqual(doors(), ['All 4', 'Read more', 'All notes']);
+    assert.deepEqual(pendingMisses().sort(), ['All {n}', CODE_PREFIX + 'places.notes.all', 'Read more'].sort());
+    // A label the memory already holds without the mark keeps its own entry, unless the earlier one outranks it.
+    applyPayload({ language: 'fr', english: false, revision: 4, entries: {
+        'Read more ›': { text: 'Lire la suite ›', provenance: 'imported' }, 'Read more': { text: 'En savoir plus', provenance: 'owner' },
+        'All {n} ›': { text: 'Mes {n} conversations', provenance: 'owner' }, 'All {n}': { text: 'Les {n}', provenance: 'generated', source: 'All {n}' },
+    } });
+    assert.deepEqual([lookupString('Read more').text, fmt('All {n}', { n: 4 })], ['En savoir plus', 'Mes 4 conversations']);
     applyPayload(EN);
 });
 
@@ -287,6 +371,8 @@ class El {
     }
 
     setAttribute(name, value) { this.attrs.set(name, String(value)); }
+
+    replaceChild(node, old) { this.replaceChildren(...this.childNodes.map((child) => child === old ? node : child)); }
 
     replaceChildren(...nodes) {
         for (const node of this.childNodes) if (!nodes.includes(node)) node.parentElement = null;
@@ -494,6 +580,253 @@ test('an inline composite with a mutable slot translates and restores its exact 
     assert.equal(strong.textContent, 'Settings');
     // The same through a language switch on the document.
     applyPayload(EN);
+});
+
+// Use the shared mark's actual shape: a single text label, then a decorative span with an SVG.
+function externalLinkFixture(html) {
+    const match = / href="([^"]+)"[^>]*>([^<]+)<span class="external-link-mark" aria-hidden="true"><svg\b/.exec(html);
+    assert.ok(match, 'the producer draws a decorative mark beside the label');
+    return el('a', { href: match[1] }, match[2], el('span', { class: 'external-link-mark', 'aria-hidden': 'true' }, el('svg')));
+}
+
+test('a Skills external link keeps the scoped pin saved with a typed arrow', (t) => {
+    t.after(() => applyPayload(EN));
+    const scope = '.skills-sheet';
+    applyPayload({ language: 'fr', english: false, entries: {
+        'Discussion': { text: 'Discussion ordinaire', provenance: 'owner' },
+        'Discussion ↗': { text: 'Forum ↗', provenance: 'owner' },
+        ['Discussion ↗' + SCOPE_SEPARATOR + scope]: { text: 'Espace de discussion ↗', provenance: 'owner' },
+    } });
+    const link = () => externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+    const scoped = link();
+    const ordinary = link();
+    const bare = el('span', {}, 'Discussion');
+    const mark = scoped.childNodes[1];
+    const root = el('div', {}, el('div', { class: 'skills-sheet' }, scoped), ordinary, bare);
+    const translator = createTranslator();
+    translator.applyTo(root);
+    assert.deepEqual([text(scoped), text(ordinary), text(bare)], ['Espace de discussion ', 'Discussion ordinaire ', 'Discussion ordinaire']);
+    assert.equal(scoped.childNodes[1], mark, 'the SVG-bearing mark is untouched; there is no typed arrow');
+    translator.applyTo(root);
+    assert.equal(text(scoped), 'Espace de discussion ');
+    assert.deepEqual(pendingMisses(), []);
+    translator.restore(root);
+    assert.equal(text(scoped), 'Discussion ');
+    assert.equal(scoped.childNodes[1], mark);
+});
+
+const skillDetailScope = SCOPE_SEPARATOR + '.skills-detail-sheet';
+const skillDetailOldKey = 'Discussion ↗' + skillDetailScope;
+for (const [name, competingEntries, provenance, expected] of [
+    ['without an old key', {}, 'owner', 'Salon personnel'],
+    ['over a global generated old key', { 'Discussion ↗': { text: 'Forum généré', provenance: 'generated' } }, 'owner', 'Salon personnel'],
+    ['over a scoped imported old key', { [skillDetailOldKey]: { text: 'Ancienne', provenance: 'imported' } }, 'owner', 'Salon personnel'],
+    ['in a same-scope owner tie', { [skillDetailOldKey]: { text: 'Ancienne', provenance: 'owner' } }, 'owner', 'Salon personnel'],
+    ['behind a stronger old key', { [skillDetailOldKey]: { text: 'Ancienne', provenance: 'owner' } }, 'imported', 'Ancienne'],
+]) {
+    test(`a marked link resolves the current scoped entry ${name}`, (t) => {
+        t.after(() => applyPayload(EN));
+        applyPayload({ language: 'fr', entries: { ...competingEntries,
+            ['Discussion' + skillDetailScope]: { text: 'Salon personnel', provenance },
+        } });
+        const link = externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+        const mark = link.childNodes[1];
+        createTranslator().applyTo(el('div', { class: 'skills-detail-sheet' }, link));
+        assert.equal(text(link), expected + ' ');
+        assert.equal(link.childNodes[1], mark);
+        assert.deepEqual(pendingMisses(), []);
+    });
+}
+
+for (const [label, expected] of [
+    ['↗ Salon', 'Salon'], ['Salon ↗\uFE0F', 'Salon'], ['Salon ↗\u200F', 'Salon\u200F'],
+    ['Aller ↗ au salon', 'Aller ↗ au salon'],
+]) {
+    test(`a marked link normalizes only a decorative edge arrow in ${JSON.stringify(label)}`, (t) => {
+        t.after(() => applyPayload(EN));
+        applyPayload({ language: 'fr', entries: { 'Discussion ↗': { text: label, provenance: 'owner' } } });
+        const marked = externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+        const mark = marked.childNodes[1];
+        const ordinary = el('a', {}, 'Discussion ↗');
+        const nested = el('a', {}, el('em', {}, 'Discussion ↗'));
+        const bare = el('span', {}, 'Discussion');
+        createTranslator().applyTo(el('div', {}, marked, ordinary, nested, bare));
+        assert.deepEqual([text(marked), text(ordinary), nested.textContent, text(bare)], [expected + ' ', label, label, 'Discussion']);
+        assert.equal(marked.childNodes[1], mark);
+    });
+}
+
+test('refreshing after unpin restores the scoped import, and switching to English restores the original marked link', async () => {
+    const link = externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+    const root = el('div', { class: 'skills-detail-sheet' }, link);
+    const original = [...link.childNodes];
+    const imported = { [skillDetailOldKey]: { text: 'Salon importé ↗', provenance: 'imported' } };
+    await withBrowser(root, async ({ deliver }) => {
+        try {
+            await setLanguage('fr', { language: 'fr', entries: { ...imported,
+                ['Discussion' + skillDetailScope]: { text: 'Salon personnel', provenance: 'owner' },
+            } });
+            assert.equal(text(link), 'Salon personnel ');
+            deliver([{ type: 'characterData', target: original[0] }]);
+            assert.equal(text(link), 'Salon personnel ');
+            await setLanguage('fr', { language: 'fr', entries: imported });
+            assert.equal(text(link), 'Salon importé ');
+        } finally { await setLanguage('en', EN); }
+        assert.equal(text(link), 'Discussion ');
+        assert.deepEqual(link.childNodes, original);
+    });
+});
+
+test('a pinned two-link sentence keeps translated labels and reordered live slots, with one arrow per link', (t) => {
+    t.after(() => applyPayload(EN));
+    const source = 'See <1>Discussion ↗</1> and <2>Documentation ↗</2>.';
+    const scope = '.skills-sheet';
+    applyPayload({ language: 'fr', english: false, entries: {
+        [source]: { text: 'Consultez <1>le forum ↗</1> et <2>les documents ↗</2>.', provenance: 'owner' },
+        [source + SCOPE_SEPARATOR + scope]: { text: 'Lisez <2>le guide ↗</2>, puis <1>le forum ↗</1>.', provenance: 'owner' },
+    } });
+    const discussion = externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+    const docs = externalLinkFixture(externalLinkHtml('https://example.com/docs', 'Documentation'));
+    const marks = [discussion.childNodes[1], docs.childNodes[1]];
+    const line = el('p', {}, 'See ', discussion, ' and ', docs, '.');
+    const originalNodes = [...line.childNodes];
+    const root = el('div', { class: 'skills-sheet' }, line);
+    const translator = createTranslator();
+    translator.applyTo(root);
+    assert.deepEqual([text(line), text(docs), text(discussion)], ['Lisez ', 'le guide ', 'le forum ']);
+    assert.equal(line.childNodes[1], docs);
+    assert.equal(line.childNodes[3], discussion);
+    assert.deepEqual([docs.getAttribute('href'), discussion.getAttribute('href')], ['https://example.com/docs', 'https://example.com/forum']);
+    assert.deepEqual([discussion.childNodes[1], docs.childNodes[1]], marks);
+    assert.doesNotMatch(line.textContent, /↗/);
+    const translatedNodes = line.childNodes;
+    translator.applyTo(docs.childNodes[0]);
+    translator.applyTo(root);
+    assert.equal(line.childNodes, translatedNodes, 'a later observation does not rewrite the slots');
+    assert.deepEqual(pendingMisses(), []);
+    translator.restore(root);
+    assert.deepEqual(line.childNodes, originalNodes);
+    assert.deepEqual([text(discussion), text(docs)], ['Discussion ', 'Documentation ']);
+    assert.deepEqual([discussion.childNodes[1], docs.childNodes[1]], marks);
+});
+
+test('a current two-link sentence beats a scoped import for the earlier key, and normalizes arrows inside its moved slots', (t) => {
+    t.after(() => applyPayload(EN));
+    applyPayload({ language: 'fr', entries: {
+        ['See <1>Discussion ↗</1> and <2>Documentation ↗</2>.' + skillDetailScope]: { text: 'Version importée <1>ancienne</1> et <2>documentation</2>.', provenance: 'imported' },
+        ['See <1>Discussion</1> and <2>Documentation</2>.' + skillDetailScope]: { text: 'Lisez <2>↗ le guide</2>, puis <1>le forum ↗\uFE0F\u200F</1>.', provenance: 'owner' },
+    } });
+    const forum = externalLinkFixture(externalLinkHtml('https://example.com/forum', 'Discussion'));
+    const docs = externalLinkFixture(externalLinkHtml('https://example.com/docs', 'Documentation'));
+    const marks = [forum.childNodes[1], docs.childNodes[1]];
+    const line = el('p', {}, 'See ', forum, ' and ', docs, '.');
+    const root = el('div', { class: 'skills-detail-sheet' }, line);
+    const translator = createTranslator();
+    translator.applyTo(root);
+    assert.deepEqual([text(forum), text(docs)], ['le forum\u200F ', 'le guide ']);
+    assert.equal(line.childNodes[1], docs);
+    assert.equal(line.childNodes[3], forum);
+    assert.deepEqual([forum.childNodes[1], docs.childNodes[1]], marks);
+    assert.doesNotMatch(line.textContent, /↗/);
+});
+
+test('the MCP sign-in link uses its earlier arrow-bearing translation with the shared mark', (t) => {
+    t.after(() => applyPayload(EN));
+    const mcp = readFileSync(new URL('../modules/mcp_settings.js', import.meta.url), 'utf8');
+    const label = /data-mcp-sign-in-link>([^<$]+)\$\{EXTERNAL_LINK_MARK\}<\/a>/.exec(mcp)?.[1];
+    assert.equal(label, 'Open the sign-in page ');
+    const link = externalLinkFixture(`<a href="https://example.com/login" data-mcp-sign-in-link>${label}${EXTERNAL_LINK_MARK}</a>`);
+    link.dataset.mcpSignInLink = '';
+    const mark = link.childNodes[1];
+    applyPayload({ language: 'fr', english: false, entries: {
+        'Open the sign-in page ↗': { text: 'Ouvrir la page de connexion ↗', provenance: 'imported' },
+    } });
+    const root = el('div', {}, link);
+    const translator = createTranslator();
+    translator.applyTo(root);
+    assert.equal(text(link), 'Ouvrir la page de connexion ');
+    assert.equal(link.childNodes[1], mark);
+    translator.restore(root);
+    assert.equal(text(link), label);
+    assert.equal(link.childNodes[1], mark);
+});
+
+test('mounted Skills sign-in keeps its catalog wording across overlay passes and dictionary revisions', async () => {
+    const english = 'Open the sign-in page';
+    const imported = 'Ouvrir la page de connexion';
+    const scoped = 'Ouvrir pour ce service';
+    // The saved key's exact selector is `.skills-tray-text > a`; the node stub
+    // matches ancestors, so the direct-parent assertion below carries that part.
+    const scope = '.skills-tray-text';
+    const code = CODE_PREFIX + 'skills.sign_in.open_link';
+    const fr = { language: 'fr', revision: 1, entries: {
+        [code]: { text: `↗ ${english}`, provenance: 'owner' },
+        [`${english} ↗`]: { text: `${imported} ↗`, provenance: 'imported' },
+        [`${english} ↗${SCOPE_SEPARATOR}${scope}`]: { text: `${scoped} ↗`, provenance: 'imported' },
+    } };
+    applyPayload(fr);
+    const url = 'https://example.com/login';
+    const markup = () => signInEditorHtml({ label: 'Example' }, { kind: 'waiting', url });
+    const asTray = (link) => {
+        const sentence = el('span', {}, 'Waiting for you to finish at ', el('span', {}, 'Example'), '…');
+        sentence.childNodes[1].dataset.i18nAuthored = '';
+        return el('p', { class: 'skills-tray-text' }, sentence, ' ', link);
+    };
+    const asSkillsLink = (html) => {
+        const link = externalLinkFixture(html);
+        link.dataset.signInLink = '';
+        if (/data-sign-in-link data-i18n-skip>/.test(html)) link.dataset.i18nSkip = '';
+        return link;
+    };
+    const html = markup();
+    assert.match(html, /<p class="skills-tray-text"><span>Waiting for you to finish at <span data-i18n-authored>Example<\/span>…<\/span> <a class="skills-link"[^>]*data-sign-in-link/);
+    assert.doesNotMatch(html, /<span><a class="skills-link"/, 'the saved direct-child scope is the link\'s own');
+    assert.equal(html.split(EXTERNAL_LINK_MARK).length, 2);
+    const link = asSkillsLink(html);
+    const mark = link.childNodes[1];
+    const mcp = externalLinkFixture(externalLinkHtml(url, english));
+    const paste = el('input', { value: 'unfinished return address' });
+    const line = asTray(link);
+    assert.equal(link.parentElement, line, 'the link is a direct child of .skills-tray-text');
+    const tray = el('div', { class: 'skills-tray' }, line, paste);
+    const root = el('div', {}, tray, mcp);
+    root.childNodes[0].dataset.signInGroups = '';
+    root.querySelector = (selector) => root.querySelectorAll(selector)[0];
+    root.addEventListener = root.removeEventListener = () => {};
+    await withBrowser(root, async ({ deliver }) => {
+        root.ownerDocument = { ...doc, defaultView: globalThis.window = new EventTarget() };
+        const unmount = mountSkillSignIn(root, 'example', { status: { services: [] } });
+        try {
+            createTranslator().applyTo(root);
+            assert.equal(text(link), english + ' ');
+            assert.equal(text(mcp), imported + ' ');
+            await setLanguage('fr', { ...fr, revision: 2, entries: { ...fr.entries, [code]: { text: 'Accès personnel ↗', provenance: 'owner' } } });
+            deliver([{ type: 'characterData', target: link.childNodes[0] }]);
+            assert.equal(text(link), 'Accès personnel ');
+            await setLanguage('en', EN);
+            assert.equal(text(link), english + ' ');
+            assert.equal(text(mcp), english + ' ');
+            await setLanguage('fr', fr);
+            assert.equal(text(link), english + ' ');
+            const { [code]: _pin, ...entries } = fr.entries;
+            await setLanguage('fr', { ...fr, revision: 3, entries });
+            assert.equal(text(link), scoped + ' ', 'missing catalog code uses the existing scoped overlay');
+            assert.ok(pendingMisses().includes(code), 'the catalog miss is still reported');
+            assert.equal(text(mcp), imported + ' ');
+            const openedWithoutCode = asSkillsLink(markup());
+            createTranslator().applyTo(el('div', { class: 'skills-tray' }, asTray(openedWithoutCode)));
+            assert.equal(text(openedWithoutCode), scoped + ' ', 'the overlay also works on initial render without a code entry');
+            await setLanguage('fr', fr);
+            assert.equal(text(link), english + ' ', 'pinning again wins over the text entry');
+            assert.equal(link.childNodes[1], mark);
+            assert.equal(link.getAttribute('href'), url);
+            assert.equal(root.childNodes[0].childNodes[1], paste);
+            assert.equal(paste.getAttribute('value'), 'unfinished return address');
+        } finally {
+            unmount();
+            await setLanguage('en', EN);
+        }
+    });
 });
 
 test('producer-written and skip-marked nodes are never overlay keys', () => {

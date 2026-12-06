@@ -9,6 +9,7 @@
 // "No folder" is sent as the owner's recorded choice (`no_folder`): the project keeps none until one is chosen in
 // its Working folder… dialog (project_folder.js), whose folder browser this dialog shares.
 import { openConfirmDialog } from './confirm_dialog.js';
+import { fmt, translateNow } from './i18n.js';
 import { mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
@@ -161,30 +162,66 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
 let closeOpenProjectRowMenu = null;
 let repositionOpenProjectRowMenu = null;
 
+/** The open row menu follows its row (projects_nav.js calls this as the list settles, at every state read): its place
+ *  by the anchor, closing once the anchor is gone or hidden or a pin's save it showed ended, and its head's words. */
 export function repositionProjectRowMenu() {
     repositionOpenProjectRowMenu?.();
 }
 
 const shown = (node) => Boolean(node?.isConnected && node.getClientRects().length);
 
-// The menu's first line: the row's mark painted with the row's view and what it says in words (owner 19.10, 5A), so the
-// row's state reads in words where a finger opened the menu. Not an item: the arrows and the first focus pass it by,
-// and the menu's name says the same words. The words come translated (project_activity.js), so the interface
-// language's overlay leaves the line alone.
-function statusLine({ view, word = '', text = '' }) {
+// The open menu's name, one hidden line it is labelled by (only one row menu is open at a time).
+const MENU_NAME = 'project-row-menu-name';
+// A line of the menu that is no item: the arrows and the first focus pass it by, and the menu's name says the same words.
+// Its words come said in the interface language (project_activity.js, projects_nav.js whenWords), so the overlay
+// leaves them alone.
+function infoLine(className) {
     const line = document.createElement('div');
-    line.className = 'project-row-menu-status';
+    line.className = className;
     line.setAttribute('role', 'none');
     line.dataset.i18nSkip = '';
-    const mark = createStatusMark(document, 'project-row-menu-mark');
-    paintStatusMark(mark, view);
-    const said = text.charAt(0).toLocaleUpperCase() + text.slice(1);
-    const lead = document.createElement('span');
-    lead.className = 'project-row-menu-word';
-    lead.textContent = word && said.startsWith(word) ? word : said;
-    line.append(mark, lead);
-    if (lead.textContent !== said) line.append(document.createTextNode(said.slice(lead.textContent.length)));
     return line;
+}
+// The menu's head, written in place while it is open (the row's facts move under it: work starts, a first message
+// comes, another interface language), so its node and the keyboard on its item stay: first the row's mark painted with
+// the row's view and what it says in words (owner 19.10, 5A), so the row's state reads in words where a finger opened
+// the menu; under it what the row's time stands for; the menu's name says both after the row's name, from words of its
+// own the overlay never reads, since they hold the name. Once open, its lines are in its scroll body
+// (ui_interactions.js popupScrollBody).
+function paintHead(menu, name, { status = null, when = '' } = {}) {
+    const body = menu.querySelector(':scope > .ui-popup-body') || menu;
+    let line = body.querySelector(':scope > .project-row-menu-status');
+    if (status?.text) {
+        if (!line) {
+            line = infoLine('project-row-menu-status');
+            line.append(createStatusMark(document, 'project-row-menu-mark'));
+            body.prepend(line);
+        }
+        const mark = line.firstElementChild;
+        paintStatusMark(mark, status.view);
+        const said = status.text.charAt(0).toLocaleUpperCase() + status.text.slice(1);
+        if (line.textContent !== said) {
+            // The mark keeps its node (and its motion's phase); only the words after it are written again.
+            while (mark.nextSibling) mark.nextSibling.remove();
+            const lead = document.createElement('span');
+            lead.className = 'project-row-menu-word';
+            lead.textContent = status.word && said.startsWith(status.word) ? status.word : said;
+            line.append(lead);
+            if (lead.textContent !== said) line.append(document.createTextNode(said.slice(lead.textContent.length)));
+        }
+    } else line?.remove();
+    let under = body.querySelector(':scope > .project-row-menu-when');
+    if (when) {
+        if (!under) {
+            under = infoLine('project-row-menu-when');
+            if (line) line.after(under);
+            else body.prepend(under);
+        }
+        if (under.textContent !== when) under.textContent = when;
+    } else under?.remove();
+    const label = [fmt('Actions for {name}', { name }), status?.text, when].filter(Boolean).join(' · ');
+    const named = menu.querySelector(`#${MENU_NAME}`);
+    if (named.textContent !== label) named.textContent = label;
 }
 
 /** A row's Pin or Unpin in words, for the state it shows: this menu's item and the row's own glyph (projects_nav.js)
@@ -197,12 +234,19 @@ export const pinWords = (pinned, pending = false) => (pending ? (pinned ? 'Unpin
 // the label named; a pin still being saved reads as such and cannot be pressed again.
 // The menu opens under `anchorEl` (the row's ⋯, or the focused row) or at a pointer's `point` (a right-click or a
 // long press on the row), whose focus returns to `anchorEl`. Only `menuButton`, the ⋯ that opened it, says it has a
-// popup. `status` ({ view, word, text }) is the row's mark and its words, the menu's first line. When the anchor is
-// gone or hidden (a delete, an archive, a find that no longer lists it), the menu closes and the keyboard goes to
-// `fallbackFocus`.
+// popup. `status` ({ view, word, text }) is the row's mark and its words, the menu's first line, and `when` what the
+// row's time stands for (projects_nav.js whenWords), the line under it; `follow` reads them again with the row's name
+// from the row as it is now ({ name, status, when }, or null once no read names it), each time the open menu follows
+// its row (the list's paint follows it at every state read and, app.js, every new interface language or dictionary)
+// and as an item is pressed: a name another window gave the same id meanwhile is the one its head and dialogs say,
+// and no item changes under the pointer. When the anchor is gone or
+// hidden (a delete, an archive, a find that no longer lists it), the menu closes and the keyboard goes to
+// `fallbackFocus`. Its items are the interface's chrome: the overlay translates them as the menu opens and again, in
+// place, as the language or its dictionary changes; its head and its name, which hold the row's name and time, it never
+// reads (`paintHead`).
 // Returns true: the menu is open.
 export function openProjectRowMenu(project, {
-    apiClient, anchorEl, point = null, menuButton = null, status = null, fallbackFocus = null,
+    apiClient, anchorEl, point = null, menuButton = null, status = null, when = '', follow = null, fallbackFocus = null,
     onChanged, onPin, isPinPending = () => false,
 }) {
     const pinPending = isPinPending();
@@ -212,16 +256,25 @@ export function openProjectRowMenu(project, {
     const menu = document.createElement('div');
     menu.className = 'project-row-menu ui-popup';
     menu.setAttribute('role', 'menu');
-    const name = project.name || project.id;
-    menu.setAttribute('aria-label', `Actions for ${name}${status?.text ? ` · ${status.text}` : ''}`);
+    menu.setAttribute('aria-labelledby', MENU_NAME);
+    // The row's name as last read (`follow`): another window may rename the same id while the menu is open, so its head
+    // and the dialogs its items open name it as it is now; what they act on stays `project.id`.
+    let named = String(project.name || '');
+    const nameOf = () => named || project.id;
+    const reread = () => {
+        const now = follow?.();
+        if (typeof now?.name === 'string') named = now.name;
+        return now;
+    };
     menu.innerHTML = `
         <button type="button" role="menuitem" data-prm="pin"${pinPending ? ' aria-disabled="true"' : ''}>${
             pinWords(pinned, pinPending)}</button>
         <button type="button" role="menuitem" data-prm="rename">Rename…</button>
         <button type="button" role="menuitem" data-prm="folder">Working folder…</button>
         <button type="button" role="menuitem" class="danger" data-prm="delete">Delete project…</button>
+        <span id="${MENU_NAME}" hidden data-i18n-skip></span>
     `;
-    if (status?.text) menu.prepend(statusLine(status));
+    paintHead(menu, nameOf(), { status, when });
     // After a dialog the keyboard returns to the row, or to the fallback when the row has gone or hidden meanwhile.
     const focusBack = () => (shown(anchorEl) ? anchorEl : fallbackFocus)?.focus();
     let binding;
@@ -231,13 +284,14 @@ export function openProjectRowMenu(project, {
         const action = item?.dataset?.prm;
         if (!action || item.getAttribute('aria-disabled') === 'true') return;
         close({ restoreFocus: true });
+        reread();
         if (action === 'pin') onPin?.(!pinned);
         else if (action === 'rename') {
             const res = await openConfirmDialog({
                 title: 'Rename project',
-                body: `New name for “${name}”:`,
+                body: 'New name for “{name}”:', bodyParams: { name: nameOf() },
                 input: true,
-                initialValue: name,
+                initialValue: nameOf(),
                 confirmLabel: 'Rename',
             });
             const newName = res?.confirmed ? String(res.value || '').trim() : '';
@@ -247,7 +301,7 @@ export function openProjectRowMenu(project, {
                     body: `Project names are limited to ${maxNameLength} characters.`,
                     alert: true,
                 });
-            } else if (newName && newName !== project.name) {
+            } else if (newName && newName !== named) {
                 try { await apiClient.projectUpdate(project.id, newName); onChanged?.(); }
                 catch (e) {
                     await openConfirmDialog({
@@ -264,7 +318,8 @@ export function openProjectRowMenu(project, {
         } else if (action === 'delete') {
             const ok = await openConfirmDialog({
                 title: 'Delete project',
-                body: `Delete “${name}”? Running work will be cancelled. The Project will be removed from the active UI; its id, chat history, task bindings, memory, and working folder are preserved.`,
+                body: 'Delete “{name}”? Running work will be cancelled. The Project will be removed from the active UI; its id, chat history, task bindings, memory, and working folder are preserved.',
+                bodyParams: { name: nameOf() },
                 confirmLabel: 'Delete',
                 danger: true,
             });
@@ -286,6 +341,7 @@ export function openProjectRowMenu(project, {
         }
     });
     document.body.appendChild(menu);
+    translateNow(menu);  // its words before it is measured against its anchor, not at the overlay's next frame
     menuButton?.setAttribute('aria-haspopup', 'menu');
     menuButton?.setAttribute('aria-expanded', 'true');
     binding = bindMenu(menu, {
@@ -304,7 +360,11 @@ export function openProjectRowMenu(project, {
         if (!shown(anchorEl)) close({ restoreFocus: true, focusTarget: fallbackFocus || anchorEl, reason: 'hidden' });
         // A menu opened during a save must not retain its disabled snapshot afterwards.
         else if (pinPending && !isPinPending()) close({ restoreFocus: true });
-        else binding.reposition();
+        else {
+            const now = reread();
+            if (now) paintHead(menu, nameOf(), now);
+            binding.reposition();
+        }
     };
     return true;
 }

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const CUSTODY_ROW = {
     chat_id: 2, role: 'system', system_type: 'custody_notice',
@@ -335,10 +335,9 @@ for (const [label, withScheduledRow] of [['after its card record', true], ['befo
     });
 }
 
-test('a second history sync redraws a child System row whose old bubble it released', async () => {
-    // No card record in the page: the escape row. The re-sync releases the old
-    // bubble of every child row so a formerly unbound final can move into its
-    // card; a row that stays a bubble must come back, not vanish until reload.
+test('a second history sync keeps a child System row that stays a bubble in its own node (#4549)', async () => {
+    // No card record in the page: the escape row. A re-sync moves only a bubble replay now puts in a child's card
+    // (childCardRow); a placed host row stays where it is, on screen or off, neither held back nor drawn again.
     const rows = [{ ...CHILD_INCIDENT, text: RECEIPT, ts: '2026-09-16T00:02:00Z',
         history_id: 'h-kid-incident', history_position: { source: 'chat', offset: 3 } }];
     const { prior, instance, messages } = await replayChat(rows);
@@ -346,13 +345,14 @@ test('a second history sync redraws a child System row whose old bubble it relea
         await instance.refreshHistory({ revision: 1 });
         const [first] = systemBubbles(messages());
         assert.ok(first, 'the first sync drew the standalone System row');
-        // Scrolled out of the viewport: a bubble being read is kept as it is.
-        first.getBoundingClientRect = () => ({ top: 900, bottom: 920, left: 0, right: 100, width: 100, height: 20 });
-        await instance.refreshHistory({ revision: 2 });
-        const bubbles = systemBubbles(messages());
-        assert.equal(bubbles.length, 1, 'the row is still in the feed after the second sync');
-        assert.notEqual(bubbles[0], first, 'as a redrawn node: the old one was released');
-        assert.match(bubbles[0].innerHTML, /model-provider outage/);
+        for (const top of [900, 0]) {  // scrolled away, then on screen again
+            first.getBoundingClientRect = () => ({ top, bottom: top + 20, left: 0, right: 100, width: 100, height: 20 });
+            await instance.refreshHistory({ revision: top ? 2 : 3 });
+            const bubbles = systemBubbles(messages());
+            assert.equal(bubbles.length, 1, 'the row is still in the feed');
+            assert.equal(bubbles[0], first, 'in the node the reader had');
+            assert.match(bubbles[0].innerHTML, /model-provider outage/);
+        }
     } finally { instance?.destroy(); restoreDom(prior); }
 });
 
@@ -801,4 +801,1042 @@ test('a displayed unaddressed merge projection adopts its equal-revision host ad
         assert.match(markup().at(-1), /data-work-reply-row="system"/);
         assert.match(markup().at(-1), /data-source-history-id="progress:2"/);
     } finally { replay.instance.destroy(); restoreDom(replay.prior); }
+});
+
+// #4549: a settled child's report whose own lifecycle and parent lie outside the page keeps its lineage
+// (gateway/history.py): the reader's own card shows it, alone while its parent has no evidence here (A5), never a
+// bubble of the conversation; the older page that brings the parent nests that card, its report shown once. These are
+// the rows the real endpoint emits for that page (tests/test_chat_history_lineage_anchor.py).
+const ENDED = { task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true,
+    outcome_axes: { lifecycle: { status: 'completed' } } };
+const readerReport = (n, offset) => ({ chat_id: 1, role: 'assistant', is_progress: false, system_type: '', markdown: false,
+    text: `READER_${n}_REPORT: every finding, word for word.`, ts: `2026-06-05T00:00:1${n}Z`, task_id: `reader${n}`,
+    subagent_task_id: `reader${n}`, parent_task_id: 'reader', root_task_id: 'root', delegation_role: 'subagent',
+    subagent_role: 'reader', ...ENDED, row_address: `row:1@2026-06-05T00:00:1${n}Z#r${n}`, history_id: `chat:${offset}`,
+    history_position: { source: 'chat', offset } });
+
+// A child card's lines without its lifecycle line: each line of its words by its row, and its answer by the row it shows.
+const wordLines = (card, id) => timelineLines(card).filter((line) => line.dataset.liveLineKey !== `terminal-subagent-lifecycle-${id}`)
+    .map((line) => (line.dataset.sourceHistoryId ? `answer ${line.dataset.sourceHistoryId}` : line.dataset.liveLineKey));
+
+test('a settled child\'s report below the floor is its own card, never a bubble; its parent on an older page nests it (#4549)', async () => {
+    const digest = { chat_id: 1, role: 'assistant', is_progress: false, system_type: '', markdown: false, text: 'ROOT_DIGEST',
+        ts: '2026-06-05T00:00:20Z', task_id: 'root', root_task_id: 'root', delegation_role: 'root', ...ENDED,
+        row_address: 'row:1@2026-06-05T00:00:20Z#root', history_id: 'chat:300', history_position: { source: 'chat', offset: 300 } };
+    // The older page holds the reader that delegated them (a child of the root), as its own lifecycle row.
+    const parent = { chat_id: 1, role: 'assistant', is_progress: true, system_type: '', narration: false, task_id: 'reader',
+        subagent_task_id: 'reader', parent_task_id: 'root', root_task_id: 'root', delegation_role: 'subagent',
+        subagent_role: 'reader', subagent_event: 'cancelled', task_terminal_status: 'cancelled', text: 'reader cancelled',
+        ts: '2026-06-05T00:00:09Z', history_id: 'progress:9', history_position: { source: 'progress', offset: 9 } };
+    // Each reader's early words, a typed note and plain words: lines of its card, neither its ending.
+    const early = [[1, 50, 'proactive_message'], [2, 60, '']].map(([n, offset, kind]) => {
+        const { task_terminal_status: _status, outcome_phase: _phase, outcome_final: _final, outcome_axes: _axes, ...row }
+            = readerReport(n, offset);
+        return { ...row, system_type: kind, text: `READER_${n}_EARLY_WORDS`, ts: `2026-06-05T00:00:0${4 + n}Z`,
+            row_address: `row:1@2026-06-05T00:00:0${4 + n}Z#e${n}` };
+    });
+    const calls = [];
+    const { prior, mount } = installDom(async (url) => {
+        if (!String(url).startsWith('/api/chat/history')) return { ok: true, json: async () => ({ active_direct_turns: [] }) };
+        const cursor = new URL(url, 'http://local').searchParams.get('cursor');
+        calls.push(cursor);
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE,
+            messages: cursor ? [parent] : [...early, readerReport(1, 100), readerReport(2, 200), digest],
+            page_cursor: cursor || 'page:0', next_cursor: cursor ? null : 'page:1', has_more: !cursor,
+            window: { complete: false, truncated_by: ['quota'] } }) };
+    });
+    let instance;
+    try {
+        instance = createChatInstance({ ws: { on() { return () => {}; }, isConnected: () => true, send() {} },
+            state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
+            stateSnapshots: { begin: () => ({ generation: 1 }), gate() { return Promise.resolve(this.begin()); },
+                isCurrent: () => true, apply() {} }, chatId: 1, idPrefix: 'chat', mountEl: mount });
+        const markup = captureRenderedLines();
+        await instance.refreshHistory({ revision: 1 });
+        const messages = globalThis.document.byId.get('chat-messages');
+        assert.equal(feedBubbles(messages, '_REPORT').length, 0, 'no report is a bubble of the conversation');
+        assert.equal(feedBubbles(messages, '_EARLY_WORDS').length, 0, 'nor are the words before it');
+        assert.equal(feedBubbles(messages, 'ROOT_DIGEST').length, 1, 'the root\'s digest is its one answer');
+        assert.equal(walkCard(messages, 'reader'), null, 'the off-page parent has no card, Working or otherwise');
+        const cards = [1, 2].map((n) => walkCard(messages, `reader${n}`));
+        for (const card of cards) {
+            assert.ok(card, 'each reader has its own card');
+            assert.equal(card.parentNode, messages, 'shown on its own while its parent has no evidence here (A5)');
+            assert.equal(card.dataset.finished, '1');
+            assert.equal(card.querySelector('[data-live-phase]')?.dataset.phase, 'done');
+            expand(card);
+        }
+        for (const [index, n] of [1, 2].entries()) {
+            assert.ok(markup().some((html) => html.includes(`READER_${n}_REPORT: every finding, word for word.`)),
+                'the whole report is in its card');
+            assert.ok(markup().some((html) => html.includes(`READER_${n}_EARLY_WORDS`)), 'beside the words before it');
+            assert.deepEqual(wordLines(cards[index], `reader${n}`), [`history-chat-${40 + n * 10}`, `answer chat:${n * 100}`],
+                'the early words, typed or plain, are a line of their own; the one answer is the report');
+        }
+        const lines = cards.map((card) => timelineLines(card).length);
+        const button = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+        for (const handler of button.listeners.get('click')) await handler({ target: button });
+        assert.deepEqual(calls, [null, 'page:1']);
+        for (const [index, n] of [1, 2].entries()) {
+            const card = walkCard(messages, `reader${n}`);
+            assert.equal(card, cards[index], 'the card keeps its node');
+            assert.equal(card.parentNode?.dataset?.subagentsFor, 'reader', 'and nests under its parent now');
+            assert.equal(timelineLines(card).length, lines[index], 'its report is not drawn again');
+        }
+        assert.equal(feedBubbles(messages, '_REPORT').length, 0);
+    } finally { instance?.destroy(); restoreDom(prior); }
+});
+
+// The same child through any reads: rows carry the facts of the page that brought them (the server ends a page's latest
+// plain row only), and no read decides which row is the answer or takes a saved word away.
+const PAR = { chat_id: 1, parent_task_id: 'par', root_task_id: 'root', delegation_role: 'subagent', subagent_role: 'reader' };
+const kidRow = (offset, text, extra = {}) => ({ role: 'assistant', is_progress: false, system_type: '', markdown: false, text,
+    task_id: 'kid', subagent_task_id: 'kid', ...PAR, ts: `2026-06-05T00:00:${offset}Z`, row_address: `row:1@2026-06-05T00:00:${offset}Z#${offset}`,
+    history_id: `chat:${offset}`, history_position: { source: 'chat', offset }, ...extra });
+const liveOf = ({ history_id: _id, history_position: _at, task_phase: _phase, ...row }) => ({ ...row, content: row.text });
+async function kidRoom(read, act) {
+    const { prior, mount } = installDom(async (url) => {
+        if (!String(url).startsWith('/api/chat/history')) return { ok: true, json: async () => ({ active_direct_turns: [] }) };
+        const cursor = new URL(url, 'http://local').searchParams.get('cursor');
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, page_cursor: cursor || 'page:0', next_cursor: null,
+            has_more: false, window: { complete: true, truncated_by: [] }, ...read(cursor) }) };
+    });
+    const handlers = new Map();
+    let instance, revision = 0;
+    try {
+        instance = createChatInstance({ ws: { on(type, fn) { handlers.set(type, fn); return () => {}; }, isConnected: () => true, send() {} },
+            state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
+            stateSnapshots: { begin: () => ({ generation: 1 }), gate() { return Promise.resolve(this.begin()); },
+                isCurrent: () => true, apply() {} }, chatId: 1, idPrefix: 'chat', mountEl: mount });
+        const messages = globalThis.document.byId.get('chat-messages'), markup = captureRenderedLines();
+        const card = () => walkCard(messages, 'kid');
+        await act({ messages, card, markup, live: (row) => handlers.get('chat')(liveOf(row)),
+            log: (data) => handlers.get('log')({ chat_id: 1, data }),
+            refresh: () => instance.refreshHistory({ revision: ++revision }),
+            census: (activities) => instance.hydrateStateSnapshot({ active_chat_activities: activities, active_chat_activities_complete: true,
+                supervisor_ready: true }),
+            older: async () => { const button = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+                for (const handler of button.listeners.get('click')) await handler({ target: button }); },
+            lines: () => { if (card().dataset.expanded !== '1') expand(card()); return wordLines(card(), 'kid'); },
+            says: (text) => markup().some((html) => html.includes(text)), phase: () => card().querySelector('[data-live-phase]')?.dataset.phase });
+        assert.equal(feedBubbles(messages, 'KID_').length, 0, 'none of its words is a bubble of the conversation');
+    } finally { instance?.destroy(); restoreDom(prior); }
+}
+const EARLY = kidRow(10, 'KID_EARLY_WORDS'), REPORT = kidRow(20, 'KID_REPORT', ENDED);
+const CARRIER = { ...kidRow(15, 'kid running', { ...ENDED, subagent_event: 'running' }), is_progress: true, history_id: 'progress:15',
+    history_position: { source: 'progress', offset: 15 } };
+
+for (const [name, pages] of [
+    ['one page, its ending stamped on the report', [[EARLY, REPORT]]],
+    ['one page, its ending on a lifecycle row and on neither', [[EARLY, CARRIER, kidRow(20, 'KID_REPORT')]]],
+    ['the report, then an older page that ends the early words', [[REPORT], [{ ...EARLY, ...ENDED }]]],
+    ['the early words alone, then a read that brings the report too', [[{ ...EARLY, ...ENDED }], null, [EARLY, REPORT]]],
+    ['the early words alone, then a read of the report alone', [[{ ...EARLY, ...ENDED }], null, [REPORT]]],
+]) test(`a settled child's early plain words stay a line beside its one answer: ${name} (#4549)`, async () => {
+    let newest = pages[0];
+    await kidRoom((cursor) => (cursor ? { messages: pages[1] }
+        : { messages: newest, ...(pages[1] ? { next_cursor: 'page:1', has_more: true } : {}) }), async (room) => {
+        await room.refresh();
+        if (pages[1]) await room.older();
+        if (pages[2]) { newest = pages[2]; await room.refresh(); }
+        assert.deepEqual(room.lines().filter((line) => line !== 'history-progress-15'), ['history-chat-10', 'answer chat:20']);
+        for (const text of ['KID_EARLY_WORDS', 'KID_REPORT']) assert.ok(room.says(text), `${text} is shown`);
+        assert.equal(room.card().dataset.finished, '1');
+        assert.equal(room.phase(), 'done');
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_REPORT', 'the collapsed line is its answer');
+        // Reading the same rows again draws nothing twice.
+        const settled = room.lines();
+        await room.refresh();
+        assert.deepEqual(room.lines(), settled);
+    });
+});
+
+test('a child\'s live plain words and its live final are two lines, as on a reload (#4549)', async () => {
+    let rows = [kidRow(5, 'KID_NOTE', { system_type: 'proactive_message' })];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        room.live(EARLY);
+        room.live(kidRow(20, 'KID_REPORT'));
+        const collapsed = () => room.card().querySelector('[data-live-activity]')?.textContent;
+        assert.equal(room.lines().length, 3, 'the note, the early words and the answer');
+        for (const text of ['KID_EARLY_WORDS', 'KID_REPORT']) assert.ok(room.says(text), `${text} is shown`);
+        assert.equal(collapsed(), 'KID_REPORT', 'the collapsed line is its answer');
+        rows = [...rows, EARLY, REPORT];
+        await room.refresh();
+        assert.equal(room.lines().length, 3, 'each saved row adopts its own line');
+        assert.equal(collapsed(), 'KID_REPORT');
+        // A host receipt naming the child, live or saved, is no row of its card: its answer stays the report.
+        room.live(kidRow(30, 'HOST_RECEIPT', { role: 'system', system_type: 'cancel_receipt' }));
+        rows = [...rows, kidRow(30, 'HOST_RECEIPT', { role: 'system', system_type: 'cancel_receipt' })];
+        await room.refresh();
+        assert.deepEqual(room.lines().length, 3);
+        assert.equal(collapsed(), 'KID_REPORT');
+    });
+});
+
+test('one saved row is one line while its ending is confirmed, lost and confirmed again; the same words elsewhere stay (#4549)', async () => {
+    // `unfinished`: the answer-first gap or a read the store did not answer. Another row says the very same words.
+    const twin = kidRow(12, 'KID_REPORT', { system_type: 'proactive_message' });
+    const open = [twin, kidRow(20, 'KID_REPORT', { task_phase: 'unfinished' })], settled = [twin, REPORT];
+    let rows = open;
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['history-chat-12', 'history-chat-20'], 'unconfirmed: two lines, no answer');
+        assert.notEqual(room.card().dataset.finished, '1');
+        const line = timelineLines(room.card()).find((node) => node.dataset.liveLineKey === 'history-chat-20');
+        rows = settled;
+        await room.refresh();
+        assert.equal(room.lines().length, 2, 'the row became the answer, and the same words of another row stay');
+        assert.equal(timelineLines(room.card()).find((node) => node.dataset.liveLineKey === 'history-chat-20'), line,
+            'in the line the reader already had');
+        assert.equal(room.phase(), 'done');
+        rows = open;
+        await room.refresh();
+        assert.equal(room.lines().length, 2, 'a read that did not answer adds no copy');
+        assert.equal(room.phase(), 'done', 'and does not reopen the card');
+        rows = settled;
+        await room.refresh();
+        assert.equal(room.lines().length, 2);
+    });
+    // Beside another row's answer: the row that concludes takes its own line alone, and the earlier answer becomes a line.
+    const first = kidRow(15, 'KID_FIRST_ANSWER', ENDED);
+    rows = [twin, first];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['history-chat-12', 'answer chat:15']);
+        rows = [twin, first, kidRow(20, 'KID_REPORT', { task_phase: 'unfinished' })];
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['history-chat-12', 'answer chat:15', 'history-chat-20']);
+        rows = [twin, first, REPORT];
+        await room.refresh();
+        assert.deepEqual(room.lines().length, 3, 'no row was lost and none was drawn twice');
+        assert.ok(room.lines().includes('history-chat-15') && room.lines().includes('history-chat-12'));
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_REPORT');
+    });
+    // Live final first, then a read inside the answer-first gap, then the settled one.
+    rows = [twin];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        room.live(kidRow(20, 'KID_REPORT'));
+        assert.equal(room.lines().length, 2);
+        for (rows of [open, settled]) {
+            await room.refresh();
+            assert.equal(room.lines().length, 2, 'the live answer is that row');
+            assert.equal(room.card().dataset.finished, '1');
+        }
+    });
+});
+
+test('two saved rows of the same words, time and address are two rows: their ids tell them apart (#4549)', async () => {
+    // The same words saved twice: their address hashes no position (chat_chain.py), each keeps its own history id.
+    const said = (offset, extra = {}) => kidRow(offset, 'KID_SAID_TWICE', { ts: '2026-06-05T00:00:20Z',
+        row_address: 'row:1@2026-06-05T00:00:20Z#same', ...extra });
+    await kidRoom(() => ({ messages: [said(20), said(21, ENDED)] }), async (room) => {
+        for (const read of ['first', 'again']) {
+            await room.refresh();
+            assert.deepEqual(room.lines(), ['history-chat-20', 'answer chat:21'], `${read}: the earlier one is a line beside the answer`);
+        }
+    });
+});
+
+test('live rows without a stored address are one row only by every fact they share, never by their time (CLIENT_CONTRACT §5)', async () => {
+    const bare = (offset, text, extra) => kidRow(offset, text, { row_address: undefined, ts: '2026-06-05T00:00:20Z', ...extra });
+    let rows = [kidRow(5, 'KID_NOTE', { system_type: 'proactive_message' })];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        room.live(bare(20, 'KID_REPORT'));
+        room.live(bare(20, 'KID_REPORT'));
+        assert.equal(room.lines().length, 2, 'the same frame again is the same row');
+        room.live(bare(21, 'KID_OTHER_WORDS'));
+        room.live(bare(22, 'KID_OTHER_WORDS', { system_type: 'proactive_message' }));
+        assert.equal(room.lines().length, 4, 'other words, or another kind, at that time are other rows');
+        for (const text of ['KID_REPORT', 'KID_OTHER_WORDS']) assert.ok(room.says(text), `${text} is shown`);
+        rows = [...rows, bare(21, 'KID_OTHER_WORDS', ENDED)];
+        await room.refresh();
+        assert.equal(room.lines().length, 4, 'the saved row adopts the live one it equals in every fact');
+    });
+});
+
+test('a failed child\'s untyped host notice never reads Done: by its own stamp, a lifecycle row\'s, or with no known ending (#4549)', async () => {
+    const FAILED = { task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true,
+        outcome_axes: { lifecycle: { status: 'failed' } } };
+    const notice = (extra = {}) => kidRow(20, 'KID_HOST_NOTICE', { role: 'system', ...extra });
+    for (const [name, rows] of [['its own stamp', [notice(FAILED)]], ['a lifecycle row\'s', [{ ...CARRIER, ...FAILED }, notice()]]]) {
+        await kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh();
+            assert.equal(room.card().dataset.finished, '1', name);
+            assert.equal(room.phase(), 'error', name);
+            room.lines();
+            assert.equal(phasedLines(room.card(), 'done').length, 0, `${name}: no line of it says Done either`);
+            assert.ok(room.says('KID_HOST_NOTICE'));
+        });
+    }
+    await kidRoom(() => ({ messages: [notice({ task_phase: 'unfinished' })] }), async (room) => {
+        await room.refresh();
+        assert.notEqual(room.card().dataset.finished, '1');
+        assert.equal(room.card().dataset.inert, '1');
+        assert.deepEqual(room.lines(), ['history-chat-20']);
+    });
+});
+
+test('a saved row read before its live final stays one line: the final takes that line by its address (#4549)', async () => {
+    let rows = [kidRow(20, 'KID_REPORT', { task_phase: 'unfinished' })];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        room.live(kidRow(20, 'KID_REPORT'));
+        assert.deepEqual(room.lines(), ['answer chat:20'], 'the live final is that saved row');
+        rows = [REPORT];
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['answer chat:20'], 'and the settled read draws it once');
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_REPORT');
+    });
+});
+
+test('a finished child\'s earlier words delivered again leave its answer the collapsed line (#4549)', async () => {
+    await kidRoom(() => ({ messages: [EARLY, REPORT] }), async (room) => {
+        await room.refresh();
+        room.live(EARLY);
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_REPORT');
+        assert.deepEqual(room.lines(), ['history-chat-10', 'answer chat:20'], 'and its timeline is unchanged');
+        assert.equal(room.phase(), 'done');
+    });
+});
+
+test('another attempt\'s ending takes no earlier attempt\'s report for its answer (CLIENT_CONTRACT §5, #4549)', async () => {
+    const failed = { task_id: 'kid', task_attempt: 2, task_terminal_status: 'failed', outcome_phase: 'error',
+        outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } } };
+    const report = kidRow(20, 'KID_REPORT', { ...ENDED, task_attempt: 1, current_outcome: failed });
+    await kidRoom(() => ({ messages: [report] }), async (room) => {
+        for (const read of ['first', 'again']) {
+            await room.refresh();
+            const lines = room.lines();
+            assert.equal(lines[0], 'history-chat-20', `${read}: the earlier report is a line of its own`);
+            assert.equal(lines.length, 2, `${read}: beside the later attempt's ending, drawn once`);
+            assert.deepEqual(phasedLines(room.card(), 'error').map((line) => line.dataset.liveLineKey), [lines[1]],
+                `${read}: the failure is that ending's own line, never the report's`);
+            assert.equal(room.phase(), 'error', `${read}: the card ends as the later attempt did`);
+            assert.ok(room.says('KID_REPORT'));
+        }
+        // A still later attempt's final is no earlier attempt's words: it takes the answer.
+        room.live(kidRow(40, 'KID_RETRY_REPORT', { task_attempt: 3 }));
+        assert.equal(room.lines().length, 3);
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_RETRY_REPORT');
+    });
+});
+
+test('a cancel receipt only names its subject: a System row, never a child\'s answer nor a parent\'s card (#4549)', async () => {
+    const receipt = (offset, taskId, text) => ({ chat_id: 1, role: 'system', is_progress: false, system_type: 'cancel_receipt',
+        text, task_id: taskId, ts: `2026-06-05T00:00:${offset}Z`, row_address: `row:1@2026-06-05T00:00:${offset}Z#${offset}`,
+        history_id: `chat:${offset}`, history_position: { source: 'chat', offset } });
+    let rows = [EARLY, REPORT];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        room.live(receipt(30, 'kid', 'HOST_RECEIPT_LIVE'));
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_REPORT', 'the answer stays');
+        assert.equal(feedBubbles(room.messages, 'HOST_RECEIPT_LIVE').length, 1, 'the receipt is a System row');
+        rows = [EARLY, REPORT, receipt(31, 'par', 'HOST_RECEIPT_PAR')];
+        await room.refresh();
+        assert.equal(walkCard(room.messages, 'par'), null, 'a receipt for the parent places no card of it');
+        assert.equal(room.card().parentNode, room.messages, 'the child stays on its own');
+        assert.equal(feedBubbles(room.messages, 'HOST_RECEIPT_PAR').length, 1);
+    });
+});
+
+// Rows written before the store kept a child's lineage on each row: a later read's lifecycle row names the speaker.
+const unbound = ({ subagent_task_id: _child, parent_task_id: _parent, root_task_id: _root, delegation_role: _role,
+    subagent_role: _kind, ...row }) => row;
+const SCHEDULED = { ...kidRow(5, 'kid scheduled', { subagent_event: 'scheduled' }), is_progress: true,
+    history_id: 'progress:5', history_position: { source: 'progress', offset: 5 } };
+const savedPreviewText = () => [...globalThis.localStorage.values.values()].join('\n');
+
+test('a bubble a later read proves a child\'s moves into its card once, a legacy note of its words too (#4549)', async () => {
+    const note = unbound(kidRow(12, 'KID_NOTE', { system_type: 'proactive_message' })), report = unbound(REPORT);
+    let rows = [note, report];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.equal(feedBubbles(room.messages, 'KID_REPORT').length, 1, 'unproven, it is a bubble of the conversation');
+        for (const bubble of room.messages.children) {  // scrolled away: nothing holds it in place
+            bubble.getBoundingClientRect = () => ({ top: 900, bottom: 920, left: 0, right: 100, width: 100, height: 20 });
+        }
+        rows = [SCHEDULED, note, report];
+        await room.refresh();
+        assert.deepEqual(room.lines().filter((line) => line !== 'history-progress-5'), ['history-chat-12', 'answer chat:20'],
+            'each row is a line of its card once');
+        assert.doesNotMatch(savedPreviewText(), /KID_/, 'and the saved preview keeps none of them');
+    });
+});
+
+test('a bubble the reader holds stays here when an older page proves it a child\'s, and leaves the shared preview (#4549)', async () => {
+    // The newest page sends a report without the lineage an open result lent it; the older page sends it again with it.
+    const report = kidRow(20, 'HELD_REPORT', ENDED);  // the reader's bubble, still in the feed at the end
+    await kidRoom((cursor) => (cursor ? { messages: [SCHEDULED, report] }
+        : { messages: [unbound(report)], next_cursor: 'page:1', has_more: true }), async (room) => {
+        await room.refresh();
+        const bubble = feedBubbles(room.messages, 'HELD_REPORT')[0];
+        assert.ok(bubble && savedPreviewText().includes('HELD_REPORT'), 'unproven: a bubble, and saved as one');
+        await room.older();
+        assert.equal(feedBubbles(room.messages, 'HELD_REPORT')[0], bubble, 'the bubble being read keeps its place');
+        assert.doesNotMatch(savedPreviewText(), /HELD_REPORT/, 'another window paints no copy of it');
+    });
+});
+
+// Third review of #4549 (R5): what replay moves, what an answer is, and what a row keeps when its role changes.
+const drawnLine = (room, key) => room.markup().filter((html) => html.includes(`data-live-line-key="${key}"`)).at(-1) || '';
+
+test('a child\'s Stop receipt the reader holds is no row of its card: its bubble and saved text stay, read after read (#4549)', async () => {
+    const receipt = kidRow(30, 'HOST_STOP_RECEIPT', { role: 'system', system_type: 'cancel_receipt' });  // its lineage lent
+    await kidRoom(() => ({ messages: [REPORT, receipt] }), async (room) => {
+        await room.refresh();
+        const [bubble] = feedBubbles(room.messages, 'HOST_STOP_RECEIPT');
+        for (const read of ['first', 'again', 'once more']) {
+            if (read !== 'first') await room.refresh();
+            const bubbles = feedBubbles(room.messages, 'HOST_STOP_RECEIPT');
+            assert.ok(bubbles.length === 1 && bubbles[0] === bubble, `${read}: the same bubble, on screen`);
+            assert.match(savedPreviewText(), /HOST_STOP_RECEIPT/, `${read}: and the saved text keeps it`);
+        }
+        assert.deepEqual(room.lines(), ['answer chat:20']);
+    });
+});
+
+test('an echo of the saved answer, twice, keeps its id and attempt; two saved rows at one address stay two (#4549)', async () => {
+    const NUMBERED = { ...ENDED, task_attempt: 1 };
+    const first = kidRow(20, 'KID_REPORT');
+    const second = kidRow(21, 'KID_REPORT', { ts: first.ts, row_address: first.row_address, ...NUMBERED });
+    await kidRoom((cursor) => (cursor ? { messages: [second] }
+        : { messages: [{ ...first, ...NUMBERED }], next_cursor: 'page:1', has_more: true }), async (room) => {
+        await room.refresh();
+        room.live(first);
+        room.live(first);  // the frame carries neither its row's id nor its attempt
+        assert.deepEqual(room.lines(), ['answer chat:20'], 'still the saved answer of its own attempt');
+        await room.older();
+        assert.equal(room.lines().length, 2, 'the same words saved twice are two rows');
+        assert.ok(room.lines().includes('history-chat-20'), 'the earlier one a line of its own');
+        assert.match(drawnLine(room, 'terminal-subagent-result-kid'), /data-source-history-id="chat:21"/, 'the later one the answer');
+    });
+});
+
+test('an answer a live final replaces keeps its saved row\'s identity, the line a reload draws (#4549)', async () => {
+    await kidRoom(() => ({ messages: [REPORT] }), async (room) => {
+        await room.refresh();
+        room.live(REPORT);
+        room.live(kidRow(33, 'KID_NEW_REPORT', ENDED));
+        assert.deepEqual(room.lines().map((line) => (line.startsWith('line-') ? 'live' : line)), ['history-chat-20', 'live'],
+            'the saved report a line by its id; the live answer has none yet');
+        assert.match(drawnLine(room, 'history-chat-20'), /class="chat-live-line working/, 'an ordinary line, no ending of its own');
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_NEW_REPORT');
+    });
+});
+
+test('a live answer a saved one replaces keeps its place and words, an ordinary line of a closed card (#4549)', async () => {
+    let rows = [CARRIER];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.equal(room.card().dataset.finished, '1', 'closed');
+        room.live({ ...kidRow(20, 'KID_LIVE_ANSWER'), row_address: undefined });  // no saved row brings it again
+        const [live] = room.lines();
+        rows = [CARRIER, kidRow(30, 'KID_SAVED_ANSWER', ENDED)];
+        await room.refresh();
+        assert.deepEqual(room.lines(), [live, 'answer chat:30'], 'its line where it was, before the answer');
+        assert.match(drawnLine(room, live), /class="chat-live-line working"[\s\S]*KID_LIVE_ANSWER/, 'its words, no ending');
+        assert.doesNotMatch(drawnLine(room, live), /expandable|Report to parent/, 'nor the answer\'s report to expand');
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_SAVED_ANSWER');
+    });
+});
+
+test('an answer is a row of its card\'s ending\'s attempt, whichever read brings that ending (CLIENT_CONTRACT §5, #4549)', async () => {
+    const failed = (attempt) => ({ task_id: 'kid', ...(attempt === undefined ? {} : { task_attempt: attempt }),
+        task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } } });
+    const numbered = (n, offset, text, extra = {}) => kidRow(offset, text, { ...ENDED, task_attempt: n, ...extra });
+    // One side numbered, either side: the ending speaks for another attempt than the report's.
+    for (const [publication, outcome] of [[{}, failed(2)], [{ task_attempt: 1 }, failed()]]) {
+        await kidRoom(() => ({ messages: [{ ...REPORT, ...publication, current_outcome: outcome }] }), async (room) => {
+            await room.refresh();
+            assert.equal(room.lines()[0], 'history-chat-20', `${JSON.stringify(publication)}: the report is a line of its own`);
+            assert.equal(room.phase(), 'error');
+        });
+    }
+    // A later read's ending of another attempt, without the report again: the answer it showed becomes a line.
+    let rows = [numbered(1, 20, 'KID_REPORT')];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['answer chat:20']);
+        rows = [kidRow(25, '', { role: 'system', system_type: 'task_summary', ...ENDED, task_attempt: 1, current_outcome: failed(2) })];
+        await room.refresh();
+        assert.ok(room.lines().includes('history-chat-20'), 'the report, its own line');
+        assert.ok(!room.lines().includes('answer chat:20'), 'no longer the answer of attempt 2\'s failure');
+        assert.equal(room.phase(), 'error');
+    });
+    // An earlier row of the ending's attempt takes the answer from a later row of another: time orders one attempt's rows.
+    rows = [numbered(1, 30, 'KID_FIRST_TRY')];
+    await kidRoom(() => ({ messages: rows }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['answer chat:30']);
+        rows = [numbered(2, 20, 'KID_SECOND_TRY'), numbered(1, 30, 'KID_FIRST_TRY')];
+        await room.refresh();
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_SECOND_TRY');
+        assert.ok(room.lines().includes('history-chat-30'), 'the other attempt\'s report is a line of its own');
+    });
+});
+
+test('live words of another kind or source at the same time are another line, even unaddressed (CLIENT_CONTRACT §5)', async () => {
+    const final = kidRow(20, 'KID_SAME_WORDS', { row_address: undefined });
+    await kidRoom(() => ({ messages: [] }), async (room) => {
+        await room.refresh();
+        room.live({ ...final, system_type: 'proactive_message', source: 'tool' });
+        room.live(final);
+        assert.equal(room.lines().length, 2, 'a note and the final that says the same words');
+        assert.equal(room.card().querySelector('[data-live-activity]')?.textContent, 'KID_SAME_WORDS');
+    });
+});
+
+// Fourth review of #4549 (R6): a hold's mark, the newest copy a page brought, plain final words beside a numbered end, a
+// later attempt's live end, a placed row's System bubble, one identity in either arrival order, a child card shown alone.
+const offscreen = (node) => { node.getBoundingClientRect = () => ({ top: 900, bottom: 920, left: 0, right: 100, width: 100, height: 20 }); };
+const collapsedOf = (room) => room.card().querySelector('[data-live-activity]')?.textContent;
+const OWNER_OLDER = { chat_id: 1, role: 'user', is_progress: false, system_type: '', text: 'OWNER_OLDER_WORDS',
+    ts: '2026-06-05T00:00:01Z', history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } };
+// A completed child's own terminal notice (supervisor/events_task_done.py): a progress System row numbered by the
+// execution owner's attempt, beside the unnumbered final agent_task_pipeline.py writes.
+const NOTICE = { ...kidRow(30, 'Subagent completed (reader).', { ...ENDED, task_attempt: 2 }), role: 'system', is_progress: true,
+    system_type: 'subagent_terminal_notice', subagent_event: 'completed', status: 'completed', history_id: 'progress:30',
+    history_position: { source: 'progress', offset: 30 } };
+
+test('a report held while one older page proves it a child\'s lands in its card on the next page (#4549)', async () => {
+    const report = kidRow(20, 'HELD_TWICE_REPORT', ENDED);
+    await kidRoom((cursor) => (cursor === 'page:1' ? { messages: [SCHEDULED], next_cursor: 'page:2', has_more: true }
+        : cursor === 'page:2' ? { messages: [OWNER_OLDER] }
+            : { messages: [unbound(report)], next_cursor: 'page:1', has_more: true }), async (room) => {
+        await room.refresh();
+        const [bubble] = feedBubbles(room.messages, 'HELD_TWICE_REPORT');
+        assert.ok(bubble, 'unproven: a bubble');
+        await room.older();  // the lineage arrives while the bubble is read: it stays
+        assert.equal(feedBubbles(room.messages, 'HELD_TWICE_REPORT')[0], bubble, 'held');
+        offscreen(bubble);
+        await room.older();  // another older page, the bubble scrolled away
+        assert.equal(feedBubbles(room.messages, 'HELD_TWICE_REPORT').length, 0, 'it left the feed');
+        assert.deepEqual(room.lines().filter((line) => line !== 'history-progress-5'), ['answer chat:20'], 'into its card, its answer');
+        assert.ok(room.says('HELD_TWICE_REPORT'), 'its words are shown');
+    });
+});
+
+test('a held bubble keeps the newest copy a page brought; its release elsewhere shows those facts (#4549)', async () => {
+    const report = kidRow(20, 'HELD_DONE_REPORT', ENDED);
+    const open = { ...unbound(kidRow(20, 'HELD_DONE_REPORT')), task_phase: 'unfinished' };  // the newest read, before the end
+    await kidRoom((cursor) => (cursor === 'page:1' ? { messages: [SCHEDULED, report], next_cursor: 'page:2', has_more: true }
+        : cursor === 'page:2' ? { messages: [OWNER_OLDER] }
+            : { messages: [open], next_cursor: 'page:1', has_more: true }), async (room) => {
+        await room.refresh();
+        const [bubble] = feedBubbles(room.messages, 'HELD_DONE_REPORT');
+        assert.ok(bubble, 'unproven: a bubble');
+        await room.older();  // the lineage and the settled copy arrive while the bubble is read
+        assert.equal(feedBubbles(room.messages, 'HELD_DONE_REPORT')[0], bubble, 'held');
+        offscreen(bubble);
+        await room.older();  // released by a page that does not bring it
+        assert.equal(feedBubbles(room.messages, 'HELD_DONE_REPORT').length, 0, 'it left the feed');
+        assert.deepEqual(room.lines().filter((line) => line !== 'history-progress-5'), ['answer chat:20'], 'the answer, as last read');
+        assert.equal(room.card().dataset.finished, '1', 'its card closed by the settled copy');
+        assert.equal(room.phase(), 'done');
+    });
+});
+
+test('unmarked final words stay the answer beside a numbered terminal notice or carrier (agent_task_pipeline, #4549)', async () => {
+    for (const [name, ending] of [['a numbered terminal notice', NOTICE], ['a numbered progress carrier', { ...CARRIER, task_attempt: 2 }]]) {
+        await kidRoom(() => ({ messages: [kidRow(20, 'KID_PLAIN_FINAL'), ending] }), async (room) => {
+            await room.refresh();
+            const lines = room.lines();
+            assert.ok(lines.includes('answer chat:20'), `${name}: the plain final is the answer (${lines})`);
+            assert.equal(collapsedOf(room), 'KID_PLAIN_FINAL', `${name}: the collapsed line is that answer`);
+            assert.equal(room.phase(), 'done', name);
+        });
+    }
+    // Controls: a report saved with its own end, or numbered, stays the earlier attempt's line beside attempt 2's end.
+    for (const [name, extra] of [['its own end, unnumbered', ENDED], ['numbered 1, unmarked', { task_attempt: 1 }],
+        ['its own end, numbered 1', { ...ENDED, task_attempt: 1 }]]) {
+        await kidRoom(() => ({ messages: [kidRow(20, 'KID_OTHER_ATTEMPT', extra), NOTICE] }), async (room) => {
+            await room.refresh();
+            const lines = room.lines();
+            assert.ok(lines.includes('history-chat-20') && !lines.includes('answer chat:20'), `${name}: a line of its own (${lines})`);
+            assert.ok(room.says('KID_OTHER_ATTEMPT'), name);
+        });
+    }
+});
+
+test('an unnumbered live end accepted for attempt 1 keeps that attempt\'s report (#4549)', async () => {
+    await kidRoom(() => ({ messages: [kidRow(20, 'KID_REPORT_SAME_ATTEMPT', { ...ENDED, task_attempt: 1 })] }), async (room) => {
+        await room.refresh();
+        assert.equal(room.phase(), 'done');
+        assert.deepEqual(room.lines(), ['answer chat:20']);
+        assert.equal(collapsedOf(room), 'KID_REPORT_SAME_ATTEMPT');
+        room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: '2026-06-05T00:00:40Z',
+            outcome_final: true, outcome_phase: 'error', outcome_axes: { lifecycle: { status: 'failed' } } });
+        assert.equal(room.phase(), 'error', 'the legacy end was accepted');
+        assert.deepEqual(room.lines(), ['answer chat:20']);
+        assert.equal(collapsedOf(room), 'KID_REPORT_SAME_ATTEMPT');
+    });
+});
+
+test('a later attempt\'s live end takes the earlier attempt\'s report off the answer, as a reload does (#4549)', async () => {
+    await kidRoom(() => ({ messages: [kidRow(20, 'KID_REPORT', { ...ENDED, task_attempt: 1 })] }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(room.lines(), ['answer chat:20']);
+        room.log({ type: 'task_done', task_id: 'kid', task_attempt: 2, status: 'failed', ts: '2026-06-05T00:00:40Z',
+            outcome_axes: { lifecycle: { status: 'failed' } } });
+        assert.equal(room.phase(), 'error', 'the card ends as attempt 2 did');
+        const lines = room.lines();
+        assert.ok(lines.includes('history-chat-20') && !lines.includes('answer chat:20'), `the report, a line by its row (${lines})`);
+        assert.notEqual(collapsedOf(room), 'KID_REPORT', 'and no longer the collapsed answer');
+        assert.ok(room.says('KID_REPORT'));
+        assert.equal(room.card().dataset.finished, '1', 'closed, never reopened');
+    });
+});
+
+// A child terminal incident placed in its card by the host (`card_row`), drawn as a System row while that card is absent.
+const INCIDENT = { role: 'system', system_type: 'terminal_incident', task_id: 'kid-1', ...CHILD, card_row: 'timeline',
+    card_row_id: 'final:kid-1:0123456789abcdef:terminal_incident', text: 'INCIDENT_RECEIPT model-provider outage',
+    ts: '2026-09-16T00:02:00Z', history_id: 'h-kid-incident', history_position: { source: 'chat', offset: 3 } };
+const kidScheduled = { chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root-1', text: 'scheduled', content: 'scheduled',
+    subagent_event: 'scheduled', ts: '2026-09-16T00:00:01Z', ...CHILD };
+
+test('an incident\'s System row leaves when its card takes the row by its id; one being read waits (#4549)', async () => {
+    for (const held of [false, true]) {
+        let rows = [INCIDENT];
+        const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>
+            (String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: rows } : { active_direct_turns: [] }) }));
+        const instance = createChatInstance({ ws: { on() { return () => {}; }, isConnected: () => true, send() {} },
+            state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
+            stateSnapshots: { begin: () => ({ generation: 1 }), gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} },
+            chatId: 1, idPrefix: 'chat', mountEl: mount });
+        const messages = globalThis.document.byId.get('chat-messages');
+        const incidentLines = () => { const kid = walkCard(messages, 'kid-1'); if (!kid) return -1; expand(kid);
+            return timelineLines(kid).filter((line) => line.dataset.liveLineKey === 'history-h-kid-incident').length; };
+        try {
+            await instance.refreshHistory({ revision: 1 });
+            const [bubble] = systemBubbles(messages);
+            assert.ok(bubble, 'no card yet: a System row of the conversation');
+            if (!held) offscreen(bubble);
+            rows = [kidScheduled, INCIDENT];
+            await instance.refreshHistory({ revision: 2 });
+            if (held) {
+                assert.deepEqual(systemBubbles(messages), [bubble], 'held: the bubble being read stays');
+                assert.equal(incidentLines(), 0, 'held: its card waits for it');
+                offscreen(bubble);
+                await instance.refreshHistory({ revision: 3 });
+            }
+            for (const read of ['taken', 'again']) {
+                assert.equal(systemBubbles(messages).length, 0, `${held ? 'held' : 'away'} ${read}: no System row beside the card`);
+                assert.equal(incidentLines(), 1, `${held ? 'held' : 'away'} ${read}: one row of its card`);
+                await instance.refreshHistory({ revision: 4 });
+            }
+        } finally { instance.destroy(); restoreDom(prior); }
+    }
+});
+
+test('a live answer and its unfinished saved row share one identity in either order; another id stays another row (#4549)', async () => {
+    const saved = kidRow(20, 'KID_REPORT', { task_phase: 'unfinished' });
+    const again = kidRow(21, 'KID_REPORT', { ts: saved.ts, row_address: saved.row_address, ...ENDED });  // same words, saved twice
+    for (const order of ['live first', 'saved first']) {
+        let rows = [];
+        await kidRoom((cursor) => (cursor ? { messages: [again] } : { messages: rows, next_cursor: 'page:1', has_more: true }), async (room) => {
+            await room.refresh();
+            if (order === 'live first') { room.live(kidRow(20, 'KID_REPORT')); rows = [saved]; await room.refresh(); }
+            else { rows = [saved]; await room.refresh(); room.live(kidRow(20, 'KID_REPORT')); }
+            assert.equal(room.lines().length, 1, `${order}: one row`);
+            await room.older();
+            const lines = room.lines();
+            assert.equal(lines.length, 2, `${order}: two saved rows are two (${lines})`);
+            // The fixture keeps a reused node's parsed dataset; the markup last built for each line is what it shows.
+            const drawn = (key) => room.markup().filter((html) => html.includes(`data-live-line-key="${key}"`)).at(-1) || '';
+            assert.match(drawn('history-chat-20'), /data-history-id="chat:20"/, `${order}: the earlier one, a line by its id`);
+            assert.doesNotMatch(drawn('history-chat-20'), /data-source-history-id/, `${order}: no longer an answer`);
+            assert.match(drawn('terminal-subagent-result-kid'), /data-source-history-id="chat:21"/, `${order}: the later one, the answer`);
+        });
+    }
+});
+
+const READER_REPORT = (n, offset) => ({ chat_id: 1, role: 'assistant', is_progress: false, system_type: '', markdown: false,
+    text: `READER_${n}_REPORT words`, ts: `2026-06-05T00:00:1${n}Z`, task_id: `reader${n}`, subagent_task_id: `reader${n}`,
+    parent_task_id: 'reader', root_task_id: 'root', delegation_role: 'subagent', subagent_role: 'reader', ...ENDED,
+    row_address: `row:1@2026-06-05T00:00:1${n}Z#r${n}`, history_id: `chat:${offset}`, history_position: { source: 'chat', offset } });
+const OWNER_NEWER = { chat_id: 1, role: 'user', is_progress: false, system_type: '', text: 'OWNER_NEWER_WORDS', ts: '2026-06-05T00:00:15Z',
+    history_id: 'chat:150', history_position: { source: 'chat', offset: 150 } };
+const DIGEST = { chat_id: 1, role: 'assistant', is_progress: false, system_type: '', markdown: false, text: 'ROOT_DIGEST',
+    ts: '2026-06-05T00:00:20Z', task_id: 'root', root_task_id: 'root', delegation_role: 'root', ...ENDED,
+    row_address: 'row:1@2026-06-05T00:00:20Z#root', history_id: 'chat:300', history_position: { source: 'chat', offset: 300 } };
+const READER_PARENT = { chat_id: 1, role: 'assistant', is_progress: true, system_type: '', narration: false, task_id: 'reader',
+    subagent_task_id: 'reader', parent_task_id: 'root', root_task_id: 'root', delegation_role: 'subagent', subagent_role: 'reader',
+    subagent_event: 'cancelled', task_terminal_status: 'cancelled', text: 'reader cancelled', ts: '2026-06-05T00:00:09Z',
+    history_id: 'progress:9', history_position: { source: 'progress', offset: 9 } };
+
+for (const [name, pages] of [
+    // A delayed read: the newer owner row is already in the feed when the reports' read lands.
+    ['a later read of the newest page', { newest: [[OWNER_NEWER, DIGEST], [READER_REPORT(1, 100), READER_REPORT(2, 120), OWNER_NEWER, DIGEST]] }],
+    // Load older: the reports come with an older page, their parent with the next one.
+    ['an older page, then their parent\'s', { newest: [[OWNER_NEWER, DIGEST]], older: [[READER_REPORT(1, 100), READER_REPORT(2, 120)], [READER_PARENT]] }],
+]) test(`a child card shown alone stands at its own rows, before a newer owner row: ${name} (#4549)`, async () => {
+    let read = 0;
+    const { prior, mount } = installDom(async (url) => {
+        if (!String(url).startsWith('/api/chat/history')) return { ok: true, json: async () => ({ active_direct_turns: [] }) };
+        const cursor = new URL(url, 'http://local').searchParams.get('cursor');
+        const older = pages.older || [];
+        const index = cursor ? Number(cursor.split(':')[1]) - 1 : -1;
+        const messages = cursor ? older[index] : pages.newest[Math.min(read++, pages.newest.length - 1)];
+        const next = index + 1 < older.length ? `page:${index + 2}` : null;
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages, page_cursor: cursor || 'page:0',
+            next_cursor: next, has_more: Boolean(next), window: { complete: false, truncated_by: ['quota'] } }) };
+    });
+    let instance;
+    try {
+        instance = createChatInstance({ ws: { on() { return () => {}; }, isConnected: () => true, send() {} },
+            state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
+            stateSnapshots: { begin: () => ({ generation: 1 }), gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} },
+            chatId: 1, idPrefix: 'chat', mountEl: mount });
+        const messages = globalThis.document.byId.get('chat-messages');
+        const top = (node) => { while (node && node.parentNode !== messages) node = node.parentNode; return messages.children.indexOf(node); };
+        const older = async () => { const button = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+            for (const handler of button.listeners.get('click')) await handler({ target: button }); };
+        for (const _ of pages.newest) await instance.refreshHistory({ revision: read + 1 });
+        if (pages.older) await older();
+        const owner = top(feedBubbles(messages, 'OWNER_NEWER_WORDS')[0]);
+        for (const n of [1, 2]) {
+            const card = walkCard(messages, `reader${n}`);
+            assert.ok(card && top(card) >= 0 && top(card) < owner, `reader${n} stands before the newer owner row (${top(card)} vs ${owner})`);
+        }
+        if (pages.older?.length > 1) {
+            await older();
+            assert.equal(walkCard(messages, 'reader1').parentNode?.dataset?.subagentsFor, 'reader', 'nested under its parent now');
+            const owner2 = top(feedBubbles(messages, 'OWNER_NEWER_WORDS')[0]);
+            assert.ok(top(walkCard(messages, 'reader1')) < owner2, 'its parent\'s place, before the newer owner row');
+        }
+    } finally { instance?.destroy(); restoreDom(prior); }
+});
+
+// Fifth review of #4549 (R8): a card's place is one row's, a row let go places nothing, words shown with their result's ending
+// name its attempt, and a frame that ends nothing decides nothing.
+const AT = (second) => `2026-06-05T00:00:${String(second).padStart(2, '0')}Z`;
+const working = (kid, offset, second) => ({ ...kidRow(10, `${kid} working`, { subagent_event: 'running' }), task_id: kid, subagent_task_id: kid,
+    is_progress: true, ts: AT(second), row_address: undefined, history_id: `progress:${offset}`, history_position: { source: 'progress', offset } });
+const cardsAt = (room) => room.messages.children.filter((node) => node.classList.contains('chat-live-card'))
+    .map(({ dataset }) => `${dataset.taskId} ${dataset.historySource}:${dataset.historyOffset}`);
+
+test('a card shown alone stands at one row\'s time and position: a later report moves neither, an earlier row both (#4549)', async () => {
+    const other = working('other', 1, 5), own = working('kid', 2, 5);
+    // The call a later summary records at the card's very time is no row: the summary's position places nothing either.
+    const summary = { ...kidRow(30, '', ENDED), role: 'system', system_type: 'task_summary', tool_calls: 1, tool_evidence: {
+        observations: [{ key: 'tool:kid:1', ts: AT(5), fact: 'started', tool: 'read_file' }], coverage: { shown: 1, matched: 1 } } };
+    for (const later of [REPORT, summary]) {
+        let rows = [other, own];
+        await kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh();
+            rows = [other, own, later];
+            await room.refresh();
+            assert.deepEqual(cardsAt(room), ['other progress:1', 'kid progress:2'], `${later.history_id} is no earlier row of its card`);
+        });
+        await kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh();
+            assert.deepEqual(cardsAt(room), ['other progress:1', 'kid progress:2'], 'nor for a client that reads them at once');
+        });
+    }
+    await kidRoom((cursor) => (cursor ? { messages: [working('kid', 3, 5)] }
+        : { messages: [working('other', 7, 5), REPORT], next_cursor: 'page:1', has_more: true }), async (room) => {
+        await room.refresh();
+        assert.deepEqual(cardsAt(room), ['other progress:7', 'kid chat:20']);
+        await room.older();
+        assert.deepEqual(cardsAt(room), ['kid progress:3', 'other progress:7'], 'an earlier row brings its time and its own position');
+    });
+});
+
+test('a live call moves a card shown alone earlier, and no later row\'s position places it at that time (#4549)', async () => {
+    const call = (second) => ({ type: 'tool_call_started', task_id: 'kid', ts: AT(second), tool: 'read_file', call_id: 'c', args: { path: 'a' } });
+    await kidRoom(() => ({ messages: [working('other', 1, 5), REPORT] }), async (room) => {
+        await room.refresh();
+        const ids = () => cardsAt(room).map((card) => card.split(' ')[0]);
+        assert.deepEqual(ids(), ['other', 'kid']);
+        room.log(call(5));
+        assert.deepEqual(ids(), ['other', 'kid'], 'at the other card\'s very time it keeps its arrival order: chat:20 is the report\'s');
+        room.log(call(2));
+        assert.deepEqual(ids(), ['kid', 'other'], 'an earlier call moves it');
+    });
+});
+
+// Every row off the screen: the windows decide what leaves, never the viewport.
+async function rowsAway(act) {
+    const was = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        const top = this.id === 'chat-messages' ? 0 : 900;
+        return { top, bottom: top + 20, left: 0, right: 100, width: 100, height: 20 };
+    };
+    try { return await act(); } finally { ElementStub.prototype.getBoundingClientRect = was; }
+}
+const PAR_NOTE = { chat_id: 1, role: 'assistant', is_progress: false, system_type: 'proactive_message', markdown: false, text: 'PAR_NOTE',
+    ts: AT(1), task_id: 'par', root_task_id: 'par', delegation_role: 'root', row_address: 'row:1@par#1', history_id: 'chat:1',
+    history_position: { source: 'chat', offset: 1 } };
+const PAR_WORK = { ...PAR_NOTE, ...ENDED, is_progress: true, system_type: '', narration: true, text: 'PAR_WORK', row_address: undefined,
+    history_id: 'progress:1', history_position: { source: 'progress', offset: 1 } };
+const LATER = [1, 2].map((n) => ({ ...PAR_NOTE, ...ENDED, system_type: '', text: `LATER_${n}`, ts: AT(40 + n), task_id: `later${n}`,
+    root_task_id: `later${n}`, row_address: `row:1@later#${n}`, history_id: `chat:${100 + n}`, history_position: { source: 'chat', offset: 100 + n } }));
+
+test('a parent\'s only row let go places no card of it later: the child stands alone, as in a fresh client (#4549)', async () => {
+    const last = [REPORT, ...LATER];
+    for (const [name, own] of [['a note', PAR_NOTE], ['a settled card\'s row', PAR_WORK]]) {
+        // A settled card still shown when the report lands is its parent's real card; a note alone is none.
+        for (const pages of [[[own, LATER[0]], LATER, last], ...(own === PAR_NOTE ? [[[own, LATER[0]], last]] : []), [last]]) {
+            let rows;
+            await rowsAway(() => kidRoom(() => ({ messages: rows }), async (room) => {
+                for (rows of pages) await room.refresh();
+                assert.equal(walkCard(room.messages, 'par'), null, `${name}, ${pages.length} reads: no parent card, Working or otherwise`);
+                assert.equal(room.card().parentNode, room.messages, `${name}, ${pages.length} reads: its child alone`);
+                assert.equal(room.phase(), 'done');
+            }));
+        }
+        // Live after it left, and what still evidences it: the row in the window, or on a loaded older page.
+        let rows = [own, LATER[0]];
+        await rowsAway(() => kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh(); rows = LATER; await room.refresh();
+            room.live(kidRow(50, 'KID_LIVE_REPORT'));
+            assert.equal(walkCard(room.messages, 'par'), null, `${name}: nor by a live frame`);
+        }));
+        rows = [own, LATER[0]];
+        await rowsAway(() => kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh(); rows = [own, ...last]; await room.refresh();
+            assert.equal(room.card().parentNode?.dataset?.subagentsFor, 'par', `${name}: still in the window`);
+        }));
+        rows = [LATER[0]];
+        await rowsAway(() => kidRoom((cursor) => (cursor ? { messages: [own] } : { messages: rows, next_cursor: 'page:1', has_more: true }), async (room) => {
+            await room.refresh(); await room.older(); rows = [REPORT, LATER[0]]; await room.refresh();
+            assert.equal(room.card().parentNode?.dataset?.subagentsFor, 'par', `${name}: on a loaded older page`);
+        }));
+    }
+});
+
+test('a parent\'s row the reader holds, or its live work, still places its card (#4549)', async () => {
+    for (const pages of [[[PAR_NOTE, LATER[0]], LATER, [REPORT, ...LATER]], [[PAR_NOTE, LATER[0]], [REPORT, ...LATER]]]) {
+        let rows;
+        await rowsAway(() => kidRoom(() => ({ messages: rows }), async (room) => {
+            const was = globalThis.getSelection;
+            try {
+                for (rows of pages) {
+                    await room.refresh();
+                    const [note] = feedBubbles(room.messages, 'PAR_NOTE');
+                    globalThis.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: note, startOffset: 0,
+                        endContainer: note, endOffset: 0, intersectsNode: (node) => node === note }) });
+                }
+                assert.equal(feedBubbles(room.messages, 'PAR_NOTE').length, 1, `${pages.length} reads: selected, it stays`);
+                assert.equal(room.card().parentNode?.dataset?.subagentsFor, 'par', `${pages.length} reads: and places its card`);
+            } finally { globalThis.getSelection = was; }
+        }));
+    }
+    await kidRoom(() => ({ messages: [REPORT, ...LATER] }), async (room) => {
+        room.census([{ activity_id: 'par', chat_id: 1, kind: 'managed_task', phase: 'working', status: 'running' }]);
+        await room.refresh();
+        assert.equal(room.card().parentNode?.dataset?.subagentsFor, 'par', 'a live parent needs no row');
+    });
+});
+
+test('words shown with their result\'s ending stay its attempt\'s answer when that attempt\'s notice loads (CLIENT_CONTRACT §5, #4549)', async () => {
+    // As the endpoint emits them (tests/test_history_tool_carriers.py): `outcome_attempt` is the result's, null where none is recorded.
+    const shown = (attempt) => kidRow(20, 'KID_REPORT', { ...ENDED, outcome_attempt: attempt });
+    const notice = (attempt, extra = {}) => ({ ...NOTICE, task_attempt: attempt, ...extra });
+    const failed = { task_terminal_status: 'failed', status: 'failed', subagent_event: 'failed', outcome_phase: 'error',
+        outcome_axes: { lifecycle: { status: 'failed' } } };
+    for (const [name, newest, older] of [['its notice on the older page', shown(1), notice(1)], ['the report on the older page', notice(1), shown(1)],
+        ['a result of no ordinal', shown(null), notice(1)], ['an earlier attempt\'s failure on the older page', shown(2), notice(1, failed)]]) {
+        await kidRoom((cursor) => (cursor ? { messages: [older] } : { messages: [newest], next_cursor: 'page:1', has_more: true }), async (room) => {
+            await room.refresh();
+            await room.older();
+            const lines = room.lines();
+            assert.ok(lines.includes('answer chat:20') && !lines.includes('history-chat-20'), `${name}: still the answer (${lines})`);
+            assert.equal(collapsedOf(room), 'KID_REPORT', name);
+        });
+    }
+    // Another attempt stays another: a later end, live or read, and a report saved with its own unnumbered end.
+    const end = { type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(40), outcome_axes: { lifecycle: { status: 'failed' } } };
+    for (const [name, report, act] of [['a live end of attempt 2', shown(1), (room) => room.log({ ...end, task_attempt: 2 })],
+        ['its execution owner\'s attempt 2', shown(1), (room) => room.log({ ...end, execution_owner: { task_id: 'kid', task_attempt: 2 } })],
+        ['attempt 2\'s notice', shown(1), (room) => room.older()],
+        ['its own unnumbered end', kidRow(20, 'KID_REPORT', ENDED), (room) => room.older()]]) {
+        await kidRoom((cursor) => (cursor ? { messages: [notice(2)] } : { messages: [report], next_cursor: 'page:1', has_more: true }), async (room) => {
+            await room.refresh();
+            assert.deepEqual(room.lines(), ['answer chat:20']);
+            await act(room);
+            const lines = room.lines();
+            assert.ok(lines.includes('history-chat-20') && !lines.includes('answer chat:20'), `${name}: a line of its own (${lines})`);
+            assert.ok(room.says('KID_REPORT'), name);
+        });
+    }
+});
+
+test('a live frame that ends nothing takes no report off the answer; an open card redraws a line its end demotes (#4549)', async () => {
+    for (const attempt of [{ task_attempt: 1 }, { outcome_attempt: 1 }]) {
+        for (const frame of [{ status: 'interrupted' }, { status: 'completed', outcome_final: false }]) {
+            await kidRoom(() => ({ messages: [kidRow(20, 'KID_REPORT', { ...ENDED, ...attempt })] }), async (room) => {
+                await room.refresh();
+                room.log({ type: 'task_done', task_id: 'kid', ts: AT(40), ...frame });
+                assert.deepEqual(room.lines(), ['answer chat:20'], `${JSON.stringify({ ...attempt, ...frame })}: no ordinal, no end`);
+                assert.equal(collapsedOf(room), 'KID_REPORT');
+            });
+        }
+    }
+    await kidRoom(() => ({ messages: [kidRow(5, 'KID_NOTE', { system_type: 'proactive_message' })] }), async (room) => {
+        await room.refresh();
+        room.lines();  // open
+        room.live({ ...kidRow(20, 'KID_LIVE_ANSWER', { task_attempt: 1 }), row_address: undefined });
+        const drawn = () => room.markup().filter((html) => html.includes('KID_LIVE_ANSWER')).at(-1);
+        const end = (attempt) => room.log({ type: 'task_done', task_id: 'kid', task_attempt: attempt, status: 'failed', ts: AT(40),
+            outcome_axes: { lifecycle: { status: 'failed' } } });
+        end(1);
+        assert.match(drawn(), /class="chat-live-line done expandable/, 'attempt 1\'s answer');
+        end(2);  // says nothing its own line does not already say
+        assert.match(drawn(), /class="chat-live-line working"/, 'drawn at once as the earlier attempt\'s ordinary line');
+    });
+});
+
+test('a saved #4549 report keeps its placement across a wordless retry, live echoes and the next history projection', async () => {
+    // ElementStub parses a new node's dataset but does not patch it in place. Read the latest rendered
+    // attributes for each still-mounted line, keeping DOM order and exact saved ids (and not its random key).
+    const mountedRows = room => {
+        room.lines();  // expand
+        return timelineLines(room.card()).map(({ dataset: { liveLineKey: key } }) => ({ key, html: drawnLine(room, key) }));
+    };
+    const lines = (room, liveLifecycle) => mountedRows(room)
+        .filter(({ key }) => key !== 'terminal-subagent-lifecycle-kid' && key !== liveLifecycle)
+        .map(({ key, html }) => {
+            const opening = html.split('>', 1)[0];
+            assert.ok(opening, `renderer output for mounted line ${key}`);
+            const answer = opening.match(/ data-source-history-id="([^"]+)"/)?.[1];
+            const own = opening.match(/ data-history-id="([^"]+)"/)?.[1];
+            return answer ? `answer ${answer}` : own ? `history-${own.replace(':', '-')}` : key;
+        });
+    const first = kidRow(20, 'KID_FIRST_REPORT: every finding in full.');
+    const notice = { ...NOTICE, task_attempt: 1 };
+    const failure = { task_terminal_status: 'failed', outcome_phase: 'error', outcome_final: true,
+        outcome_axes: { lifecycle: { status: 'failed' } } };
+    const time = { v: 1, source: 'executor_terminal', occurred_at: AT(40), attempt: { task_attempt: 2 } };
+    const endRetry = (room) => room.log({ type: 'task_done', task_id: 'kid', status: 'failed', ts: AT(40), task_attempt: 2,
+        outcome_axes: failure.outcome_axes });
+    for (const [saved, terminal_time] of [[first, undefined], [first, time], [{ ...first, task_attempt: 1 }, time]]) {
+        const projected = { ...first, ...failure, outcome_attempt: 2, ...(terminal_time && { terminal_time }) };
+        let rows = [saved, notice];
+        await kidRoom(() => ({ messages: rows }), async (room) => {
+            await room.refresh();
+            assert.deepEqual(lines(room), ['answer chat:20']);
+            assert.equal(collapsedOf(room), first.text);
+            endRetry(room);
+            assert.equal(room.phase(), 'error');
+            const wordless = collapsedOf(room);
+            assert.notEqual(wordless, first.text);
+            const firstStays = (when) => {
+                assert.deepEqual(lines(room), ['history-chat-20'], when);
+                assert.equal(collapsedOf(room), wordless, when);
+                assert.ok(drawnLine(room, 'history-chat-20').includes(first.text), `${when}: the ordinary line shows the whole report`);
+            };
+            firstStays('A2 has no answer of its own');
+            room.live(first);
+            firstStays('A1 echoed by address before refresh');
+
+            rows = [projected];
+            await room.refresh();
+            firstStays(`same saved report with ${terminal_time ? 'known' : 'unknown'} end time`);
+            room.live({ ...first, row_address: undefined });
+            firstStays('A1 echoed by its live occurrence after refresh');
+
+            // Row addresses need not distinguish two physical saves of the same words. Only the latter owns A2.
+            const second = kidRow(45, first.text, { ...failure, task_attempt: 2, ts: first.ts, row_address: first.row_address });
+            room.live(second);
+            const before = lines(room), [old, retry] = before;
+            assert.equal(before.length, 2, 'an explicitly numbered A2 live answer is a new line');
+            assert.equal(old, 'history-chat-20', 'A2 does not adopt the saved A1 id');
+            assert.match(retry, /^line-/, 'the live A2 line is unsaved');
+            const node = timelineLines(room.card()).find(line => line.dataset.liveLineKey === retry);
+            assert.ok(node);
+            await room.refresh();  // the page still knows only A1's saved id
+            assert.deepEqual(lines(room), ['history-chat-20', retry], 'exact A1 id beats the shared live A2 address');
+            rows = [projected, second];
+            await room.refresh();
+            assert.deepEqual(lines(room), ['history-chat-20', 'answer chat:45']);
+            assert.ok(timelineLines(room.card()).includes(node), 'the live A2 line takes its own saved stamp in place');
+            assert.equal(collapsedOf(room), first.text);
+            await room.refresh();
+            assert.deepEqual(lines(room), ['history-chat-20', 'answer chat:45']);
+        });
+    }
+    // The same transition before the answer has an id: retain the attempt read from its live execution owner.
+    await kidRoom(() => ({ messages: [notice] }), async (room) => {
+        await room.refresh();
+        room.live({ ...first, execution_owner: { task_id: 'kid', task_attempt: 1 } });
+        const [line] = lines(room);
+        assert.equal(collapsedOf(room), first.text);
+        endRetry(room);
+        const wordless = collapsedOf(room);
+        assert.notEqual(wordless, first.text);
+        room.live(first);
+        assert.deepEqual(lines(room), [line], 'the unpersisted A1 stays in its original line');
+        assert.equal(collapsedOf(room), wordless, 'the sparse echo does not answer A2');
+        assert.ok(drawnLine(room, line).includes(first.text), 'the demoted live line shows the whole report');
+    });
+    // The worker's ordinary frame carries neither an ordinal nor a saved identity. Its first accepted live end does.
+    const liveFirst = { ...first, row_address: undefined };
+    const ownerAttempt = { execution_owner: { task_id: 'kid', task_attempt: 1 } };
+    const endFirst = (room, attempt = ownerAttempt) => room.log({ type: 'task_done', task_id: 'kid', status: 'completed', ts: AT(30),
+        ...attempt, outcome_axes: ENDED.outcome_axes });
+    for (const [attempt, terminal_time] of [[ownerAttempt, undefined], [ownerAttempt, time], [{ task_attempt: 1 }, time]]) {
+        let rows = [];
+        await kidRoom(() => ({ messages: rows }), async (room) => {
+            room.live(liveFirst);
+            const [line] = lines(room);
+            assert.deepEqual(lines(room), [line], 'only the report before any ending');
+            assert.match(line, /^line-/);
+            endFirst(room, attempt);
+            assert.equal(collapsedOf(room), first.text, 'the accepted A1 end keeps its report');
+            // The live lifecycle line starts with a generic key, unlike a line first created by a history page.
+            // Identify it by the first wordless ending, never by dropping arbitrary line-* keys after the echo.
+            const added = mountedRows(room).filter(({ key }) => key !== line);
+            assert.equal(added.length, 1, 'A1 adds exactly one lifecycle line');
+            const [{ key: lifecycle, html }] = added;
+            assert.match(html, /class="chat-live-line done(?: |")/);
+            assert.ok(!html.includes(first.text), 'the added line is status, not another report');
+            endRetry(room);
+            assert.equal(room.phase(), 'error');
+            const wordless = collapsedOf(room);
+            assert.notEqual(wordless, first.text, 'A2 fails without reporting, before any history read');
+            const assertWordless = when => {
+                assert.deepEqual(mountedRows(room).map(row => row.key), [line, lifecycle], when);
+                assert.match(drawnLine(room, lifecycle), /class="chat-live-line error(?: |")/, when);
+                assert.match(drawnLine(room, line), /class="chat-live-line working(?: |")/, when);
+                assert.deepEqual(mountedRows(room).filter(row => row.html.includes(first.text)).map(row => row.key), [line], when);
+                assert.equal(collapsedOf(room), wordless, when);
+            };
+            assertWordless('A2 ends without words; its lifecycle and the demoted A1 report are the two mounted rows');
+            endFirst(room, attempt);
+            room.live(liveFirst);
+            assert.equal(room.phase(), 'error', 'the stale A1 end cannot replace A2');
+            assertWordless('the stale end and identical frame neither add a line nor make the report current');
+
+            rows = [{ ...first, ...failure, outcome_attempt: 2, ...(terminal_time && { terminal_time }) }];
+            for (const _ of [1, 2]) {
+                await room.refresh();
+                const when = `the saved A1 line keeps its identity with ${terminal_time ? 'known' : 'unknown'} A2 time`;
+                assert.deepEqual(lines(room, lifecycle), ['history-chat-20'], when);
+                assert.equal(collapsedOf(room), wordless, when);
+                assert.deepEqual(mountedRows(room).filter(row => row.html.includes(first.text)).map(row => row.key), [line], when);
+            }
+        });
+    }
+    await kidRoom(() => ({ messages: [] }), async (room) => {
+        room.live(liveFirst);
+        const [line] = lines(room);
+        endFirst(room);
+        const next = kidRow(35, 'KID_SECOND_REPORT', { row_address: undefined });
+        room.live(next);
+        assert.equal(collapsedOf(room), next.text, 'new plain words are not an echo of A1');
+        endFirst(room);  // same end, newly delivered after the next attempt's words
+        endRetry(room);
+        assert.equal(collapsedOf(room), next.text, 'only A2’s own end binds its report');
+        const byWords = text => mountedRows(room).filter(row => row.html.includes(text));
+        const [retry] = byWords(next.text);
+        assert.ok(retry && retry.key !== line, 'A2 has its own mounted report');
+        room.live(liveFirst);
+        assert.deepEqual(byWords(first.text).map(row => row.key), [line], 'the A1 occurrence stays separate');
+        assert.deepEqual(byWords(next.text).map(row => row.key), [retry.key], 'A2’s words stay on their own line');
+        assert.equal(collapsedOf(room), next.text, 'a replay of A1 does not replace A2’s actual words');
+    });
 });

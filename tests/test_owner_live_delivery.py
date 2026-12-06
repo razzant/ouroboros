@@ -255,16 +255,17 @@ class TestSupervisorPhotoChatZero:
 def test_peer_receipt_follows_public_project_placement_and_real_delivery(runtime, monkeypatch, move, name, frame_type):
     """A raw peer id remains deferred, but the delivery consumer resolves a later Project binding."""
     import base64
-    import builtins
     import json
     from collections import deque
-    from pathlib import Path
+    from ouroboros import store_bindings
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store import StoreError
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.registry import ToolContext, ToolRegistry
     from ouroboros.utils import append_jsonl
     from supervisor import events_chat_delivery, message_bus
     from supervisor.events_project_routing import _handle_ensure_project_scope
+    from tests._bindings import break_bindings, heal_bindings
 
     root, repo, workers = runtime
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
@@ -300,19 +301,24 @@ def test_peer_receipt_follows_public_project_placement_and_real_delivery(runtime
             "send_video": {"file_path": str(video)}, "send_file": {"file_path": str(document)},
             "send_links": {"links": [{"label": "Docs", "url": "https://example.test/x"}]},
             "show_card": {"title": "Status", "fallback_text": "Status", "components": [{"type": "markdown", "text": "Status"}]}}
-    binding_file = root / "state" / "project_task_bindings.json"
-    real_open, failures = builtins.open, []
+    real_require, failures = store_bindings._require_readable, []
 
-    def unread_binding(file, *args, **kwargs):
-        if isinstance(file, (str, bytes, Path)) and Path(file) == binding_file:
-            failures.append(str(file))
-            raise OSError("transient binding source I/O failure")
-        return real_open(file, *args, **kwargs)
+    def unread_binding(state):
+        try:
+            return real_require(state)
+        except StoreError as exc:  # the bindings source refused this read
+            failures.append(exc)
+            raise
 
     with monkeypatch.context() as fault:
         if move == "unread":
-            fault.setattr(builtins, "open", unread_binding)
-        receipt = registry.execute(name, args[name])
+            break_bindings(root, "transient binding source failure")
+            fault.setattr(store_bindings, "_require_readable", unread_binding)
+        try:
+            receipt = registry.execute(name, args[name])
+        finally:
+            if move == "unread":
+                heal_bindings(root)
     assert bool(failures) == (move == "unread")
     words = json.loads(receipt)["delivery"] if name == "show_card" else receipt
     queued = list(ctx.pending_events)

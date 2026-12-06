@@ -49,10 +49,10 @@ test('memory disclosures keep the catalog window unit and measurement source', (
     const render = basis => callSettingsHtml({provider:catalog.id, catalogs:[{...catalog, models:[{
         ...catalog.models[0], facts:{conversation_window_tokens:80000, basis, source:'Measured route.'},
     }]}]});
-    assert.match(render('estimator'), /80,000 tokens by Ouroboros(?:’|&#39;)s own estimate per session, then it renews\./);
+    assert.match(render('estimator'), /a declared window of about 80,000 tokens by Ouroboros(?:’|&#39;)s own estimate\./);
     assert.match(render('estimator'), /Measured route\./);
     assert.doesNotMatch(render('estimator'), /provider tokens/);
-    assert.match(render('provider'), /80,000 provider tokens per session, then it renews\./);
+    assert.match(render('provider'), /a declared window of about 80,000 provider tokens\./);
     assert.doesNotMatch(render('provider'), /own estimate/);
     assert.match(callSettingsHtml({provider:'missing',catalogs:[]}), /memory window for this selection is not known/);
 });
@@ -80,6 +80,15 @@ test('an unavailable engine offers status guidance without making manual grants 
     assert.doesNotMatch(missing, /Enable an engine skill|grant its credential/);
     assert.doesNotMatch(available, /check its status in Skills/);
     assert.match(available, /ordinary memory and tools/);
+});
+
+test('a source refusal appears only for the selected engine, even when calls are off', () => {
+    const blocked = {...catalog, id:'fixture:direct', credential_issue:{code:'credential_source', detail:'Choose an engine or fix <source> in Accounts and keys.'}};
+    const config = {provider:blocked.id, catalogs:[blocked,catalog], enabled:false};
+    assert.match(callSettingsHtml(config), /data-call-credential-note[^>]*>Choose an engine or fix &lt;source&gt; in Accounts and keys\./);
+    assert.match(callSettingsHtml({...config,provider:catalog.id}), /data-call-credential-note[^>]* hidden><\/p>/);
+    assert.match(callSettingsHtml({...config,catalogs:[{...blocked,credential_issue:null},catalog]}), /data-call-credential-note[^>]* hidden><\/p>/);
+    assert.match(callSettingsHtml(config), /value="fixture:direct" selected/);
 });
 
 test('a call setting saves itself through the host Save, once per burst and after a Save in flight', () => {

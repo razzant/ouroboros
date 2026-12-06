@@ -65,8 +65,7 @@ from ouroboros.process_census import (
     census,
     installation_scope_entries,
     is_scope_name,
-    leader_facts,
-    lstart_text,
+    leader_facts, lstart_text, prune_kept_task_scope,
     measure_birth,
     mint_marker,
     parse_proc_stat,
@@ -1257,6 +1256,9 @@ def settle_task_scope(drive_root: Any, task_id: str, *, reason: str = "sweep") -
     if (claimed.get("cleanup") or {}).get("started_epoch") != started_at:
         return None
     previous_cleanup = dict(claimed.get("cleanup") or {})
+    from ouroboros.process_census import try_keep_task_scope
+    if (kept_facts := try_keep_task_scope(path, drive_root, task_id, row, claimed, reason, previous_cleanup, _record_task_scope_outcome)) is not None:
+        return kept_facts
     outcome = end_scope(markers=_record_markers(claimed), groups=claimed.get("groups") or [],
                         captured=_saved_members(claimed), scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
                         exclude={os.getpid(), 1})
@@ -1292,6 +1294,9 @@ def settle_task_scopes(drive_root: Any, live_task_ids: Any = None) -> List[Dict[
     settled = []
     for record in records:
         task_id = str(record["task_id"])
+        if (record.get("cleanup") or {}).get("state") == "kept":
+            prune_kept_task_scope(task_scope_path(drive_root, task_id), record)
+            continue
         if live is not None and task_id in live:
             continue
         try:

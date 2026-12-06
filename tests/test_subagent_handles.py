@@ -91,7 +91,7 @@ def test_a_frozen_record_is_named_from_its_own_facts(subtests):
 @pytest.mark.parametrize("global_processing", ["", "standard", "fast"])
 @pytest.mark.parametrize("row", [
     {"effort": "xhigh"}, {"effort": "xhigh", "processing_preference": "standard"},
-    {"processing_preference": "economy"}, {"access": "workspace_write", "pin": "koshak"},
+    {"processing_preference": "economy"}, {"access": "workspace_write", "pin": "lagoon"},
 ], ids=["unset", "explicit-standard", "explicit-economy", "lowered-and-pinned"])
 def test_one_engine_has_one_name_on_every_surface(row, global_processing, tmp_path):
     """The live catalog, the frozen snapshot, the startup receipt and the dated
@@ -128,7 +128,7 @@ def test_row_identity_and_snapshot_identity_are_one_shape():
     from ouroboros.subagent_history import execution_identity
     from ouroboros.subagent_runtime import select_subagent_snapshot
 
-    rows = (_session("s", pin="koshak", effort="xhigh", access="workspace_write"),
+    rows = (_session("s", pin="lagoon", effort="xhigh", access="workspace_write"),
             _api("a", effort="low", processing_preference="fast"), _api("inherits", target="openai/gpt-5.6-sol"))
     settings = {**_settings(*rows), "OUROBOROS_PROCESSING_PREFERENCE": "economy"}
     for row in _config(*rows).items:
@@ -256,7 +256,7 @@ def test_the_model_catalog_is_facts_only_and_keyed_by_handle():
     verbatim = "Любой язык.\nKeep punctuation: a/b, quotes, and cost $0."
     catalog = model_visible_subagent_catalog(_settings(
         {**_api("fast-scout", target="google/gemini-3.8-flash"), "recommended_use": verbatim},
-        {**_session("primary-builder", pin="koshak", effort="xhigh"), "recommended_use": "Builds."},
+        {**_session("primary-builder", pin="lagoon", effort="xhigh"), "recommended_use": "Builds."},
     ))
     assert set(catalog) == {"rows"}, "no host-authored guidance, source or fingerprint reaches the model"
     api, session = catalog["rows"]
@@ -269,7 +269,7 @@ def test_the_model_catalog_is_facts_only_and_keyed_by_handle():
         "mutating_access", "credential_profile_id", "review_eligible", "recommended_use",
     ], "facts lead, the owner's words ride last"
     assert session["effort"] == "xhigh"
-    assert session["subagent_id"] == "codex=gpt-6-astra/xhigh/@koshak"
+    assert session["subagent_id"] == "codex=gpt-6-astra/xhigh/@lagoon"
     assert session["requested_target"] == "codex=gpt-6-astra"
     text = json.dumps(catalog)
     for stored_or_dropped in ("fast-scout", "primary-builder", "account_policy", "config_fingerprint"):
@@ -518,14 +518,14 @@ def test_the_startup_receipt_and_the_start_result_name_the_snapshots_own_handle(
     from ouroboros.delegate_shared import delegate_result
 
     snapshot, _ = runtime.select_subagent_snapshot(
-        _settings(_session("primary-builder", pin="koshak", effort="xhigh")), subagent_id="primary-builder")
+        _settings(_session("primary-builder", pin="lagoon", effort="xhigh")), subagent_id="primary-builder")
     monkeypatch.setattr(bootstrap, "_durable_zero_run_receipt", lambda *_a, **_k: {})
     ctx = SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=str(tmp_path))
     receipt = json.loads(bootstrap._prepare_actor_first_bootstrap(
         ctx, {"id": "child", "objective": "Build", "configured_subagent": snapshot},
         SimpleNamespace(blocked=False),
     ))
-    assert receipt["startup"]["selected_subagent_id"] == "codex=gpt-6-astra/xhigh/@koshak"
+    assert receipt["startup"]["selected_subagent_id"] == "codex=gpt-6-astra/xhigh/@lagoon"
     assert ctx._configured_actor_bootstrap["selected_subagent_id"] == "primary-builder", "custody keeps the stored key"
 
     monkeypatch.setattr(delegate, "_delegate_start",
@@ -533,7 +533,7 @@ def test_the_startup_receipt_and_the_start_result_name_the_snapshots_own_handle(
     started = json.loads(runtime.exact_start(
         SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={}),
         "brief", {"snapshot": snapshot}).text)
-    assert started["selected_subagent_id"] == "codex=gpt-6-astra/xhigh/@koshak"
+    assert started["selected_subagent_id"] == "codex=gpt-6-astra/xhigh/@lagoon"
 
 
 def test_a_processing_only_save_may_create_effective_twins_by_decision(monkeypatch):

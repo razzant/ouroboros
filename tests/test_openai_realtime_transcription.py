@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.test_grok_openai_protocol import providers as providers, deny_network as deny_network, make
+from tests._grok_openai_wire import providers as providers, deny_network as deny_network, make
 from tests._live_world import host_world as host_world
 
 
@@ -140,7 +140,7 @@ REFUSED_FIELD = {"type": "error", "error": {"type": "invalid_request_error", "co
 
 
 def language_wire(answer=None, echoed=None):
-    from tests.test_grok_openai_protocol import Wire
+    from tests._grok_openai_wire import Wire
 
     class Recorded(Wire):
         def put(self, event):
@@ -207,7 +207,9 @@ def test_languages_change_in_place_alone_on_the_wire_until_echoed(providers, lan
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("answer", [REFUSED_CODE, REFUSED_FIELD, "other language echoed"])
+# A code the transcriber refuses is no longer "nothing applied" (#4446): detection is asked for in place, so
+# REFUSED_CODE has its own test below; these two answers still change nothing and go the renewal way.
+@pytest.mark.parametrize("answer", [REFUSED_FIELD, "other language echoed"])
 def test_a_refused_or_disagreeing_language_update_changes_nothing_and_keeps_the_call(providers, answer):
     async def run():
         wire = language_wire(None if isinstance(answer, str) else answer,
@@ -321,6 +323,207 @@ def test_an_openai_echo_whose_transcription_is_not_an_object_keeps_the_call(prov
             events = await asyncio.wait_for(adapter.receive(), 2)
             assert not any(event.kind == "closed" for event in events) and not wire.closed
             assert await asyncio.wait_for(update, 1) is None and adapter.renewal_ready
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+# --- #4446: a refused code is answered once with detection, never with a broken call (29.11.2026) ---
+# Recorded on the wire: invalid_value naming session.audio.input.transcription.language and our event id, the
+# session left as it was. At a working call's language change only the transcription setting is asked again;
+# at the opening setup the whole setup is sent once more with no code. Everything else keeps the previous
+# diagnostics: a refusal of the detection answer, a foreign error, or the same refusal arriving late.
+
+
+def test_a_refused_code_is_answered_with_detection_in_place_once(providers):
+    """#4446, a working call: the transcriber's refusal of the one code an update pinned is asked once more with
+    none, alone on the wire, for the same answer. The ordinary path holds: read() hands the benign refusal to the
+    session and convert() surfaces nothing to the call, the answer lands only with the echo of the update the
+    wire actually applied, and an ordinary supported language applies afterwards."""
+    import json
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from tests._grok_openai_wire import Wire
+
+    class OnceRefused(Wire):
+        def __init__(self):
+            super().__init__("openai")
+            self.refusals = 1
+
+        async def send(self, raw):
+            event = json.loads(raw)
+            if str(event.get("event_id", "")).startswith("languages_") and self.refusals:
+                self.refusals -= 1
+                self.sent.append(event)
+                refusal = copy.deepcopy(REFUSED_CODE)
+                refusal["error"]["event_id"] = event["event_id"]
+                self.put(refusal)
+                return
+            await super().send(raw)
+
+    async def run():
+        adapter, wire = make(providers, "openai", LiveOptions(languages=("de-DE",)), wire=OnceRefused())
+        await adapter.open()
+        assert (await adapter.receive())[0].kind == "ready"
+        try:
+            refused = asyncio.create_task(adapter.update_languages(("zz-ZZ",)))
+            await asyncio.sleep(0.01)
+            assert await adapter.receive() == [], "the benign refusal never surfaces to the call"
+            assert not refused.done() and not wire.closed, "the answer waits for the retry's echo"
+            assert await adapter.receive() == [], "the echo lands as no LiveEvent either"
+            assert await refused == () and adapter.renewal_ready, "detection, in place: no renewal"
+            changes = [event for event in wire.sent if event["type"] == "session.update"
+                       and str(event.get("event_id", "")).startswith("languages_")]
+            assert [change["event_id"] for change in changes] == ["languages_1", "languages_2"]
+            assert changes[0]["session"]["audio"]["input"]["transcription"] == {
+                "model": "gpt-4o-transcribe", "language": "zz"}
+            assert changes[1]["session"]["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe"}
+            assert wire.refusals == 0, "exactly one correction, and only the refused code earned it"
+            supported = asyncio.create_task(adapter.update_languages(("en-US",)))
+            await asyncio.sleep(0.01)
+            await adapter.receive()  # the echo
+            assert await supported == ("en",)
+            assert [event for event in wire.sent if event["type"] == "session.update"
+                    and str(event.get("event_id", "")).startswith("languages_")][-1][
+                        "session"]["audio"]["input"]["transcription"] == {
+                "model": "gpt-4o-transcribe", "language": "en"}
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_a_refusal_of_the_detection_retry_keeps_the_previous_renewal_way(providers):
+    """#4446: the retry asks with no code, so a refusal of it is not a code refusal; the answer stays the
+    previous one -- nothing applied, the list renews at the next quiet moment."""
+    import json
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from tests._grok_openai_wire import Wire
+
+    class AlwaysRefused(Wire):
+        async def send(self, raw):
+            event = json.loads(raw)
+            if str(event.get("event_id", "")).startswith("languages_"):
+                self.sent.append(event)
+                refusal = copy.deepcopy(REFUSED_CODE)
+                refusal["error"]["event_id"] = event["event_id"]
+                self.put(refusal)
+                return
+            await super().send(raw)
+
+    async def run():
+        adapter, wire = make(providers, "openai", LiveOptions(languages=("de-DE",)), wire=AlwaysRefused())
+        await adapter.open()
+        assert (await adapter.receive())[0].kind == "ready"
+        try:
+            update = asyncio.create_task(adapter.update_languages(("ru-RU",)))
+            await asyncio.sleep(0.01)
+            assert await adapter.receive() == []  # the code refusal: detection is asked for
+            assert await adapter.receive() == []  # the retry is refused too: nothing applied
+            assert await update is None and adapter.renewal_ready, "the list goes the renewal way, as before"
+            assert [event["event_id"] for event in wire.sent if event["type"] == "session.update"
+                    and str(event.get("event_id", "")).startswith("languages_")] == ["languages_1", "languages_2"]
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_the_setup_refusal_of_the_only_recorded_code_opens_the_call_detecting(providers):
+    """#4446, start of the call: the transcriber's refusal of the setup's one code, while its answer is still
+    pending, is asked once more with no code; the echo confirms detection, the call opens ready, and the saved
+    list stays untouched for the next call. Before, this refusal ended the call before it ever opened."""
+    import json
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from tests._grok_openai_wire import Wire
+
+    class RefusedAtSetup(Wire):
+        async def send(self, raw):
+            event = json.loads(raw)
+            if event.get("event_id") == "setup_session" and event.get("type") == "session.update":
+                self.sent.append(event)
+                refusal = copy.deepcopy(REFUSED_CODE)
+                refusal["error"]["event_id"] = event["event_id"]
+                self.put(refusal)
+                return
+            await super().send(raw)
+
+    async def run():
+        adapter, wire = make(providers, "openai", LiveOptions(languages=("ru-RU",)), wire=RefusedAtSetup())
+        try:
+            await adapter.open()
+            assert adapter.ready and (await adapter.receive())[0].kind == "ready"
+            updates = [event for event in wire.sent if event["type"] == "session.update"]
+            assert [update.get("event_id") for update in updates] == [
+                "setup_session", "setup_session_unpinned", None], "one corrective setup, then the ordinary VAD update"
+            assert updates[1]["session"]["audio"]["input"]["transcription"] == {"model": "gpt-4o-transcribe"}
+            assert adapter.recognition_held == (), "the echo confirmed detection, so recognition holds it"
+            assert tuple(adapter.options.languages) == ("ru-RU",), "the saved choice stays for the next call"
+            assert len([event for event in wire.sent if event["type"] == "conversation.item.create"]) == 1, \
+                "the setup's selected items still open after the correction"
+        finally:
+            await adapter.close()
+        assert wire.closed
+    asyncio.run(run())
+
+
+def test_a_setup_refusal_arriving_late_is_fatal_and_never_retried(providers):
+    """#4446: only the pending setup's own refusal earns the one retry. The same error shape arriving after the
+    setup echo was accepted keeps the previous fatal diagnostics, and the accepted setup is never sent again."""
+    import json
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from tests._grok_openai_wire import Wire
+
+    class LateRefusal(Wire):
+        async def send(self, raw):
+            event = json.loads(raw)
+            if event.get("type") == "conversation.item.create":  # the setup echo was accepted first
+                refusal = copy.deepcopy(REFUSED_CODE)
+                refusal["error"]["event_id"] = "setup_session"
+                self.put(refusal)
+            await super().send(raw)
+
+    async def run():
+        adapter, wire = make(providers, "openai", LiveOptions(languages=("ru-RU",)), wire=LateRefusal())
+        try:
+            with pytest.raises(RealtimeSetupError) as info:
+                await adapter.open()
+            assert info.value.code == "provider_error"
+            assert adapter.ready is False and adapter.recognition_held is None
+            assert [event.get("event_id") for event in wire.sent
+                    if event["type"] == "session.update"] == ["setup_session"], "the accepted setup is never retried"
+        finally:
+            await adapter.close()
+    asyncio.run(run())
+
+
+def test_a_refusal_of_the_unpinned_setup_keeps_the_previous_diagnostics(providers):
+    """#4446: the one corrective setup is asked with no code; a refusal of that too -- the auto answer -- is not
+    a code refusal and keeps the previous fatal diagnostics: the call never opens on it."""
+    import json
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from tests._grok_openai_wire import Wire
+
+    class RefusedTwice(Wire):
+        async def send(self, raw):
+            event = json.loads(raw)
+            if event.get("type") == "session.update" and str(event.get("event_id", "")).startswith("setup"):
+                self.sent.append(event)
+                refusal = copy.deepcopy(REFUSED_CODE)
+                refusal["error"]["event_id"] = event["event_id"]
+                self.put(refusal)
+                return
+            await super().send(raw)
+
+    async def run():
+        adapter, wire = make(providers, "openai", LiveOptions(languages=("ru-RU",)), wire=RefusedTwice())
+        try:
+            with pytest.raises(RealtimeSetupError) as info:
+                await adapter.open()
+            assert info.value.code == "provider_error"
+            assert adapter.ready is False and adapter.recognition_held is None
+            assert [event.get("event_id") for event in wire.sent
+                    if event["type"] == "session.update"] == [
+                "setup_session", "setup_session_unpinned"], "one correction only; no third ask"
         finally:
             await adapter.close()
     asyncio.run(run())

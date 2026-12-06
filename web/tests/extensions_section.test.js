@@ -35,7 +35,7 @@ test('the addresses of Extensions\' pages, and the one door Settings keeps to it
     for (const words of ['Skills', 'Tools', 'MCP servers']) {
         assert.ok(searchSettings(words).some((hit) => hit.id === 'home:skills'), words);
     }
-    // The global tool timeout is one row of This computer › Advanced; the MCP wait stays with the servers.
+    // The global tool timeout is one row of Host computer › Advanced; the MCP wait stays with the servers.
     assert.equal(rowById('OUROBOROS_TOOL_TIMEOUT_SEC').page, 'computer/advanced');
     assert.equal(rowById('MCP_TOOL_TIMEOUT_SEC').page, 'tools');
     assert.equal(rowsOf('tools').some((row) => row.id === 'tools:door:skills'), false, 'Skills is the page beside it');

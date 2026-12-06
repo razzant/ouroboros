@@ -20,7 +20,6 @@ from ouroboros.headless import (
     ARTIFACT_STATUS_READY_NO_CHANGES,
     ARTIFACT_STATUS_READY_WITH_CHANGES,
 )
-from ouroboros.review_state import invalidate_advisory_after_mutation
 from ouroboros.delegate_named_evidence import (
     retain_named as _retain_named_evidence, run_named_evidence,
 )
@@ -256,6 +255,9 @@ def _delegated_disposition_refusal(status: str, entry: Any, rid: str,
             "running. delegate_wait it to its terminal; this call then prepares any capture still owed."
         )
     if entry.patch_apply_pending and not acknowledge_ambiguous:
+        if is_directory_run(entry):  # a folder copy's unknown apply is settled only by its own request
+            from ouroboros.delegate_directory import pending_apply_refusal
+            return pending_apply_refusal(entry)
         # CR1-3: a durable apply-intent row with no resolution/disposition — a
         # previous process started the apply and died. The target MAY carry the
         # patch, so BOTH decisions refuse (a reject would record "not applied"
@@ -321,7 +323,8 @@ def _transfer_facts(target: Any, touched: List[str], unindexed: List[str]) -> Di
 
 def _typed_transfer(facts: Dict[str, Any], *, settled: bool = True) -> Dict[str, Any]:
     """FACTS as ToolResult meta, bounded for any supported root and output. An unsettled transfer (its undo did not
-    complete) claims only its attempt: ``files_attempted``, with ``files_changed`` null as what remains is unknown."""
+    complete, or a resent folder-copy key's writes, which either send may have made) claims only its attempt:
+    ``files_attempted``, with ``files_changed`` null as what remains, or what this call wrote, is unknown."""
     root = str(facts["target_root"])
     typed: Dict[str, Any] = {"target_files_changed": True, **(
         {"target_root": root} if len(json.dumps(root, ensure_ascii=True)) <= _ROOT_META_BYTES
@@ -466,7 +469,7 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
     if not record or "file_baseline" in record or "untracked_baseline" in record:
         return block  # a copy made before this update keeps its checkout until disposition, as before
     if (block.get("status") == ARTIFACT_STATUS_READY_NO_CHANGES and not block.get("head_moved")
-            and not block.get("file_outputs") and not (named or {}).get("files")):
+            and not block.get("file_outputs") and not block.get("returned_outputs") and not (named or {}).get("files")):
         recorded, note = _dispose_delegated(drive, entry, entry.snapshot_id, "the run changed nothing",
                                             custody.NO_CHANGES, True, disposed_by=entry.task_id, defer_cleanup=defer_cleanup)
         if recorded:
@@ -795,7 +798,7 @@ def _integrate_delegated_patch_locked(
     if captured_before is None and entry is not None:
         captured_before = (entry.patch_manifest_sha or True) if entry.patch_captured else False
     orphan_note = f"(orphan of terminal task {orphan_of}) " if orphan_of else ""
-    from ouroboros.delegate_directory import is_directory_run, integrate_directory_result
+    from ouroboros.delegate_directory import is_directory_run, integrate_directory_result, unconfirmed_apply_text
     from ouroboros.tools.patch_verdict import git_apply_completion
 
     # Only the starter or its host-confirmed retry successor (never an orphan adopter) may complete a pending
@@ -819,7 +822,7 @@ def _integrate_delegated_patch_locked(
                                                   admission_check=lambda: _current_disposition_refusal(ctx, rid),
                                                   prepared=not captured_before)
         except Exception as exc:
-            return f"⚠️ INTEGRATE_DELEGATED_APPLY_UNCONFIRMED: {type(exc).__name__}: {exc}. Retain this run; no replacement was started."
+            return unconfirmed_apply_text(entry, exc)
     # Directory selections have their own semantics. On whole-capture paths,
     # an explicitly empty list asks for no filter, exactly as omission does.
     empty_paths = type(paths) is list and not paths
@@ -1214,16 +1217,9 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
             f"Verdict: {verdict_path or '(unwritten)'}."
         )
 
-    try:
-        invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")),
-            mutation_root=target,
-            changed_paths=touched,
-            source_tool="integrate_delegated_patch",
-            mutating_task_id=str(getattr(ctx, "task_id", "") or ""),
-        )
-    except Exception:
-        pass
+    from ouroboros.tools.commit_gate import _invalidate_advisory
+
+    _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_delegated_patch")
     # A receipt-only retry's proof rides the verdict's custody row, apart from the optional verdict file.
     witness = {"apply_key": entry.patch_apply_key, "invocation_id": entry.invocation_id,
                "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),

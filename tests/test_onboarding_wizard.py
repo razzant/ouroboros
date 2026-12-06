@@ -37,6 +37,15 @@ def _base_payload() -> dict:
     }
 
 
+def test_setup_local_launch_uses_the_port_kept_by_completion():
+    saved = {"LOCAL_MODEL_SOURCE": "/models/A.gguf", "LOCAL_MODEL_PORT": 9000}
+    initial = build_setup_bootstrap(saved, "desktop")["initialState"]
+    payload = {**_base_payload(), "LOCAL_MODEL_SOURCE": initial["localSource"], "LOCAL_ROUTING_MODE": "all"}
+    prepared, error = prepare_onboarding_settings(payload, saved)
+    assert error is None
+    assert initial["localPort"] == prepared["LOCAL_MODEL_PORT"] == 9000
+
+
 def test_prepare_onboarding_settings_requires_runnable_config():
     prepared, error = prepare_onboarding_settings(_base_payload(), {})
 
@@ -546,7 +555,7 @@ def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
     assert f"{SUBSCRIPTIONS_CONNECTED_FIELD}: state.agentsConnected.length > 0" in source
     assert f"{SKIP_SUBSCRIPTION_PRESETS_FIELD}: state.skipSubscriptionPresets" in source
     assert 'id="skip-presets-btn"' in source
-    assert "Use Main for reviewers" in source
+    assert "Skip agent defaults" in source and "Use Main for reviewers" not in source
     recovery = source.split("async function prepareMainReviewers", 1)[1].split("async function saveWizard", 1)[0]
     assert "await agentsStep?.setSkipPresets(true, { replaceReviewers: true })" in recovery
     assert "render()" in recovery and "completeOnboardingAtomically" not in recovery

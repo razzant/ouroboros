@@ -16,7 +16,7 @@ from itertools import groupby, takewhile
 from typing import Any, Callable, Dict, List, Optional
 from ouroboros import task_pacing
 from ouroboros.nanny_pacing import nanny_burn_fact, nanny_metered_since_delegate_activity
-from ouroboros._outcome_receipts import red_check_fact
+from ouroboros._outcome_receipts import red_check_fact, result_changes
 from ouroboros.outcomes import (
     _OK_TOOL_STATUSES, _ROOT_WRITE_TOOLS, extract_final_answer, result_unexamined,
     reviewable_effect_projection, turn_has_reviewable_effects,
@@ -303,9 +303,9 @@ _EFFECT_WORDS = {"commit_reviewed": "commit_reviewed call", "vcs_commit_reviewed
 
 
 def _changed_fact(llm_trace: Dict[str, Any]) -> str:
-    """What the result changed, counted from the one effect projection review and the record read."""
+    """What changed the result, from the one effect projection review and the record read, as the door reads it."""
     counts: Dict[str, int] = {}
-    for effect in reviewable_effect_projection(llm_trace):
+    for effect in result_changes(llm_trace.get("tool_calls") or [], reviewable_effect_projection(llm_trace)):
         tool, args = str(effect.get("tool") or ""), effect.get("args") or {}
         label = (_EFFECT_WORDS.get(tool)
                  or (f"written to {args.get('root') or 'active_workspace'}" if tool in _ROOT_WRITE_TOOLS else "")
@@ -418,10 +418,10 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     except Exception:
         callable_tools = None
     can_check = callable_tools is None or "verify_and_record" in callable_tools
-    # A declaration that nothing is machine-checkable does not skip it: an early formal record must not buy the
-    # door back (owner 12.11: such a record no longer counts as a check). The notice states the declaration.
+    from ouroboros.deadline_utils import review_deadline_reserve_exhausted  # owner 12.11: declaration alone skips no check
     unexamined = (not told and result_unexamined(llm_trace) and not required_root_wave(tools._ctx)
-                  and not _zero_run_closed(tools._ctx, receipt_rows))
+                  and not _zero_run_closed(tools._ctx, receipt_rows)
+                  and review_deadline_reserve_exhausted(tools._ctx) is None)
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
@@ -472,18 +472,15 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
             lines.append(f"Open delegated execution: {open_runs} of this task's runs have no recorded end; "
                          "ending this task now cancels those still running on the next custody pass "
                          "(delegate_wait shows each run's state).")
+        from ouroboros.process_census import live_task_scope_notice
+        if live_note := live_task_scope_notice(tools._ctx, drive_root, task_id):
+            lines.append(live_note)
     if not lines:
         return "", False, False
     if not lines[0].startswith("Before delivery"):
         lines.insert(0, "Before delivery:")
     text = "\n".join([*lines, "Your next answer is not returned for these facts."])
     return text, unexamined or len(lines) > count, red_due
-
-
-def _pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
-                         receipt_rows: List[Dict[str, Any]]) -> str:
-    """The whole finish-door notice of this moment, nothing told yet (``_pre_delivery_facts``)."""
-    return _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows)[0]
 
 
 def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
@@ -664,46 +661,40 @@ def _declared_arguments(spelling: Any) -> Any:
 
 
 def _recorded_call_arguments(call: Any, messages: Any) -> Any:
-    """One recorded call's arguments as the transcript's one unambiguous naming of its ID and tool holds them.
+    """One recorded call's arguments as the transcript's one unambiguous naming of its ID and tool holds them."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
-    The fallback for saves written before the executor stamped the result record. Providers reuse a call ID
-    between responses (tool_call_log), and those saves carry no axis saying which round spelled a naming: the
-    first match could hand an earlier round's complete choice to this batch, and no compatibility rule ever
-    required that pick. So a second naming of one ID, or one that cannot be decoded, ends the search with the
-    call's own recorded copy — what those restores were proven to settle on before any transcript was read
-    for it. ``_transcript_arguments`` binds the record era to the call's own batch instead. Nothing absent is
-    inferred and no disk is read; the trace's rendered ``args`` stay the last resort."""
     call_id, tool = call.get("tool_call_id"), call.get("tool")
     if not isinstance(call_id, str) or not call_id:
-        return call.get("args")  # a command that names no ID matches nothing anywhere in the transcript
+        return call.get("args")
     found = _NO_DECLARATION
     for message in messages if isinstance(messages, list) else ():
         for recorded in (message.get("tool_calls") or ()) if isinstance(message, dict) else ():
             function = recorded.get("function") if isinstance(recorded, dict) else None
-            if (isinstance(function, dict) and recorded.get("id") == call_id
-                    and function.get("name") == tool):
-                if found is not _NO_DECLARATION:
-                    return call.get("args")  # two namings: the save cannot say which round spelled them
-                spelling = _declared_arguments(function.get("arguments"))
-                if spelling is _NO_DECLARATION:
-                    return call.get("args")  # this naming cannot be resolved: it proves nothing either
+            if not (isinstance(function, dict) and recorded.get("id") == call_id):
+                continue
+            r_name, _inner, r_args = unwrap_tool_call_function(function)
+            if r_name == tool:
+                if found is not _NO_DECLARATION or (spelling := _declared_arguments(r_args)) is _NO_DECLARATION:
+                    return call.get("args")
                 found = spelling
     return call.get("args") if found is _NO_DECLARATION else found
 
 
 def _batch_declaration(row: Any, tool_call_id: Any, tool: Any) -> Any:
-    """The complete arguments one assistant batch declares under one call ID: a lone naming of this tool.
+    """The complete arguments one assistant batch declares under one call ID: a lone naming of this tool."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
-    Named twice in its own response, named by another command, unreadable or absent is no proof: ``_NO_DECLARATION``."""
     found = _NO_DECLARATION
     declarations = row.get("tool_calls") if isinstance(row, dict) else None
     for declared in declarations if isinstance(declarations, list) else ():
         function = declared.get("function") if isinstance(declared, dict) else None
         if not (isinstance(declared, dict) and declared.get("id") == tool_call_id and isinstance(function, dict)):
             continue
-        if found is not _NO_DECLARATION or function.get("name") != tool:
+        r_name, _inner, r_args = unwrap_tool_call_function(function)
+        if found is not _NO_DECLARATION or r_name != tool:
             return _NO_DECLARATION
-        found = _declared_arguments(function.get("arguments"))
+        found = _declared_arguments(r_args)
         if found is _NO_DECLARATION:
             return _NO_DECLARATION
     return found

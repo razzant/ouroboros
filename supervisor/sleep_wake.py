@@ -110,7 +110,8 @@ def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]
     if q is None:
         from supervisor import queue as q
     from supervisor.restart_retention import publish_pending_parks
-    if not only:
+    from supervisor.queue_publication import writer_alive
+    if not only and not writer_alive():
         publish_pending_parks(q, "budget_pause_exact_continuation")
     outcomes: List[Dict[str, Any]] = []
     batch = []
@@ -185,9 +186,11 @@ def _publish_batch(q, batch):
         result.update(finish(saved))
 
 
-def publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch):
-    """The snapshot carries the proposed handoff beside its blocking pause. Only the row CAS opens it."""
+def publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch, *, park_row):
+    """The snapshot carries the proposed handoff beside its blocking pause. Only the row CAS opens it.
+    ``park_row`` is the confirmed pause the wake read: a ticket it retires hands its receipt to the publication."""
     from supervisor.budget_resume import _sleep_policy_allows
+    from supervisor.park_confirmation import retire_park_ticket
     from supervisor.queue_publication import mark_dirty_locked
 
     def current():
@@ -211,6 +214,8 @@ def publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batc
             with q._queue_lock:
                 confirmed = current() and task.get("_budget_pause_resume") is handoff
                 if confirmed:
+                    # a confirmed park's Activity debt rides this grant
+                    retire_park_ticket(task, park_row, row, grant_id=handoff["grant_id"])
                     task.pop("_budget_pause")
                     task["budget_resumed_at"] = handoff["granted_at"]
                     mark_dirty_locked("budget_exact_resume_granted")

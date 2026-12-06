@@ -16,7 +16,7 @@ import json
 
 import pytest
 
-from ouroboros import mcp_client
+from ouroboros import config, mcp_client
 from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.tool_result import ToolResult
@@ -55,18 +55,21 @@ class _Transport:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+def world(tmp_path, monkeypatch, request):
     """Configured servers listed once; every later list/call/safety is recorded."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     mcp_client.reset_manager_for_tests()
+    request.addfinalizer(mcp_client.reset_manager_for_tests)
     transport = _Transport()
     manager = mcp_client.get_manager()
     manager._async_list_tools, manager._async_call_tool = transport.list_tools, transport.call_tool
-    mcp_client.reconfigure_from_settings({"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 60, "MCP_SERVERS": [
+    settings = {"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 60, "MCP_SERVERS": [
         {"id": server, "enabled": server != "off", "transport": "streamable_http",
          "url": "https://e.example/mcp", "allowed_tools": ["ok"] if server == "svc" else []}
         for server in CATALOGS
-    ]})
+    ]}
+    config.SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
+    _restore_saved_settings(manager)
     for server in CATALOGS:
         manager.refresh_server(server)
     safety: list = []
@@ -79,6 +82,10 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr("ouroboros.safety.check_safety", check_safety)
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == next(iter(CATALOGS))
     registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, active_context_mode="max"))
     listed = list(transport.list_calls)
     fingerprint = manager._settings_fingerprint
@@ -86,7 +93,10 @@ def world(tmp_path, monkeypatch):
     # No miss or discovery in any case refreshed a server or reconfigured settings.
     assert transport.list_calls == listed
     assert manager._settings_fingerprint == fingerprint
-    mcp_client.reset_manager_for_tests()
+
+
+def _restore_saved_settings(manager):
+    manager.reconfigure(config.load_settings(strict=True), settings_mtime_ns=config.SETTINGS_PATH.stat().st_mtime_ns)
 
 
 def _bind_loop(registry):
@@ -181,11 +191,7 @@ def test_exact_hit_rechecks_saved_settings_before_safety_or_dispatch(world, monk
     assert observed == [True, True]  # hit revocation, then current-catalog refusal context
     assert safety == [] and transport.call_calls == []
     # Restore fixture configuration after exercising the revocation edge.
-    manager.reconfigure({"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 60, "MCP_SERVERS": [
-        {"id": server, "enabled": server != "off", "transport": "streamable_http",
-         "url": "https://e.example/mcp", "allowed_tools": ["ok"] if server == "svc" else []}
-        for server in CATALOGS
-    ]})
+    _restore_saved_settings(manager)
 
 
 def test_valid_hit_rechecks_timeout_before_the_loop_outer_deadline(world, monkeypatch):
@@ -465,10 +471,5 @@ def test_loop_executor_records_the_miss_as_unknown_tool_and_the_exact_call_as_ok
 
 @pytest.fixture(autouse=True)
 def _private_mcp_catalog_root(tmp_path, monkeypatch):
-    from ouroboros import config
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    configure = mcp_client.reconfigure_from_settings
-    def configured(settings):
-        monkeypatch.setattr(config, "load_settings", lambda: settings)
-        configure(settings)
-    monkeypatch.setattr(mcp_client, "reconfigure_from_settings", configured)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")

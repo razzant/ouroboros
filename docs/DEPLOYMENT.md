@@ -54,14 +54,23 @@ access in its environment (a provider key, a subscription Main or a local route)
 starts working at once and does not open it; the wizard stays reachable at
 `/onboarding`. The check is that access is configured, not that it works: a wrong
 key shows at the first request. That is the usual first run of a container or a
-service unit configured by variables alone, and of a Colab notebook, whose launch
-writes the whole factory settings document with the budget and the Access level it
-was given. No wizard choice is saved then, and what the wizard would have asked
-keeps its factory value:
+service unit configured by variables alone, and of a Colab launch, which saves the
+budget and Access level with the code of the final checkout. With an update or
+version switch pending, the notebook continues it with the saved settings, without Telegram setup.
+If a version it may start could create a GitHub fork or push code you keep here, the cell stops
+first; confirming an existing repository saves it and continues. If you keep code here and an allowed launch without
+`origin` may run a version that does not honor that choice, the cell warns each time. Leave `origin` unset until a
+compatible version is running. Every launch reads the settings file anew after the secrets prompt, so rerunning the
+cell keeps what Settings saved
+since, beside any launch variable set explicitly. A file it cannot read, an update channel saved
+after the checkout was chosen, or a change to the file after that final read (proved under the
+lock Settings' own Save takes, immediately before the write) stops the launch and leaves the file
+as it is. An ordinary launch
+does not save wizard choices; what the wizard would have asked keeps its factory value:
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: commands are read first too | `light`: outgoing actions are read first (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
@@ -77,14 +86,18 @@ A setting the file does not hold is read from the environment variable of its na
 `OUROBOROS_RUNTIME_MODE` from the notebook's variables at each launch that sets them,
 the rest as the file held them, or at factory values on a first launch), for example
 `TOTAL_BUDGET`, `OUROBOROS_PER_TASK_COST_USD`, `OUROBOROS_CONSCIOUSNESS_DAILY_USD` and
-`OUROBOROS_RUNTIME_MODE` (read at a start). The exceptions are the choices only the
-owner's controls author, Safety coverage and the Context mode among them: Settings
-shows their saved or factory value whatever the environment says. Neither is
-consistent there today: while none is saved, the Safety Supervisor still reads a
-forwarded `OUROBOROS_SAFETY_MODE`, and a task still starts in a forwarded
-`OUROBOROS_CONTEXT_MODE` (#3202), so choose both in Settings to have one answer. A
-deployment policy file (below) can cap the Access level and raise the minimum
-coverage.
+`OUROBOROS_RUNTIME_MODE` (read at a start). The owner's controls author the saved
+Safety and Context choices. For Context, Settings shows the saved or factory value:
+`low` on a brand-new install with no `settings.json`, or `max` on an existing
+`settings.json` that omits `OUROBOROS_CONTEXT_MODE`. While no choice is saved, a
+task can still start with a forwarded `OUROBOROS_CONTEXT_MODE`; choose it in
+Settings if the two differ.
+
+Permissions reports both Safety levels for new work, including forwarded
+`OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
+leaves them to the environment. If an existing file lacks the own-life key, boot
+or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
+policy file (below) can cap the Access level and raise the minimum coverage.
 
 ## Unknown model role at startup
 
@@ -137,10 +150,16 @@ whole settings file or credentials. Repeated restarts do not fix a parser mismat
 ## Moving an installed app to a new bundled Python
 
 Packages built from this source bundle CPython 3.12.15; 7.11.0 and earlier
-bundle Python 3.10. Pillow 13, which carries the image-decoder security
-fixes, needs Python 3.11 or newer, so an app on 3.10 keeps Pillow 12.3 after
-Dashboard → Updates: it keeps working, and stays exposed until the app itself
-is replaced. Only a new application package or image changes the interpreter.
+bundle Python 3.10. The image-decoder fixes in Pillow 13 and the model-download
+lock fixes in filelock 4.3.3 need Python 3.11 or newer. On Python 3.10,
+Dashboard → Updates keeps Pillow 12.3 and filelock 3.32.2 without those fixes.
+Plain pip installs on 3.10 have no new filelock requirement. Only a new
+application package or image changes the interpreter.
+
+On Unix, keep the Hugging Face model cache (normally `~/.cache/huggingface/hub`;
+overridable with `HF_HOME` or `HF_HUB_CACHE`) in a directory other accounts cannot
+modify. With the old lock library, a cache writable by other users can allow
+duplicate downloads or damage to files your account can write.
 
 Desktop (macOS, Windows, Linux):
 
@@ -163,12 +182,13 @@ Desktop (macOS, Windows, Linux):
    copy files on Python 3.12 ("changed during read" on attachments, generated
    images and delegated results); when nothing is newer, this Update
    changes nothing. To check, run the app's interpreter with your data directory's user
-   packages and expect 3.12.15 and Pillow 13. On macOS:
+   packages and expect 3.12.15 and Pillow 13. With this checkout's runtime lock,
+   filelock should report 4.3.3. On macOS:
 
    ```bash
    PYTHONUSERBASE="$HOME/Ouroboros/data/state/python-userbase" \
      /Applications/Ouroboros.app/Contents/Frameworks/python-standalone/bin/python3 \
-     -B -c "import sys, PIL; print(sys.version.split()[0], PIL.__version__, PIL.__file__)"
+     -B -c "import sys, PIL, filelock; print(sys.version.split()[0], PIL.__version__, PIL.__file__); print(filelock.__version__, filelock.__file__)"
    ```
 
    On Linux the interpreter is `_internal/python-standalone/bin/python3` in the
@@ -190,9 +210,9 @@ new app and start the kept one: it reads its own 3.10 packages and environments
 rebuild again. A managed container moves the same way: Update on the current
 image, then start the new image on the same volumes (Containers below).
 Android's Ubuntu 24.04 environment already runs Python 3.12, so its Update alone
-brings Pillow 13. A source checkout on Python 3.10 keeps Pillow 12.3; recreating
-its environment on Python 3.12
-(`uv sync --locked --extra browser --group dev --python 3.12`) brings Pillow 13.
+brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 keeps
+Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
+(`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
 The move leaves what only the old app reads; delete it once that app is gone:
 `state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)
@@ -342,7 +362,7 @@ directory with its own `index.html`, laid out like `web/`. It applies when the
 server starts, so a saved change waits for a restart. A saved value, an empty one
 included, beats the environment variable; the environment counts only while the
 setting was never saved, and Ouroboros never copies it into `settings.json`. To
-return to the builtin interface, clear the setting (in Settings → This computer → Advanced, or in
+return to the builtin interface, clear the setting (in Settings → Host computer → Advanced, or in
 `settings.json` while Ouroboros is stopped), restart and reopen the address.
 `GET /api/state` reports what is actually served as `served_ui`.
 
@@ -433,7 +453,7 @@ docker run --rm -p 127.0.0.1:8765:8765 \
   ouroboros-web
 ```
 
-On a desktop install the same key lives in Settings → This computer → Advanced. It covers the
+On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
 provider calls (model requests, model catalogs, Provider Test, pricing and
 capability probes) and remote MCP servers at `https` addresses: their listing, calls and Test, and
 their sign-in (discovery, registration, code exchange, refresh and revocation). Certificate
@@ -632,7 +652,9 @@ service on a trusted Linux host and the work in containers of its own:
   (wait, cancel, answers, messages, continuation, retry, recovery, collection, cleanup) reaches that
   engine only: another engine's answer never settles it, and a policy naming another engine later
   leaves it refused, not moved. Its sessions read work paths as the service names them: map them at
-  the same address, or the start is refused. Without `engine`, native sessions are refused.
+  the same address, or the start is refused. Without `engine`, native sessions are refused. A route
+  naming an owner's remote engine (`OUROBOROS_ENGINE_CONNECTIONS`) is refused under this section
+  (`remote_engine_not_permitted`): the domain owns every native run.
 - `skill_state_root` is a persistent work folder, mapped at the same address, where each skill's own
   processes keep their state (`<root>/<skill>`, made there as the container's user): its
   `OUROBOROS_SKILL_STATE_DIR`, Deno's write permission and Go's cache and builds. The service keeps
@@ -643,8 +665,8 @@ service on a trusted Linux host and the work in containers of its own:
   native run's read-only inputs (a session scratch its task owns and retires with it), session scratch
   and package download caches, private Git indexes (`tmp`), and each installed script skill's reviewed
   payload (`skills/<name>/<content hash>`, verified against the service's digests before every run and
-  replaced if changed) with its dependencies built there. Without it, these are refused; nothing falls
-  back to the service.
+  replaced if changed) with its dependencies built there (Python packages with the image's own `python3`
+  and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
 - `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
   identities this server measured at its start (at Panic itself, when it had none) and never waits
   for it: what Docker answers before the exit is logged, anything else stays unconfirmed. Nothing

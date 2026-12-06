@@ -114,7 +114,7 @@ def test_redaction_preserves_credential_metadata_keys_without_allowlist():
         "token_budget": 40000,
         "token_estimate": 789,
         "prompt_token_details": {"cached_tokens": 6},
-        "credential_profile_id": "proton4",
+        "credential_profile_id": "pool-4",
         "api_key_id": "AKIA-style-identifier-name",
     }
     redacted = redact_projection(payload)

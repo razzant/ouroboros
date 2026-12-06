@@ -33,7 +33,9 @@ test('a host system message and a real task sender keep their own readings', () 
     assert.equal(summarizeLogEvent(host).headline, 'System message');
     assert.equal(summarizeChatLiveEvent(host).headline, 'System message');
     const task = { type: 'task_message_injected', task_id: 'receiver-1', source_task_id: 'sender-9', provenance: 'independent_task' };
-    assert.equal(summarizeLogEvent(task).headline, 'Message from task sender-9');
+    // Logs says another task on its line and the sender's id among its opened row's facts; the live block names it.
+    assert.deepEqual([summarizeLogEvent(task).headline, summarizeLogEvent(task).meta[0]], ['Message from another task', 'from task sender-9']);
+    assert.equal(summarizeChatLiveEvent(task).headline, 'Message from task sender-9');
     assert.equal(agentNoteSignature(task), '');
 });
 

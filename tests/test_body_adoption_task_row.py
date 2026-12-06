@@ -188,7 +188,7 @@ def test_a_repeated_unconfirmed_boot_keeps_its_revision_and_the_adoption_raises_
 def test_a_project_bound_task_gets_its_row_in_its_project_room(scene, monkeypatch):
     sent, rows = _quiet_boot(monkeypatch), _task_rows(monkeypatch)
     monkeypatch.setattr("ouroboros.projects_registry.project_chat_for_task",
-                        lambda _root, task_id: 4242 if task_id == scene.ctx.task_id else 0)
+                        lambda _root, task_id, **_strict: 4242 if task_id == scene.ctx.task_id else 0)
     _stored_task(scene)
     _switch(scene)
 
@@ -222,7 +222,7 @@ def test_a_hidden_task_keeps_its_row_hidden_and_a_project_task_keeps_its_room(sc
     sent, rows = _quiet_boot(monkeypatch, owner_chat=7), _task_rows(monkeypatch)
     if room == "project":
         monkeypatch.setattr("ouroboros.projects_registry.project_chat_for_task",
-                            lambda _root, task_id: 4242 if task_id == scene.ctx.task_id else 0)
+                            lambda _root, task_id, **_strict: 4242 if task_id == scene.ctx.task_id else 0)
     _stored_task(scene, chat_id=0 if room == 0 else 1)  # a headless/API task is admitted into the hidden partition
     _switch(scene)
 

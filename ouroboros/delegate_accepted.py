@@ -12,6 +12,9 @@ engine the invocation recorded and validates the engine's union:
 - ``turn_only``: an accepted thread turn with no retained command (run id or null; its enqueue error);
 - ``not_found``: this store's current partition holds no matching binding.
 
+A start on a remote engine is never read by its recorded body (that engine accepted the copy staged on its host): its
+own store answers by the start's task group and run folder instead (``remote_stops.locate_started``), in this union.
+
 Everything else is a typed gap: an engine that does not declare the route (``unsupported``, an old
 route's bare 404 and a build without durable turn reads, 501, too), a transport fault, a 503 or an
 answer missing its store identity (``unavailable``), a
@@ -27,12 +30,22 @@ review seat's, every read here: explicit retry, sweep, a seat's rejoin, a start 
 engine answered with an error, ``accepted_after_refusal``): under the actor decision lock a
 later writer adopts the run its invocation already holds, whichever engine name (job or run id) the
 first writer knew it by, so one accepted command keeps one custody and cost row. ``recover`` reads and
-binds; observation, settlement and any stop stay with their existing owners. Nothing here lifts a
-Pause, sends a model request, applies a patch or repeats a review.
+binds; observation, settlement and any stop stay with their existing owners. What a read, custody or a remote
+refusal's own answer already established of an accepted command's end is worded once, for every answer that names it
+(``known_end``: that answer's own words first, an equal end recorded here not again). An engine answer names a command
+(a POST's receipt, an accepted-start read: admitted; an error: admitted only where it confirms that, else reported);
+custody holds a binding (``binding``), the one address every operation takes. Where that binding is not shown to be
+that command, or this start's own, every answer tells both apart, each by its own id, store and known end, never one's
+for the other's (``held_apart``, ``apart_note``): the start's first answer as the binding's own decision read it, never
+from a later read, and one given after it (a crash successor's, a continuing nanny's, a retry's) by that same rule from
+what is saved alone (``saved_facts``: never a request body, never the engine). A command no binding answers for keeps
+its answer's words and no local address.
+Nothing here lifts a Pause, sends a model request, applies a patch or repeats a review.
 """
 from __future__ import annotations
 
 import copy
+import json
 import logging
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
@@ -95,6 +108,11 @@ def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
     if is_peer_ref(recorded_ref(record)) or is_peer_ref(getattr(gateway, "engine_ref", None)):
         return _locate_peer(gateway, key)
     thread_id = str(body.get("_thread_id") or "")
+    if getattr(gateway, "stages_workspace", False) and not thread_id:
+        # A remote engine accepted the copy staged on its host, never this body: its own store is read instead.
+        from ouroboros.remote_stops import locate_started
+
+        return locate_started(gateway, record)
     method, path = TURN_LOOKUP if thread_id else RUN_LOOKUP
     try:
         catalog = gateway.operations() if callable(getattr(gateway, "operations", None)) else []
@@ -175,7 +193,8 @@ def _validated(answer: Any, record: Dict[str, Any], thread_id: str, engine: Any)
 
 
 def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]] = None,
-                 exclusive: bool = False, observed_state: str = "", accepted_only: bool = False) -> Bound:
+                 exclusive: bool = False, observed_state: str = "", accepted_only: bool = False,
+                 held_out: Optional[Dict[str, Any]] = None) -> Bound:
     """Write ``entry``'s STARTED row unless its invocation already holds a run.
 
     Under the actor decision lock (no network inside it) the invocation's record decides: a run it
@@ -188,6 +207,8 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
     (``started_uncustodied`` with its retry token); the invocation stays pending for a read to bind once,
     and that run's money waits for the bound row (``deferred_money``).
     ``accepted_only`` lets Stop republish its known physical handle only under the recorded decision.
+    ``held_out``, when given, receives the binding this decision adopts as it read it (``binding``), which a caller
+    compares with its own answer (``held_apart``) without reading again; it stays empty while none is adopted.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody_current import run as current_run
@@ -217,6 +238,8 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
                           or (prior.get("root_task_id") or task_id) != (entry.root_task_id or task_id)
                           or existing and (existing.task_id != task_id or existing.invocation_id != invocation_id)):
                 return Bound(None if exclusive else entry, False, False)
+            if held_out is not None and held:  # every return below with a held run adopts it
+                held_out.update(binding(held, existing, prior))
             if held and existing is None:
                 entry = copy.copy(entry)
                 entry.run_id = held
@@ -295,7 +318,9 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     the custody now holding the invocation's run (bound here, or adopted from an earlier writer) or
     ``None`` with the typed reason the start stays pending and unknown. A runless retained turn is named
     with its thread, turn and recorded enqueue error and stays unknown: custody has no state that would
-    record it as a definite failure or as a run. ``facts`` ride a STARTED row this read writes.
+    record it as a definite failure or as a run. ``facts`` ride a STARTED row this read writes. A binding another
+    writer made first answers as its own; when it is not shown to be the command this read found, both are named
+    apart (``held_apart``) and that read's store, detail, state and problem stay off its id.
     """
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, recovered_custody
 
@@ -313,23 +338,38 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
                    and located.facts.get("refusal_code") else {})
         return None, {**receipt, "action": "invocation_retained", "reason": reason, **turn, **refusal}
     entry, shape = recovered_custody(drive_root, gateway, record, located.run_id, located.store_id)
-    shape.update(facts or {}, accepted_start_lookup=located.outcome)
-    bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state)
-    if bound.custody is not None and bound.adopted and not bound.durable:
-        return bound.custody, {**receipt, "action": "accepted_start_adopted", "run_id": bound.custody.run_id,
-                               "reason": "start_state_not_recorded"}
-    if bound.custody is None or not bound.durable:
+    # The validated command state rides the binding's own row (``delegate_invocation.bound_facts``), never a terminal.
+    shape.update(facts or {}, accepted_start_lookup=located.outcome, **(
+        {"accepted_start_state": located.state} if located.state else {}))
+    seen: Dict[str, Any] = {}  # the binding another writer made first, as this decision read it
+    bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state, held_out=seen)
+    held, staged = bound.custody, getattr(gateway, "stages_workspace", False)
+    if held is not None and (bound.durable or bound.adopted) and staged:
+        from ouroboros.remote_stops import grant_found  # its permission follows the found run: no second POST
+
+        grant_found(gateway, receipt["invocation_id"], held.run_id)
+    if held is None or not (bound.durable or bound.adopted):
         return None, {**receipt, "action": "invocation_retained", "reason": "accepted_start_unbound"}
     if not bound.adopted:
-        _mark_root_cost(drive_root, bound.custody)
+        _mark_root_cost(drive_root, held)
+    # The same command under its other name keeps this read's facts; any other is named apart. A remote read's state,
+    # and the name it is told by first, are the ones its start's refusal gave the job it found by that name
+    # (``accepted_after_refusal``); the name its store lists it by stays beside it, never in its place.
+    job = str(record.get("accepted_job") or "")
+    apart = held_apart(seen, {"state": record.get("accepted_state"), "jobId": job or located.run_id,
+                              **(located.facts or {}), **({"alias": located.run_id} if job else {}),
+                              "storeId": located.store_id}, keyed=not staged)
     problem = (located.facts or {}).get("problem")  # a failure the accepted job recorded: its outcome, kept whole
-    return bound.custody, {**receipt, "action": "accepted_start_adopted" if bound.adopted else "accepted_start_bound",
-                           "run_id": bound.custody.run_id, **({"state": located.state} if located.state else {}),
-                           **({"problem": problem} if isinstance(problem, dict) else {})}
+    found = {} if apart or not bound.durable else {**({"state": located.state} if located.state else {}),
+                                                   **({"problem": problem} if isinstance(problem, dict) else {})}
+    action = "accepted_start_adopted" if bound.adopted else "accepted_start_bound"
+    return held, {**{key: value for key, value in receipt.items() if not (apart and key in ("store_id", "lookup_detail"))},
+                  "action": action, "run_id": held.run_id, **found, **apart,
+                  **({} if bound.durable else {"reason": "start_state_not_recorded"})}
 
 
 def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
-                           error: BaseException) -> Tuple[Any, Dict[str, Any]]:
+                           error: BaseException, *, bound: bool = False) -> Tuple[Any, Dict[str, Any]]:
     """Read the work behind a start whose POST the engine answered with an error and no run; bind it once.
 
     An HTTP answer to an entered POST generally proves no non-admission (the gateway types a non-JSON body
@@ -343,25 +383,358 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
     never ``START_UNSENT`` and never retiring snapshots or owned registrations) once this read returns same-store
     ``not_found``. A transport fault, no answer at all, is left to the start's existing readers.
     Returns ``(custody or None, receipt)``; the receipt, and a STARTED row it writes, name the refusal it read
-    behind (``start_refusal``). The run's own terminal stays its outcome: its typed failure, never a success."""
+    behind (``start_refusal``). The run's own terminal stays its outcome: its typed failure, never a success.
+    ``bound``: the start answering its own caller (``tools/delegate_integration.accepted_refused_start``) also
+    reports a binding another reader made before this error arrived (a sweep's) on the store the attempt recorded:
+    the custody ``attempt_binding`` reads for it and what that reader's validated lookup recorded with it
+    (``accepted_start_state``), nothing sent or read from the engine; other callers leave that binding to its own
+    readers. With ``bound``, a POST whose reply was lost (no answer: ``_bound_before_lost_reply``) is answered from
+    such a binding alone, never by a read. A binding of this invocation that custody holds in a store nothing ties to
+    this attempt rides the receipt as ``bound_elsewhere``, a separate fact: the start stays pending and unknown. A
+    remote refusal's own job rides beside whichever binding is not shown to be it (``held_apart``), as accepted only
+    where that answer confirms it as ``remote_deadline.start_refusal`` takes it (a ``run_deadline_expired`` naming a
+    job of this very store), else as the error reports it (``start_reported``); otherwise, beside the binding shown to
+    be it or none at all, alone (``start_admitted``: its id, store and state as the answer named them, never the error's
+    other words), once that answer confirms it in a terminal state, whatever the read then bound, missed or failed on,
+    so the first answer says it (``known_end``, ``apart_note``)."""
     refusal = {"code": str(getattr(error, "code", "") or type(error).__name__),
                "status": int(getattr(error, "status_code", 0) or 0)}
     receipt: Dict[str, Any] = {"invocation_id": str(invocation_id or ""), "lookup": "not_read",
                                "start_refusal": refusal}
     if not invocation_id or not refusal["status"]:
-        return None, receipt
+        return _bound_before_lost_reply(drive_root, invocation_id, receipt) if invocation_id and bound else (
+            None, receipt)
     from ouroboros import delegate_custody as custody
 
+    named: Dict[str, Any] = {}
+    answer: Dict[str, Any] = {}  # the command a remote refusal names; a keyed engine's is found by its key
+    ended: Dict[str, Any] = {}  # that command as its answer named it, where the answer proves its end
+    if getattr(gateway, "stages_workspace", False):  # a remote start: the job its own answer named is the one confirmed
+        from ouroboros.remote_deadline import accepted_job
+
+        store = str(getattr(gateway, "store_identity", "") or "")
+        job, state, relation = accepted_job(error, store)
+        if relation == "foreign":  # another store's job: nothing of it is read or bound here
+            return None, {**receipt, "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+        confirmed = refusal["code"] == "run_deadline_expired" and relation == "ours"
+        answer = {"jobId": job, "state": state, "storeId": store if relation == "ours" else "",
+                  "reported": not confirmed}
+        named = {"accepted_job": job, "accepted_state": state} if job else {}
+        ended = named_command(answer) if confirmed and state in custody.TERMINAL_STATES else {}
     try:
         record = custody.invocation_record(drive_root, invocation_id) or {}
         if record.get("state") != "pending":  # a STARTED another reader bound, or no record: its own readers decide
-            return None, {**receipt, "reason": f"invocation_{record.get('state') or 'unrecorded'}"}
-        held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id},
-                             facts={"start_refusal": refusal})
+            from ouroboros.delegate_invocation import bound_facts
+
+            held, apart = attempt_binding(drive_root, invocation_id, record, answer) if bound else (None, {})
+            read = {**receipt, "reason": f"invocation_{record.get('state') or 'unrecorded'}", **apart, **(
+                {"action": "accepted_start_adopted", "run_id": held.run_id, "store_id": held.daemon_store_id,
+                 **bound_facts(record)} if held else {})}
+        else:
+            held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id, **named},
+                                 facts={"start_refusal": refusal})
     except Exception:  # a read that failed outright binds nothing; the start stays as unknown as before it
         log.warning("Accepted-start read behind the refused start of %s failed", invocation_id, exc_info=True)
-        return None, {**receipt, "lookup": "failed"}
-    return held, {**read, "start_refusal": refusal}
+        held, read = None, {**receipt, "lookup": "failed"}
+    # What the answer proved of its own command rides every receipt, whatever the read bound, adopted, missed or failed
+    # on, unless a binding told apart already names that command (``held_apart``): beside a binding not told apart it is
+    # that binding's command (``locate_started``), and beside none it has no local address (``apart_note``).
+    return held, {**read, "start_refusal": refusal, **({} if "start_admitted" in read else ended)}
+
+
+def _bound_before_lost_reply(drive_root: Any, invocation_id: str, receipt: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+    """A start whose POST got no answer at all (its reply lost, no HTTP status): nothing proves what the engine
+    did, so no read is made. Only custody may already prove it (``attempt_binding``), and that binding answers, with
+    what is recorded of its end. Without such a binding, ``(None, receipt)``: the start stays pending and its outcome
+    unknown, the receipt naming a binding custody holds elsewhere (``bound_elsewhere``) as a separate fact."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_invocation import bound_facts
+
+    try:
+        record = custody.invocation_record(drive_root, invocation_id) or {}
+    except Exception:  # unreadable custody proves no binding: the outcome stays unknown
+        log.debug("The invocation record of %s is unreadable after its lost reply", invocation_id, exc_info=True)
+        return None, receipt
+    held, elsewhere = attempt_binding(drive_root, invocation_id, record)
+    if held is None:
+        return None, {**receipt, **elsewhere}
+    return held, {"invocation_id": invocation_id, "lookup": "not_read", "start_reply": "lost",
+                  "store_id": held.daemon_store_id, "reason": "invocation_started",
+                  "action": "accepted_start_adopted", "run_id": held.run_id, **bound_facts(record)}
+
+
+def attempt_binding(drive_root: Any, invocation_id: str, record: Dict[str, Any],
+                    answer: Any = None) -> Tuple[Any, Dict[str, Any]]:
+    """The binding custody proves for this start's own attempt, which alone may answer it without a read: a reader
+    bound this same invocation of the same task (``bound_custody``) on the store the attempt recorded when it was
+    sent (``_of_attempt``), as ``(custody, {})``. The start's own answer, an HTTP error or none, makes no
+    binding on another store, or one with no recorded store to compare, this attempt's: such a binding is
+    ``(None, {"bound_elsewhere": its handle, store and recorded end})``, a separate known fact that answers
+    nothing of this attempt, whose outcome, money and authority it leaves as they were; ``(None, {})`` without one.
+    Either carries both apart when the binding is not shown to be the command a remote refusal named (``answer``)."""
+    held = bound_custody(drive_root, invocation_id, record)
+    if held is None:
+        return None, {}
+    own, apart = _of_attempt(binding(held.run_id, held, record), record, answer or {})
+    return (held if own else None), apart
+
+
+def _of_attempt(found: Dict[str, Any], request: Dict[str, Any], answer: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    """Whether the binding ``found`` is in the store this start's own attempt recorded when it was sent (``request``'s
+    ``handshake_store_id``), and what its answers tell apart from it: the command a remote refusal named that it is not
+    shown to be (``held_apart``), or, in no such store, that binding itself beside whatever that refusal named. The
+    start's own answer (``attempt_binding``, where only ``True`` adopts) and every later one (``saved_facts``) take this
+    one rule, so no later words own a binding the start's own answer would not."""
+    store = str(request.get("handshake_store_id") or "")
+    if store and found.get("store_id") == store:
+        return True, held_apart(found, answer, keyed=False)
+    return False, {**named_command(answer), "bound_elsewhere": found}
+
+
+def bound_custody(drive_root: Any, invocation_id: str, record: Dict[str, Any]) -> Any:
+    """The run custody holds for an invocation a reader already bound (its ``record`` is ``started``), by one
+    addressed read: that same invocation of the record's task, else ``None`` (unbound, another's or unreadable)."""
+    from ouroboros.delegate_custody_current import run as current_run
+
+    if record.get("state") != "started" or not record.get("run_id"):
+        return None
+    try:
+        held = current_run(drive_root, str(record["run_id"]))
+    except Exception:
+        log.debug("The custody bound for %s is unreadable", invocation_id, exc_info=True)
+        return None
+    return held if held is not None and held.invocation_id == invocation_id and held.task_id == record.get(
+        "task_id") else None
+
+
+def recorded_end(held: Any, record: Any = None) -> Dict[str, Any]:
+    """What is already recorded of how the work custody holds ended: the engine terminal custody observed and kept
+    (``held``'s ``terminal_state``, its outcome collected once ``settled``; ``held`` a run's custody or its stored
+    facts) and the ended state the read that bound it validated (``record``'s ``accepted_start_state``: the
+    invocation's record, or a receipt that carries it); ``{}`` while none names an end, so a queued or running state
+    is never reported as one."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    state = str(_fact(held, "terminal_state") or "")
+    bound = str(record.get("accepted_start_state") or "") if isinstance(record, dict) else ""
+    return {**({"terminal_state": state, "settled": bool(_fact(held, "settled"))} if state in TERMINAL_STATES else {}),
+            **({"accepted_start_state": bound} if bound in TERMINAL_STATES else {})}
+
+
+def _fact(held: Any, key: str) -> Any:
+    """One fact of a run custody holds, from its custody or from its stored facts."""
+    return held.get(key) if isinstance(held, dict) else getattr(held, key, None)
+
+
+def binding(run_id: str, row: Any, record: Any) -> Dict[str, Any]:
+    """Custody's binding of one invocation as one read saw it: its run id, its own row's store ("" when that row records
+    none) and recorded end (``recorded_end``), or ``row: unread`` when no row was read."""
+    return {"run_id": run_id, **({"row": "unread"} if row is None else {
+        "store_id": str(_fact(row, "daemon_store_id") or ""), **recorded_end(row, record)})}
+
+
+def saved_start(drive_root: Any, invocation_id: str, run_id: str) -> Dict[str, Any]:
+    """``saved_facts`` of the work custody binds for one invocation under ``run_id``, in one store read of that
+    invocation's existing metadata (``delegate_invocation.snapshot``: its record and bound runs, never its request
+    body); ``{}`` when that is not its binding or the read fails, which claims nothing."""
+    from ouroboros.delegate_invocation import snapshot
+
+    if not invocation_id:
+        return {}
+    try:
+        record, runs = snapshot(drive_root, [invocation_id])[invocation_id]
+    except Exception:  # unreadable custody records nothing: its end stays unknown
+        log.debug("What is saved of invocation %s is unreadable", invocation_id, exc_info=True)
+        return {}
+    if not isinstance(record, dict) or record.get("state") != "started" or record.get("run_id") != run_id:
+        return {}
+    return saved_facts(invocation_id, runs.get(run_id), record)
+
+
+def saved_facts(invocation_id: str, row: Any, record: Dict[str, Any]) -> Dict[str, Any]:
+    """What is saved of one bound start, for every answer given after its own: how its work is recorded to have ended
+    (``recorded_end`` of the binding's stored facts ``row``) and what tells that binding apart from the start, by the
+    rule the start itself answers by (``_of_attempt``). A binding the start's own receipt made needs no other word
+    (``window_started_at``: only a read that bound it later carries one); a peer letter's id is its own key. A read's
+    binding of a remote start stands beside what that start's refused answer named, as its permission keeps it
+    (``remote_stops.kept_answer``), and, shown to be the command that answer confirmed, keeps the end it proved
+    (``named_command``) as the start's own answer does (``accepted_after_refusal``); a permission that cannot be read
+    leaves what the POST did unknown, so the binding is told alone, never as the command the engine accepted."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+    from ouroboros.execution_domain import is_peer_ref, is_remote_ref, recorded_ref
+
+    end = recorded_end(row or {}, record)
+    request = record.get("request") if isinstance(record.get("request"), dict) else {}
+    ref = recorded_ref(request)
+    if not isinstance(row, dict) or row.get("window_started_at") is None or is_peer_ref(ref):
+        return end
+    answer: Any = {}
+    if is_remote_ref(ref):
+        from ouroboros.remote_stops import kept_answer
+
+        answer = kept_answer(invocation_id, ref)
+    found = binding(str(record.get("run_id") or ""), row, record)
+    apart = {"bound_elsewhere": found} if answer is None else _of_attempt(found, request, answer)[1]
+    return {**end, **(apart or (named_command(answer) if answer.get("state") in TERMINAL_STATES else {}))}
+
+
+# What an engine answer says of a command (accepted for this start, or only reported by an error that does not confirm
+# it) and custody's binding not shown to be it.
+APART = ("start_admitted", "start_reported", "bound_elsewhere")
+
+
+def named_command(answer: Dict[str, Any]) -> Dict[str, Any]:
+    """The command an engine answer names (``answer``: ``runId``, ``jobId``, ``alias``, ``state``, ``storeId``), as that
+    answer named it and nothing it did not: ``start_reported`` where the answer itself does not confirm that the engine
+    accepted it (``reported``: an error's), else ``start_admitted``; ``{}`` when it names none."""
+    said = {"run_id": str(answer.get("runId") or answer.get("jobId") or answer.get("alias") or ""),
+            "store_id": str(answer.get("storeId") or ""), "state": str(answer.get("state") or "")}
+    return {"start_reported" if answer.get("reported") else "start_admitted": {
+        key: value for key, value in said.items() if value}} if said["run_id"] else {}
+
+
+def held_apart(bound: Dict[str, Any], answer: Dict[str, Any], *, keyed: bool = True) -> Dict[str, Any]:
+    """``{}`` when custody's binding of an invocation (``bound``: a ``binding``, as the decision that adopted it read
+    it) is shown to be the command an engine answer for one of its starts names (``answer``: ``runId``, ``jobId``,
+    ``alias``, ``state``, ``storeId``), or when there is no binding or no name to compare. Two named stores that differ
+    are two commands, whatever their ids; otherwise a name of the answer's shows it, and so does one named store where
+    the engine finds a start by its key (``keyed``: one key admits one command per store, so its job and run id there
+    are one command's), not where it lists the start's group (a remote engine's, whose members only names tell). A row
+    that was not read shows nothing, nor does an error that only reports what it names (``reported``), whatever id or
+    store it gives: the binding keeps its own address and end, the report its own words and state. Else both, apart
+    (``APART``): that command as the answer named it (``named_command``) and custody's binding (``bound_elsewhere``),
+    whose run id every operation still takes."""
+    names = [name for key in ("runId", "jobId", "alias") if (name := str(answer.get(key) or ""))]
+    held, store, named_in = bound.get("run_id"), bound.get("store_id"), str(answer.get("storeId") or "")
+    if not held or not names:
+        return {}
+    two_stores, one_store = bool(store and named_in) and store != named_in, bool(store) and store == named_in
+    if (store is not None and not two_stores and not answer.get("reported")
+            and (held in names or (keyed and one_store))):
+        return {}
+    return {**named_command(answer), "bound_elsewhere": dict(bound)}
+
+
+def custody_lead(durable: bool, held: Any = None, run_id: str = "") -> str:
+    """The first words of a start's own answer whose STARTED row did not land: the handle this process keeps of its
+    own run, which it can still wait on or cancel; or, when the decision adopted a binding of ``run_id`` whose row it
+    could not read (``held``, ``bind_started``'s ``held_out``), that no local address is held and nothing is sent in
+    its place. "" for a durable row."""
+    if durable:
+        return ""
+    if isinstance(held, dict) and held.get("run_id") == run_id and held.get("row") == "unread":
+        return ("CUSTODY IS NOT DURABLE: no row of the binding custody's record names for this invocation could be "
+                "read, so neither custody nor this process holds a local address to wait on, cancel or settle what "
+                "the engine accepted; nothing is sent again.\n")
+    return ("CUSTODY IS NOT DURABLE: the engine accepted this start, but its custody row could not be written, "
+            "so nothing outside this worker can wait on, cancel or settle it. Do not walk away "
+            "from it — finish it or delegate_cancel it in this session.\n")
+
+
+def wait_words(run_id: Any) -> str:
+    """How every answer says to collect an accepted command's outcome by the id custody holds it under."""
+    return (f"Use delegate_wait(run_id={json.dumps(str(run_id or ''))}) to collect its outcome; if collection is still "
+            "pending, the call may wait.")
+
+
+def ended_note(recorded: Any, run_id: str) -> str:
+    """The first words of a start's own answer, as one line: its engine answer's command and custody's other binding,
+    apart (``apart_note``), else how custody already records the work it accepted ended (``known_end`` of
+    ``recorded``, a ``recorded_end``), with how to collect that outcome by ``run_id``; "" while neither is so, so an
+    ordinary start says nothing of either."""
+    if said := apart_note(recorded):
+        return f"{said}\n"
+    said = known_end(None, recorded)
+    return f"{said} {wait_words(run_id)}\n" if said else ""
+
+
+def apart_note(facts: Any) -> str:
+    """The words for what an engine answer says of the command it names for a start and for custody's binding of its
+    invocation wherever they are not one bound command: that binding (``bound_elsewhere``) beside the command named
+    (``held_apart``), beside a POST nothing here ties to it, or the command named itself held apart from this attempt
+    (``attempt_binding``); or, with no binding and no ``run_id`` in ``facts``, a command whose end its answer proved
+    (``start_admitted`` alone, ``accepted_after_refusal``) and that no local handle addresses. "" otherwise: a bound
+    command's own receipt says its end itself (``known_end``). Each keeps what is known of it, by its own id and store:
+    whether the answer confirms the command or an error only reports it (``named_command``) and the state it gave; then
+    the end known of the binding (its own, or its adopter's beside it in ``facts``) unless it is that command's same end
+    again, and that delegate_wait addresses that binding by the run_id custody holds, which promises no check of the
+    store that answers. Two named stores that differ are two commands, and this receipt gives the one custody lacks no
+    separate address to wait on; its own id in that same named store is the command an answer confirms (an error's
+    report never is); otherwise whether they are one stays open, and a binding whose row was not read promises no local
+    address."""
+    facts = facts if isinstance(facts, dict) else {}
+    admitted, reported, other = (facts[key] if isinstance(facts.get(key), dict) else {} for key in APART)
+    named = admitted or reported
+    if not other and (facts.get("run_id") or not known_end(None, {"start_admitted": admitted})):
+        return ""
+    store, named_in = (str(part.get("store_id") or "") for part in (other, named))
+    command = json.dumps(str(named.get("run_id") or "")) + (f" in store {json.dumps(named_in)}" if named_in else "") + (
+        f" ({named['state']})" if named.get("state") else "")
+    if admitted:
+        said = f"The engine names {command} as the command it accepted for this start"
+    elif reported:
+        said = (f"The error that answered this start names {command}, which alone does not confirm that the engine "
+                "accepted that command")
+    else:
+        said = "What this start's POST did is not known here"
+    ours = json.dumps(str(other.get("run_id") or ""))
+    held = f"custody holds this invocation under run_id {ours} " + (
+        f"in store {json.dumps(store)}" if store else "with no store recorded") + " (bound_elsewhere)"
+    reach, told = f"delegate_wait(run_id={ours}) addresses the saved binding.", ""
+    if not other:  # then only an end its own answer proved (``known_end``) and no run_id held
+        held = "its local handle is not established, so delegate_wait and delegate_cancel have no run_id for it"
+        reach = ""
+    elif other.get("row") == "unread":
+        held = (f"custody's record names run_id {ours} for this invocation (bound_elsewhere), but no row of that "
+                "binding was read here, so nothing shows whether it is the command named")
+        reach = "No local address is confirmed for delegate_wait or delegate_cancel."
+    elif not named:
+        held += ", and nothing here shows that it is that POST's work"
+    elif store and named_in and store != named_in:
+        held += ", another store, so another command"
+        reach = (f"delegate_wait(run_id={ours}) addresses the saved binding; this receipt gives the command in store "
+                 f"{json.dumps(named_in)} no separate address to wait on.")
+    elif admitted and store and store == named_in and other.get("run_id") == named.get("run_id"):  # confirmed there
+        held, told = f"{held}, that same command", str(named.get("state") or "")
+    else:
+        held += ", and nothing here shows whether that is the command named"
+    end = known_end(None, {**facts, **other}, whose=ours, told=told) if other else ""
+    return " ".join(filter(None, (f"{said}; {held}.", end, reach)))
+
+
+def known_end(read: Any, recorded: Any = None, where: str = "", whose: str = "", told: str = "") -> str:
+    """The words for what is already known of how the work accepted for one start ended, before its outcome is
+    read: the end the start's own answer proved of the command it named (``recorded``'s ``start_admitted`` with no
+    binding told apart from it, ``accepted_after_refusal``), by that answer's own id and store, which no end recorded
+    here hides or stands in for; then the state this answer's own engine read observed (``read``, a lookup receipt,
+    with the failure its job recorded, ``<where>lookup.problem``; else a crash successor's exact read of it in its own
+    store, ``recorded``'s ``observed_state``), else what is recorded (``recorded_end``): custody's terminal, then the
+    state the read that bound it saw, unless it is the end already told of that same command (the answer's, or
+    ``told``, given beside it elsewhere in the same receipt); "" while none names an end, so a queued, running or
+    unnamed state claims none and nothing says that a run began. ``whose``: the quoted id that end is told by, where an
+    answer names another command beside it."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    read, recorded = (value if isinstance(value, dict) else {} for value in (read, recorded))
+    command, answered = (f"run_id {whose}" if whose else "the command it accepted"), ""
+    named = recorded.get("start_admitted")  # never a command told apart from custody's binding (``apart_note``)
+    if (isinstance(named, dict) and not isinstance(recorded.get("bound_elsewhere"), dict) and named.get("store_id")
+            and (ended := str(named.get("state") or "")) in TERMINAL_STATES):
+        answered, told = (f"When the engine answered this start, it named {json.dumps(str(named.get('run_id') or ''))} "
+                          f"in store {json.dumps(str(named['store_id']))} as the command it accepted and said it had "
+                          f"already ended ({ended})."), ended
+    if (state := str(read.get("state") or "")) in TERMINAL_STATES:
+        local = f"When the engine was read, {command} had already ended ({state})." + (
+            f" {where}lookup.problem is the failure its job recorded." if isinstance(read.get("problem"), dict) else "")
+    elif (state := str(recorded.get("observed_state") or "")) in TERMINAL_STATES:
+        local = f"When the engine was read, {command} had already ended ({state})."
+    elif (state := str(recorded.get("terminal_state") or "")) in TERMINAL_STATES:
+        local = f"Custody records that {command if whose else 'it'} had already ended ({state})."
+    elif (state := str(recorded.get("accepted_start_state") or "")) in TERMINAL_STATES:
+        local = f"When the engine was read to bind it, {command} had already ended ({state})."
+    else:
+        local = ""
+    return " ".join(filter(None, (answered, "" if state == told else local)))
 
 
 def prove_job_run_alias(
@@ -470,5 +843,8 @@ def predecessor_alias_custody_valid(
     return not (isinstance(canon_row, dict) and str(canon_row.get("invocation_id") or "") == str(exclude_invocation_id or ""))
 
 
-__all__ = ["Bound", "Lookup", "NO_REPLAY", "RUN_LOOKUP", "RUN_STATES", "TURN_LOOKUP", "accepted_after_refusal",
-           "bind_started", "deferred_money", "locate", "predecessor_alias_custody_valid", "prove_job_run_alias", "recover"]
+__all__ = ["APART", "Bound", "Lookup", "NO_REPLAY", "RUN_LOOKUP", "RUN_STATES", "TURN_LOOKUP",
+           "accepted_after_refusal", "apart_note", "bind_started", "binding", "bound_custody", "custody_lead",
+           "deferred_money", "ended_note", "held_apart", "known_end", "locate", "named_command",
+           "predecessor_alias_custody_valid", "prove_job_run_alias", "recorded_end", "recover", "saved_facts",
+           "saved_start", "wait_words"]

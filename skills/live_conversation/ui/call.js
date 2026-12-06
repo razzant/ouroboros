@@ -23,6 +23,7 @@ export const NEW_APP_URL = 'https://ouroboros-agent.ai/install/';
 const ACTIVE = new Set(['permission', 'admission', 'preparing', 'connecting', 'live', 'reconnecting', 'closing']);
 const SERVER_STATES = new Set(['preparing', 'connecting', 'live', 'reconnecting', 'closing', 'closed']);
 const TURNS = new Set(['awaiting', 'answering', 'idle']);
+const VIDEO_STATUSES = new Set(['reduced', 'paused']);  // what a slow upload leaves of the shared picture
 const rooms = new Set();  // every mounted room call, for the shell mark and "Go to the call"
 const MIC_FELL_BACK = 'The chosen microphone is not connected; the call hears the system microphone.';
 const SPEAKER_FELL_BACK = 'The chosen speaker is not connected; the call plays through the system speaker.';
@@ -94,8 +95,9 @@ export class CallSession {
 
     /** Facts of the current attempt; a new attempt starts from none. */
     clear() {
+        this.finishesDuringAdmission = null;
         Object.assign(this, { callId: '', code: '', detail: '', action: '', words: '', phase: '',
-            activity: { working: false, label: '' }, turn: 'idle', liveSince: 0, supportsVision: false });
+            activity: { working: false, label: '' }, turn: 'idle', video: null, liveSince: 0, supportsVision: false });
     }
 
     get active() { return ACTIVE.has(this.state); }
@@ -104,7 +106,7 @@ export class CallSession {
         const { state, code, detail, action, words, phase, muted, callId, liveSince } = this;
         return { state, code, detail, action, words, phase, muted, callId, liveSince, turn: this.turn,
             sharing: this.vision.kind, visionError: this.vision.error,
-            activity: { ...this.activity }, active: this.active };
+            video: this.video ? { ...this.video } : null, activity: { ...this.activity }, active: this.active };
     }
 
     setState(state, facts = {}) {
@@ -177,14 +179,23 @@ export class CallSession {
             this.source.connect(node);
             node.connect(context.destination);
             void routeSpeaker(context, prefs).then(route => { if (current() && route === 'fell_back') this.notice(SPEAKER_FELL_BACK); });
+            this.finishesDuringAdmission = new Set();  // the room can hear an ending before POST identifies the call
             const result = await this.open({ chat_id: this.chatId, client_message_id: this.env.crypto.randomUUID() });
             if (!result?.call_id || typeof result.ws_path !== 'string') throw new Error('The server did not return a call address.');
             if (!current()) { this.releaseAdmission(result.ws_path, context.sampleRate); return; }
             this.callId = String(result.call_id);
+            if (this.finishesDuringAdmission.has(this.callId)) { this.closeUnattached(); return; }
+            this.finishesDuringAdmission.clear();
             const socket = this.makeSocket(result.ws_path);
             this.socket = socket;
             socket.binaryType = 'arraybuffer';
-            this.timer = this.env.setTimeout(() => this.fail('socket_silent'), SOCKET_ANSWER_MS);
+            // An ending this page heard before its socket failed closes the call calmly. A failure seen first stays as
+            // seen: an ending heard after it does not say whether it was the cause, so it rewrites nothing.
+            const lost = (code, facts) => {
+                if (this.finishesDuringAdmission?.has(this.callId)) { this.closeUnattached(); return; }
+                this.fail(code, facts);
+            };
+            this.timer = this.env.setTimeout(() => lost('socket_silent'), SOCKET_ANSWER_MS);
             socket.onopen = () => {
                 if (!current()) return;
                 const vision = visionAvailability(this.env);
@@ -194,12 +205,17 @@ export class CallSession {
             };
             socket.onmessage = ({ data }) => {
                 if (!current()) return;
+                this.finishesDuringAdmission = null;  // the hub answered this peer's hello
                 this.env.clearTimeout(this.timer);  // the socket answers: phases now speak for themselves
                 try { this.receive(data); } catch { this.fail('protocol_mismatch'); }
             };
-            socket.onerror = () => { if (current()) this.fail('socket_closed'); };
+            socket.onerror = () => { if (current()) lost('socket_closed'); };
             socket.onclose = (event) => {
-                if (current()) this.fail('socket_closed', { detail: String(event?.reason || ''), closeCode: event?.code || 0 });
+                if (!current()) return;
+                // The door closes a socket whose frame meets a call that already ended (`call_closed`): the ending it
+                // queued may never reach this page, and the room's own row says how the call ended.
+                if (event?.reason === 'call_closed') this.stop('closed', { code: 'call_closed', detail: '', action: '' });
+                else lost('socket_closed', { detail: String(event?.reason || ''), closeCode: event?.code || 0 });
             };
         } catch (error) {
             if (!current()) return;
@@ -321,6 +337,14 @@ export class CallSession {
             if (!TURNS.has(msg.turn)) throw new Error('Invalid call turn.');
             this.turn = msg.turn;
             this.changed(this.view());
+        } else if (msg.type === 'video') {
+            // A slow upload reduced or paused what the engine sees of the shared picture; ok is the whole picture
+            // again. A status this page does not know belongs to a newer server and changes nothing.
+            if (msg.status === 'ok') this.video = null;
+            else if (VIDEO_STATUSES.has(msg.status)) {
+                this.video = { status: msg.status, kind: ['screen', 'camera'].includes(msg.kind) ? msg.kind : '' };
+            } else return;
+            this.changed(this.view());
         } else if (msg.type === 'flush') {
             if (!Number.isInteger(msg.epoch) || msg.epoch < 0 || msg.epoch > 65535) throw new Error('Invalid playback epoch.');
             this.flush(msg.epoch);
@@ -357,6 +381,17 @@ export class CallSession {
         this.node?.port.postMessage({ type: 'flush', epoch });
     }
 
+    roomFinished(frame) {
+        if (!this.finishesDuringAdmission || frame?.chat_id !== this.chatId
+            || typeof frame.call_id !== 'string' || !frame.call_id) return;
+        if (this.callId && this.callId !== frame.call_id) return;
+        this.finishesDuringAdmission.add(frame.call_id);
+        if (this.callId && this.socket?.readyState !== 1) this.closeUnattached();
+    }
+
+    /** The room said the call ended before this page's own call opened or answered: closed calmly, the room has the details. */
+    closeUnattached() { this.stop('closed', { code: 'call_closed', detail: '', action: '' }); }
+
     fail(code, facts = {}) { this.stop('failed', { code, ...facts }); }
 
     /** The owner's own End: everything stops and the composer comes back. */
@@ -371,6 +406,7 @@ export class CallSession {
 
     stop(state = 'closed', facts = {}) {
         const wasActive = this.active;
+        this.finishesDuringAdmission = null;  // how this attempt ended is final: a room ending heard later rewrites nothing
         this.vision.stop(false);
         this.generation++;
         this.env.clearTimeout(this.timer);
@@ -402,6 +438,7 @@ export class CallSession {
         lease?.release('cancelled');
         this.activity = { working: false, label: '' };
         this.turn = 'idle';
+        this.video = null;
         this.setState(state, facts);
         if (wasActive) this.settled(this.view());
     }
@@ -440,6 +477,7 @@ export function mountCall({ page, chatId, env = globalThis, ws = null, label = (
         settled(view) { cards.finish(); onSettled(view); },
         notice(message) { if (!destroyed) showToast(message, 'warning'); },
     });
+    const offFinished = ws?.on?.('conversation_finished', frame => session.roomFinished(frame));
     const cards = createCallCards({ feed: page.querySelector('#chat-messages, .chat-messages'), ws, doc,
         live: () => (session.active ? session.callId : ''), sign: () => CALL_VISUAL.mark(doc) });
     // Talk starts a call; a surface that cannot hold one answers the press with its sheet.
@@ -511,6 +549,7 @@ export function mountCall({ page, chatId, env = globalThis, ws = null, label = (
             rooms.delete(entry);
             entry.destroy();
             light.destroy();
+            offFinished?.();
             cards.destroy();
             capsule.destroy();
             delete composer.dataset.callActive;

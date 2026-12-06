@@ -840,9 +840,9 @@ async def api_claudexor_status(request: Request) -> JSONResponse:
     revision = account_read_revision()
     try:
         if request.query_params.get("view") == "quota":
-            from ouroboros.gateway.claudexor_passive import _quota_payload
+            from ouroboros.gateway.claudexor_passive import await_quota_payload
 
-            payload = await asyncio.to_thread(_quota_payload)
+            payload = await await_quota_payload(revision=revision, to_thread=asyncio.to_thread)
         else:
             payload = await asyncio.to_thread(_status_payload, include_models)
         # The await can resume after another client's PATCH/DELETE confirmation,

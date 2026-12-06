@@ -91,6 +91,32 @@ def test_result_review_receipts_carry_the_recorded_check_and_summary():
     assert "REDACTED" not in json.dumps([summary, exhibit])
 
 
+# A long field reaches the result reviewer cut by the utils helpers, with the disclosed
+# OMISSION NOTE; a short one whole. Driven through the reviewer's real section
+# (``review_result._verification``) over inert stored receipts (#1868).
+LONG_SUMMARY = "".join(f"Step {n}: pytest tests/test_service_finalization_failure.py passed; " for n in range(60))
+LONG_CHECK = "pytest " + " ".join(f"tests/test_case_{n}.py" for n in range(40))
+
+
+def test_result_review_cuts_long_receipt_fields_and_keeps_short_ones_whole(monkeypatch):
+    from ouroboros import outcomes, utils
+    from ouroboros.tools import review_result
+
+    short = {"status": "pass", "check": "pytest tests/test_a.py", "summary": "1 passed"}
+    long = {"status": "fail", "check": LONG_CHECK, "summary": LONG_SUMMARY, "criterion_basis": LONG_SUMMARY,
+            "resolved_runtime": "/opt/" + "runtime/" * 60 + "python3"}
+    monkeypatch.setattr(outcomes, "read_context_verification_receipts", lambda _ctx, task_id: [short, long])
+    shown = json.loads(review_result._verification(SimpleNamespace(task_id="t1868")))
+    summary, (first, second) = shown["summary"], shown["receipts"]
+    assert summary["latest_summary"] == utils.truncate_review_artifact(LONG_SUMMARY, limit=2000)
+    assert summary["latest_criterion_basis"] == utils.truncate_review_artifact(LONG_SUMMARY, limit=400)
+    assert summary["latest_resolved_runtime"] == utils.truncate_review_artifact(long["resolved_runtime"], limit=300)
+    assert f"OMISSION NOTE: truncated at 2000 chars; original length {len(LONG_SUMMARY)}" in summary["latest_summary"]
+    assert summary["latest_check"].startswith(LONG_CHECK[:400]) and "truncated at 400 chars" in summary["latest_check"]
+    assert second["check"].startswith(LONG_CHECK[:200]) and "truncated at 200 chars" in second["check"]
+    assert first["check"] == "pytest tests/test_a.py" and first["status"] == "pass"
+
+
 def test_plan_objective_keeps_the_contract_context():
     from ouroboros.tools.plan_ask import _task_objective
 

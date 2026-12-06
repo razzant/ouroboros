@@ -138,18 +138,50 @@ def test_emitted_identity_reader_grants_no_permission(identity):
     assert "RESOURCE_CONSTRAINT_BLOCKED" in reg.execute("read_file", reader)
 
 
-def test_initial_identity_section_addresses_the_bytes_it_loaded(identity):
-    from ouroboros.context import build_memory_sections
+def test_initial_identity_section_is_one_text_and_each_actors_runtime_reader_opens_the_bytes_it_loaded(identity):
+    """#3231: the resident section names its reader by role, one text on both drives; each actor's Runtime context
+    spells the reader it had (relative on the canonical drive, absolute on a fork), in its whole and its addressed
+    form alike, and that reader opens the canonical bytes; the resource policy still refuses it."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros.context import build_memory_sections, build_runtime_section
     from ouroboros.memory import Memory
 
     canonical, local, registry = identity
-    ctx, reg = registry()
-    section = build_memory_sections(Memory(drive_root=canonical.parent.parent), partition="stable", ctx=ctx)[0]
-    assert str(canonical) in section and "Canonical identity" in section
-    recipe = _recipe(section.replace("Source reader: ", ""))
-    current = reg.execute("read_file", recipe)
-    assert "identity_source=canonical" in current and "Execution-drive identity" not in current
-    assert str(local) not in section
+    root = canonical.parent.parent
+    fork_ctx, fork_reg = registry()
+    home_ctx = ToolContext(repo_dir=fork_ctx.repo_dir, drive_root=root, task_id="identity-reader")
+    home_reg = ToolRegistry(repo_dir=fork_ctx.repo_dir, drive_root=root)
+    home_reg.set_context(home_ctx)
+    sections = [build_memory_sections(Memory(drive_root=root), partition="stable", ctx=ctx, runtime_reader=True)[0]
+                for ctx in (home_ctx, fork_ctx)]
+    assert sections[0] == sections[1] and "Canonical identity" in sections[0] and str(local) not in sections[0]
+    assert "`canonical_readers.identity` in the Runtime context" in sections[0] and "read_file(" not in sections[0]
+    # A text with no Runtime context beside it keeps the reader itself, and it opens the canonical bytes.
+    inline = build_memory_sections(Memory(drive_root=root), partition="stable", ctx=fork_ctx)[0]
+    assert "identity_source=canonical" in fork_reg.execute("read_file", _recipe(inline.replace("Source reader: ", "")))
+    readers = []
+    for ctx, reg in ((home_ctx, home_reg), (fork_ctx, fork_reg)):
+        env = SimpleNamespace(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root, budget_drive_root=root)
+        task = {"id": "identity-reader", "budget_drive_root": str(root)}
+        # Only a text the capture showed by role gets a reader: none named, none written (a declared work, a child's
+        # deep review); the identity named, its reader alone.
+        assert '"canonical_readers"' not in str(build_runtime_section(env, task, ctx=ctx))
+        runtime = build_runtime_section(env, task, ctx=ctx, canonical_readers=("identity",))
+        whole, folded = (json.JSONDecoder().raw_decode(text.split("\n\n", 1)[1])[0]["canonical_readers"]
+                         for text in (str(runtime), runtime.operative_view))
+        assert folded == whole and list(whole) == ["identity"], "an addressed Runtime context must still show it"
+        reader = whole["identity"]
+        readers.append(_recipe(reader))
+        current = reg.execute("read_file", readers[-1])
+        assert "identity_source=canonical" in current and "Execution-drive identity" not in current, current
+        assert delivered_source_prefix(ctx.last_read_view, current, len(current)) == canonical.read_text()
+    assert readers == [{"root": "runtime_data", "path": "memory/identity.md"},
+                       {"root": "runtime_data", "path": str(canonical.resolve())}]
+    fork_ctx.task_contract = {"resource_policy": {"protected_artifacts": [
+        {"id": "identity", "paths": [str(canonical)], "allow": ["execute"]}]}}
+    assert "RESOURCE_POLICY_BLOCKED" in fork_reg.execute("read_file", readers[1])
 
 
 def test_the_resident_identity_shows_its_exact_bytes_and_their_revision(tmp_path):
@@ -169,3 +201,38 @@ def test_the_resident_identity_shows_its_exact_bytes_and_their_revision(tmp_path
     ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=tmp_path, task_id="t")
     reply = _update_identity(ctx, mode="edit", old_str="One", content="An unbroken", expected_revision=revision)
     assert reply.startswith("OK:"), reply
+
+
+def test_the_folded_map_names_line_ranges_of_the_canonical_file_and_its_reader_opens_them_on_each_drive(identity):
+    """#3231: the map rides each work's changing block, so its folded view spells the reader as the actor reads the
+    canonical file (relative at home, absolute on a fork): a fork's copy with other lines never answers the ranges
+    the headings name, and the version reader opens the same revision."""
+    import re as _re
+
+    from ouroboros.context import build_memory_sections
+    from ouroboros.memory import Memory
+
+    canonical, local, registry = identity
+    root, fork = canonical.parent.parent, local.parent.parent
+    (root / "memory/WORLD.md").write_text(
+        "# My World\n\n## Hosts\n- canonical host fact\n\n## Places\n- canonical place\n")
+    (fork / "memory/WORLD.md").write_text("# My World\n\n- an older fork line\n- another\n## Hosts\n- fork copy\n")
+    fork_ctx, fork_reg = registry()
+    home_ctx = ToolContext(repo_dir=fork_ctx.repo_dir, drive_root=root, task_id="identity-reader")
+    home_reg = ToolRegistry(repo_dir=fork_ctx.repo_dir, drive_root=root)
+    home_reg.set_context(home_ctx)
+    paths = []
+    for ctx, reg in ((home_ctx, home_reg), (fork_ctx, fork_reg)):
+        world = build_memory_sections(Memory(drive_root=root), partition="stable", ctx=ctx)[1]
+        folded = world.operative_view
+        first, last = map(int, _re.search(r"- Hosts — lines (\d+)-(\d+)", folded).groups())
+        shown = folded.split("Its line ranges read with ", 1)[1].rsplit("; the whole map, before an edit: ", 1)[0]
+        assert shown.endswith(span := "start_line=A, max_lines=N)"), shown
+        arguments = _recipe(shown[:-len(span)] + f"start_line={first}, max_lines={last - first + 1})")
+        paths.append(arguments["path"])
+        lines = reg.execute("read_file", arguments)  # the shown call itself, its placeholders the heading's range
+        assert "canonical host fact" in lines and "fork copy" not in lines, lines
+        version = _re.search(r"version='([0-9a-f]{64})'", folded).group(1)
+        whole = reg.execute("memory_read", {"source": "world", "version": version})
+        assert "canonical place" in whole and "older fork line" not in whole, whole
+    assert paths == ["memory/WORLD.md", str((root / "memory/WORLD.md").resolve())]

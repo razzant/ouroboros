@@ -159,7 +159,7 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.equal(homeAnswers({ settings: { _meta: {} } }).permissions.text, 'Not reported');
 });
 
-test('This computer and Updates answer on every host: who can open it where the host starts nothing, the version until the status is read', () => {
+test('Host computer and Updates answer on every host: who can open it where the host starts nothing, the version until the status is read', () => {
     const listens = (reachability) => ({ _meta: { reachability } });
     const computer = (facts) => homeAnswers(facts).computer?.text;
     // The desktop app knows how it starts: that is the answer, whatever listens.

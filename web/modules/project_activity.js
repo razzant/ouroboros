@@ -139,9 +139,10 @@ export function buildProjectActivityIndex(rooms = new Map(), chatIds = null, row
 
 /**
  * What Ouroboros's picture says for the rooms it stands for (docs/DESIGN.md "Status marks"): whether Main's own room
- * (`main`) or a Project the feed can show (`projects`, the index's aggregate) waits for the owner; `any` is the dot on
- * the picture, on his card and where it opens the drawer alike. `projects` also tells the card's words that the wait
- * is in a Project: Main's own is its room's word there already.
+ * (`main`) or a Project the feed can show (`projects`, the index's aggregate) waits for the owner. `any` is the dot
+ * where the picture opens the drawer (Main and the Projects) and the card's tooltip; on his card the dot is `projects`
+ * alone, since Main's own wait is its room's mark at the card's end (one request, one mark). `projects` also tells the
+ * card's words that the wait is in a Project: Main's own is its room's word there already.
  */
 export function pictureOwner(rooms = null, index = null) {
     const main = Boolean(rooms?.get?.('1')?.owner);

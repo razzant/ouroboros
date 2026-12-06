@@ -239,7 +239,7 @@ test('an account pin never offers the held roster of a refused account model, an
     // Beside any failed accounts read the producer serves its last unified roster
     // again, stale (`_with_facet_memory`). On a refused pre-unified model those
     // rows are not this engine's accounts, so the pin select must not offer them.
-    const held = [named('codex', 'codex-default'), named('codex', 'koshak')];
+    const held = [named('codex', 'codex-default'), named('codex', 'lagoon')];
     const servedAgain = (error, runtime, engine) => ({ ...refused(error, runtime, engine),
         profiles: { profiles: held, harnessAccounts: [], accountPools: [] },
         facets: { ...okFacets, accounts: { observed_at: '2026-10-27T11:59:00Z', stale: true, error } } });
@@ -267,11 +267,11 @@ test('an account pin never offers the held roster of a refused account model, an
         if (store.accountModelUnsupported(instance.snapshot)) refusedSnapshot = instance.snapshot;
     }
     assert.deepEqual(seen, [
-        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'koshak*: koshak (pinned)'],
-        [': Automatic rotation', 'koshak*: koshak (not checked)'],
+        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'lagoon*: lagoon (pinned)'],
+        [': Automatic rotation', 'lagoon*: lagoon (not checked)'],
         // A failed read on a current engine still offers its last known rows.
-        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'koshak*: koshak (pinned)'],
-        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'koshak*: koshak (not in discovery)'],
+        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'lagoon*: lagoon (pinned)'],
+        [': Automatic rotation', 'codex-default: codex-default (pinned)', 'lagoon*: lagoon (not in discovery)'],
     ]);
     assert.deepEqual(indexProfilesByHarness(refusedSnapshot), {});
     assert.equal(store.accountRows(refusedSnapshot).length, 2, 'the held source itself is untouched');

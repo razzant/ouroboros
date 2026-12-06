@@ -105,7 +105,7 @@ def test_main_changes_seed_unopened_legacy_projects_before_new_default(room_sett
     assert read_cognition(root, "old-a") == read_cognition(root, "old-b") == previous
     stored = json.loads((root / "state/projects.json").read_text(encoding="utf-8"))
     assert all(row["cognition"] == previous for row in stored["projects"])
-    assert projects.create_project(root, "new")["cognition"] == {**read_cognition(root), "context_mode": "max"}
+    assert projects.create_project(root, "new")["cognition"] == read_cognition(root)
 
 
 @pytest.mark.parametrize("loss", ["row", "file"])
@@ -187,9 +187,9 @@ def test_settings_path_owns_legacy_migration_even_when_data_dir_differs(room_set
     assert (root / "state/projects.json").read_bytes() == untouched
 
 
-def test_a_new_room_starts_in_max_while_legacy_rows_keep_mains_low(room_settings):
-    """Owner 15.11.2026 (3A): a new room starts in Max and never copies Main's Context; Effort and Subagents still copy
-    Main. Rows that followed Main before rooms kept their own (legacy) are frozen with what Main has."""
+def test_a_new_room_copies_mains_saved_context_once_while_legacy_rows_keep_mains_low(room_settings):
+    """Owner 29.11.2026 (replacing 15.11's Max start): a new room copies Main's saved Context with its Effort and
+    Subagents, once; a later choice in Main reaches only rooms created after it. Legacy rows keep what Main had."""
     root, client = room_settings
     assert client.post("/api/owner/context-mode", json={"mode": "low"}).status_code == 200
     _legacy_rows(root, "legacy-low")
@@ -197,7 +197,31 @@ def test_a_new_room_starts_in_max_while_legacy_rows_keep_mains_low(room_settings
     assert expected["context_mode"] == "low"
     created = projects.create_project(root, "new-room")
     assert read_cognition(root, "legacy-low") == expected
-    assert created["cognition"] == {**expected, "context_mode": "max"} == read_cognition(root, "new-room")
+    assert created["cognition"] == expected == read_cognition(root, "new-room")
+    for mode in ("max", "nano"):
+        assert client.post("/api/owner/context-mode", json={"mode": mode}).status_code == 200
+        assert projects.create_project(root, f"after-{mode}")["cognition"] == read_cognition(root)
+        assert read_cognition(root, f"after-{mode}")["context_mode"] == mode
+        assert read_cognition(root, "new-room") == read_cognition(root, "legacy-low") == expected
+    assert read_cognition(root, "after-max")["context_mode"] == "max"
+
+
+@pytest.mark.parametrize("disk,forwarded", [
+    pytest.param({"OUROBOROS_CONTEXT_MODE": "low"}, None, id="retired-auto-low-on-disk"),
+    pytest.param({"TOTAL_BUDGET": 50}, "low", id="bare-forwarded-low"),
+])
+def test_a_low_main_never_chose_does_not_reach_a_new_room(room_settings, monkeypatch, disk, forwarded):
+    """Main reads a Low without the owner's provenance as Max; a new room copies that reading, not the Low."""
+    root, _client = room_settings
+    for key in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW"):
+        monkeypatch.delenv(key, raising=False)
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", forwarded)
+    config.SETTINGS_PATH.write_text(json.dumps(disk), encoding="utf-8")
+    before = config.SETTINGS_PATH.read_bytes()
+    assert read_cognition(root)["context_mode"] == "max"
+    assert projects.create_project(root, "unchosen-low")["cognition"]["context_mode"] == "max"
+    assert config.SETTINGS_PATH.read_bytes() == before
 
 
 @pytest.mark.parametrize("disk,env,expected", [

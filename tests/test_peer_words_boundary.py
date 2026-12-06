@@ -273,7 +273,7 @@ def test_my_humans_rows_never_leave_for_a_linked_ouroboros_on_their_own(monkeypa
     monkeypatch.setattr("ouroboros.execution_domain.run_gateway", gateway)
     monkeypatch.setattr("ouroboros.delegate_message_store.place_frame", lambda ctx, run, text, owner_words, host=False: (
         {"frame": {"message_id": "m-1", "owner_words": owner_words}, "text": text}, ""))
-    monkeypatch.setattr(interactions, "_placement_text", lambda quote, address, went: (quote, {"address": address}))
+    monkeypatch.setattr("ouroboros.delegate_message_store.placement_text", lambda quote, address, went: (quote, {"address": address}))
     monkeypatch.setattr(interactions, "_message_result", lambda ctx, facts, **verdict: results.append(verdict))
     peer = SimpleNamespace(run_id="letter-1", route_id="peer", engine_ref={"kind": "peer", "place_id": "p", "link_id": "l"})
     older = {"frame": {"message_id": "m-0", "owner_words": {"address": "row:0"}}, "text": "older", "outcome": "prepared"}

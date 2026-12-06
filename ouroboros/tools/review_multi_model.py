@@ -97,12 +97,16 @@ def review_request_task_id(ctx: Any) -> str:
 
 
 def review_output_allowance(model: str, window: int = 0, **binding) -> int:
-    """The review reservation within the exact route's known maximum response; unknown keeps it.
-    A ``window`` from ``reviewer_context_window`` supplies the account it was observed on."""
+    """The review reservation within the exact route's known maximum response; unknown keeps 65,536, while a proven
+    large route (fresh metadata or owner_ack inside a confirmed >=262k total window) may grow up to 131,072 unless
+    ``OUROBOROS_REVIEW_MAX_TOKENS`` lowered the operator floor."""
     from ouroboros.response_limits import response_allowance
     from ouroboros.reviewer_window import observed_binding
 
-    return response_allowance(str(model or ""), _review_output_budget(), **observed_binding(window, binding))
+    base = _review_output_budget()
+    return response_allowance(
+        str(model or ""), base, raise_proven=(base >= 65536), **observed_binding(window, binding),
+    )
 
 
 def triad_stable_head(layer: str, bible_text: str) -> str:
@@ -226,7 +230,7 @@ async def _query_model(
     native_retrieval: bool = False, resolved_wave_id: str = "",
     session_access: str = "", checking_source: dict = None, preflight_execution: dict = None,
     processing_preference: str | None = None, parts: Any = None,
-    additional: bool = False, severity_policy: dict = None,
+    additional: bool = False, severity_policy: dict = None, engine: str = "",
 ):
     slot = None
     try:
@@ -254,7 +258,11 @@ async def _query_model(
             session_task += "\n\n" + commit_review_evidence_section(evidence, delivery="session" if delegated else "native")
             if not delegated:
                 policy["native_data_root"] = evidence["data_root"]
-        _out_budget = _review_output_budget()
+        from ouroboros.reviewer_window import reviewer_window_binding
+
+        _out_budget = (_review_output_budget() if delegated else review_output_allowance(
+            model, **reviewer_window_binding({"slot_id": slot_id, "session_profile": session_profile,
+                                              "use_local": use_local})))
         request = ReviewRequest(
             surface=surface,
             goal="Run independent multi-model review over the supplied evidence.",
@@ -298,6 +306,7 @@ async def _query_model(
             # Explicit both ways for an api row: the slot's own delivery fact.
             native_retrieval_override=None if delegated else bool(native_retrieval),
             session_access=str(session_access or "") if delegated else "",
+            engine=str(engine or "") if delegated else "",  # the row's remote engine, never dropped to local
         )
         loop = asyncio.get_running_loop()
         # run_in_executor copies no context: carry the usage scope (and its
@@ -371,6 +380,7 @@ async def _multi_model_review_async(content: str, prompt: str,
     # None is an unbound historical row; a captured empty preference stays empty.
     row_processing = _row_vector("processing_preferences", lambda idx: None)
     row_access = _row_vector("session_accesses", lambda idx: "")
+    row_engines = _row_vector("engines", lambda idx: "")  # '' = the owned engine (an absent tail too)
     # One brief per seat (PR-3 B): a retrieving row carries ITS OWN two-part
     # brief, answer policy and reading root; an absent entry keeps the shared one.
     row_tasks = _row_vector("session_tasks", lambda idx: "")
@@ -440,6 +450,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      retry_key=retry_key, subagent_id=row_actors[idx], use_local=row_local[idx], task_evidence=task_evidence,
                      preflight_execution=preflight_execution,
                      resolved_wave_id=fan_out_wave, session_access=row_access[idx], checking_source=checking_source,
+                     engine=row_engines[idx],
                      native_retrieval=row_retrieves[idx] and row_routes[idx] is ReviewRouteKind.API_CHAT)
         for idx, m in enumerate(models)
     ]

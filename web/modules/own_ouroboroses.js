@@ -17,7 +17,7 @@ import { updatePlace } from './consciousness_api.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { renderSegmentedField } from './page_header.js';
 import { faceHtml } from './ouroboros_face.js';
-import { isPeerPlace, revokeLink } from './peer_links_api.js';
+import { isPeerPlace, reconnectLink, revokeLink } from './peer_links_api.js';
 import { taskPresentation } from './log_events.js';
 import { PLACE_STATES } from './consciousness_words.js';
 
@@ -113,6 +113,10 @@ export const codeWords = (code) => String(code || '').replace(/^(\d{3})(\d{3})$/
 /** The owner's words, read whole in their voice (the circle's words' part: .place-note.is-owner). */
 export const ownerWordsHtml = (text) => `<div class="place-note circle-words-text is-owner"><p data-i18n-authored>${escapeHtml(text)}</p></div>`;
 
+/** Raw text (an SSH reply, a code) behind one collapsed Details, the shared part (ui.css .ui-disclosure,
+ *  .ui-result-details), never in the words around it; '' when there is none. */
+export const rawDetailsHtml = (raw, hook = '') => (raw ? `<details class="ui-disclosure"${hook}><summary>${escapeHtml(tr('peer.channel.details', 'Details'))}</summary><pre class="ui-result-details" data-i18n-skip>${escapeHtml(raw)}</pre></details>` : '');
+
 const act = (name, place, label, tone = 'btn-default', attrs = '') => `<button type="button" class="btn ${tone} btn-sm" data-own-act="${name}" data-place="${escapeHtml(place.id)}"${attrs}>${escapeHtml(label)}</button>`;
 /** The line an action's result is written in after the paint (setResult); in a row, a line of its own under it. */
 const resultHtml = (key, row = false) => `<span class="ui-result${row ? ' settings-row-result' : ''}" data-own-result="${escapeHtml(key)}" role="status" aria-live="polite"></span>`;
@@ -181,6 +185,168 @@ export function fromWords(place) {
     }[effect.reason] || fmt('{name} cannot start work here.', { name });
 }
 
+/** This computer's own letters door did not start or stopped, as the host names it on a channel (`door_not_running`)
+ *  and on a refusal (`peer_door_not_running`). */
+const DOOR_DOWN = new Set(['door_not_running', 'peer_door_not_running']);
+/** A channel's raw facts behind Details: the host's error code, then its words. */
+const channelRaw = (ch) => [ch?.errorCode, ch?.detail].filter(Boolean).join(': ');
+// Local link.codeCheck is a different fact. Old channel projections can prove pending by their explicit subreason;
+// no such marker and no explicit remote report leave the other side's confirmation unknown.
+const remoteConfirmation = (ch) => ch?.remoteCodeCheck || (ch?.subreason === 'awaiting_remote_confirm' ? 'pending' : 'unreported');
+const verifiedChannel = (ch) => ch?.state === 'up' && ch.subreason === 'return_check_verified'
+    && remoteConfirmation(ch) === 'confirmed' && ch.lastCheck !== 'failed';
+function returnFailure(ch) {
+    switch (ch?.subreason) {
+        case 'channel_reverse_unavailable': return tr('peer.channel.return_unavailable', 'Return path unavailable');
+        case 'channel_reverse_mismatch': return tr('peer.channel.return_mismatch', 'Return path did not match this link');
+        case 'channel_reverse_unreadable': return tr('peer.channel.return_unreadable', 'Could not check the return path');
+        default: return '';
+    }
+}
+
+/** Runtime status of a cross-machine SSH letter channel, or null for same-computer links. */
+export function channelStatusWords(place) {
+    const link = place?.link;
+    if (!link || link.transport !== 'channel') return null;
+    const ch = link.channel, role = link.channelRole, alias = link.sshAlias, state = linkStateOf(place);
+    if (ch?.state === 'unknown') {
+        return { word: tr('peer.channel.unknown', 'Reachability unknown'), tone: 'muted', detail: channelRaw(ch),
+            reconnect: role === 'opener' && Boolean(alias),
+            next: ch.reason === 'not_checked' ? tr('peer.channel.not_checked', 'No SSH name is saved here, so this computer does not check it.') : '' };
+    }
+    // This computer's letters door is not running: a receiver says so whenever it does not listen, an opener when the
+    // host names it; Reconnect cannot help (its door refuses it), a restart of this Ouroboros opens it again.
+    if (role === 'receiver' ? ch?.state !== 'listening' : ch?.state === 'stopped' && DOOR_DOWN.has(ch.reason)) {
+        return { word: tr('peer.channel.door_down', 'Letters door not running'), tone: 'error', detail: channelRaw(ch), reconnect: false,
+            next: tr('peer.channel.door_down.next', 'Restart Ouroboros to open it again.') };
+    }
+    if (role === 'receiver') return { word: tr('peer.channel.listening', 'Letters door listening'), tone: 'ok', detail: '', reconnect: false };
+    if (ch?.state === 'up') {
+        // The host's latest health check of this open channel got no answer. It keeps the channel and what it last observed,
+        // which no longer stands: neither Connected nor a confirmation is claimed until a check answers again. The check's
+        // own error is the row's detail; a host that does not send one leaves the channel's note to speak.
+        if (ch.lastCheck === 'failed' && state !== 'check') {
+            return { word: tr('peer.channel.check_failed', 'Last check failed'), tone: 'warn',
+                detail: ch.lastCheckDetail || ch.detail || '', reconnect: true };
+        }
+        const confirmation = remoteConfirmation(ch);
+        if (confirmation === 'pending') {
+            return { word: tr('peer.channel.awaiting_confirm', 'Channel open · awaiting confirmation there'), tone: 'warn', detail: '', reconnect: true };
+        }
+        // The introduction may still have a holder; that observation says nothing about a confirmed link.
+        if (state !== 'active' && state !== 'silent' && state !== 'paused') {
+            return { word: tr('peer.channel.open', 'Channel open'), tone: 'muted', detail: '', reconnect: false };
+        }
+        if (verifiedChannel(ch)) {
+            if (state === 'paused') return { word: tr('peer.channel.open', 'Channel open'), tone: 'muted', detail: '', reconnect: false };
+            return { word: alias ? fmt('Connected via {alias}', { alias }) : tr('peer.channel.up', 'Connected'), tone: 'ok', detail: '', reconnect: false };
+        }
+        const word = confirmation !== 'confirmed' && ch.subreason !== 'channel_check_unsupported'
+            ? tr('peer.channel.confirm_unknown', 'Channel open · confirmation there unknown')
+            : tr('peer.channel.return_unknown', 'Channel open · return path not verified');
+        return { word, tone: 'muted', detail: ch.detail || '', reconnect: true };
+    }
+    if (ch?.state === 'starting') {
+        return { word: alias ? fmt('Connecting to {alias}…', { alias }) : tr('peer.channel.starting', 'Connecting…'), tone: 'muted', detail: '', reconnect: false };
+    }
+    if (ch?.state === 'waiting_owner') {
+        return { word: alias ? fmt('SSH to {alias} needs sign-in', { alias }) : tr('peer.channel.auth', 'SSH needs sign-in'), tone: 'warn', detail: ch.detail || '', reconnect: true,
+            next: tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key in Terminal, then try again.') };
+    }
+    if (ch?.state === 'failed') {
+        const returnWord = returnFailure(ch);
+        if (returnWord) return { word: returnWord, tone: 'warn', detail: ch.detail || '', reconnect: true };
+        if (ch.subreason === 'channel_session_exhausted') {
+            return { word: tr('peer.channel.session_exhausted', 'Needs a new introduction'), tone: 'warn', detail: '', reconnect: false };
+        }
+        const who = alias || peerName(place);
+        // What the probe saw is the letters door there: a running Ouroboros may serve its owner without it.
+        if (ch.reason === 'remote_door_unreachable') {
+            return { word: fmt('Letters door on {alias} unreachable', { alias: who }), tone: 'warn', detail: ch.detail || '', reconnect: true,
+                next: fmt('Restart Ouroboros on {alias}, then Reconnect.', { alias: who }) };
+        }
+        const word = ch.reason === 'host_key_failed'
+            ? (ch.subreason === 'changed' ? fmt('Host key changed for {alias}', { alias: who }) : fmt('Unknown host key for {alias}', { alias: who }))
+            : ch.reason === 'forwarding_refused' ? tr('peer.channel.forwarding_refused', 'Unix-socket forwarding refused')
+                : ch.reason === 'host_unreachable' ? (alias ? fmt('Cannot reach {alias}', { alias }) : tr('peer.channel.unreachable', 'Cannot reach host'))
+                    : ch.reason === 'ssh_not_found' ? tr('peer.channel.ssh_missing', 'ssh not found')
+                        : ch.reason === 'socket_path_too_long' ? tr('peer.channel.socket_long', 'Socket path too long')
+                            : tr('peer.channel.failed', 'Channel offline');
+        return { word, tone: 'error', detail: ch.detail || '', reconnect: true };
+    }
+    if (ch?.reason === 'panic') return { word: tr('peer.channel.panic', 'Stopped by Panic'), tone: 'muted', detail: '',
+        reconnect: Boolean(alias && (state === 'active' || state === 'silent')) };
+    if (state === 'check' || ch?.reason === 'code_check_pending') return { word: tr('peer.channel.pending', 'Waiting for code check'), tone: 'warn', detail: '', reconnect: false };
+    if (ch?.reason === 'no_ssh_alias') return { word: tr('peer.channel.no_alias', 'No SSH name saved'), tone: 'muted', detail: '', reconnect: false };
+    // A Pause does not stop a confirmed link's channel, so a stopped one never points to Active: when its ordinary start did
+    // not open it, Reconnect tries once more (refused in the owner's words while the switch cannot be read).
+    return { word: tr('peer.channel.stopped', 'Channel stopped'), tone: 'muted', detail: ch?.detail || '',
+        reconnect: Boolean(alias && ['active', 'silent', 'paused'].includes(state)) };
+}
+
+/** Reconnect refused, in the owner's words and its next step; null leaves the generic words (errorWords). */
+export function reconnectRefusal(error, place) {
+    const code = error?.body?.refusal_code || error?.body?.error || '';
+    const name = peerName(place);
+    const text = {
+        panic_active: tr('peer.channel.refused.panic', 'Panic is still in effect here. Reconnect after you return from it.'),
+        switch_unreadable: tr('peer.channel.refused.switch', 'Could not read whether Panic holds here. Try Reconnect again.'),
+        place_gone: tr('peer.channel.refused.place_gone', 'The place for this link was disconnected here.'),
+        link_unknown: tr('peer.channel.refused.removed', 'This link was removed here.'),
+        link_remote_unknown: fmt('{name} no longer knows this link. Introduce it again.', { name }),
+        link_unconfirmed: tr('peer.channel.refused.unconfirmed', 'Check the code before reconnecting.'),
+        peer_channel_refused: tr('peer.channel.refused.busy', 'The channel is already starting or stopping. Try again in a moment.'),
+        peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
+        peer_door_unsupported: tr('peer.door.unsupported', 'Cross-machine links require macOS or Linux.'),
+    }[code];
+    // Panic, an unreadable switch, a removed or forgotten link wait for the owner's own step (amber); a door that does not run fails.
+    const failed = code === 'peer_door_not_running' || code === 'peer_door_unsupported';
+    return text ? { text, tone: failed ? 'error' : 'warn', details: [code, error?.body?.detail].filter(Boolean).join(': ') } : null;
+}
+
+/** What a completed Reconnect left the channel at. Pending only carries a prior observation. */
+export function reconnectAnswer(answer) {
+    const ch = answer?.link?.channel;
+    const said = (text, tone, ends = false) => ({ text, tone, ends });
+    if (answer?.check === 'pending') return said(tr('peer.channel.checking', 'Checking…'), 'muted');
+    if (ch?.state === 'up') {
+        if (ch.lastCheck === 'failed') return said(tr('peer.channel.check_failed.done', 'Last check failed.'), 'warn');
+        const confirmation = remoteConfirmation(ch);
+        if (confirmation === 'pending') return said(tr('peer.channel.awaiting.done', 'Channel open; awaiting confirmation there.'), 'warn');
+        if (verifiedChannel(ch)) return said(tr('peer.channel.reconnected', 'Reconnected.'), 'ok', true);
+        return confirmation !== 'confirmed' && ch.subreason !== 'channel_check_unsupported'
+            ? said(tr('peer.channel.confirm_unknown.done', 'Channel open; confirmation there is unknown.'), 'muted')
+            : said(tr('peer.channel.return_unknown.done', 'Channel open; return path not verified.'), 'muted');
+    }
+    if (ch?.state === 'starting') return said(tr('peer.channel.still_starting', 'Still connecting.'), 'muted', true);
+    if (ch?.state === 'waiting_owner') return said(tr('peer.channel.needs_signin', 'Needs SSH sign-in.'), 'warn');
+    if (ch?.state === 'failed') return said(returnFailure(ch) || tr('peer.channel.still_offline', 'Still offline.'), 'error');
+    if (ch?.state === 'unknown') return said(tr('peer.channel.unknown.done', 'Reachability unknown.'), 'muted', true);
+    if (ch?.state === 'stopped') {
+        return said(ch.reason === 'panic' ? tr('peer.channel.panic.done', 'Stopped by Panic.')
+            : tr('peer.channel.stopped.done', 'Channel stopped.'), 'muted', true);
+    }
+    return said(tr('peer.channel.unread', 'The channel state could not be read.'), 'warn');
+}
+
+/** The Channel status row for cross-machine links, placed above Link; empty string for same-computer links. Its raw
+ *  facts sit behind one Details: while a Reconnect result with its own Details stands, that one holds them too
+ *  (`painted`), so the row never shows two. */
+export function channelRowHtml(place, ui = { busy: '', pending: null }) {
+    const info = channelStatusWords(place);
+    if (!info) return '';
+    const state = linkStateOf(place);
+    const busy = writing(place, ui, 'channel');
+    // On Pause it retries only the channel that carries Stop of accepted work (after SSH asked for a sign-in, say):
+    // letters and new work stay paused, and a Panic or an unreadable switch refuses it there.
+    const canReconnect = info.reconnect && ['active', 'silent', 'paused'].includes(state) && Boolean(place.link?.linkId);
+    const button = canReconnect ? act('reconnect', place, busy ? tr('peer.channel.reconnecting', 'Reconnecting…') : tr('peer.channel.reconnect', 'Reconnect'), 'btn-default', busy ? HELD : '') : '';
+    const detail = ui.results?.[`${place.id}:channel`]?.details ? '' : rawDetailsHtml(info.detail);
+    return `<div class="ui-row settings-row own-row"><p class="ui-row-title" data-i18n-skip>${escapeHtml(tr('peer.channel', 'Channel'))}</p>`
+        + `<div class="ui-row-meta"><span class="ui-status" data-tone="${escapeHtml(info.tone)}" data-i18n-skip>${escapeHtml(info.word)}</span>${info.next ? `<span class="ui-field-help" data-i18n-skip>${escapeHtml(info.next)}</span>` : ''}${detail}</div>`
+        + (button ? `<div class="ui-row-actions">${button}</div>` : '') + resultHtml(`${place.id}:channel`, true) + '</div>';
+}
+
 function directionRowsHtml(place, ui) {
     const name = peerName(place), link = shown(place, ui, 'state', linkStateOf(place));
     const paused = linkStateOf(place) === 'paused';
@@ -201,7 +367,10 @@ function directionRowsHtml(place, ui) {
         + rowHtml(tr('peer.messages', 'Messages from it'), message)
         + workRowHtml(place)
         + rowHtml(fmt('Requests to {name}', { name }), toWords(place, linkStateOf(place)))
-        + rowHtml(tr('peer.link', 'Link'), paused ? tr('peer.link.paused.note', 'Nothing goes either way until you choose Active. The keys stay.')
+        + channelRowHtml(place, ui)
+        + rowHtml(tr('peer.link', 'Link'), paused ? (place.link?.transport === 'channel'
+            ? tr('peer.link.paused.channel', 'Letters are paused. If the channel is reachable, you can still stop work you sent and check whether it stopped.')
+            : tr('peer.link.paused.note', 'Nothing goes either way until you choose Active. The keys stay.'))
             : linkStateOf(place) === 'silent' ? fmt('Silent: what {name} writes is saved here, nothing is sent to it. The keys stay.', { name })
                 : [code, introduced].filter(Boolean).join(SEP), strip, resultHtml(`${place.id}:state`, true))
         + '</div>';
@@ -232,23 +401,43 @@ function bodyHtml(place, ui, state) {
     const quiet = place.quiet?.note ? `<p class="consciousness-foot" data-i18n-skip>${escapeHtml(tr(place.quiet.note, place.quiet.note))}</p>` : '';
     const row = `<div class="ui-action-row">${actions}${resultHtml(`${place.id}:links`)}</div>`;
     const open = state === 'active' || state === 'paused' || state === 'silent';
-    const parts = open ? [ruleHtml(place, ui, true), directionRowsHtml(place, ui), quiet, row] : [stateTextHtml(place, state), row, ruleHtml(place, ui, false)];
+    // Waiting for its code check, an opener whose introduction's tunnel is live (its holder's own state) shows it as it
+    // stands; the sentence above says letters wait for the check.
+    const live = place.link?.channelRole === 'opener' && ['starting', 'up', 'waiting_owner', 'failed'].includes(place.link.channel?.state);
+    const tunnel = state === 'check' && live ? channelRowHtml(place, ui) : '';
+    const parts = open ? [ruleHtml(place, ui, true), directionRowsHtml(place, ui), quiet, row]
+        : [stateTextHtml(place, state), tunnel && `<div class="own-rows">${tunnel}</div>`, row, ruleHtml(place, ui, false)];
     return `<div class="own-body">${parts.join('')}</div>`;
 }
 
 /** One row of the block: its head is the one control that opens it. */
 export function ownRowHtml(place, ui = { open: '', editing: '', drafts: {}, busy: '', pending: null }) {
+    place = withReconnectObservation(place, ui.results?.[`${place.id}:channel`]);
     const state = linkStateOf(place), view = STATES[state], open = ui.open === place.id, name = peerName(place);
     const direction = state === 'active' ? directionWords(place) : '';
     const line = rowLine(place, state);
-    const word = state === 'active' && place.quiet?.word ? tr(place.quiet.word, place.quiet.word) : tr(`peer.state.${state}`, view.word);
+    const isChannel = place.link?.transport === 'channel' && (state === 'active' || state === 'silent');
+    const ch = isChannel ? place.link.channel : null;
+    const chHealthy = !isChannel || (place.link.channelRole === 'receiver'
+        ? ch?.state === 'listening'
+        : verifiedChannel(ch));
+    const chProblem = !chHealthy ? channelStatusWords(place) : null;
+    // A receiver's listening door says nothing of the other computer: its row never claims Connected.
+    const listening = isChannel && state === 'active' && place.link.channelRole === 'receiver';
+    const word = chProblem ? chProblem.word
+        : state === 'active' && place.quiet?.word ? tr(place.quiet.word, place.quiet.word)
+            : listening ? tr('peer.channel.listening', 'Letters door listening')
+                : tr(`peer.state.${state}`, view.word);
+    const tone = chProblem ? chProblem.tone
+        : state === 'active' && place.quiet ? 'muted'
+            : view.tone;
     const label = fmt('{name}: {state}', { name, state: [word, direction, line].filter(Boolean).join('; ') });
     // The app's disclosure (as a circle opens): its summary is the one control; one row is open at a time.
     return `<li><details class="ui-disclosure own-link" data-own-row="${escapeHtml(place.id)}" data-state="${state}"${open ? ' open' : ''}>
         <summary class="own-head" data-i18n-skip aria-label="${escapeHtml(label)}">
             <span class="own-pic">${faceHtml(place.accountId || place.link?.peerInstallId || place.id, 36)}</span>
             <span class="circle-head-main"><span class="own-name" data-i18n-authored>${escapeHtml(name)}</span><span class="own-line">${escapeHtml(line)}</span></span>
-            <span class="own-state"><span class="ui-status" data-tone="${state === 'active' && place.quiet ? 'muted' : view.tone}">${escapeHtml(word)}</span>${direction ? `<span class="own-dir">${escapeHtml(direction)}</span>` : ''}</span>
+            <span class="own-state"><span class="ui-status" data-tone="${escapeHtml(tone)}">${escapeHtml(word)}</span>${direction ? `<span class="own-dir">${escapeHtml(direction)}</span>` : ''}</span>
         </summary>${open ? bodyHtml(place, ui, state) : ''}</details></li>`;
 }
 
@@ -264,6 +453,27 @@ export function ownBlockHtml(places, ui) {
 }
 
 const rowKey = (id) => `[data-own-row="${CSS.escape(id)}"] > summary`;
+const sameChannel = (a, b) => a?.state === b?.state && a?.since === b?.since && a?.reason === b?.reason
+    && a?.subreason === b?.subreason && remoteConfirmation(a) === remoteConfirmation(b) && (a?.lastCheck || '') === (b?.lastCheck || '');
+
+function newerChannel(observed, { before, reply }) {
+    if (!observed?.state || observed.state === 'unknown' || sameChannel(observed, before) || sameChannel(observed, reply)) return false;
+    const found = Date.parse(observed.since);
+    // The first places read can still carry the observation from before the press. Compare host observations, never
+    // the browser clock. Without timestamps the changed state/reason is all the page can compare.
+    return ![before, reply].some((entry) => found < Date.parse(entry?.since));
+}
+
+/** A completed check is a host observation too. Don't paint it beside a places read known to predate it. */
+function withReconnectObservation(place, result) {
+    const seen = result?.seen, reply = seen?.reply;
+    if (!seen?.completed || !reply?.state || reply.state === 'unknown' || place?.link?.linkId !== seen.linkId) return place;
+    const channel = place.link.channel;
+    const at = Date.parse(channel?.since), repliedAt = Date.parse(reply.since);
+    if (channel?.state === 'unknown' || sameChannel(channel, reply) || at > repliedAt) return place;
+    return !channel || sameChannel(channel, seen.before) || at < repliedAt
+        ? { ...place, link: { ...place.link, channel: reply } } : place;
+}
 /** What the owner can press or focus: a press or focus on one of these elsewhere is their own choice of place. */
 const CONTROL = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable="true"]';
 
@@ -290,8 +500,11 @@ export function ownFocusKey(node) {
  * (`openIntro`, `openCodeCheck`, `openConversation`: the place sheet) so a test can drive it without a server.
  */
 export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, openCodeCheck, openConversation, openWork = openConversation,
-    askConfirm = openConfirmDialog, writes = { updatePlace, revokeLink } } = {}) {
+    askConfirm = openConfirmDialog, writes = { updatePlace, revokeLink, reconnectLink } } = {}) {
     const ui = { open: '', editing: '', drafts: {}, busy: '', pending: null, results: {}, focusAfter: '', focusBack: '' };
+    // Places whose pending Reconnect was completed by a host notice that arrived before the response (write's say):
+    // the response stores no `Checking…` ticket for a check that is already over.
+    const settledChecks = new Set();
     const find = (id) => (places() || []).find((place) => place.id === id) || null;
     const say = (key, result) => { ui.results[key] = { ...result, at: Date.now() }; };
     // A sheet gives focus back at close by name, for the block repaints meanwhile: where a finished check or removal
@@ -320,17 +533,30 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
     }
     const shown = () => body.isConnected !== false && !(typeof body.getClientRects === 'function' && !body.getClientRects().length);
 
-    // One write at a time; its control holds the value it writes until the place is read again.
-    async function write(place, field, value, slot, run, done) {
+    // One write at a time; its control holds the value it writes until the place is read again. A refusal says its own
+    // words (`refused`, else errorWords); «Changed elsewhere» is only a place revision conflict.
+    async function write(place, field, value, slot, run, done, refused = () => null) {
         if (ui.busy) return;
         hold = holdFocus();
         ui.busy = place.id; ui.pending = { field, value }; delete ui.results[slot];
+        if (field === 'channel') settledChecks.delete(place.id);  // a new check starts; a notice before it stays in the set
         paint();
         try {
-            await run();
-            say(slot, { text: done, tone: 'ok', ends: true });
+            const outcome = await run();
+            const ack = typeof done === 'function' ? done(outcome) : { text: done, tone: 'ok', ends: true };
+            if (ack?.text) {
+                // A notice completed this check after its response was already out (or in flight): no `Checking…` ticket.
+                const notice = field === 'channel' && settledChecks.has(place.id);
+                const linkId = place.link?.linkId;
+                const seen = field === 'channel' ? { placeId: place.id, linkId, before: place.link?.channel,
+                    completed: outcome?.check !== 'pending',
+                    reply: outcome?.link?.linkId === linkId ? outcome?.link?.channel : null } : null;
+                if (!notice) say(slot, seen ? { ...ack, seen } : ack);
+            }
         } catch (error) {
-            say(slot, error?.status === 409 ? { text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' } : errorWords(error));
+            const conflict = error?.status === 409 && error?.body?.code === 'place_revision_conflict';
+            say(slot, conflict ? { text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' }
+                : refused(error) || errorWords(error));
         }
         try {
             await refresh();
@@ -407,6 +633,11 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         },
         'cancel-rule': (place) => { closeEditor(place.id); paint(); },
         'save-rule': (place) => saveRule(place),
+        reconnect: (place) => {
+            if (!place?.link?.linkId || !writes.reconnectLink) return;
+            void write(place, 'channel', true, `${place.id}:channel`, () => writes.reconnectLink(place.link.linkId), reconnectAnswer,
+                (error) => reconnectRefusal(error, place));
+        },
     };
 
     const onClick = (event) => {
@@ -450,8 +681,9 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
     };
     // One row open at a time: opening one closes the other and draws its body; a fold inserted open echoes its own toggle.
     const onToggle = (event) => {
-        const fold = event.target.closest?.('[data-own-row]');
+        const fold = event.target?.matches?.('[data-own-row]') ? event.target : event.target?.closest?.('[data-own-row]');
         if (!fold || !body.contains(fold)) return;
+        if (event.target !== fold && event.target?.matches?.('details')) return;  // a Details inside an open row is not the row
         const id = fold.dataset.ownRow;
         if (fold.open && ui.open !== id) { ui.open = id; ui.editing = ''; ui.results = {}; paint(); } else if (!fold.open && ui.open === id) { ui.open = ''; ui.editing = ''; }
     };
@@ -460,7 +692,27 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
     body.addEventListener('change', onChange);
     body.addEventListener('input', onInput);
     return {
-        html: (list) => ownBlockHtml(list, ui),
+        html(list) {
+            for (const [key, { seen }] of Object.entries(ui.results)) {
+                if (!seen) continue;
+                const link = list?.find((place) => place.id === seen.placeId)?.link;
+                if (link?.linkId !== seen.linkId || newerChannel(link?.channel, seen)) delete ui.results[key];
+                // A read that has caught up with the completed outcome is the post-press channel: what stood before the press
+                // is no longer a stale read to guard against, so a later return to it (Panic after a Reconnect) is news.
+                else if (seen.completed && seen.reply && sameChannel(link?.channel, seen.reply)) seen.before = null;
+            }
+            return ownBlockHtml(list, ui);
+        },
+        /** The host published a change of one place (a check ends with one even when the channel stayed as it was): that place's
+         *  Reconnect still `Checking…` at its answer is over, so the read this notice asks for paints the channel without it. A
+         *  notice that names no place ends every such check. The notice can arrive before the check's own response: it is
+         *  remembered per place, so the response that still paints `Checking…` stores no ticket either way. */
+        settleChecks(placeId = '') {
+            for (const [key, { seen }] of Object.entries(ui.results)) {
+                if (seen && !seen.completed && (!placeId || seen.placeId === placeId)) delete ui.results[key];
+            }
+            if (placeId) settledChecks.add(placeId); else settledChecks.clear();
+        },
         /** After each paint of the page: the results the writes keep (an acknowledgement ends by itself), then focus
          *  where a finished sheet or write sent it, unless the owner has put it somewhere since. A write's return is
          *  this paint's alone, never a later one's. */
@@ -468,7 +720,10 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
             const now = Date.now();
             for (const [key, result] of Object.entries(ui.results)) {
                 if (result.ends && now - result.at >= SAVE_ACK_MS) { delete ui.results[key]; continue; }
-                setResult(body.querySelector(`[data-own-result="${CSS.escape(key)}"]`), result);
+                // A Channel result with Details of its own also holds the channel's (its row then draws none).
+                const channel = result.details && key.endsWith(':channel')
+                    ? channelStatusWords(withReconnectObservation(find(key.slice(0, -':channel'.length)), result))?.detail : '';
+                setResult(body.querySelector(`[data-own-result="${CSS.escape(key)}"]`), channel ? { ...result, details: `${result.details}\n${channel}` } : result);
             }
             const back = ui.focusBack; ui.focusBack = '';
             const target = (back || ui.focusAfter) && body.querySelector(back || ui.focusAfter);

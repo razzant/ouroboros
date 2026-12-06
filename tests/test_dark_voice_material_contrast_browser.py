@@ -2,8 +2,8 @@
 
 Chromium and WebKit open the real page over the room-work transport: an owner's message, an Ouroboros answer with a
 link, a System row, a running work card and a stack of two notes between works come from history and the census;
-questions, a reply quote, the shared tones, a Done chip and an app card's frame are added by the product's own
-renderers into that page. Every word is measured as painted: its colour composited over each backing under it (alpha
+questions, a reply quote, the shared tones, a Done chip, an app card's frame and the owner's note in a place's sheet are
+added by the product's own renderers into that page. Every word is measured as painted: its colour composited over each backing under it (alpha
 and group opacity; a press as the control's own --press brightness over its hovered state; a note's words over the
 face that carries the card's material), against WCAG's 4.5:1 for text, at rest, hovered and pressed. The approved
 seeds are checked as values too, so the old palette fails here on identity as well as on the words it left below
@@ -197,6 +197,17 @@ SCENE = r"""async ({ project, app, link }) => {
     message.append(host);
     feed.append(mark(media.bubbleFrameNode({ role: 'assistant', ts: '2026-10-20T14:41:00Z' }, message), 'app'));
     mountCardApp(host, { cardId: 'pal-app', title: 'Tray', sha256: 'p', html: app, fit: { fit() {} }, onSubmit() {} });
+    // A note of the owner's in a place's sheet, as place_sheet.js draws it, with its Remove in the danger tone.
+    const { normalizePlace } = await import('/static/modules/consciousness_api.js');
+    const { placeSheetBodyHtml } = await import('/static/modules/place_sheet.js');
+    const sheet = document.createElement('div');
+    sheet.style.cssText = 'position:fixed;top:8px;left:8px;width:420px;max-height:60vh;overflow:auto;z-index:9999';
+    sheet.innerHTML = placeSheetBodyHtml(normalizePlace({ place_id: 'pal-place', connector: 'slack', provider: 'slack', label: 'Team',
+        state: 'active', notes: [{ note_id: 'n1', text: 'Answer briefly.', author: 'owner', at: '2026-10-12T09:00:00+00:00' }],
+        owner_accounts: [], wakes: [], revision: 1 }));
+    document.body.append(sheet);
+    const ownerNote = mark(sheet.querySelector('.place-note-list > .place-note.is-owner'), 'owner-note');  // not the preview above
+    sheet.scrollTop = ownerNote.offsetTop;
     return true;
 }"""
 
@@ -260,6 +271,10 @@ WORDS = {
     "note quoted You": ('[data-palette="note"] .chat-quote-author', None),
     "note quote line": ('[data-palette="note"] .chat-quote-text', None),
     "Panic": ('#page-chat .chat-header-btn.danger', '#page-chat .chat-header-btn.danger', True),
+    # The owner's own note in a place's sheet: his words and its Remove on his blue.
+    "owner note words": ('[data-palette="owner-note"] > p', None),
+    "owner note Remove": ('[data-palette="owner-note"] [data-place-act="remove-note"]',
+                          '[data-palette="owner-note"] [data-place-act="remove-note"]', True),
 }
 
 # The approved seeds as painted (rgb) on their objects; the old palette's garnet and yellow fail here.
@@ -267,6 +282,7 @@ SEEDS = {
     ".chat-bubble.assistant": ("backgroundColor", "rgb(118, 22, 43)"),
     ".chat-live-card": ("backgroundColor", "rgb(118, 22, 43)"),
     '[data-palette="owner"]': ("backgroundColor", "rgb(16, 62, 127)"),
+    '[data-palette="owner-note"]': ("backgroundColor", "rgb(16, 62, 127)"),
     ".chat-bubble.system": ("backgroundColor", "rgba(255, 255, 255, 0.055)"),
     ".chat-bubble.system .sender": ("color", "rgb(247, 203, 88)"),
     '[data-palette="quiz-answered"] .chosen': ("backgroundColor", "rgb(35, 81, 147)"),

@@ -6,7 +6,7 @@ import json
 import pytest
 
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, chronicle_tools
+from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_read, chronicle_tools
 from ouroboros.tools.registry import ToolContext
 
 
@@ -76,6 +76,11 @@ def test_the_mark_tool_text_says_who_sees_a_mark_on_every_route():
     reach = ("A room mark (the default scope) is in view of every integrating focus and of that room's helpers and "
              "session starts, a global one of every focus, helper and session start: ")
     assert reach in schema["description"] and "; a mark adds nothing to my human's chat." in schema["description"]
+    # What a release does to my human's row, read where the code makes it (the marked-row test below).
+    assert ("If I release a mark on my human's row, it stops bringing the row when the host next gathers their words "
+            "for a work; other sources may still carry it") in schema["description"]
+    assert ("Only a chat-row target carries one of my human's rows, a source addressed by a row included; a mark on "
+            "a task or a record carries none.") in schema["description"]
     integrating = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "all"}
     helpers = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "room_and_global"}
     assert integrating == {"integrator", "consciousness", "presence"} and helpers == {"child", "nanny"}
@@ -106,8 +111,10 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     """What the description states, read where the code makes it. A mark on a chat row of my human's own words puts
     that row, verbatim and dated, into the set every helper, session, plan council and reviewer of a work in the
     mark's room reads (``owner_words.work_words``): a Main mark reaches each work outside the Projects and no
-    Project work, a global mark every work; a mark on a row of mine carries nothing. My own view shows the mark's
-    text, its quote while visibility is full, and its target's address (``memory_view._marks_text``)."""
+    Project work, a global mark every work; a mark on a row of mine, a task or a record carries nothing. My own view
+    shows the mark's text, its quote while visibility is full, and its target's address (``memory_view._marks_text``).
+    A release ends that mark's carriage while the mark, its reason and the row stay readable, and another mark on the
+    same row keeps carrying it."""
     from ouroboros import chat_chain, dialogue_store as ds, memory_view as mv, owner_words as ow
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
@@ -121,6 +128,9 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
     theirs = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="Their standing ask", quote="old cookie"))
     assert json.loads(_memory_mark(ctx, address=rows["out-1"], text="My own promise"))["ok"]
+    assert json.loads(_memory_mark(ctx, task_id="root0001", text="A lesson on my own task"))["ok"]
+    note = json.loads(_chronicle_write(ctx, kind="note", text="A note of my own"))
+    assert json.loads(_memory_mark(ctx, node_id=note["node_id"], text="A lesson on my own note"))["ok"]
     room = create_project(tmp_path, "quotas", name="Quotas")["chat_id"]
     bind_task_to_project(tmp_path, "work0003", "quotas", room, origin={"absent": "system"})
 
@@ -141,6 +151,14 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert "Keep the old cookie name" not in shown  # the row's words travel to the others, not into my mark
     assert json.loads(_memory_mark(ctx, mark_id=theirs["mark_id"], visibility="meaning", reason="meaning only"))["ok"]
     assert "Their standing ask" in my_marks() and "quote: old cookie" not in my_marks()
+    twin = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="The same ask, read again"))
     assert json.loads(_memory_mark(ctx, release_ids=[theirs["mark_id"]], reason="scope it wider"))["ok"]
+    assert carried("work0002") == [("marked", ts, "Keep the old cookie name")]  # another mark still carries the row
+    assert json.loads(_memory_mark(ctx, release_ids=[twin["mark_id"]], reason="read again in the global one"))["ok"]
+    assert carried("work0002") == []  # released: the row no longer rides with this work's words
+    released = _memory_read(ctx, node_id=theirs["mark_id"])
+    assert "Their standing ask" in released and "scope it wider" in released  # the mark and its reason stay readable
+    by_address = _memory_read(ctx, room_id="1", rows=True, **{"from": rows["cm-1"], "to": rows["cm-1"]})
+    assert "Keep the old cookie name" in by_address  # the row itself, read by its own address after the release
     assert json.loads(_memory_mark(ctx, address=rows["cm-1"], text="For every work", scope="global"))["ok"]
     assert carried("work0003") == [("marked", ts, "Keep the old cookie name")]  # a global mark: every work

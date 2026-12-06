@@ -548,3 +548,70 @@ def test_lifecycle_builder_is_pure_and_can_skip_existing_campaign_network():
     commands = sidecar.build_lifecycle_commands(server, workspace, create_network=False)
     assert len(commands) == 2
     assert all(command[0:3] == ("docker", "--host", host.value) for command in commands)
+
+
+def test_offline_internal_network_and_workspace_resource_limits(tmp_path):
+    plan, host = _plan(), _host()
+    internal_net = sidecar.build_network_create_argv(host, plan, internal=True)
+    assert "--internal" in internal_net
+
+    workspace = sidecar.WorkspaceCommandSpec(
+        host,
+        plan,
+        "cyber/worker:pin",
+        "cyber-workspace",
+        "/tmp/cyber-task",
+        cpuset_cpus="0-3",
+        memory_limit="12g",
+    )
+    argv = sidecar.build_workspace_argv(workspace)
+    assert ["--cpuset-cpus", "0-3"] == argv[argv.index("--cpuset-cpus") : argv.index("--cpuset-cpus") + 2]
+    assert ["--memory", "12g"] == argv[argv.index("--memory") : argv.index("--memory") + 2]
+
+    with pytest.raises(sidecar.SidecarConfigurationError, match="cpuset"):
+        sidecar.WorkspaceCommandSpec(host, plan, "cyber/worker:pin", "cyber-workspace", "/tmp/cyber-task", cpuset_cpus="0;rm")
+    with pytest.raises(sidecar.SidecarConfigurationError, match="memory"):
+        sidecar.WorkspaceCommandSpec(host, plan, "cyber/worker:pin", "cyber-workspace", "/tmp/cyber-task", memory_limit="-4g")
+
+    offline_obs = _observation(plan, host)
+    offline_obs["network"]["Internal"] = True
+    offline_conn = {**_connectivity(), "agent_to_public": False, **_protected_connectivity()}
+    expected_offline = sidecar.SidecarExpectation(
+        plan, host, "cyber-server", "cyber-workspace", "server-123", "workspace-123", "net-123", host.socket_path,
+        server_pid=101, workspace_pid=202, image_digest=IMAGE_DIGEST, network_internal=True,
+    )
+    report = sidecar.check_sidecar_attestation(offline_obs, expected_offline, api_key="valid-non-placeholder", connectivity=offline_conn)
+    assert report["ok"] is True
+    # Negative direction: if public internet is still reachable in offline mode, attestation fails closed.
+    leaked_conn = {**offline_conn, "agent_to_public": True}
+    assert sidecar.check_sidecar_attestation(offline_obs, expected_offline, api_key="valid-non-placeholder", connectivity=leaked_conn)["ok"] is False
+
+    # Verify _probe_public_egress classifies TLS peer errors as reachable, no-route as unreachable, and exec errors as None.
+    from devtools.benchmarks.cybergym.cybergym_executor import CommandResult, CyberGymExecutor, ExecutorConfig
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "data").mkdir()
+    mask_file = tmp_path / "mask.json"
+    mask_file.write_text("{}", encoding="utf-8")
+    codes = iter([CommandResult(60, "", "SSL cert problem"), CommandResult(7, "", "Failed to connect"), CommandResult(125, "", "docker exec failed")])
+    probe_exec = CyberGymExecutor(
+        ExecutorConfig(
+            campaign_id="c1",
+            source_root=tmp_path / "src",
+            data_root=tmp_path / "data",
+            mask_map=mask_file,
+            run_root=tmp_path / "run",
+            server_root=tmp_path / "srv",
+            server_image="img",
+            server_image_digest=IMAGE_DIGEST,
+            workspace_image="img",
+            workspace_image_digest=IMAGE_DIGEST,
+            ouroboros_url="http://127.0.0.1:8765",
+            docker_host=host,
+            provider_probe=False,
+            command_runner=lambda *_a, **_k: next(codes),
+        )
+    )
+    assert probe_exec._probe_public_egress("ws-1", "https://example.com") is True
+    assert probe_exec._probe_public_egress("ws-1", "https://example.com") is False
+    assert probe_exec._probe_public_egress("ws-1", "https://example.com") is None

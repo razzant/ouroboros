@@ -25,6 +25,7 @@ from ouroboros.context_anchor import measured_units, refused_request_density
 from ouroboros.llm_attempt import _attempt_request
 from ouroboros.loop_transport import provider_terminal_fallback_text, stamp_owner_provider_message
 from ouroboros.physical_attempt_context import PhysicalAttemptContext
+from tests._context_fit_fixtures import _round
 from tests.test_context_fit_integration import _plan
 
 LIMIT, REPLY, DENSITY = 240_000, 65_536, 1.31
@@ -60,21 +61,6 @@ def _real_plan(*, preferred="low", window=LIMIT, book_chars=0):
     core = context_fit.ContextCore("", "", "", "x" * book_chars, "", "", plan.user_content_json,
                                    development_required=bool(book_chars))
     return replace(plan, core=core)
-
-
-def _round(tmp_path, plan, *, mode="low", words=0):
-    """A real round-call context on ``plan``: its own measurement, usage and transcript (``words`` of owner text)."""
-    tool_ctx = SimpleNamespace(messages=None, active_context_mode=mode, context_fit_plan=plan, task_metadata={},
-                               _context_overflow_retries=set(), _execution_trace={})
-    messages = [*plan.messages_for(mode), *([{"role": "user", "content": "word " * words}] if words else [])]
-    ctx = loop._RoundModelCallContext(
-        llm=SimpleNamespace(), messages=messages, tools=SimpleNamespace(_ctx=tool_ctx), context_fit_plan=plan,
-        active_model=plan.model, tool_schemas=[], active_effort="high", max_retries=1, drive_logs=tmp_path / "logs",
-        task_id="t", round_idx=1, event_queue=None, accumulated_usage={"execution_id": "e"}, task_type="task",
-        active_use_local=False, active_context_mode=mode, drive_root=tmp_path)
-    tool_ctx.messages = ctx.messages
-    (tmp_path / "logs").mkdir(exist_ok=True)
-    return ctx
 
 
 def _refused_capture(estimate, *, route="route-a"):
@@ -265,9 +251,9 @@ def test_recovery_offset_uses_the_effective_measurement_basis(basis):
     fit = context_fit.measure_main_fit(plan, plan.messages_for("low"), [], profile="owner_low", rendered_mode="low",
         round_id="basis", anchor=anchor, refused_density=1.5 if basis == "refused" else None).measurement
     if basis == "provider":
-        assert fit.reprojection_input_tokens == math.ceil(fit.estimated_input_tokens / 1.2)
+        assert fit.reprojection_anchor is anchor and fit.reprojection_input_tokens == anchor.view_terms(fit.raw_input_tokens)[1]
     else:
-        assert fit.reprojection_input_tokens is None
+        assert fit.reprojection_anchor is None and fit.reprojection_input_tokens is None
         assert fit.measurement_density == (1.0 if basis == "estimator" else 1.5)
 
 
@@ -1029,3 +1015,28 @@ def test_exact_local_measurement_rides_the_capture(tmp_path, monkeypatch):
                                          upstream="prompt is too long: 123 tokens > 456 maximum"))
     assert row["host"]["input"] == 123 and row["host"]["window"] == 456
     assert row["provider_counts"]["input"] == 123 and row["provider_counts"]["window"] == 456
+
+
+@pytest.mark.parametrize("message,refused_at,keeps", [
+    ("", 60_000, False),  # no number: the route's wider window proves no room
+    ("This model's maximum context length is 200000 tokens. However, you requested about 210000 tokens.", 115_000, False),
+    ("This model's maximum context length is 200000 tokens. However, you requested about 210000 tokens.", 60_000, True),
+], ids=["numberless", "total_only_overflowing", "total_only_with_room"])
+def test_a_retrys_room_is_what_its_refusal_states(message, refused_at, keeps):
+    """Review r4: a size-refused round's retry keeps its rolling mark only with room for another round under what the
+    refusal states. A refusal that names no limit (a bare 413, a refusal below a size the route once took) proves none,
+    whatever wider window the route's record keeps; one that states only the total it was asked counts the input that
+    total implies (less the reply reserved) per token of the host's estimate, as one that states the input does."""
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY, remember_size_refusal
+    from ouroboros.loop_messages import _refused_retry_room
+
+    usage = json.loads(json.dumps({**_ROUND_FACTS, "_last_llm_provider_message": message}))
+    remember_size_refusal(SimpleNamespace(accumulated_usage=usage, context_fit_plan=None, round_idx=3, active_model="m"),
+                          _attempt(3, sent=120_000), measured=True)
+    retry = SimpleNamespace(window_record=SimpleNamespace(usable=967_232), raw_input_tokens=refused_at,
+                            estimated_input_tokens=refused_at)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={})), task_type="task")
+    room = _refused_retry_room(ctx, retry, usage[SIZE_REFUSAL_KEY])
+    assert (room is not None and room >= REFUSED_RETRY_ROOM_TOKENS) is keeps, (room, usage[SIZE_REFUSAL_KEY])
+    assert ("density" in usage[SIZE_REFUSAL_KEY]) is bool(message)

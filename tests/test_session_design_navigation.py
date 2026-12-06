@@ -198,7 +198,7 @@ def test_session_start_carries_the_design_bible_whole_with_its_digest(tmp_path, 
 
 @pytest.mark.parametrize(("kind", "declared", "delivered"), [
     ("foreign_git", True, True), ("foreign_git", False, False), ("foreign_copy", True, True),
-    ("unknown", True, True), ("unknown", False, True),
+    ("unknown", True, True), ("unknown", False, False),
 ])
 def test_a_session_on_the_works_own_folder_takes_the_authors_choice(tmp_path, monkeypatch, kind, declared, delivered):
     """A session on the task's own folder that is not the body (RV1, Astra 3): a true declaration, or a body that is

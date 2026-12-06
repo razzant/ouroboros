@@ -246,6 +246,8 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
     complete as an observation, never proof that the whole output was collected. A row
     that recorded none of them adds no key, so its stored receipt stays byte-identical.
     """
+    from ouroboros.delegate_output import answer_address, recorded_engine_locator, staged_output_address
+
     facts: Dict[str, Any] = {}
     if row.terminal_source:
         facts["terminal_observation"] = {
@@ -256,14 +258,14 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
                 "task_id": str(row.task_id),
                 "delegated_output_sha256": str(row.terminal_source.get("sha256") or "")}},
         }
-    if row.engine_locator:
-        facts["engine_locator"] = dict(row.engine_locator)
+    # A remote settlement whose only fact was its unbound folder publishes its locator empty: an older receipt that
+    # printed that folder is not carried back whole (``carried_locators``).
+    if (locator := recorded_engine_locator(row)) or row.engine_locator:
+        facts["engine_locator"] = dict(locator or {})
     if row.output_source and row.output_artifact:
-        from ouroboros.delegate_output import staged_output_address
-
         address = staged_output_address(drive_root, row)
         facts["staged_output"] = {
-            **dict(row.output_source), "complete": bool(row.output_complete),
+            **dict(row.output_source), "complete": bool(row.output_complete), **answer_address(row),
             **({"read": {"tool": "read_file", "arguments": {
                 **address, "start_line": 1, "max_lines": 2000}}} if address else {}),
             "source_read": {"tool": "get_task_result", "arguments": {
@@ -620,13 +622,11 @@ def _published_observations(receipt: Mapping[str, Any]) -> List[Mapping[str, Any
 
 
 def _keep_published_outputs(row: Dict[str, Any], old: Mapping[str, Any]) -> Dict[str, Any]:
-    """``row`` plus every digest ``old`` published beside ``row``'s own ``staged_output``."""
-    refs = {ref["sha256"]: ref for receipt in (old, row) for ref in _published_refs(receipt)}
-    own = row.get("staged_output")
-    refs.pop(own.get("sha256") if isinstance(own, Mapping) else None, None)
+    """``row`` plus every digest ``old`` published beside ``row``'s own ``staged_output``, each with its address."""
+    from ouroboros.delegate_output import published_answers
+    own, others = published_answers([*_published_refs(old), *reversed(_published_refs(row))], row)
     kept = {key: value for key, value in row.items() if key not in (_OTHER_OUTPUTS_KEY, _OTHER_OBSERVATIONS_KEY)}
-    if refs:
-        kept[_OTHER_OUTPUTS_KEY] = [refs[sha] for sha in sorted(refs)]
+    kept.update({**({"staged_output": own} if own else {}), **({_OTHER_OUTPUTS_KEY: others} if others else {})})
     observations = {ref["sha256"]: ref for receipt in (old, row) for ref in _published_observations(receipt)}
     own_observation = row.get("terminal_observation")
     observations.pop(own_observation.get("sha256") if isinstance(own_observation, Mapping) else None, None)
@@ -640,10 +640,10 @@ def _merge_current_receipts(
 ) -> Dict[str, Any]:
     """``result`` plus the receipt facts ``current`` holds and the audit lacks.
 
-    Per run, every key the audit carries wins; a locator only ``current`` carries
-    is kept, and so is every staged-output digest it published: a delayed audit's
-    own ref may be older than a later publication, so the replaced ref stays
-    readable in ``other_staged_outputs`` (unordered, never a recency claim).
+    Per run, every key the audit carries wins, except the run folder ``current`` published beside the same observation
+    (``kept_run_folder``); a locator only ``current`` carries is kept, as is every staged-output digest it published:
+    a delayed audit's own ref may be older than a later publication, so the replaced ref stays readable in
+    ``other_staged_outputs`` (unordered, never a recency claim).
     ``addressed`` (a current-store refresh, whose snapshot no longer holds
     acknowledged receipts) and a failed audit (which knows no receipt) also keep
     whole receipts the audit omits; any audit keeps one that published a digest.
@@ -667,10 +667,11 @@ def _merge_current_receipts(
         return dict(result)
     receipts = {run_id: row for run_id, row in prior.items()
                 if addressed or "terminal_runs" not in result or _published_refs(row) or _published_observations(row)}
+    from ouroboros.delegate_output import carried_locators, kept_run_folder
     for row in result.get("terminal_runs") or []:
         old = prior.get(row["run_id"]) or {}
-        receipts[row["run_id"]] = _keep_published_outputs(
-            {**row, **{key: old[key] for key in _RECEIPT_LOCATOR_KEYS if key in old and key not in row}}, old)
+        receipts[row["run_id"]] = kept_run_folder(_keep_published_outputs(
+            carried_locators(row, old, _RECEIPT_LOCATOR_KEYS), old), old)
     return {**result, "terminal_runs": sorted(receipts.values(), key=lambda row: row["run_id"])}
 
 

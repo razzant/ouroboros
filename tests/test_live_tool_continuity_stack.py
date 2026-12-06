@@ -909,7 +909,7 @@ def test_an_unanswered_result_stays_owed_across_successive_fresh_losses(host_wor
             assert not any('_tool_answer' in json.dumps(frame) for wire in live.provider.connections for frame in wire.sent)
             if not answered:  # the private marker stays on the adapter's record, where its delivery is read
                 assert any('owed-call' in (row.get('_tool_answer') or ()) for row in live.call.session.held_context_rows)
-                assert live.call.answer_delivered()
+                assert live.call.delivered(live.call.answer_due)
         assert live.result[1]['execution_status'] == 'ok', live.result
     asyncio.run(scenario())
 

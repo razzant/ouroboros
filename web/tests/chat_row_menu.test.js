@@ -11,6 +11,7 @@ import { createTextBubbles } from '../modules/chat_text_bubble.js';
 import { createMessageActions } from '../modules/message_actions.js';
 import { cardControls, emptyWorkState } from '../modules/work_status.js';
 import { installDomDouble } from './dom_double.js';
+import { fluentIcon } from '../modules/page_icons.js';
 
 const menuRows = (menu) => menu?.querySelector(':scope > .ui-popup-body')?.children || [];
 
@@ -735,6 +736,9 @@ test('a phone swipe and the actual row menu quote the same exact System row or c
             target.emit('touchstart', { touches: fingers(300) });
             for (const x of [280, 205]) target.emit('touchmove', { touches: fingers(x), cancelable: true });
             assert.equal(row.dataset.rowSwipe, 'drag');
+            const mark = f.doc.body.querySelector('.chat-row-reply-mark');
+            assert.equal(mark.getAttribute('aria-hidden'), 'true', 'the swipe mark is decorative');
+            assert.equal(mark.innerHTML, fluentIcon('arrow-reply', 14, 'regular'));
             target.emit('touchend', { touches: [], changedTouches: fingers(205) });
             assert.deepEqual(f.started.splice(0), [address]);
             t.mock.timers.tick(500);

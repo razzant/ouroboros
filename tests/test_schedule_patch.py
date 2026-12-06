@@ -142,14 +142,14 @@ def test_corrupt_store_and_lock_timeout_are_typed(root, monkeypatch):
     path.write_text("{torn")
     assert patch(root, {})["status"] == "store_unreadable" and path.read_text(encoding="utf-8") == "{torn"
     path.write_bytes(valid)
-    transaction = lifecycle.schedule_transaction
+    transaction = lifecycle.schedule_table_transaction
     @contextmanager
     def busy(*a):
         raise store.ScheduleLockTimeout("busy")
         yield
-    monkeypatch.setattr(lifecycle, "schedule_transaction", busy)
+    monkeypatch.setattr(lifecycle, "schedule_table_transaction", busy)
     assert patch(root, {})["status"] == "lock_timeout" and path.read_bytes() == valid
-    monkeypatch.setattr(lifecycle, "schedule_transaction", transaction)
+    monkeypatch.setattr(lifecycle, "schedule_table_transaction", transaction)
     assert patch(root, {"name": "Changed"})["status"] == "updated"
 
 

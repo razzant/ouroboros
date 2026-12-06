@@ -799,6 +799,8 @@ def test_a_pause_after_prestart_storage_wait_parks_the_real_loop_and_its_resume_
                 raise
             resumed_trace.append({"stage": stage, "phase": "returned",
                                   "result": result if stage == "control" else type(result).__name__})
+            if stage == "room" and not held:  # the room is read (its bindings live in this store): now hold it
+                held.append(_hold(lane, store.store_path(lane.root)))
             return result
         return call
 
@@ -835,10 +837,10 @@ def test_a_pause_after_prestart_storage_wait_parks_the_real_loop_and_its_resume_
         _release(lane)
         billing_unreadable = True
 
-    # Fail billing's own retry after its real StoreBusy and sleep. The room
-    # preparation already succeeded and must not run again.
+    # Fail billing's own retry after its real StoreBusy and sleep. The room preparation already succeeded and must not
+    # run again; it reads the task bindings from the current store, so the hold begins once it has read them.
     lane.on_sleep = on_resumed_sleep
-    _hold(lane, store.store_path(lane.root))
+    held: list = []
     runner = actor(pooled=True)
     with monkeypatch.context() as worker_context:
         # Only the synthetic worker is a worker process. Resume, assignment and

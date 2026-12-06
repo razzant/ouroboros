@@ -1,0 +1,24 @@
+name: qual-3865
+on:
+  push:
+    branches: ['qual/3865-deadline-read']
+  workflow_dispatch: {}
+jobs:
+  windows-py3-10-11:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10.11'
+      - run: pip install -e . pytest
+      - run: python -m pytest tests/test_query_data_sql.py -o addopts= -q -k "test_marker_denials_before_any_child_response or test_late_parent_observation_keeps_exited_child_answer or test_sql_child_keeps_windows_systemroot"
+  ubuntu-py3-10:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install -e . pytest
+      - run: python -m pytest tests/test_query_data_sql.py -o addopts= -q -k "test_marker_denials_before_any_child_response or test_late_parent_observation_keeps_exited_child_answer or test_sql_child_keeps_windows_systemroot"

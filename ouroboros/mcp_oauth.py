@@ -56,7 +56,7 @@ class MCPAuthRequired(oauth_engine.SignInRequired):
 
 NOT_SENT = "not_sent"  # the reason of a sign-in step stopped here before anything changed at the provider
 _STOPPED = "Sign-in stopped before anything changed at the provider: "
-BUNDLE_PLACE = "Extra certificate bundle in Settings → This computer → Advanced"
+BUNDLE_PLACE = "Extra certificate bundle in Settings → Host computer → Advanced"
 # OpenSSL verify codes of a chain that ends at an authority this computer lacks: what a certificate bundle can fix.
 _ISSUER_UNTRUSTED = frozenset({2, 18, 19, 20, 21})
 

@@ -84,6 +84,7 @@ from ouroboros.llm_openai_compatible import (
     _FALSE_LIKE_ENV_VALUES,  # noqa: F401
     _OpenAICompatibleLaneMixin,  # noqa: F401
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401
+    resolve_service_effort,
 )
 from ouroboros.llm_pricing import (
     add_usage,  # noqa: F401
@@ -106,12 +107,14 @@ from ouroboros.provider_models import (  # noqa: F401  (prior import surface)
     resolve_minimax_base_url,
 )
 from ouroboros.request_wire_recovery import (
+    SchemaReader,
     finalize_wire_response,  # noqa: F401
     note_provider_metadata_drop_fields,  # noqa: F401
     note_wire_send_failed,  # noqa: F401
     note_wire_send_succeeded,  # noqa: F401
     plan_next_wire_retry,  # noqa: F401
     prepare_wire_payload_for_send,  # noqa: F401
+    request_wire_call_scope,
     request_wire_scoped,
 )
 from ouroboros.request_wire_recovery import resolve_temperature_hint
@@ -266,8 +269,7 @@ class LLMClient(
         self._client_api_key: Optional[str] = None
         self._async_client = None
         self._async_client_api_key: Optional[str] = None
-        self._local_client = None
-        self._local_port: Optional[int] = None
+        self._local_clients: Dict[bool, Tuple[int, Any]] = {}
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
@@ -304,6 +306,10 @@ class LLMClient(
         caller_dispatch_deadline_ts: Optional[float] = None,
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
+        schema_reader: Optional[SchemaReader] = None,
+        work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -328,15 +334,25 @@ class LLMClient(
         ``caller_dispatch_deadline_ts`` is a helper's send window, never a wait's end
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
-        no identity is inherited by other calls."""
+        no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
+        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
+        whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
+        switch reads it in place of ``model_role``. ``tools_optional`` (keyword only: no positional caller sets it): the
+        caller takes an answer without its tools on this call (off by default); native Ollama then withholds a
+        catalogue its own ``/api/show`` says the model takes no tools for (``llm_ollama_wire.payload_for``), a request
+        Ollama itself refuses with the catalogue."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
+        reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
-        with capture_attempt_ids() as attempt_ids:
+        with request_wire_call_scope(schema_reader), capture_attempt_ids() as attempt_ids:
             if use_local:
                 turn_state_for_route(model_turn_state, "local")
-                local_kwargs = {"timeout": timeout}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -366,11 +382,12 @@ class LLMClient(
                     model_account_override=model_account_override,
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
                     **({"stream": True} if stream else {}),
+                    **({"tools_optional": tools_optional} if tools_optional else {}),  # a reader stays one
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
 
-    @request_wire_scoped
+    @request_wire_scoped(independent=True)
     @caller_deadline_scoped
     @model_waitable
     async def chat_async(
@@ -402,14 +419,20 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         response_format: Optional[Dict[str, Any]] = None,
+        work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
         Temperature hints, resource waiting and caller conversation identity
-        follow ``chat``'s effective-route contract."""
+        follow ``chat``'s effective-route contract, and so does a service call's effort."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
+        reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:
@@ -418,7 +441,8 @@ class LLMClient(
 
             def local_call():
                 adopt_physical_attempt_capture(None)
-                local_kwargs = {"timeout": timeout}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -487,7 +511,8 @@ class LLMClient(
                     result = await chat_ollama_async(
                         target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
-                        window=configured_window(target), response_format=response_format)
+                        window=configured_window(target), response_format=response_format,
+                        **({"tools_optional": True} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
             except OllamaProgramChanged:  # retired: this call continues on /v1 below
@@ -517,7 +542,7 @@ class LLMClient(
                     prompt_cache_ttl=prompt_cache_ttl,
                     wire_completion=resp,
                 )
-                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
                 return _one_shot_result(result, tools)
             finally:
                 try:
@@ -550,7 +575,7 @@ class LLMClient(
             prompt_cache_ttl=prompt_cache_ttl,
             wire_completion=resp,
         )
-        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
         return _one_shot_result(result, tools)
 
     @staticmethod
@@ -572,13 +597,25 @@ class LLMClient(
             suffix = ""
 
         def _extract(tag: str, s: str) -> str:
-            pattern = re.compile(
-                r"<" + re.escape(tag) + r">(.*?)</" + re.escape(tag) + r">",
-                re.DOTALL | re.IGNORECASE,
-            )
-            inner_texts = pattern.findall(s)
-            reasoning_parts.extend(p.strip() for p in inner_texts if p.strip())
-            return pattern.sub("", s)
+            open_re = re.compile(r"<" + re.escape(tag) + r">", re.IGNORECASE)
+            close_re = re.compile(r"</" + re.escape(tag) + r">", re.IGNORECASE)
+            om = open_re.search(s)
+            if om is None:
+                return s
+            out: list[str] = []
+            pos = 0
+            while om is not None:
+                cm = close_re.search(s, om.end())
+                if cm is None:
+                    return s if pos == 0 else "".join(out) + s[pos:]
+                out.append(s[pos : om.start()])
+                inner = s[om.end() : cm.start()].strip()
+                if inner:
+                    reasoning_parts.append(inner)
+                pos = cm.end()
+                om = open_re.search(s, pos)
+            out.append(s[pos:])
+            return "".join(out)
 
         cleaned_prefix = _extract("think", prefix)
         cleaned_prefix = _extract("reasoning", cleaned_prefix)

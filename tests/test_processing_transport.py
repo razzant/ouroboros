@@ -76,6 +76,59 @@ def transport(tmp_path, monkeypatch):
         yield root, client, sent
 
 
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_anthropic_single_send_stops_at_the_first_redirect(transport, monkeypatch, status, asynchronous):
+    import requests
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure, single_physical_send
+
+    root, client, _sent = transport
+    initial = "https://provider.invalid/v1/messages"
+    next_url = "https://provider.invalid/v2/messages"
+    target = client._resolve_remote_target("anthropic::test-model")
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: {**target, "base_url": initial.rsplit("/", 1)[0]})
+    seen = []
+
+    def receive(_adapter, request, **_kwargs):
+        seen.append((request.method, request.url))
+        reply = requests.Response()
+        reply.request, reply.url = request, request.url
+        if request.url == initial:
+            reply.status_code, reply.reason = status, "Redirect"
+            reply.headers["Location"] = "/v2/messages"
+            reply._content = b""
+        else:
+            assert request.url == next_url
+            reply.status_code, reply.reason = 200, "OK"
+            reply._content = json.dumps({"content": [{"type": "text", "text": "ok"}],
+                                        "stop_reason": "end_turn",
+                                        "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+        reply._content_consumed = True
+        return reply
+
+    # The fixture normally stubs requests.post. Restore the real HTTP client above the fake transport.
+    monkeypatch.setattr("requests.adapters.HTTPAdapter.send", receive)
+    monkeypatch.setattr("requests.post", lambda url, **kw: requests.api.request("POST", url, **kw))
+
+    def call():
+        args = dict(messages=[{"role": "user", "content": "hello"}], model="anthropic::test-model",
+                    model_role="light", max_tokens=16)
+        return asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+
+    with single_physical_send(lambda _reservation: None), pytest.raises(requests.HTTPError) as caught:
+        call()
+    assert caught.value.response.status_code == status
+    assert not is_pre_dispatch_transport_failure(caught.value)
+    assert seen == [("POST", initial)]
+    [attempt] = ledger_rows(root)
+    assert attempt["state"] == "unresolved"
+
+    seen.clear()
+    message, _usage = call()
+    assert message["content"] == "ok"
+    assert seen == [("POST", initial), ("POST", next_url)]
+
+
 @pytest.mark.parametrize(("preference", "provider", "asynchronous"), [
     ("standard", "openai", False),
     ("fast", "openrouter", True),
@@ -335,6 +388,25 @@ def test_sdk_extra_body_overrides_the_projected_tier_even_if_null(override):
     assert candidate == {"extra_body": {"service_tier": override}}
     assert target["processing_native_origin"] == "native_override"
     assert submitted_processing_mode(target, candidate) == (override or "")
+
+
+@pytest.mark.parametrize("plugins,charged", [
+    ([{"id": "context-compression", "enabled": False}], False),
+    ([{"id": "context-compression", "enabled": False}, {"id": "web"}], True),
+    ([{"id": "context-compression", "enabled": True}], True),
+    ([{"id": "context-compression"}], True),
+    ([{"id": "web"}], True),
+])
+@pytest.mark.parametrize("sdk_carrier", [False, True])
+def test_compression_opt_out_does_not_make_an_ordinary_reservation_unknown(plugins, charged, sdk_carrier):
+    from ouroboros.transport_custody import attempt_pricing_fields
+
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+    fields = {"plugins": plugins}
+    wire = {"model": "vendor/model", **({"extra_body": fields} if sdk_carrier else fields)}
+    expected = ({"force_unknown_reservation": True, "unpriced_add_on": True} if charged
+                else {"estimate_ordinary_pool": True})
+    assert attempt_pricing_fields(target, wire) == expected
 
 
 def test_fast_headers_preserve_other_beta_intent():

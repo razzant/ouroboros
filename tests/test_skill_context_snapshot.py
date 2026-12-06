@@ -312,7 +312,8 @@ def test_successor_appends_until_host_copy_recovery_and_retains_exact_source(pub
     assert receipt.status == "applied" and receipt.reclaimed_tokens > 0
     assert messages == before and original not in rebuilt
     assert all(row in rebuilt for row in [*prefix, before[-1]])
-    assert json.loads(read_actor_source_bytes(root, "root", receipt.checkpoint_ref))["messages"] == before
+    source = json.loads(read_actor_source_bytes(root, "root", receipt.checkpoint_ref))
+    assert source["positions"] == [1] and source["rows"] == [original] and "messages" not in source
     # With no full text left in view, the next preparation shows the current one in full.
     assert maybe_append_skill_snapshots(ctx, rebuilt, root)
     assert visible_snapshots(rebuilt)[skill.name][1]["text"] == "B" * 12_000

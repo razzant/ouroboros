@@ -34,13 +34,14 @@ from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_byte
 from ouroboros.delegate_output import read_coverage, restore_read_coverage
 from ouroboros.native_task_wait import cursors_json
 from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS as _SEND_OBSERVER_KEYS  # a resumed task keeps the send observer's state
-from ouroboros.transcript_prefix import sanction_rewrite
+from ouroboros.transcript_prefix import route_key, sanction_rewrite
 from ouroboros.observability import without_finalization_timing
 from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
+from ouroboros.transport_custody import legacy_transport_round, restore_transport_round
 
 # ``tools.review_result``'s facts of what its delivery step already showed (findings, a changed request asked
 # about, a refusal), each JSON at its owner; carried by value, never decided here.
@@ -195,6 +196,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
     identities, owner directives — so a second serializer could only drift from this one.
     """
     from ouroboros.context_window import native_load_window_binding
+    from ouroboros.continuation_tools import capture_schema_choices
     from ouroboros.model_slots import acting_model_role
 
     role = acting_model_role(ctx)
@@ -218,6 +220,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
     from ouroboros.context_fit import UNKNOWN_START
     from ouroboros.held_notes import continuation_capture
     from ouroboros.settings_integrity import captured_cognition
+    from ouroboros.start_lease import lease_record
 
     return {
         "task_id": ctx.task_id, "task_attempt": int(getattr(ctx, "task_attempt", None) or 1),
@@ -227,6 +230,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "retained_work_dispatch_protocol": 1,
         "messages": messages, "trace": trace,
         **continuation_capture(plan, getattr(ctx, "active_context_mode", None)),
+        **lease_record(ctx, plan),
         # Live timing cannot retain a monotonic origin across a reboot.
         "usage": without_finalization_timing(usage),
         "cost_ceiling": asdict(cost_ceiling) if cost_ceiling is not None else None,
@@ -248,8 +252,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_capability_breakage_told",  # what this work was told of broken capabilities: a resume tells the rest
         ) if getattr(ctx, key, None) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
-        **({"actor_loaded_tool_names": sorted(ctx._actor_loaded_tool_names)}
-           if hasattr(ctx, "_actor_loaded_tool_names") else {}),
+        **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
@@ -280,7 +283,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "route": {key: getattr(ctx, key, None) for key in (
             "active_model", "active_effort", "active_use_local", "active_context_mode",
             "active_model_override", "active_effort_override", "active_use_local_override",
-            "active_role_override", "route_wait_on_primary", "primary_route", "_route_facts_pending",
+            "active_role_override", "_switch_role", "route_wait_on_primary", "primary_route", "_route_facts_pending",
             "route_choice", "_pending_handover_reason",  # a host switch may still be waiting for its first reply
             "_lead_episode", "_lead_cause", "_lead_return_from", "_lead_role",  # one departure fact, including an unaccepted return
             "_owner_model_applied_id",  # only a completed handover survives a checkpoint
@@ -1243,6 +1246,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     """Rebind the saved cognition onto the live loop objects (shared by every
     same-ID continuation). Python handles (browser, executors, services) are
     NOT restored: they died with the previous process and stay invalidated."""
+    from ouroboros.continuation_tools import restore_schema_choices
     from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate
     from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY  # a round's refusal record: this process's only
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
@@ -1260,12 +1264,10 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
                    "_pending_owner_dialogue", "_mark_changes_since", "_capability_breakage_told", *_SEND_OBSERVER_KEYS}:
             setattr(ctx, key, value)
     messages[:] = state["messages"]
-    # This set is also bound into enable_tools; never replace the closure's object.
-    loaded = getattr(ctx, "_actor_loaded_tool_names", None)
-    if loaded is not None:
-        loaded.update(state.get("actor_loaded_tool_names") or ())
+    restore_schema_choices(ctx, state)
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
+    restore_transport_round(usage)  # suppress the obsolete retry flag for rollback readers
     seen.update(state["seen"])
     ctx._loop_mailbox_seen_ids = seen
     ctx._sleep_interaction_seen = dict(state.get("sleep_interaction_seen") or {})
@@ -1343,23 +1345,23 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     candidate = state.get("delivery_candidate")
     ctx._delivery_candidate = DeliveryCandidate(**{key: value for key, value in candidate.items()
         if key != "repair_attempted"}) if candidate else None
-    if ctx._delivery_candidate is not None and schedule_report:
-        ctx._delivery_candidate.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
-    if ctx._delivery_candidate is not None:
-        value = ctx._delivery_candidate
+    if (value := ctx._delivery_candidate) is not None:
+        if schedule_report:
+            value.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
         if value.control_episode_seen or value.finalization_control not in {"candidate", *FRESH_ANSWER_CONTROLS}:
             ctx._delivery_control_required = True
             value.control_episode_seen = True
 
 
 def _conversation_account(ctx: Any, messages: list, role: str, account: Any) -> dict:
-    """The exact account a resumed turn's next send names (``llm_substitution.send_account``): the last answer of this
-    model in the restored messages, else the account its plan was built on; ``{}`` on another transport or none."""
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    """The exact account a resumed turn's next send names (``llm_substitution.send_account``) on the engine it reaches
+    (``llm_routing``'s ``connection``: a plan built on another engine names none of its accounts): the last answer of
+    this model in the restored messages, else the account its plan was built on; ``{}`` on another transport or none."""
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
 
     model = str(getattr(ctx, "active_model", "") or "")
     try:
-        if getattr(ctx, "active_use_local", False) or provider_for_model(model) != "claudexor":
+        if provider_for_model(model, use_local=bool(getattr(ctx, "active_use_local", False))) != "claudexor":
             return {}
         source, native = parse_claudexor_model(model)
     except ValueError:
@@ -1367,7 +1369,8 @@ def _conversation_account(ctx: Any, messages: list, role: str, account: Any) -> 
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.llm_substitution import send_account
 
-    return send_account({"source": source, "resolved_model": native}, messages, {
+    target = {"source": source, "resolved_model": native, "connection": claudexor_engine(model, use_local=False)}
+    return send_account(target, messages, {
         "model_role": role, "model_account_override": account, "cache_affinity": cache_key_for_model(model)},
         plan=getattr(ctx, "context_fit_plan", None))[1]
 
@@ -1407,7 +1410,8 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
     preview.active_model, preview.active_use_local, effort = pending_runtime_route(preview, *acting,
         str(getattr(preview, "active_effort", None) or initial_effort or ""))
     role, account = task_model_binding(
-        {"model_role": getattr(preview, "active_role_override", None) or state.get("context_model_role"),
+        {"model_role": (getattr(preview, "active_role_override", None) or getattr(preview, "_switch_role", None)
+                        or state.get("context_model_role")),
          "task_metadata": preview.task_metadata}, context_fit_plan=getattr(preview, "context_fit_plan", None),
         overrides=preview.model_wait_context.overrides)
     load_window = _saved_native_load_window(ctx, state)
@@ -1440,7 +1444,7 @@ def _restores_unsent_pause(state: dict) -> bool:
     usage = state.get("usage") or {}
     return not (point.get("recovered_from_working") or point.get("abandoned_model_attempts")
                 or observations.get("_last_context_observation") or observations.get("_main_send_observations")
-                or usage.get("_pending_transport_outcome") or usage.get("_transport_deaths")
+                or usage.get("_pending_transport_outcome") or legacy_transport_round(usage) is not None
                 or usage.get("_prefix_answers")
                 or any(isinstance(row, dict) and row.get("role") == "assistant"
                        for row in (state.get("messages") or ())))
@@ -1449,22 +1453,24 @@ def _restores_unsent_pause(state: dict) -> bool:
 def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     """Rebind the restored route's context-fit plan; returns ``(plan, mode)``.
 
-    The actor's captured owner choice survives restart, separately from the physically
-    achieved mode. Legacy sources without that choice keep the previous fallback.
-    The plan binds the conversation's account (``_conversation_account``): its fresh record answers without a question
-    to the engine; without one the route's own question is asked once, and the rebind after tool reconciliation reuses
-    that answer. Dates are read anew; an account the conversation names without a usable record is asked about."""
+    The actor's captured owner choice survives restart, separately from the physically achieved mode. Legacy sources
+    without that choice keep the previous fallback. Today's tool list is chosen first, with the tools this work loaded
+    and those its history calls, and one fit prices the list that goes out. A chosen cold sleep that ends in time sends
+    its answered start again (``start_lease``); every other return shows the start this process captured, with the
+    Runtime facts of now (#4789). The plan binds the conversation's account (``_conversation_account``): its fresh
+    record answers without a question to the engine; without one the route's own question is asked once, and a later
+    fit of the same return keeps that answer. Dates are read anew; an unusable record's account is asked about."""
     from ouroboros.loop import _rebind_context_fit_plan, get_context_mode
     from ouroboros.loop_model_call import publish_rebound_view
     from ouroboros.held_notes import CAPTURE_KEY
     from ouroboros.memory_floor import MODES
     from functools import cache
-    from ouroboros.continuation_tools import frozen_tools_intact, reconcile_restored_tools, restore_omissions
+    from ouroboros.continuation_tools import reconcile_restored_tools, restore_omissions
     from ouroboros.provider_models import tool_schema_limit
-    from ouroboros.window_learning import RouteSchemas
     from ouroboros.context_fit import restored_start
     from ouroboros.context_timing import timed
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.start_lease import rebind_kept
 
     ctx = tools._ctx
     ctx.context_fit_plan = restored_start(ctx.context_fit_plan, state.get("context_start"))  # before every rebind
@@ -1472,43 +1478,39 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     selected, effort = _continuation_fit_route(ctx, state, messages)
     owner, ran = get_context_mode(), getattr(ctx, "active_context_mode", None)
     restore_mode = ran if owner in MODES and ran in MODES[MODES.index(owner):] else None
-    restoring_held = bool((state.get(CAPTURE_KEY) or {}).get("entries"))
     route = dict(model=selected["model"],
         use_local=selected["use_local_model"], preferred_mode=owner, reasoning_effort=effort,
-        tool_schemas=state["tool_schemas"], restoring_held=restoring_held,
         model_role=selected["model_role"], model_route=selected["model_route"], credential_profile_id=selected["credential_profile_id"],
         **({"load_window_binding": selected["load_window_binding"]} if "load_window_binding" in selected else {}),
         route_is_preference=True,
     )
-    basis, frozen = ctx.context_fit_plan, state["tool_schemas"]
-    shown = messages[0] if messages else None
-    source = [*messages, *restore_omissions(tools)]
-    start = restore_mode or owner
-    held = RouteSchemas(frozen, [])
-    limit = tool_schema_limit(route["model"], use_local=route["use_local"])
+    from ouroboros.context_sections import refresh_runtime_for_resume
+    frozen, sent, shown = state["tool_schemas"], list(messages), messages[0] if messages else None
+    basis, _ = refresh_runtime_for_resume(ctx, messages, ctx.context_fit_plan)
+    added, start = restore_omissions(tools), restore_mode or owner
+    source, limit = [*messages, *added], tool_schema_limit(route["model"], use_local=route["use_local"])
 
     @cache
     def trial(mode):
         return timed("restore.tools", reconcile_restored_tools, tools, state, source, mode,
                      saved_mode=ran, model=route["model"], limit=limit)
 
+    def bind(view, rows, restoring_held=False):  # once the route has answered, a second fit asks it nothing
+        bound = _rebind_context_fit_plan(view, tools, rows, start_mode=restore_mode, publish=False, schema_trials=trial,
+                                         tool_schemas=trial(start).fitted.schemas, restoring_held=restoring_held, **route)
+        route["model_route"] = getattr(bound[0], "model_route", None) or route["model_route"]
+        return bound
+
+    kept = rebind_kept(ctx, state, sent, added, basis, mode=restore_mode, trial=trial, bind=bind,
+                       route=route_key(route["model"], route["use_local"]), use_local=route["use_local"])
     preview = list(source)
-    plan, mode = _rebind_context_fit_plan(basis, tools, preview, start_mode=restore_mode, publish=False,
-        schema_trials=lambda mode: held if mode == start else trial(mode), **route)
-    if mode != ran or not frozen_tools_intact(tools, frozen, preview, mode, limit):
-        initial = trial(start)
-        if mode != start or initial.price() != held.price():
-            # Re-price from the source, never from a projection made solely to fit the frozen list.
-            preview = list(source)
-            plan, mode = _rebind_context_fit_plan(basis, tools, preview, start_mode=restore_mode, publish=False,
-                schema_trials=trial, **{**route, "tool_schemas": initial.fitted.schemas,
-                                        "model_route": getattr(plan, "model_route", {})})
-        trial(mode).adopt(tools, frozen, preview)
+    plan, mode, preview = kept or (*bind(basis, preview, bool((state.get(CAPTURE_KEY) or {}).get("entries"))), preview)
+    trial(mode).adopt(tools, frozen, preview)
     messages[:] = preview
     if plan is not None:
-        publish_rebound_view(tools, plan, mode, messages, frozen, restore_mode, shown)
-    # This process captured its context again: the restored system row names that, not a route change.
-    sanction_rewrite(ctx, "continuation_restored", scope="system")
+        publish_rebound_view(tools, plan, mode, messages, frozen, restore_mode, shown, kept=kept is not None)
+    if messages and messages[0] != shown:  # captured again by this process: the row names that, not a route change
+        sanction_rewrite(ctx, "continuation_restored", scope="system")
     return plan, mode
 
 

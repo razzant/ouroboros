@@ -1230,14 +1230,88 @@ def test_memory_floor_prices_the_refreshed_facts_before_spending_the_return_eigh
     assert width - estimate_context_prompt_tokens([*ctx.messages, sample], []) >= slack
 
 
+def _facts_priced_floor(tmp_path, monkeypatch, record):
+    """A refused round's floor on a 20,000-token memory whose walk ``size(refused_tokens, slack_tokens)`` decides: the
+    request it would send before its facts row (the real estimator prices it and that row), the fit's own measure."""
+    from ouroboros import capability_evidence as ce, loop
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from tests._memory_view_synthetic import pages
+
+    start = _short_book_plan(monkeypatch, pages(10, 8_000))
+    start = dataclasses.replace(start, window_record=record, window_tokens=record.input.tokens + record.reserve if record
+                                else 0, status='confirmed' if record else 'unprobeable', stale=False)
+    ctx = _refusal_ctx(tmp_path, start)
+    ctx.active_model, ctx.active_effort, ctx.accumulated_usage = start.model, '', {}
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
+    monkeypatch.setattr(ce, 'resolve_main_token_density', lambda *_a, **_kw: (1.0, 'cold_estimate'))
+    monkeypatch.setattr(loop, '_emit_checkpoint_event', lambda *_a, **_kw: None)
+    sample = {'role': 'user', 'content': 'Refreshed facts on the selected frame. ' * 95}
+    monkeypatch.setattr('ouroboros.loop_messages.append_context_facts', lambda call: call.messages.append(sample) or True)
+    fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
+    seen, current = [], fit.measurement.estimated_input_tokens
+
+    def walk(size):
+        def project(plan, **kwargs):
+            seen.append(kwargs['slack_tokens'])
+            bare = estimate_context_prompt_tokens([{'role': 'system', 'content': ''}, *ctx.messages[1:]], [])
+            payload = 's' * (4 * (size(kwargs['refused_tokens'], kwargs['slack_tokens']) - bare))
+            return dataclasses.replace(plan, max_projection=dataclasses.replace(
+                plan.max_projection, system_content_json=json.dumps(payload)))
+        monkeypatch.setattr(type(start), 'reproject_for_route', project)
+
+    return SimpleNamespace(ctx=ctx, fit=fit, seen=seen, current=current, walk=walk,
+                           sent=lambda: estimate_context_prompt_tokens([*ctx.messages, sample], []))
+
+
+@pytest.mark.parametrize("measured", [True, False], ids=["measured-line", "unmeasured-control"])
+def test_a_zero_excess_refusal_prices_the_facts_row_against_its_own_line_with_no_window_known(tmp_path, monkeypatch, measured):
+    """#4207 (review r1): 250,000 input and an 8,000 reply refused against an ambiguous 272,000 measure no excess, only
+    the return-after-fold slack, and teach no window. The refused request is still the line the retry must clear by
+    that slack with its facts row in it: the floor prices the whole candidate and asks again. With no measured line
+    and no window nothing bounds the retry, and the slack alone is asked (the control)."""
+    from ouroboros.loop_round_limits import _coarsen_memory_view
+
+    floor = _facts_priced_floor(tmp_path, monkeypatch, None)
+    assert floor.fit.measurement.capacity_total_tokens is None
+    slack = 1_000
+    floor.walk(lambda refused, room: floor.current - refused - room)  # memory pays exactly what it is asked
+    assert _coarsen_memory_view(floor.ctx, floor.fit, saving=0, slack=slack, telling_floor=True, measured=measured)
+    cleared = floor.current - floor.sent() >= slack
+    assert (len(floor.seen), cleared) == ((2, True) if measured else (1, False)), (floor.seen, floor.current, floor.sent())
+
+
+def test_a_dominant_window_excess_still_leaves_room_for_the_facts_row(tmp_path, monkeypatch):
+    """#4207 (review r1), the other end: the request stands past a known window by more than the refusal measured with
+    its slack, so the walk lands on the window's line (the fit's deficit is that excess) and the facts row crosses it.
+    Asking the slack and that row again changes nothing while the window's excess dominates; the second ask carries it,
+    and the retry goes out with its facts row and the slack inside the window."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.loop_round_limits import _coarsen_memory_view
+
+    width = 12_000
+    limit = WindowLimit(width, 'input', 'refusal')
+    floor = _facts_priced_floor(tmp_path, monkeypatch, WindowRecord('test', input=limit, declared=(limit,), reserve=65_536))
+    slack, saving = math.ceil(width / RECLAIM_LOW_WATER_DIVISOR), 1_000
+    excess = floor.current - saving - width
+    assert excess > slack + 2_000  # the window's excess dominates the refusal's own ask
+    floor.walk(lambda refused, room: min(width, floor.current - refused - room))  # the deficit: the larger ask
+    assert _coarsen_memory_view(floor.ctx, floor.fit, saving=saving, slack=slack, telling_floor=True, measured=True)
+    assert len(floor.seen) == 2 and floor.seen[1] > floor.seen[0] + excess
+    assert width - floor.sent() >= slack
+
+
 def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, monkeypatch):
-    from ouroboros import loop
+    from ouroboros import config, loop
     from ouroboros import memory_floor as mf
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.loop_round_limits import _coarsen_memory_view
     from ouroboros.memory_view import snapshot_from_json
 
-    core, plan = _built(tmp_path / "w", monkeypatch, books=0)
+    # With review or delegation history from other tests, host sections alone can pay the second deficit.
+    # Capture an empty history so this request exercises memory narrowing.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(config.DATA_DIR))
+    core, plan = _built(tmp_path / "w", monkeypatch, books=0, page_chars=4_000)
     built = plan(10_000_000)  # a startup view with every element whole
     events = []
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: events.append(_a[-1]))
@@ -1254,28 +1328,44 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     assert [e["checkpoint_kind"] for e in events] == ["context_memory_coarsened"]
     # A measured deficit is saved in full, from the level the refused view showed: nothing it addressed comes back.
     snapshot = snapshot_from_json(core.memory_view_json)
-    kept = {(step, ident) for step, ids in mf.kept_level(snapshot, first.memory_facts).addressed for ident in ids}
+
+    def addresses(projection):
+        return {(step, ident) for step, ids in mf.kept_level(snapshot, projection.memory_facts).addressed for ident in ids}
+
+    kept = addresses(first)
     left = sum(whole - short for step, ident, whole, short in mf.degradable_elements(snapshot) if (step, ident) not in kept)
-    deficit = max(1, left // 2)
+    # degradable_elements counts overlapping rungs (e.g. F6g + F6a) and ignores the Physical floor header added on the
+    # first memory step, so a quarter of that gross sum is a realizable mid-ladder deficit that leaves room for `everything`.
+    deficit = max(1, left // 4)
     assert _coarsen_memory_view(ctx, fit, saving=deficit) is True  # the measured target, from the level shown
     second = ctx.context_fit_plan.projection("max")
-    assert all(second.memory_facts["floor"]["steps"].get(step, 0) >= count
-               for step, count in first.memory_facts["floor"]["steps"].items())
+    shown = {row["section_id"] for row in first.memory_facts["host_sections_addressed"]}
+    hosts = {row["section_id"]: row["tokens_saved"] for row in second.memory_facts["host_sections_addressed"]}
+    narrowed = addresses(second)
+    assert shown <= hosts.keys()  # the earlier host sections stay addressed
+    assert sum(hosts[section] for section in hosts.keys() - shown) < deficit
+    assert kept < narrowed
+    assert second.memory_facts["floor"]["steps"]  # the shortage report records the memory step too
     assert first.estimated_tokens - second.estimated_tokens >= deficit - 2  # estimator rounding of the rendered view
     assert second.memory_facts["floor"]["allowance_tokens"] == second.memory_facts["floor"]["physical_allowance_tokens"]
     # Each narrowing is the fact the task keeps (read back as a memory shortage); a rung that changes nothing keeps it.
     tool_ctx, trace = ctx.tools._ctx, ctx.tools._ctx._execution_trace
     assert tool_ctx.memory_view_facts == trace[VIEW_TRACE_KEY] == mf.trace_facts(second.memory_facts)
-    # The rung spends a saving on host producers before memory, and which of them still have a shorter form is the
-    # process's (the runtime facts read review and delegation history from the shared data root): everything is both.
+    # The rung spends a saving on host producers before memory: everything is both.
     everything = (sum(whole for _step, _ident, whole, _short in mf.degradable_elements(snapshot))
                   + sum(mf.view_tokens(part) for part in (*core.semi_stable_sections, *core.dynamic_head_sections,
                                                           *core.dynamic_sections)))
     assert _coarsen_memory_view(ctx, fit, saving=everything) is True
-    kept = tool_ctx.memory_view_facts
-    assert kept == trace[VIEW_TRACE_KEY] == mf.trace_facts(ctx.context_fit_plan.projection("max").memory_facts)
+    third = ctx.context_fit_plan.projection("max")
+    exhausted = addresses(third)
+    assert third.estimated_tokens < second.estimated_tokens
+    assert hosts.keys() <= {row["section_id"] for row in third.memory_facts["host_sections_addressed"]}
+    assert mf.normalized(narrowed | exhausted) == exhausted  # a page address can supersede its opening
+    assert any(step == "F3" for step, _ in exhausted - narrowed)  # the last pass reaches retold rooms, not just the page
+    receipt = tool_ctx.memory_view_facts
+    assert receipt == trace[VIEW_TRACE_KEY] == mf.trace_facts(third.memory_facts)
     assert _coarsen_memory_view(ctx, fit, saving=everything) is False  # every element is already an address
-    assert tool_ctx.memory_view_facts is kept and trace[VIEW_TRACE_KEY] == kept
+    assert tool_ctx.memory_view_facts is receipt and trace[VIEW_TRACE_KEY] == receipt
 
 
 def test_a_fold_that_only_shortens_the_program_data_row_still_narrows_the_view(tmp_path, monkeypatch):

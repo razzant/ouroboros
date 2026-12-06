@@ -279,9 +279,20 @@ def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
                 "settings": load_settings() if _reads_subagents_settings(task) or _reads_main_chat(task) else None}
     token = _PREPARED_ROOT_BILLING.set((str(task.get("id") or "").strip(), prepared))
     try:
-        yield
+        with bindings_before_q():  # and the task bindings: Q spans memory only
+            yield
     finally:
         _PREPARED_ROOT_BILLING.reset(token)
+
+
+def bindings_before_q(root: Any = None):
+    """The task bindings an admission or a launch reads under Q, read once before Q (``store_bindings.read_before``,
+    within one acquisition slice): under Q they are served from that read, so a held store delays no queue reader
+    and opens nothing under Q; a failure is the admission's typed contention, raised where it reads them."""
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.store_bindings import read_before
+
+    return read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC)
 
 
 def enqueue_task(
@@ -303,7 +314,7 @@ def enqueue_task(
     t = dict(task)
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.server_restart import agent_restart_pending
-    from ouroboros.route_choice import capture_lead
+    from ouroboros.route_choice import capture_lead, start_refusal
     metadata = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
     metadata["work_kind"] = work_kind({"origin_message_ref": t.get("origin_message_ref"), **metadata})
     t["metadata"] = metadata
@@ -343,7 +354,7 @@ def enqueue_task(
     # that their historical preparation generation is known.
     has_project_admission = project_admission is not None or "_project_admission" in t
     project_admission = t.get("_project_admission") if project_admission is None else project_admission
-    with _queue_lock:
+    with bindings_before_q(), _queue_lock:  # a caller already holding Q read them before it (prepared_root_billing)
         require_unique_id = bool(t.pop("_require_unique_task_id", False))
         require_worker_pool = bool(t.pop("_require_worker_pool", False))
         admission_token = str(t.pop("_admission_token", "") or "")
@@ -455,13 +466,15 @@ def enqueue_task(
 
         lookup = "project_routing_fence_lookup_failed"  # the authority whose read failed
         try:
-            bindings_snapshot = None
+            from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+            from ouroboros.store import acquisition_budget
+            from ouroboros.store_bindings import projection
+
+            with acquisition_budget(ACQUISITION_SLICE_SEC):  # under Q: a busy store refuses typed, never a full wait
+                bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
             if task_id not in RUNNING:
                 from ouroboros.project_placement import pending_placement, refresh_pending_placement
 
-                from ouroboros.projects_registry import _load_bindings
-
-                bindings_snapshot = _load_bindings(DRIVE_ROOT, strict=True)["bindings"]
                 binding = pending_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
                 t.pop("_placement_folder", None)  # a saved lane projection is dropped: the chooser decides it again
                 if binding:
@@ -510,6 +523,12 @@ def enqueue_task(
                         from ouroboros.settings_integrity import record_subagents_admission
                         record_subagents_admission(t, DRIVE_ROOT, settings=subagents_settings, project=project)
                     if not restoring_snapshot:
+                        # An uncited start meets my human's choice for its room as committed now, whenever they made
+                        # it (``start_refusal``; the Main chat's is judged at the start alone). A refusal admits
+                        # nothing; the room and binding its promotion registered stay.
+                        if require_unique_id and t.get("source") == "promote_chat_to_task" and (
+                                refusal := start_refusal(t, project)):
+                            raise ProjectAdmissionError("project_routing_fence_changed", refusal)
                         capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
                     PENDING.append(t)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
@@ -994,6 +1013,7 @@ from supervisor.queue_schedules import (  # noqa: E402, F401 -- intentional publ
     schedule_activity_projection,
     schedule_tool_projection,
     schedule_lifecycle_status,
+    schedule_table_transaction,
     schedule_transaction,
 )
 from supervisor.schedule_lifecycle import (  # noqa: E402, F401 -- intentional public re-exports

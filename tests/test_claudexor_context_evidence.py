@@ -301,37 +301,53 @@ def test_a_receipt_rebind_reads_the_account_that_served_and_settles_on_it(tmp_pa
     assert evidence.window_tokens == (872_000 if record == "fresh" else 1_000_000)
 
 
-def test_the_rebind_after_tool_reconciliation_reuses_the_first_answer(tmp_path, monkeypatch, catalog):
-    """A restore rebinds twice when its tools changed. The first binds the conversation's account (account-a, no record
-    here, so the route's own question is asked, and the engine answers account-b); the second binds that first answer,
-    so it reads account-b's record instead of asking again."""
+@pytest.mark.parametrize("slept", [False, True], ids=["changed tools", "a sleep whose start does not fit this route"])
+def test_a_restore_asks_the_route_once(tmp_path, monkeypatch, catalog, slept):
+    """A restore reconciles its tools before its one rebind, which binds the conversation's account (account-a, no record
+    here, so the route's own question is asked, and the engine answers account-b): changed tools add no second question.
+    Neither does a sleep's answered start that the fit refuses: the new start is fitted to the route that has answered.
+    That start's list went out as its sender put it then (the route's record of its sends, ``sender``)."""
     from types import SimpleNamespace
-    from ouroboros import continuation_tools, loop, owner_wait
+    from ouroboros import continuation_tools, loop, owner_wait, start_lease, transcript_prefix
     from ouroboros.window_learning import RouteSchemas
 
     catalog["value"] = _catalog("account-b", "identity-b")
     conversation = {"source": "test-source", "model": "exact-model", "credentialProfileId": "account-a",
                     "accountFingerprint": "identity-a"}
-    calls = []
+    calls, plans = [], []
 
     def rebind(plan, _tools, _messages, **route):
         calls.append(route["model_route"])
-        assert route["route_is_preference"] is True  # both restore rebinds bind an account a send will prefer
+        plans.append(plan)
+        assert route["route_is_preference"] is True  # a restore binds an account a send will prefer
         evidence = _resolve(monkeypatch, tmp_path, model_route=route["model_route"], preferred=True)[1]
-        return SimpleNamespace(model_route=_binding(evidence) if evidence.account_fingerprint else {}), "max"
+        return (SimpleNamespace(model_route=_binding(evidence) if evidence.account_fingerprint else {}),
+                "low" if plan == "the answered start" else "max")
 
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)
-    replacement = continuation_tools.RestoredTools(RouteSchemas([{"function": {"name": "new"}}], []))
+    if slept:
+        monkeypatch.setattr(start_lease, "broken_by", lambda *_a, **_kw: "")
+        monkeypatch.setattr(start_lease, "return_changes", lambda *_a: [])
+        monkeypatch.setattr(start_lease, "_as_sent", lambda *_a: "the answered start")
+        monkeypatch.setattr(transcript_prefix, "sender_identity", lambda *_a: "as its sender put it")
+    replacement = continuation_tools.RestoredTools(RouteSchemas([{"function": {"name": "new"}}], []), same=slept)
     monkeypatch.setattr(continuation_tools, "reconcile_restored_tools", lambda *_a, **_kw: replacement)
     monkeypatch.setattr(owner_wait, "get_context_mode", lambda: "max", raising=False)
     monkeypatch.setattr(loop, "get_context_mode", lambda: "max")
     monkeypatch.setattr("ouroboros.loop_model_call.publish_rebound_view", lambda *_a, **_kw: None)
     monkeypatch.setattr(owner_wait, "sanction_rewrite", lambda *_a, **_kw: None)
     ctx = SimpleNamespace(context_fit_plan=None, active_model=MODEL, active_use_local=False, task_metadata={},
-                          model_wait_context=None, active_context_mode="max")
-    owner_wait.rebind_restored_route(SimpleNamespace(_ctx=ctx), {"tool_schemas": []}, _answered(conversation))
-    assert calls[0] == conversation and calls[1]["accountFingerprint"] == "identity-b"
-    assert catalog["calls"] == [("test-source", None, "exact-model")]  # once (Auto, no hidden pin), not twice
+                          model_wait_context=None, active_context_mode="max",
+                          **{transcript_prefix.ROUTE_SENDS_ATTR: {transcript_prefix.route_key(MODEL, False): {
+                              "sender": "as its sender put it"}}})
+    state = {"tool_schemas": [], start_lease.LEASE_KEY: {"memory_facts": {}, "reports": {}}}
+    if slept:  # the capture only lends its core here: the row of the return's changes is stubbed
+        monkeypatch.setattr("ouroboros.context_sections.refresh_runtime_for_resume",
+                            lambda *_a: (SimpleNamespace(core=None), None))
+    owner_wait.rebind_restored_route(SimpleNamespace(_ctx=ctx), state, _answered(conversation))
+    assert catalog["calls"] == [("test-source", None, "exact-model")]  # once (Auto, no hidden pin)
+    answered = {**conversation, "credentialProfileId": "account-b", "accountFingerprint": "identity-b"}
+    assert (calls, plans[0] == "the answered start") == ([conversation, answered] if slept else [conversation], slept)
 
 
 @pytest.mark.parametrize("preference", [True, False])
@@ -484,14 +500,16 @@ def test_a_cold_starts_failed_route_read_answers_for_the_route_it_asked_about(tm
 
 
 @pytest.mark.parametrize("window", [75_000, 85_000])
-@pytest.mark.parametrize("late,effort,walks", [("openai", "high", 2), ("openai", "none", 1), ("openrouter", "high", 1)],
-                         ids=["ladder-opened", "same-shape-openai", "same-shape-provider"])
+@pytest.mark.parametrize("late,effort,walks", [("openai", "high", 2), ("openai", "none", 1), ("openrouter", "high", 1),
+                                               ("openai-compatible", "high", 2)],
+                         ids=["ladder-opened", "same-shape-openai", "same-shape-provider", "local-copy"])
 def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_shape_changed(monkeypatch, window, late,
                                                                                             effort, walks):
     """Settings moved Main from the engine to another provider while the guard's early answer narrowed the view: the
     usual point's answer names the same window, reserves and density. The plan is that answer's, and so is its view:
     walked again where the provider changes the request's shape (direct OpenAI reasoning sends the longer custom
-    ladder, ``context_measurement._request_shapes``); otherwise the walk it has holds that view already. 15.11.2026 (Astra):
+    ladder, ``context_measurement._request_shapes``; the person's own server is sent its local copy,
+    ``context_measurement.sends_local_copy``); otherwise the walk it has holds that view already (#4620). 15.11.2026 (Astra):
     the engine's walk stayed for direct OpenAI, 496 tokens of memory where its own fit holds 16,895."""
     from ouroboros import context_fit as cf, memory_view as mv
     from tests import _memory_view_synthetic as syn
@@ -509,7 +527,8 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
     monkeypatch.setattr(cf, "_view_projections", lambda *a, **kw: walked.append(kw["provider"]) or walk(*a, **kw))
 
     def stated(provider):
-        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": "fixture-fp"}},
+        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": "fixture-fp"},
+                 **({"base_url": "http://127.0.0.1:8080/v1"} if provider == "openai-compatible" else {})},
                 ce.CapabilityEvidence(window, "confirmed", "metadata", "fixture-route"))
 
     def question(_task, **_kw):  # the engine when the build asks; Settings moved by the usual point
@@ -526,6 +545,68 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
     assert (plan.provider, plan.initial_mode, plan.start) == (fresh.provider, fresh.initial_mode, fresh.start)
     for mode in ("max", "low", "nano"):
         assert plan.projection(mode).system_content_json == fresh.projection(mode).system_content_json, mode
+
+
+@pytest.mark.parametrize("late,proven,walks", [(("openrouter", "a"), True, 2), (("claudexor", "b"), True, 2),
+                                               (("openrouter", "a"), False, 1)],
+                         ids=["provider-moved", "account-moved", "same-admission"])
+def test_a_cold_required_book_is_checked_against_what_the_late_answer_admits(tmp_path, monkeypatch, late, proven,
+                                                                             walks):
+    """A cold return (its saved work carries no messages) checks the directly required handbook against what the
+    chosen mode's record admits (``WindowRecord.admitted``): its limits and the reply floor charged to its total
+    (``WindowRecord.admitted_floor``). The engine's early answer states a total of 85,000 by metadata, the floor
+    charged (76,808 admitted in Low); by the usual point Main moved to OpenRouter or to another engine account, whose
+    saved refusal proves the same total holds the reply, the whole reserve charged (19,464). The same limits admit
+    differently, so the late answer walks again and refuses the 40,012-token handbook as a start on it does; without
+    that refusal both admit alike and the walk it has stands. Astra on #4649, 01.12.2026: the late plan kept the early
+    answer's book check (the provider in #4571's key covered only the provider move, by accident)."""
+    from ouroboros import context_fit as cf, held_notes, memory_view as mv
+    from ouroboros.context_window import record_observation
+    from tests import _memory_view_synthetic as syn
+
+    window, task = 85_000, {"id": "late", "chat_id": 1}
+    snap = syn.snapshot(room_facts=syn.room("1", lane2=100), conversations=[], story=syn.pages(10, 2_000))
+    cold = held_notes.restored_capture({"messages": [{"role": "assistant", "content": "Continue."}]})  # no held heads
+    core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "Handbook. " * 16_000,
+                          "Identity", "Facts", json.dumps("Assignment. " + "Retained evidence. " * 1_000),
+                          memory_view_json=mv.snapshot_json(snap), development_required=True, held_note_resume=cold)
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
+    if proven:
+        record_observation(tmp_path, "-".join(late), refused=window, basis="provider_stated")
+    asked, walked, walk = [], [], cf._view_projections
+    monkeypatch.setattr(cf, "_view_projections", lambda *a, **kw: walked.append(kw["provider"]) or walk(*a, **kw))
+
+    def stated(provider, account):
+        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": account}},
+                ce.CapabilityEvidence(window, "confirmed", ce.SOURCE_PROVIDER_METADATA, f"{provider}-{account}"))
+
+    def question(_task, **_kw):  # the engine when the build asks; Main moved by the usual point
+        asked.append(late if asked else ("claudexor", "a"))
+        return stated(*asked[-1])
+
+    def start(resolver):  # the plan, or the refusal a start on that answer meets
+        try:
+            return cf.build_context_fit_plan(None, core, task, preferred_mode="max", route_resolver=resolver)
+        except cf.MinimumViewUnfit as refusal:
+            return refusal
+
+    early, moved = (cf.route_window(*stated(*answer), "max")[-1] for answer in (("claudexor", "a"), late))
+    book = core.required_book_tokens()
+    assert (early.input, early.total.tokens, early.total.kind) == (moved.input, moved.total.tokens, moved.total.kind)
+    assert (moved.admitted < book < early.admitted) if proven else (book < moved.admitted == early.admitted)
+    guarded = start(cf.RouteQuestion(task, question))
+    assert asked == [("claudexor", "a"), late] and walked == ["claudexor", late[0]][:walks]
+    direct = start(lambda *_a, **_kw: stated(*late))  # the late answer from the start
+    if proven:
+        assert isinstance(direct, cf.MinimumViewUnfit) and "directly required handbook" in str(direct)
+        assert isinstance(guarded, cf.MinimumViewUnfit) and str(guarded) == str(direct)
+        assert guarded.required_book_tokens == direct.required_book_tokens == book
+    else:
+        assert (guarded.provider, guarded.initial_mode, guarded.start) == (direct.provider, direct.initial_mode, direct.start)
+        for mode in ("max", "low", "nano"):
+            assert guarded.projection(mode).system_content_json == direct.projection(mode).system_content_json, mode
 
 
 def test_the_memory_view_receipt_names_the_kind_and_age_of_its_window_evidence(tmp_path, monkeypatch, catalog):

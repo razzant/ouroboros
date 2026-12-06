@@ -223,8 +223,11 @@ def test_a_wait_card_switch_sends_the_list_fitted_to_the_chosen_routes_ceiling(m
     from tests.test_route_tool_schema_limit import PINNED, _catalog, _names
 
     ctx = main_call[0]
-    ctx.tool_schemas[:] = _catalog(129)  # extras first, then core and meta
-    catalog = _names(ctx.tool_schemas)
+    # A route switch reselects from the registry; keep its full catalog independent of the fitted send.
+    available = _catalog(129)  # extras first, then core and meta
+    ctx.tools.schemas = lambda: deepcopy(available)
+    ctx.tool_schemas[:] = ctx.tools.schemas()
+    catalog = _names(available)
     physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
     with ua.bind_physical_attempt_context(physical):
         prepared = _reprepare_waiting_main(ctx, {"messages": deepcopy(ctx.messages), "model": destination,
@@ -235,6 +238,44 @@ def test_a_wait_card_switch_sends_the_list_fitted_to_the_chosen_routes_ceiling(m
     assert ("and enable_tools loads one" in str(prepared.kwargs["messages"])) is notice  # a selector Main can call
     last_extra = catalog[-len(PINNED) - 1]
     assert sent == ([name for name in catalog if name != last_extra] if ceiling else catalog)
+
+
+@pytest.mark.parametrize(("carried", "explicit", "planned", "asked"), [
+    (131_072, None, 0, 65_536),  # the earlier route's raise does not reach a route that plans none
+    (65_536, None, 131_072, 131_072),  # a route whose measurement proves the room asks its own raise
+    (65_536, 65_536, 131_072, 65_536),  # an explicit cap (a strict-shrink retry's) survives the switch
+])
+def test_a_switched_send_asks_the_reply_its_new_route_plans(main_call, monkeypatch, carried, explicit, planned, asked):
+    """#4522 review (Carbon A1, Astra): a model-wait switch measures the new route and asks the reply that measurement
+    plans; only an explicit caller cap is carried through the switch."""
+    from ouroboros import context_measurement
+
+    ctx = main_call[0]
+    monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens", property(lambda _self: planned))
+    physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
+    with ua.bind_physical_attempt_context(physical):
+        prepared = _reprepare_waiting_main(ctx, {"messages": deepcopy(ctx.messages), "model": MODEL, "model_role": "main",
+                                                "tools": deepcopy(ctx.tool_schemas), "max_tokens": carried}, explicit)
+    assert prepared.kwargs["max_tokens"] == asked
+
+
+def test_a_repaired_native_send_reserves_the_ask_its_preparation_made(main_call, monkeypatch):
+    """#4522 review wave 2 (Astra): a Claudexor account repair rebuilds the call; its invocation reserves the
+    reprepared route's ask, not the first route's planned raise (Nano admission with a book charges that reserve)."""
+    from ouroboros import context_measurement, llm_claudexor
+
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    gateway.results = [_failed("invalid_continuation", ROUTE_B), result(route=ROUTE_B)]
+    gateway.dispatch = ["not_started", "response_received"]
+    planned = iter([131_072])  # the first route's measurement plans a raise; the repaired one plans none
+    monkeypatch.setattr(context_measurement.MainFitMeasurement, "raised_reply_tokens",
+                        property(lambda _self: next(planned, 0)))
+    reserved, accounted = [], llm_claudexor._accounted_request
+    monkeypatch.setattr(llm_claudexor, "_accounted_request",
+                        lambda invocation: reserved.append(invocation.output_reserve) or accounted(invocation))
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer["content"] == result()["message"]["content"]
+    assert reserved == [131_072, 65_536]
 
 
 def test_processing_repair_does_not_authorize_native_source_reset(main_call, monkeypatch):
@@ -606,8 +647,8 @@ def test_live_owner_wait_reprojects_affinity(main_call, monkeypatch, destination
 
     reprepare = loop_model_call._reprepare_waiting_main
 
-    def observed_reprepare(call, values):
-        answer = reprepare(call, values)
+    def observed_reprepare(call, values, *carried):
+        answer = reprepare(call, values, *carried)
         prepared.append(
             {
                 "model": answer.kwargs["model"],

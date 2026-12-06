@@ -683,10 +683,12 @@ def test_an_unreadable_store_keeps_the_answers_shape(tmp_path, monkeypatch):
 
 def test_unreadable_room_authority_is_unavailable_never_no_match(tmp_path, monkeypatch):
     """Which saved messages a room shows is its rule's: the Project registry and the bindings that move a work's words
-    into its Project. Unreadable, a search cannot say what the room holds: 503 ``history_source_unavailable`` (the
-    surface's "could not be searched"), never a read that reached the beginning with no match. A continuation keeps
-    its cursor, and goes on where it was once they read again."""
-    from ouroboros.projects_registry import _bindings_path, _registry_path
+    into its Project. Unreadable, a search cannot say what the room holds: a 503 with the source's typed reason
+    (``history_source_unavailable``, the surface's "could not be searched", for the registry; ``migrating`` for
+    bindings whose import the store records as failed), never a read that reached the beginning with no match. A
+    continuation keeps its cursor, and goes on where it was once they read again."""
+    from ouroboros.projects_registry import _registry_path
+    from tests._bindings import break_bindings, heal_bindings
 
     project = create_project(tmp_path, "authority-room", name="Authority room")
     bind_task_to_project(tmp_path, "bound-work", project["id"], origin={"absent": "system"})
@@ -696,15 +698,19 @@ def test_unreadable_room_authority_is_unavailable_never_no_match(tmp_path, monke
     monkeypatch.setattr(chat_search, "_SCAN_ROWS", 5)
     first = _found(tmp_path, chat_id=room, q="heron")
     assert _texts(first) == [f"heron {index}" for index in range(11, 6, -1)] and first["has_more"]
-    for path in (_bindings_path(tmp_path), _registry_path(tmp_path)):
-        healthy = path.read_bytes()
-        path.write_text("{not json", encoding="utf-8")
+    registry = _registry_path(tmp_path)
+    healthy = registry.read_bytes()
+    faults = (("bindings", "migrating", lambda: break_bindings(tmp_path), lambda: heal_bindings(tmp_path)),
+              ("registry", "history_source_unavailable", lambda: registry.write_text("{not json", encoding="utf-8"),
+               lambda: registry.write_bytes(healthy)))
+    for source, reason, damage, repair in faults:
+        damage()
         for chat_id, cursor in ((room, None), (room, first["next_cursor"]), (1, None)):
             code, body = _search(tmp_path, chat_id=chat_id, q="heron", **({"cursor": cursor} if cursor else {}))
             assert (code, body.get("reason_code"), body["candidates"], body["searched"]["beginning"]) == (
-                503, "history_source_unavailable", [], False), (path.name, chat_id, body)
+                503, reason, [], False), (source, chat_id, body)
             assert (body["has_more"], body["next_cursor"]) == (bool(cursor), cursor), "the same request can be repeated"
-        path.write_bytes(healthy)
+        repair()
     second = _found(tmp_path, chat_id=room, q="heron", cursor=first["next_cursor"])
     assert _texts(second) == [f"heron {index}" for index in range(6, 1, -1)], "the continuation goes on where it was"
 

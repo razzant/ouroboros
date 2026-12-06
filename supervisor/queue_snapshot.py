@@ -60,20 +60,19 @@ _RESTORED: set = set()
 _RESTORING: dict = {}
 
 
-def _keeps_saved_queue(path: Any, *held: Any, require_readable: bool = False) -> bool:
+def _keeps_saved_queue(path: Any, *held: Any, require_readable: bool = False, receipts: bool = False) -> bool:
     """Whether a publication from this process must leave the snapshot on disk as it is: another
     thread is restoring it now, or the process holds no work at all and neither restored nor
-    published that snapshot, which still names pending or running rows. That is the previous
-    generation's saved queue (any publication during the boot: a stop, Update or Rollback, a boot
-    without a provider); an empty or partial write would erase saved Pauses it carries, and Resume
-    would then find nothing to resume."""
-    decision = _saved_queue_decision(path)
-    if decision is not None:
+    published that snapshot, which still names pending or running rows (or, for ``receipts``, an
+    unwritten park Activity receipt). That is the previous generation's saved queue (any publication
+    during the boot: a stop, Update or Rollback, a boot without a provider); an empty or partial write
+    would erase saved Pauses it carries, and Resume would then find nothing to resume."""
+    if (decision := _saved_queue_decision(path)) is not None:
         return decision
-    return not any(held) and snapshot_names_work(path, require_readable=require_readable)
+    return not any(held) and snapshot_names_work(path, require_readable=require_readable, receipts=receipts)
 
 
-def snapshot_names_work(path: Any, *, require_readable: bool = False) -> bool:
+def snapshot_names_work(path: Any, *, require_readable: bool = False, receipts: bool = False) -> bool:
     """The on-disk part of the custody decision, independent of the observer process."""
     try:
         saved = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
@@ -86,7 +85,8 @@ def snapshot_names_work(path: Any, *, require_readable: bool = False) -> bool:
     if require_readable and not (isinstance(saved, dict) and all(
             isinstance(saved.get(lane), list) for lane in ("pending", "running"))):
         raise ValueError("could not establish the saved pending and running queues")
-    return isinstance(saved, dict) and bool(saved.get("pending") or saved.get("running"))
+    return isinstance(saved, dict) and bool(saved.get("pending") or saved.get("running")
+                                            or (receipts and saved.get("park_activity")))
 
 
 def _saved_queue_decision(path: Any) -> bool | None:
@@ -105,11 +105,13 @@ def saved_queue_decision() -> bool | None:
     return _saved_queue_decision(_queue().QUEUE_SNAPSHOT_PATH)
 
 
-def saved_queue_unowned(*, require_readable: bool = False) -> bool:
+def saved_queue_unowned(*, require_readable: bool = False, receipts: bool = False) -> bool:
     """Whether the saved queue snapshot still names work this process has not taken into custody (no
     finished restore of it, no publication of its own). Readers proving absence require a readable
-    snapshot or an observed missing file. Publication keeps its existing best-effort policy."""
-    return _keeps_saved_queue(_queue().QUEUE_SNAPSHOT_PATH, require_readable=require_readable)
+    snapshot or an observed missing file. Publication keeps its existing best-effort policy. ``receipts``:
+    a caller about to publish a row of its own also keeps a snapshot whose only debt is park Activity
+    (never live work: readiness and the other readers ask without it)."""
+    return _keeps_saved_queue(_queue().QUEUE_SNAPSHOT_PATH, require_readable=require_readable, receipts=receipts)
 
 
 def __getattr__(name: str):
@@ -168,7 +170,7 @@ _PENDING_FIELDS = (
     'reasoning_effort', 'effort_level', 'effort_requested', 'effort_source',
     'capability_delta', 'task_group_id', 'task_group', 'subagent_envelope',
     'configured_subagent', 'memory_mode', 'drive_root', 'parent_cognitive_route',
-    'subagent_availability', 'child_drive_root', 'budget_drive_root', 'task_constraint',
+    'subagent_availability', 'child_drive_root', 'budget_drive_root', 'task_constraint', 'executor_ref',
     'predecessor_authority_source', 'metadata', 'origin_message_ref', 'origin_message_text', 'admission_author',
     '_skip_post_task_synthesis',
     'image_source_ref', 'image_mime', 'image_caption',
@@ -273,6 +275,21 @@ def _fence_snapshot_running_rows(rows: Any, *, restored_ids: "set[str]") -> "lis
     return fenced
 
 
+def _owe_remote_stops(root) -> None:
+    """A Panic boot's remote step: nothing without a remote engine connection or recorded remote work; else the owed
+    stops are recorded durably, and a failure here is retried by boot's receipt step (``worker_chat_lane``)."""
+    from ouroboros.delegate_recovery import remote_engines_named
+
+    if not remote_engines_named(root):
+        return
+    try:
+        from ouroboros.remote_stops import record_owed_stops
+
+        record_owed_stops(root)
+    except Exception:
+        log.error("Panic's owed remote stops were not recorded at restore; boot's receipt step retries.", exc_info=True)
+
+
 def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stale: bool, certified: bool = True,
                              direct_caught: "list[str]" = (), handoffs: Optional[dict] = None, door=None,
                              strict: bool = False) -> tuple:
@@ -312,6 +329,8 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     from ouroboros.delegate_recovery import boot_door
     door = boot_door(_queue().DRIVE_ROOT) if door is None else door
     owner_restart, panicked = door == "owner_restart", door == "panic"
+    if panicked:  # before any work is restored: remote work owes its stop (``remote_stops``)
+        _owe_remote_stops(_queue().DRIVE_ROOT)
     sleep_hold_reason = HOLD_PANIC if panicked else HOLD_OWNER_RESTART if owner_restart else HOLD_SAVED_SLEEP_RECOVERY
     transaction = {} if panicked else fresh_return_transaction(_queue().DRIVE_ROOT)
     returning_queue = set(transaction.get("queue_ids") or []) | set(transaction.get("return_ids") or [])
@@ -363,7 +382,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                       or wait.get("task_attempt") or 1)
         record: dict = {
             "id": task_id, "type": "task", "chat_id": stored.get("chat_id"), "_is_direct_chat": True,
-            "root_task_id": task_id, "depth": 0, **(pause.get("park_task") or {}), **carried_basis(stored), "_attempt": attempt,
+            "root_task_id": task_id, "depth": 0, **(stored.get("park_task") or pause.get("park_task") or {}), **carried_basis(stored), "_attempt": attempt,
         }
         for key in ("origin_message_ref", "origin_message_text", "metadata", "project_id", "tool_profile", "detached_at",
                     "detached_by", "task_contract", "title", "suggested_name", "text", "budget_drive_root"):
@@ -513,17 +532,21 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
             elif owner_restart and (never_started(task) and schedule_replay or recheck):
                 row = hold_for_owner_restart(dict(task), _queue().DRIVE_ROOT)
             elif (owner_restart and (not schedule_replay or not never_started(task))
-                  or (dispatch == "possible" or verdict == "possible") and not project_hold):
+                  or (dispatch == "possible" or verdict == "possible") and not project_hold and (
+                      not schedule_replay or (saved_refusal := saved_step_refusal(task, _queue().DRIVE_ROOT)))):
                 row = dict(task)  # a committed mark under a stale snapshot is held as visibly as its own
+                if (not transaction and stop_door == "app_stop"
+                        and saved_refusal in {"resume_evidence_unavailable", "saved_work_unverified"}):
+                    # Keep the ordinary exit beside its refusal; Resume must verify the source and attempt again.
+                    hold_stopped_queue(row, _queue().DRIVE_ROOT, stop_door, proof=returned)
                 basis = saved_refusal or (schedule_refusal_basis(verdict) if not schedule_replay else "dispatch_unconfirmed")
-                hold_budget_row(row, reason="dispatch_outcome_unknown",
-                                extra={"refusal_basis": basis},
+                hold_budget_row(row, reason="dispatch_outcome_unknown", extra={"refusal_basis": basis},
                                 result_root=_queue().DRIVE_ROOT)
             elif not project_hold and not schedule_replay:
                 continue  # settled, contended or unprovable: the occurrence reconcile owns it
             elif saved_or_accepted or recheck:
-                # Quit/crash retain ALL accepted work for explicit Resume (#1563).
-                # Project verification is independent: healing it cannot release
+                # Quit/crash retain ALL accepted work for explicit Resume (#1563), a saved step whose next attempt
+                # never launched at any snapshot age. Project verification is independent: healing it cannot release
                 # the owner's application-stop hold, even for a fresh snapshot.
                 row = hold_stopped_queue(dict(task), _queue().DRIVE_ROOT, stop_door, proof=returned,
                                          persist_result=returned is not None)
@@ -968,8 +991,9 @@ def _publish_restored():
     from supervisor.restart_retention import publish_pending_parks
     with _queue()._queue_lock:
         for task in _queue().PENDING:
-            if task.get("_budget_pause") and not task.get("_park_confirmation"):
-                task["_park_confirmation"] = "restart_during_pausing"
+            if (task.get("_budget_pause") or {}).get("exact_continuation") and not task.get("_park_confirmation"):
+                # Old snapshots can lack a receipt. A probe is never exported as one.
+                task["_park_confirmation"] = {"source": None}
     if not publish_pending_parks(_queue(), "queue_restored"):
         _queue().persist_queue_snapshot(reason="queue_restored")
 
@@ -979,6 +1003,9 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         from ouroboros.queue_observation import load_queue_document, queue_stamp
         snap = load_queue_document(_queue().DRIVE_ROOT, fresh=True)  # restore mutates what it reads
         normalized = normalize_for_restore(snap, _queue().DRIVE_ROOT)
+        from supervisor.queue_publication import restore_park_activity
+
+        activity_restored = restore_park_activity(snap.get("park_activity"))
         # An unreadable snapshot (its marker reads as empty) names no queue row; a direct root queue init's
         # handover names as caught still restores, over an empty, stale queue (the gate below).
         unread = bool(snap.get("_snapshot_invalid") or snap.get("_snapshot_missing"))
@@ -1055,7 +1082,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
                 sweep_orphaned_budget_fences(_queue().PENDING, _queue().BUDGET_ROOT_FENCES, _queue().DRIVE_ROOT)
         if not unread:
             _RESTORED.add(key)
-        if changed or normalized:
+        if changed or normalized or activity_restored:
             _publish_restored()
         return restored
     except Exception:

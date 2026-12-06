@@ -144,9 +144,11 @@ def _carried_beside_origin(corpus: Any, origin_ref: Any, origin_text: Any, *, ty
     opening). Every other row stays whole under its own source, time and identity: a different message of equal
     words, a row whose relation to the origin the record cannot tell, and a neighbour that carries only files.
     The fold reads what this request renders and decides words alone: which files a work was given stays with
-    ``mark_context_files`` and staging, whose older id fallback is not an identity here."""
+    ``mark_context_files`` and staging, whose older id fallback is not an identity here. A row kept is told by its
+    recorded identity and shown as the host reads it (``answer_facts.unrecorded_entry_input``: a form kept as words
+    without its typed fields is data, its card, values and files whole)."""
     from ouroboros.owner_words import _card_input_row, _opening, _same_corpus_source  # D03->D17 is lazy-only
-    from ouroboros.answer_facts import OWNER_CARD_INPUT
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, unrecorded_entry_input
 
     origin = origin_ref if isinstance(origin_ref, Mapping) else {}
     shown = origin_text if isinstance(origin_text, str) and origin_text else None
@@ -160,21 +162,34 @@ def _carried_beside_origin(corpus: Any, origin_ref: Any, origin_text: Any, *, ty
         named = any(row.get(key) for key in ("row_sha256", "client_message_id", "msg_id"))
         opening = bool(origin) and (_same_corpus_source(row, origin) if named
                                     else _opening(row, origin, first=index == 0))
+        row = unrecorded_entry_input(row)
         if opening and _card_input_row(row):
             if (typed_opening and row.get("row_sha256") and row["row_sha256"] == origin.get("row_sha256")
-                    and row["source"] == OWNER_CARD_INPUT and typed_opening["source"] != OWNER_CARD_INPUT):
+                    and row.get("source") == OWNER_CARD_INPUT and typed_opening["source"] != OWNER_CARD_INPUT):
                 continue
-            kept.append(copy.deepcopy(dict(row)))  # equal words do not cover a card's typed evidence
+            kept.append(copy.deepcopy(row))  # equal words do not cover a card's typed evidence
             continue
         if opening and typed_opening:
             continue  # the shown typed opening supersedes its own display-only corpus copy
         if opening and (not words or (shown is not None and row.get("content") == shown)):
             continue
-        kept.append(copy.deepcopy(dict(row)))
+        kept.append(copy.deepcopy(row))
     return kept
 
 
-def project_main_task_authority(task: Mapping[str, Any]) -> Dict[str, Any]:
+def _beside_printed(brief: Dict[str, Any], owner_rows: Any) -> Dict[str, Any]:
+    """A brief beside the rows of my human's words its own request's view printed (``owner_rows``, the list that
+    rendering took: ``owner_relay.task_words_text``'s ``rendered``): an opening one of them prints whole under its
+    physical row points there, as a work order's brief does (``delegated_owner_projection.project_authority``).
+    Without such rows (a view printing none, another builder) or that proof, the brief keeps its text."""
+    if not owner_rows:
+        return brief
+    from ouroboros.delegated_owner_projection import project_authority  # D03->D07 is lazy-only
+
+    return project_authority(brief, owner_rows)
+
+
+def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = None) -> Dict[str, Any]:
     """Build the provider-only authority section without mutating ``task``.
 
     The materialized predecessor (the brief) appears once, at the top level; an
@@ -186,12 +201,14 @@ def project_main_task_authority(task: Mapping[str, Any]) -> Dict[str, Any]:
     contract's own normalization to both sides (``_assignment_form``): a task
     text ending in a line break (a wake's rendered template) is still the one
     assignment. The context needs none, since the contract keeps it verbatim.
+    ``owner_rows``: the rows of my human's words the same request's view printed
+    (``_beside_printed``); a brief's opening printed whole there is not repeated.
     """
     projection: Dict[str, Any] = {}
     predecessor = task.get("predecessor_authority")
     contract = task.get("task_contract")
     if isinstance(predecessor, Mapping) and predecessor:
-        projection["predecessor_authority"] = project_helper_predecessor_authority(predecessor)
+        projection["predecessor_authority"] = _beside_printed(project_helper_predecessor_authority(predecessor), owner_rows)
     if isinstance(contract, Mapping):
         projected_contract = copy.deepcopy(dict(contract))
         nested = projected_contract.get("predecessor_authority")
@@ -199,7 +216,8 @@ def project_main_task_authority(task: Mapping[str, Any]) -> Dict[str, Any]:
                 and _authority_identity(nested) == _authority_identity(predecessor)):
             projected_contract.pop("predecessor_authority", None)
         elif isinstance(nested, Mapping):
-            projected_contract["predecessor_authority"] = project_helper_predecessor_authority(nested)
+            projected_contract["predecessor_authority"] = _beside_printed(project_helper_predecessor_authority(nested),
+                                                                          owner_rows)
         objective = projected_contract.get("objective")
         if (isinstance(objective, str) and _assignment_form(objective)
                 and _assignment_form(objective) == _assignment_form(task.get("text"))):

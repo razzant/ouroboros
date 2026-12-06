@@ -11,7 +11,7 @@
  */
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, formatMsgTime, observedTerminalDate, terminalTimeNote } from './utils.js';
 import { isTerminalTaskDetail, reasonCodesNote, taskDoneIsTerminal, taskPresentation, taskReasonCodes, taskReasonDetail, taskTerminalPhase } from './log_events.js';
-import { fmt } from './i18n.js';
+import { fmt, tr } from './i18n.js';
 import { outcomeTone } from './task_phase_chip.js';
 import { attemptOf, ownsClosingSentence } from './settled_card.js';
 
@@ -20,14 +20,36 @@ export function admittedSuccessor(row) {
     return String(admitted(row?.continued_by) || admitted(row?.continuation_offer) || '').trim();
 }
 
-/** Fold one row's facts into a task's episode: when its attempt started, when and how it ended. */
-// The subject inside the host's own "Continue: <subject>" title; "" for any other name.
-function continuedSubject(name) {
-    const text = String(name || '');
-    const subject = text.replace(/^(?:Continue: *)+/, '').trim();
-    return subject !== text.trim() ? subject : '';
+/** A name without the host's own "Continue: " prefixes, however many (project_naming.without_continue, its twin: its
+ *  pattern is pinned to the Python constant). */
+function withoutContinue(name) {
+    const text = String(name || '').trimStart();
+    return text.replace(/^(?:Continue: *)+/, '').trim();
 }
 
+/** A queued or live run's name on a row. A continuation, by its typed facts (the stamp its admission wrote, or a census
+ *  work whose live episode is a later one), is named as its work is (the census's newest name, else the stamped one),
+ *  never by the host's "Continue: " prefix; a continuation of a work nobody named yet says so: the host names such a
+ *  work by its own id (the work's name is its `work_id`), never a guess from the shape of a name. Any other run is
+ *  named by its own name as written: an author's "Continue: …" is theirs. */
+export function continuedRunName(task, work = null) {
+    const stamped = task?.metadata?.continuation;
+    const facts = stamped && typeof stamped === 'object' ? stamped : {};
+    const continued = Boolean(facts.work_id) || Boolean(work?.work_id && work.episode?.task_id && work.episode.task_id !== work.work_id);
+    const own = String(task?.suggested_name || task?.title || '').trim();
+    if (!continued) return own;
+    const shown = withoutContinue(work?.name || facts.work_name || own);
+    const workId = String(work?.work_id || facts.work_id || '');
+    return workId && shown === workId ? tr('activity.continued_unnamed', 'Continued task, not named yet') : shown;
+}
+
+// The subject inside the host's own "Continue: <subject>" title; "" for any other name.
+function continuedSubject(name) {
+    const subject = withoutContinue(name);
+    return subject !== String(name || '').trim() ? subject : '';
+}
+
+/** Fold one row's facts into a task's episode: when its attempt started, when and how it ended. */
 export function noteEpisodeFacts(previous = {}, row = {}) {
     const attempt = attemptOf(row);
     if (previous.attempt != null && (attempt == null || attempt < previous.attempt)) return previous;

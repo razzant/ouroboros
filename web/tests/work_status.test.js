@@ -15,6 +15,7 @@ import {
     censusTaskPhase, desiredLiveCardPhase, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
+import { clockTime } from '../modules/utils.js';
 import { summarizeRoom } from '../modules/project_activity.js';
 import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
@@ -32,6 +33,9 @@ const work = (name, index = 0) => structuredClone(CASES[name].works[index]);
 const stateOf = (name, chatId = 42, extra = {}) => reconcileWorkState(emptyWorkState(), body(name, extra), chatId);
 // The owner's press as the fixture's fences record it, in the viewer's clock (the press time, never a restamped one).
 const PRESSED = clock('2026-10-17T15:00:00Z');
+// A work's name inside a sentence: in the product's quotes, set apart in its own direction (U+2068 … U+2069).
+const quoted = (name) => `“\u2068${name}\u2069”`;
+const NOTES = quoted('Draft the release notes');
 
 test('the room says one short word for every activity, transition and exact call', () => {
     const words = {
@@ -509,16 +513,16 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     assert.equal(reasonText(SERVER_SLEEPS.unrecorded), 'Sleeping until it is woken', 'a record without a selection');
     const at = '2026-10-17T18:05:00+00:00';
     assert.equal(reasonText(SERVER_SLEEPS.every_kind), 'Sleeping until all 2 tasks it chose finish or its external run '
-        + `finishes or a service it started stops or a reviewer answers or Draft the release notes writes or ${clock(at)}`);
+        + `finishes or a service it started stops or a reviewer answers or ${NOTES} writes or ${clock(at)}`);
     // A time alone also wakes on any message; the task it names, chosen as its sender too, finishes or writes.
     assert.equal(reasonText(SERVER_SLEEPS.time), `Sleeping until a message arrives or ${clock(at)}`);
     assert.equal(reasonText(SERVER_SLEEPS.time_only), `Sleeping until ${clock(at)}`);
-    assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), 'Sleeping until Draft the release notes finishes or writes');
+    assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Sleeping until ${NOTES} finishes or writes`);
     assert.equal(reasonText(SERVER_SLEEPS.task_and_sender_and_time),
-        `Sleeping until Draft the release notes finishes or writes or ${clock(at)}`);
+        `Sleeping until ${NOTES} finishes or writes or ${clock(at)}`);
     // The chosen helper by its census name, never its id; what still runs beside it stays its own fact.
     assert.equal(workLine(work('sleeping_on_named_helper')),
-        'Sleeping until Draft the release notes finishes or writes · 1 subagent still working');
+        `Sleeping until ${NOTES} finishes or writes · 1 subagent still working`);
     assert.equal(workLine(work('sleeping_until_time')), `Sleeping until a message arrives or ${clock(at)}`);
     assert.ok(!workLine(work('sleeping_on_named_helper')).includes('sn-c'));
     // A clause this client does not know, or a time it cannot read, keeps the server's sentence whole.
@@ -529,15 +533,26 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'Sleeping until {what}': { text: 'Спит, пока {what}' },
-            '{name} finishes': { text: 'не закончится {name}' },
+            '“{name}” finishes': { text: 'не закончится «{name}»' },
             '{a} or {b}': { text: '{a} или {b}' },
             [CODE_PREFIX + 'work.sleep.reviewer']: { text: 'не ответит ревьюер' } } });
-        // A translation keeps the name as written; a clause it lacks stays the server's English until translated.
-        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока не закончится Draft the release notes');
+        // A translation keeps the name as written and its own quotes; a clause it lacks stays the server's English.
+        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока не закончится «\u2068Draft the release notes\u2069»');
         assert.equal(reasonText(SERVER_SLEEPS.reviewer), 'Спит, пока не ответит ревьюер');
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится Draft the release notes или ${clock(at)}`);
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), 'Спит, пока Draft the release notes finishes or writes');
+        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится «\u2068Draft the release notes\u2069» или ${clock(at)}`);
+        assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Спит, пока ${NOTES} finishes or writes`);
     } finally { applyPayload(prior); }
+});
+
+test('a work named inside a waiting sentence stands in the product\'s quotes and in its own direction, whatever its script', () => {
+    // Owner 27.11.2026: a title in another language never breaks the sentence around it (gateway/work_status.py, the twin).
+    for (const name of ['Подготовить релиз', 'إعداد ملاحظات الإصدار', 'Release «7.12» notes']) {
+        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task', name }, { kind: 'sender', name }] });
+        assert.equal(said, `Sleeping until ${quoted(name)} finishes or ${quoted(name)} writes`, name);
+        assert.equal(reasonText({ code: 'queued', text: 'x', behind: { task_id: 'h', name } }), `behind ${quoted(name)}`, name);
+    }
+    const counted = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'tasks', count: 3 }] });
+    assert.doesNotMatch(counted, /[“”\u2068\u2069]/, 'a clause without a name adds neither');
 });
 
 test('a queued work says the work it stands behind by its name; its details give that id and the lane', () => {
@@ -546,17 +561,17 @@ test('a queued work says the work it stands behind by its name; its details give
     const folder = work('queued_behind_folder', 1);
     for (const queued of [project, folder]) {
         assert.equal(queued.activity, 'queued');
-        assert.equal(workRowView(queued).secondary, 'behind “Add Ollama support”');
+        assert.equal(workRowView(queued).secondary, `behind ${quoted('Add Ollama support')}`);
         assert.ok(!workRowView(queued).secondary.includes('qh'), 'never by its id');
     }
     assert.equal(behindWords(project), 'qh keeps its Project');
     assert.equal(behindWords(folder), 'qh keeps the folder /work/shared');
     // A retried holder and one whose queue row named nothing are named as their work reads in the list.
-    assert.equal(workRowView(work('queued_behind_retry', 1)).secondary, 'behind “Add Ollama support”');
-    assert.equal(workRowView(work('queued_behind_derived_name', 1)).secondary, 'behind “Add Ollama support”');
+    assert.equal(workRowView(work('queued_behind_retry', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
+    assert.equal(workRowView(work('queued_behind_derived_name', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
     // The message card's chip says the same line; its details give the id and the lane (no new control or style).
     assert.deepEqual([cardWorkView(project)?.secondary, cardWorkView(project)?.note],
-        ['behind “Add Ollama support”', 'qh keeps its Project']);
+        [`behind ${quoted('Add Ollama support')}`, 'qh keeps its Project']);
     assert.equal(cardWorkView(work('queued_behind_unlisted'))?.note, undefined, 'no holder, no details line');
     // A holder the census does not list, an older payload, a non-queued work: no claim, no details line.
     const unlisted = work('queued_behind_unlisted');
@@ -568,7 +583,7 @@ test('a queued work says the work it stands behind by its name; its details give
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'behind “{name}”': { text: 'за «{name}»' } } });
-        assert.equal(workRowView(project).secondary, 'за «Add Ollama support»', 'a translation keeps the name as written');
+        assert.equal(workRowView(project).secondary, 'за «\u2068Add Ollama support\u2069»', 'a translation keeps the name as written');
     } finally { applyPayload(prior); }
 });
 
@@ -1088,10 +1103,13 @@ test('helpers and external runs still working side by side are said once; either
 });
 
 test('the line\'s clock: the time today, the date as well on another day; seconds or an ISO instant; nothing without one', () => {
-    const time = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    // The chat's one compact clock (utils.js clockTime): the 24-hour day, whatever the device's own format, so a Pause's
+    // time reads as the sidebar row's time and its menu's do beside it.
+    const time = (date) => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
     const now = new Date();
     assert.equal(clock(now.getTime() / 1000), time(now));
     assert.equal(clock(now.toISOString()), time(now));
+    assert.equal(clock(now.toISOString()), clockTime(now.getTime()), 'the shared clock, not a second one');
     const earlier = new Date(now.getTime() - 3 * 86400000);
     assert.notEqual(clock(earlier.toISOString()), time(earlier), 'another day is never read as today');
     assert.ok(clock(earlier.toISOString()).includes(time(earlier)));
@@ -1148,7 +1166,6 @@ test('a refused Resume is dated history at the end of the line, its words in the
 });
 
 test('a refused Resume\'s words read in the install language by their exact text; a sentence the memory lacks stays English', () => {
-    const REFUSED = clock('2026-10-17T15:05:00Z');
     const prior = currentPayload();
     const attempt = (text) => ({ at: '2026-10-17T15:05:00Z', by: { actor: 'owner' }, error: 'e', text });
     try {
@@ -1156,6 +1173,9 @@ test('a refused Resume\'s words read in the install language by their exact text
             'Resume refused at {time}': { text: 'Resume отклонён в {time}' },
             'task h1 is queued to run': { text: 'задача h1 ждёт запуска' },
         } });
+        // Its time is the chat's one clock, which says a day in the interface language as the sentence around it is
+        // (utils.js clockTime), so it is read in that language too.
+        const REFUSED = clock('2026-10-17T15:05:00Z');
         assert.equal(resumeAttemptWords(attempt('task h1 is queued to run')), `Resume отклонён в ${REFUSED}: задача h1 ждёт запуска`);
         assert.equal(resumeAttemptWords(attempt('  task h2 is queued to run ')), `Resume отклонён в ${REFUSED}: task h2 is queued to run`);
         assert.equal(resumeAttemptWords(attempt('')), `Resume отклонён в ${REFUSED}`);

@@ -62,6 +62,9 @@ def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:
         text = str(value or "").strip()
         return str(pathlib.Path(text).resolve(strict=False)) if text else ""
 
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    executor_ref = (task.get("executor_ref") if isinstance(task.get("executor_ref"), dict) and task.get("executor_ref")
+                    else meta.get("executor_ref") if isinstance(meta.get("executor_ref"), dict) else {})
     return _canonical_hash({
         "task_id": str(task.get("id") or ""),
         "workspace_root": _root(task.get("workspace_root")),
@@ -69,7 +72,7 @@ def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:
         "drive_root": _root(task.get("drive_root")),
         "task_constraint": constraint,
         "task_contract": contract,
-        "executor_ref": task.get("executor_ref") if isinstance(task.get("executor_ref"), dict) else {},
+        "executor_ref": executor_ref,
     })
 
 
@@ -188,6 +191,27 @@ def boot_door(root) -> str:
     if installation_panic(root):
         return "panic"
     return "owner_restart" if pending_owner_restart(root) else ""
+
+
+def remote_engines_named(root: Any = None) -> bool:
+    """Whether this installation has remote engine work to attend to: a connection the raw setting names, else (a
+    removed last connection leaves its recorded work behind) current custody at ``root`` still holding a remote run,
+    start or model operation (``remote_stops.remote_holdings``; unreadable custody counts as holding one, unless the
+    installation never reached a remote engine: then nothing is read). A Panic boot of an installation with neither
+    opens nothing remote and reads no further than that."""
+    from ouroboros.settings_integrity import runtime_setting
+
+    raw = runtime_setting("OUROBOROS_ENGINE_CONNECTIONS", None)
+    if bool(raw) and str(raw).strip() not in ("[]", "null"):
+        return True
+    if root is None:
+        return False
+    from ouroboros.remote_stops import remote_holdings
+
+    try:
+        return remote_holdings(root)
+    except Exception:  # unknown is not "none": a stop Emergency Stop may owe is never skipped on a guess
+        return True
 
 
 def pending_owner_restart(root: Any) -> dict:
@@ -654,7 +678,10 @@ def _attach_only():
     return attach_only_gateway
 
 
-def _run_probe_error(drive: Any, run: Any) -> str:
+def _run_probe_error(drive: Any, run: Any, seen: Optional[dict] = None) -> str:
+    """Why an unsettled run's exact read on its own engine does not prove it, else "". ``seen`` (an adoption's)
+    receives an ended state that read observed of an ordinary run, validated as its own answer in its own store
+    (``recovered_cancel_detail``), as ``observed_state``: carried to the first receipt, never recorded or collected."""
     gateway = None
     try:  # the run's own engine (``execution_domain``): another engine's answer proves nothing about it
         from ouroboros import claudexor_daemon
@@ -693,6 +720,11 @@ def _run_probe_error(drive: Any, run: Any) -> str:
             if terminal in custody.TERMINAL_STATES and (observed.terminal_state != terminal or not observed.terminal_source):
                 return "terminal_unsaved"
             run.terminal_state, run.settled = observed.terminal_state, observed.settled
+        elif seen is not None and (state := str(custody.summary_of(detail).get("state") or "")) in custody.TERMINAL_STATES:
+            from ouroboros.delegate_resume import recovered_cancel_detail
+
+            if recovered_cancel_detail(gateway, run, detail):
+                seen["observed_state"] = state
         return ""
     except Exception as exc:
         return type(exc).__name__
@@ -733,7 +765,7 @@ def _successor_binding_mismatch(row: Mapping[str, Any], task: Mapping[str, Any])
         return "config_mismatch"
     if str(row.get("selected_subagent_id") or "") != str(snapshot.get("selected_subagent_id") or ""):
         return "actor_mismatch"
-    if str(row.get("work_order_fingerprint") or "") != work_order_fingerprint(task):
+    if not work_order_fingerprint(task, expected_sha=str(row.get("work_order_fingerprint") or "")):
         return "work_order_mismatch"
     return ""
 
@@ -880,7 +912,7 @@ def prepare_handoff(
                          "actor_binding_source": ("task_snapshot" if _selected_session(task)
                              and identity["selected_subagent_id"] == _selected_session(task).get("selected_subagent_id")
                              and identity["config_fingerprint"] == _selected_session(task).get("config_fingerprint")
-                             and identity["work_order_fingerprint"] == work_order_fingerprint(task) else "current_custody_holder"),
+                             and work_order_fingerprint(task, expected_sha=identity["work_order_fingerprint"]) else "current_custody_holder"),
                          "settled_terminal": not pending and candidate.settled,
                          "status": "reserved" if binding_valid else "refused",
                          **({} if binding_valid else {"veto_reason": "holder_binding_incomplete_or_foreign"})})
@@ -1221,7 +1253,11 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
     error = error or custody_error
     if error:
         return {**identity, "status": "deferred" if error == "custody_unreadable" else "refused", "reason": error}
-    if pending and not saved:
+    from ouroboros.delegate_accepted import APART, saved_start
+
+    said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
+    replayed = bool(pending) and not saved
+    if replayed:
         # No task row is substituted for this invocation's immutable saved binding.
         if problem := _adoption_problem(drive, row, task):
             return {**identity, "status": "refused", "reason": problem}
@@ -1250,8 +1286,15 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
                     "status": "refused" if fate.get("state") == "failed_definite" else "deferred",
                     "reason": "pending_recovery_definitely_refused" if fate.get("state") == "failed_definite" else "pending_recovery_deferred",
                     "detail": parsed}
-    if run is not None and not run.settled and not saved and _run_probe_error(drive, run):
-        return {**identity, "run_id": run.run_id, "status": "deferred", "reason": "run_unobserved"}
+        # Kept for the first receipt: its engine read, and the command it named that this run is not shown to be.
+        if run.run_id in (parsed.get("run_id"), (parsed.get("bound_elsewhere") or {}).get("run_id")):
+            said = {key: parsed[key] for key in ("lookup", *APART) if isinstance(parsed.get(key), dict)}
+    known = saved_start(drive, run.invocation_id, run.run_id) if run is not None else {}
+    apart = {key: known.pop(key) for key in APART if key in known}
+    said = said if replayed else apart
+    seen: dict = {}  # an end the probe's exact read below saw, for the first receipt (``_run_probe_error``)
+    if run is not None and not run.settled and not saved and _run_probe_error(drive, run, seen):
+        return {**identity, "run_id": run.run_id, "status": "deferred", "reason": "run_unobserved", **said}
     run_id = run.run_id if run is not None else ""
     if run_id:
         _restore_wait_checkpoint(drive, {**scoped, "run_id": run_id})
@@ -1265,9 +1308,10 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
     wake = (holder.get("pending_wake") or {}).get("payload") or {}
     return {"status": "adopted", "run_id": run_id, "cause": row.get("cause"),
             **({"liveness": "unobserved"} if saved else {}),
-            **({"settled": run.settled, "terminal_state": run.terminal_state} if run is not None else
+            **({"settled": run.settled, "terminal_state": run.terminal_state,  # the adopted run's own recorded end
+                **known, **seen} if run is not None else
                {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"]}),
-            **({"wake": wake} if wake else {})}
+            **said, **({"wake": wake} if wake else {})}
 
 
 def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:

@@ -9,6 +9,7 @@ import asyncio
 import base64
 import copy
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -33,7 +34,8 @@ RESUMPTIONS = {}
 RESUME_FIELDS = ('response', 'item', 'response_complete', 'native_response', 'completed_responses', 'last_done',
                  'text', 'calls', 'seen_calls', 'tool_results', 'caption_offsets',
                  'input_pending', 'input_final', 'input_boundary', 'output_pending', 'output_final', 'output_caption',
-                 'turn_busy', 'held_context', 'usage', 'interrupted', 'held_audio', 'prompt_peak', 'audio_growth', 'input_modalities')
+                 'turn_busy', 'held_context', 'usage', 'interrupted', 'held_audio', 'prompt_peak', 'audio_growth', 'input_modalities',
+                 'generated')
 INPUT_MODALITIES = frozenset({'text', 'audio', 'image', 'video'})
 
 # Google's prebuilt voices with the one-word style its speech docs give each
@@ -46,19 +48,37 @@ VOICES = tuple(CatalogVoice(name, f"{name} \u2014 {style}") for name, style in (
     ('Laomedeia', 'Upbeat'), ('Achernar', 'Soft'), ('Alnilam', 'Firm'), ('Schedar', 'Even'), ('Gacrux', 'Mature'),
     ('Pulcherrima', 'Forward'), ('Achird', 'Friendly'), ('Zubenelgenubi', 'Casual'), ('Vindemiatrix', 'Gentle'),
     ('Sadachbia', 'Lively'), ('Sadaltager', 'Knowledgeable'), ('Sulafat', 'Warm')))
-# Spoken turns held under a ~92k-token instruction once the session renews before ~2.5k
-# held audio tokens (18.10.2026); the endpoint documents a 131,072-token input. The
-# reserve is a planning margin for in-session growth.
-FACTS = RouteFacts(conversation_window_tokens=92_000, working_reserve_tokens=10_000, basis='provider',
-                   source='spoken retention held under a ~92k-token instruction, owner probes 2026-10-18; '
-                          '10k reserve is a planning margin; input 131,072 provider tokens documented at '
+# The provider's own eviction (contextWindowCompression) is a wire setting of this adapter, not the declared
+# window. Measured 27.11.2026 (spoken probes through this adapter, 20 sessions): spoken turns were lost from the
+# moment the prompt passed triggerTokens (at 92,000 when the trigger was the old window) and kept at 104-125k with
+# the trigger at 128,000 until growth crossed it; one call set up at 118.8k also lost them below the trigger (e01,
+# one of three). 129,060 was accepted and answered, ~142k refused at the first answer (close 1007); the documented
+# input is 131,072. The trigger sits under the accepted input; the sliding target is the trigger minus the 10,000
+# reserve (a choice, not a measured optimum). Both selections share these numbers.
+COMPRESSION_TRIGGER_TOKENS = 128_000
+COMPRESSION_TARGET_TOKENS = 118_000
+# The declared window sits a reserve under the trigger, never at it (a call admitted at the trigger would start on
+# the eviction line). On a calibrated route admission compares the setup, in estimated provider tokens, with
+# 108,000, and the host asks for a quiet fresh fit once held input passes that; from an actual 108,000 the configured
+# trigger (COMPRESSION_TRIGGER_TOKENS) is 20,000 of growth away. Before a first receipt the fit works in estimator
+# units, so the first setup's provider size is not known. One
+# five-minute call kept the spoken fact from 105k to 115k; setups at 118.8-120.6k provider tokens kept it in two of
+# three calls, so the reserve is needed.
+FACTS = RouteFacts(conversation_window_tokens=118_000, accepted_input_tokens=129_060, working_reserve_tokens=10_000,
+                   basis='provider',
+                   source='spoken turns kept through a five-minute call at 105-115k provider tokens and to 125k '
+                          'with the provider eviction trigger at 128,000 (spoken probes 2026-11-27; one of three '
+                          'setups at 118.8-120.6k lost them below the trigger); 129,060 accepted and answered; input '
+                          '131,072 provider tokens documented at '
                           'https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live (read 2026-10-21)',
-                   observed='2026-10-18')
-THINKING_FACTS = RouteFacts(conversation_window_tokens=92_000, working_reserve_tokens=10_000, basis='provider',
-    source='hypothesis: use the ordinary model retention margin until this route is measured; '
-           'input 131,072 provider tokens documented at '
+                   observed='2026-11-27')
+THINKING_FACTS = RouteFacts(conversation_window_tokens=118_000, accepted_input_tokens=129_060,
+    working_reserve_tokens=10_000, basis='provider',
+    source='spoken turns kept at 108-112k and at 125-129k with the provider eviction trigger at 128,000, '
+           'two sessions only (spoken probes 2026-11-27); 129,060 accepted on the ordinary selection; input '
+           '131,072 provider tokens documented at '
            'https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live-extended-thinking (read 2026-10-21)',
-    observed='2026-10-21')
+    observed='2026-11-27')
 CATALOG = ProviderCatalog(
     label='Gemini \u00b7 Google', credential_settings=('GEMINI_API_KEY',),
     privacy='Call audio and the frames you show go to Google.',
@@ -192,10 +212,9 @@ def layout(selected, options):
         turn_taking['activityHandling'] = 'NO_INTERRUPTION'
     if turn_taking:
         setup['realtimeInputConfig'] = turn_taking
-    # Provider safety net; the host still re-tells canonical history on renewal.
-    facts = THINKING_FACTS if 'thinkingConfig' in generation else FACTS
-    setup['contextWindowCompression'] = {'triggerTokens': facts.conversation_window_tokens,
-        'slidingWindow': {'targetTokens': facts.conversation_window_tokens - facts.working_reserve_tokens}}
+    # Provider safety net above the declared window; the host still re-tells canonical history on renewal.
+    setup['contextWindowCompression'] = {'triggerTokens': COMPRESSION_TRIGGER_TOKENS,
+        'slidingWindow': {'targetTokens': COMPRESSION_TARGET_TOKENS}}
     events = [{'setup': setup}]
     if images and not options.resume_handle:
         events.append({'clientContent': {'turns': [{'role': 'user', 'parts': images}], 'turnComplete': False}})
@@ -204,6 +223,12 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
+    # Even as a model-role turn a late answer in a live update was said again (paid A/B: 1 of 5 model, 1 of 4 user-role
+    # text), so the model's own answer reaches a new connection as its words only in its setup.
+    context_updates_carry_model_role = False
+    # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
+    # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.
+    engine_input_tokens = 131_072
     # Recognition languages live only in a fresh session's setup (languageCodes): the documented Live API offers no
     # in-place change, and no document says a resumed session accepts a changed setup (read 2026-11-28). A newly
     # recorded list waits for the next fresh connection or call; the driver asks for no renewal for it.
@@ -226,6 +251,7 @@ class GeminiSession(JsonSession):
         # Native VAD speech belongs to this connection (not resumed): a replacement that never
         # heard ACTIVITY_START lets its completion settle carried words, so nothing waits forever.
         self.vad_active = False
+        self.vad_end = None  # Only a native START that opens this input can pair its END with input_done.
         self.output_pending = self.output_final = False
         self.output_caption = None
         self.usage = {}
@@ -235,6 +261,7 @@ class GeminiSession(JsonSession):
         if len(self.events) > 1:
             self.input_modalities.add('image')
         self.renewal_announced = False
+        self.generated = False  # a generation (output, turn boundary, usage) here; a native resume carries it
         self.held_audio = self.audio_growth = 0
         self.prompt_peak = None
         self.interrupted = False
@@ -289,7 +316,10 @@ class GeminiSession(JsonSession):
     async def open(self):
         await self.connect_wire()
         self._claim_resumption()
-        await self.write(self.events[0])
+        # The largest message of the opening is the first thing this socket shows about its line: the setup with
+        # the whole fitted context, or the pictures a fresh fit carries after it.
+        largest = max(self.events, key=lambda event: len(canonical_json(event).encode()))  # bytes: the wire's unit
+        await (self.write_opening if self.events[0] is largest else self.write)(self.events[0])
         handshake = []
         while True:
             event = await self.read()
@@ -297,7 +327,7 @@ class GeminiSession(JsonSession):
             if 'setupComplete' in event:
                 break
         for event in self.events[1:]:
-            await self.write(event)
+            await (self.write_opening if event is largest else self.write)(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 
@@ -326,6 +356,9 @@ class GeminiSession(JsonSession):
             self.resume_requested = lost and bool(self.resume_handle)
             rcvd = getattr(exc, 'rcvd', None)  # Google's close code and sentence (billing, policy) for the owner
             detail = ' '.join(part for part in (str(rcvd.code) if rcvd else '', (rcvd.reason or '') if rcvd else '') if part)
+            refused = self.refused_input(exc)
+            if refused is not None:
+                raise refused from exc
             result = []
             if self.response and not self.response_complete and not self.resume_requested:
                 result.append(LiveEvent('response_done', {'response_id': self.response,
@@ -336,6 +369,16 @@ class GeminiSession(JsonSession):
                                                   'transport_loss': lost,
                                                   **({'detail': detail} if detail else {})})]
         return await self.convert(event)
+
+    def refused_input(self, exc):
+        """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
+        closes 1007 before any generation with no error event and no usage. The engine refused this input after
+        accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it.
+        Only the reader classifies, a close it reads; a write meeting the close raises it plainly."""
+        rcvd = getattr(exc, 'rcvd', None)
+        if rcvd is None or rcvd.code != 1007 or self.generated:
+            return None
+        return RealtimeSetupError('input_refused', ' '.join(filter(None, (str(rcvd.code), rcvd.reason or ''))))
 
     def normalized_usage(self):
         usage = normalize_usage(self.usage, absent_inputs=INPUT_MODALITIES - self.input_modalities)
@@ -374,6 +417,18 @@ class GeminiSession(JsonSession):
                                         'resume': False})]
         return []
 
+    def vad_position(self, activity):
+        # Google's VoiceActivity.audioOffset counts from the beginning of the audio stream.
+        # After native resume the host counts newly sent PCM from zero; Gemini's origin is unknown.
+        offset = activity.get('audioOffset')
+        if self.options.resume_handle or not isinstance(offset, str):
+            return {}
+        duration = re.fullmatch(r'([0-9]{1,12})(?:\.([0-9]{1,9}))?s', offset)
+        if not duration:
+            return {}
+        seconds, fraction = duration.groups(default='')
+        return {'audio_ms': int(seconds) * 1000 + int(fraction.ljust(9, '0')) / 1_000_000}
+
     async def convert(self, event):
         result = []
         thinking = 'thinkingConfig' in self.events[0]['setup']['generationConfig']
@@ -390,23 +445,33 @@ class GeminiSession(JsonSession):
                 self.seen_calls[cid] = identity
                 self.hold_tool_call(cid, call['name'], canonical_json(call.get('args', {})))
                 calls.append(call)
+        # Only the model's own output, a turn boundary (the engine ended a turn on this input, even an interrupted one
+        # with no output) or a usage receipt is a generation. The owner's recognised words and voice activity arrive
+        # before the refusal on the recorded m08 trace (27.11.2026) and generate nothing.
+        server = event.get('serverContent') or {}
+        self.generated |= bool(event.get('toolCall') or 'usageMetadata' in event or any(
+            server.get(key) for key in ('modelTurn', 'outputTranscription', 'turnComplete', 'generationComplete')))
         native_response = event.get('responseId', '')
         replayed_response = native_response and native_response in self.completed_responses
         if replayed_response:
             content = {}
-        if event.get('voiceActivity', {}).get('type') == 'ACTIVITY_START':
+        activity = event.get('voiceActivity', {})
+        if activity.get('type') == 'ACTIVITY_START':
             if self.input_boundary and 'owner' in self.text:
                 # The preceding utterance omitted `finished`. Settle it before
                 # opening this one, or an interrupted response's turnComplete
                 # can mistake those old words for the new speaker's completion.
                 result.append(self.finish_text('owner'))
-                result.append(LiveEvent('input_done'))
+                result.append(LiveEvent('input_done', self.vad_end or {}))
                 self.input_pending = False
+            self.vad_end = None if self.input_pending else {}
             if not self.input_pending:
-                result.append(LiveEvent('input_started'))
+                result.append(LiveEvent('input_started', self.vad_position(activity)))
             self.input_pending = self.vad_active = True
             self.input_final = self.input_boundary = False
-        elif event.get('voiceActivity', {}).get('type') == 'ACTIVITY_END':
+        elif activity.get('type') == 'ACTIVITY_END':
+            if self.vad_active and self.input_pending and self.vad_end is not None:
+                self.vad_end = self.vad_position(activity)
             self.input_boundary, self.vad_active = True, False
         if 'usageMetadata' in event and not replayed_response:
             self.usage.update(event['usageMetadata'])
@@ -447,6 +512,7 @@ class GeminiSession(JsonSession):
                         continue
                     self.caption_offsets.add(identity)
                 if speaker == 'owner' and not self.input_pending:
+                    self.vad_end = None
                     self.input_pending = True
                     self.input_final = False
                     # No native VAD start came first and transcription order is not guaranteed:
@@ -479,7 +545,7 @@ class GeminiSession(JsonSession):
                     else:
                         self.input_final = True
                         self.input_pending = False
-                        result.append(LiveEvent('input_done'))
+                        result.append(LiveEvent('input_done', self.vad_end or {}))
         for call in calls:
             cid = call['id']
             self.calls[cid] = call['name']
@@ -514,7 +580,7 @@ class GeminiSession(JsonSession):
             self.input_boundary = not self.vad_active
             if self.input_final:
                 if self.input_pending:
-                    result.append(LiveEvent('input_done'))
+                    result.append(LiveEvent('input_done', self.vad_end or {}))
                 self.input_pending = False
             was_busy = self.turn_busy
             self.turn_busy = content.get('interactionStatus') == 'IN_PROGRESS'
@@ -562,9 +628,12 @@ class GeminiSession(JsonSession):
 
     def finish_text(self, speaker):
         item, text = self.text.pop(speaker)
+        caption = {'speaker': speaker, 'item_id': item, 'text': text, 'final': True}
         if speaker == 'ouroboros':
             self.output_caption = (item, text)
-        return LiveEvent('caption', {'speaker': speaker, 'item_id': item, 'text': text, 'final': True})
+        elif self.vad_end:
+            caption.update(self.vad_end)
+        return LiveEvent('caption', caption)
 
     def final_captions(self):
         # Stop must preserve the text already received even if the provider
@@ -584,9 +653,10 @@ class GeminiSession(JsonSession):
             self.input_modalities.add('audio')
             await self.write({'realtimeInput': {'audio': {'mimeType': 'audio/pcm;rate=16000',
                 'data': base64.b64encode(command.pcm).decode()}}})
+            self.heard(len(command.pcm) / 32000)
         elif isinstance(command, Video):
             self.input_modalities.update(('image', 'video'))
-            await self.write({'realtimeInput': {'video': {'mimeType': command.mime,
+            await self.write_picture({'realtimeInput': {'video': {'mimeType': command.mime,
                 'data': base64.b64encode(command.data).decode()}}})
         elif isinstance(command, Interrupt):
             pass  # Gemini's VAD owns interruption.
@@ -610,7 +680,7 @@ class GeminiSession(JsonSession):
                         if part.get('type') == 'image_url':
                             inline = image_part(part)['inlineData']
                             self.input_modalities.update(('image', 'video'))
-                            await self.write({'realtimeInput': {'video': inline}})
+                            await self.write_picture({'realtimeInput': {'video': inline}})
                 elif not message.get('tool_calls'):
                     other.append(message)
             if responses:
@@ -638,32 +708,45 @@ class GeminiSession(JsonSession):
             else:
                 respond = not isinstance(command, ContextUpdate) or command.respond
                 self.turn_busy = respond
-                images = []
+                images, turns, records, shown = [], [], [], 0
+
+                def user_turn():  # the rows since the last model turn, in today's labelled user-role text
+                    if records:
+                        text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
+                        turns.append({'role': 'user', 'parts': [{'text': text}, *images]})
+                    records[:], images[:] = [], []
                 if isinstance(command, Respond):
-                    text = '[Host fact; not owner words]\n' + command.fact
+                    turns.append({'role': 'user', 'parts': [{'text': '[Host fact; not owner words]\n' + command.fact}]})
                 else:
                     # An image in a live update (a screenshot's result, a picture typed into the room) goes as an
                     # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
-                    records = []
                     for message in command.messages:
+                        from ouroboros.live_conversation import GENERATED_SPEECH
                         from ouroboros.llm_messages import project_wire_messages
                         record = project_wire_messages([message])[0]
+                        text = record.get('content') if record.get('role') == 'assistant' and not record.get('tool_calls') else None
+                        if isinstance(text, str) and not text.startswith(GENERATED_SPEECH):
+                            # The model's own completed answer goes as its own turn (the paid A/B: accepted 9 of 9). One the
+                            # host labelled as not completed stays a labelled record: that label is the host's, not its words.
+                            user_turn()
+                            turns.append({'role': 'model', 'parts': [{'text': record['content']}]})
+                            continue
                         if isinstance(record.get('content'), list):
                             shaped = []
                             for part in record['content']:
                                 if isinstance(part, dict) and part.get('type') == 'image_url':
                                     images.append(image_part(part))
-                                    shaped.append({'type': 'text', 'text': f'[Attached image {len(images)} follows]'})
+                                    shown += 1
+                                    shaped.append({'type': 'text', 'text': f'[Attached image {shown} follows]'})
+                                    self.input_modalities.add('image')
                                 else:
                                     shaped.append(part)
                             record['content'] = shaped
                         records.append(record)
-                    text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
-                    if images:
-                        self.input_modalities.add('image')
-                try:
-                    await self.write({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}, *images]}],
-                        'turnComplete': respond}})
+                    user_turn()
+                try:  # a message that carries a picture holds the line like any other picture: measured and repaid
+                    await (self.write_picture if shown else self.write)(
+                        {'clientContent': {'turns': turns, 'turnComplete': respond}})
                 except BaseException:
                     self.turn_busy = False  # no turn was asked for: a resumed session must not wait for one to end
                     raise

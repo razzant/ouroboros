@@ -192,16 +192,17 @@ def private_start_fields(ctx, handle) -> dict:
 
 
 def private_start_refusal(root, evt: dict) -> str:
-    """Admission's own read of a private start, before any project, source or workspace effect: its refusal
-    code, else ``""``. Read the same source projection the worker will consume, not just its reference.
-    This is an internal producer/consumer consistency check, not an untrusted event ingress."""
+    """Admission's own read of a private start: its refusal code, else ``""``. Read the same source projection
+    the worker will consume, not just its reference. This is an internal producer/consumer consistency check,
+    not an untrusted event ingress. The first read precedes any project, source or workspace effect. A start
+    naming a repository or folder (``source``, the new work's resource; the owner's answer is ``source_ref``
+    and ``source_text``) is read again once that is prepared: a refusal then starts nothing, but the Project
+    and folder already prepared stay."""
     from ouroboros.dialogue_provenance import presence_root_carrier
     from ouroboros.store import StoreError
 
     if evt.get("destination") != DESTINATION_OWNER:
         return "private_owner_source_invalid" if evt.get("owner_quote") not in (None, "") else ""
-    if str(evt.get("source") or "").strip():
-        return "private_owner_source_invalid"
     ref = evt.get("source_ref")
     try:
         row = private_answer_row(root, ref)

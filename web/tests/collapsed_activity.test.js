@@ -8,7 +8,8 @@ import {
     projectCollapsedActivity,
 } from '../modules/chat_activity.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
-import { bindContentButton, plainActivityText, selectionInside, subagentIdentityTitle, subagentTwin } from '../modules/chat_activity.js';
+import { bindContentButton, selectionInside, subagentIdentityTitle, subagentTwin } from '../modules/chat_activity.js';
+import { plainActivityText } from '../modules/utils.js';
 
 test('named root card shows the latest activity headline under the coined title', () => {
     assert.equal(projectCollapsedActivity({

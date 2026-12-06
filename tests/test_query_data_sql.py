@@ -47,7 +47,9 @@ def test_sql_child_keeps_windows_systemroot(ctx, monkeypatch):
         return original_spawn(cmd, **kwargs)
 
     monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    reads = _refuse_deadline_reads(monkeypatch, denials=1)  # the #3865 case rides the same launch
     assert run(ctx, "SELECT 42")["data"]["rows"] == [[42]]
+    assert len(reads) >= 2  # the refused first marker read and at least its retry
 
 
 @pytest.mark.parametrize("query", [
@@ -61,6 +63,36 @@ def test_sql_denials_and_working_select(ctx, query):
     assert run(ctx, "SELECT task_id, status FROM tasks")["data"]["rows"] == [["caller", "completed"]]
     with store.open_store(ctx.drive_root, write=False) as txn:
         assert txn.load("caller")["result"] == "body only"
+
+
+def test_the_bindings_notice_source_reads_text_and_exact_bytes_in_one_result(ctx):
+    """The history omission notice's source: the room's retained openings selected directly. A valid UTF-8 opening
+    reads as its text and one whose bytes are not (a POSIX name byte) as its exact hex, in the same result."""
+    from tests._bindings import save_bindings
+
+    ref = {"chat_id": 1, "client_message_id": "c", "ts": "2026-12-01T00:00:00Z", "text_sha256": "0" * 64}
+    save_bindings(ctx.drive_root, {"bindings": {
+        task: {"task_id": task, "project_id": "alpha", "project_chat_id": 7, "source_ref": ref, "source_text": text}
+        for task, text in (("words", "Do it now"), ("bytes", "name \udcff"))}})
+    rows = run(ctx, "SELECT b.task_id, t.text FROM task_bindings b JOIN binding_texts t ON t.digest=b.text_digest "
+                    "WHERE b.project_chat_id=7 ORDER BY b.task_id")["data"]["rows"]
+    assert rows == [["bytes", {"hex": "6e616d6520edb3bf"}], ["words", "Do it now"]]
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_a_statement_on_the_bindings_answers_unavailable_while_their_import_failed(ctx, snapshot):
+    """Raw rows of an import that failed (or is owed) are never served as the bindings: a statement touching either
+    table answers typed-unavailable; the other current facts still read; a ready import reads its rows."""
+    from tests._bindings import break_bindings, heal_bindings, save_bindings
+
+    save_bindings(ctx.drive_root, {"bindings": {"t1": {"task_id": "t1", "project_id": "alpha", "project_chat_id": 7}}})
+    break_bindings(ctx.drive_root)
+    for query in ("SELECT task_id FROM task_bindings", "SELECT digest FROM binding_texts"):
+        refused = run(ctx, query, snapshot=snapshot)
+        assert refused["status"] == "unavailable" and refused["code"] == "bindings_unavailable", refused
+    assert run(ctx, "SELECT 42", snapshot=snapshot)["data"]["rows"] == [[42]]
+    heal_bindings(ctx.drive_root)
+    assert run(ctx, "SELECT task_id FROM task_bindings", snapshot=snapshot)["data"]["rows"] == [["t1"]]
 
 
 @pytest.mark.parametrize(("query", "message", "snapshot", "db"), [
@@ -459,6 +491,88 @@ def test_late_parent_observation_keeps_exited_child_answer(tmp_path, monkeypatch
     else:
         assert sql._communicate(proc, tmp_path, 1) == answer
         assert reads == [True]
+
+
+def _refuse_deadline_reads(monkeypatch, denials=0, error=None):
+    """Refuse the parent's marker reads at the seam the shared retry owner reads
+    (``pathlib.Path.read_text``): ``PermissionError`` (errno 13) on the first
+    ``denials`` reads of the ``deadline`` marker, ``error`` instead when given, and
+    the real method for every later or unrelated read. Patching the seam the owner
+    calls keeps the owner's own bounded retry in the exercised path; replacing the
+    owner itself would delete the retry under test. Returns every marker read
+    taken, so a test can observe the owner's bounded retry versus unrelated I/O."""
+    real, reads = Path.read_text, []
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "deadline":
+            reads.append(self)
+            if error is not None:
+                raise error
+            if len(reads) <= denials:
+                raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return reads
+
+
+@pytest.mark.parametrize(("denials", "error", "released", "poll", "clock", "expected", "marker_reads"), [
+    (1, None, False, 0, (100.0, 100.0, 100.0), "answer", 2),
+    (sql.utils._REPLACE_RETRY_ATTEMPTS, None, False, 0, (100.0,) * sql.utils._REPLACE_RETRY_ATTEMPTS,
+     PermissionError, sql.utils._REPLACE_RETRY_ATTEMPTS),
+    (0, NotADirectoryError, False, 0, (100.0,), NotADirectoryError, 1),
+    (1, None, False, None, (100.0, 101.0, 101.0), sql.subprocess.TimeoutExpired, 2),
+    (1, None, True, None, (100.0, 101.0, 101.0), "answer", 2),
+    (sql.utils._REPLACE_RETRY_ATTEMPTS, None, False, 0, (100.0, 104.999, 105.001),
+     PermissionError, 2),
+], ids=["transient-denial-then-published-bound", "persistent-denial-propagates",
+        "unrelated-oserror-not-retried", "spent-budget-live-child-not-released",
+        "same-budget-released-still-answers", "persistent-denial-capped-at-startup-cutoff"])
+def test_marker_denials_before_any_child_response(tmp_path, monkeypatch, denials, error,
+                                                  released, poll, clock, expected, marker_reads):
+    """The parent's marker read is the shared owner's bounded retry before any child
+    response: a transient denial still yields the published bound, a denial that
+    outlasts the owner's bound surfaces unchanged, an unrelated OSError is not
+    retried, one deliberately chosen clock keeps a spent budget spent, and the
+    parent's startup cutoff caps the owner's denial path — a persistent denial
+    surfaces at the cutoff (two marker reads) instead of sleeping past it. The 101
+    tick is before startup expiry (105), after the child's published source limit
+    (100.5) and before the release margin (102), so ignoring the published bound for
+    the startup fallback, or assuming release, would reach the child's ready stdout
+    and fail this test."""
+    from types import SimpleNamespace
+    answer = b'{"status":"ok","data":{"rows":[[42]]}}'
+    communicated = []
+
+    def communicate(timeout=None):
+        communicated.append(timeout)
+        return answer, None
+
+    ticks, sleeps = iter(clock), []
+    fake = SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleeps.append)
+    monkeypatch.setattr(sql, "time", fake)
+    monkeypatch.setattr(sql.utils, "time", fake)  # the parent and the owner share one clock
+    (tmp_path / "deadline").write_text("100.0", encoding="ascii")
+    if released:
+        (tmp_path / "released").touch()
+    reads = _refuse_deadline_reads(monkeypatch, denials=denials, error=error)
+    proc = SimpleNamespace(args=["fixture-child"], poll=lambda: poll, communicate=communicate)
+    if expected == "answer":
+        assert sql._communicate(proc, tmp_path, 1) == answer
+        assert len(communicated) == 1 and 0 < communicated[0]  # one child response poll
+    else:
+        with pytest.raises(expected) as caught:
+            sql._communicate(proc, tmp_path, 1)
+        if expected is PermissionError:
+            assert caught.value.errno == 13  # EACCES, as a real access denial
+        assert communicated == []  # a surfaced denial or a spent bound never polls the child
+    assert len(reads) == marker_reads  # the refusal, exactly the owner's retries, or the cap's cutoff
+    if denials == sql.utils._REPLACE_RETRY_ATTEMPTS and marker_reads == 2:
+        # The capped row pins the clamp itself: the sleep equals the remaining startup
+        # budget (1 ms here), not the full 2 ms step a no-min() mutant would take.
+        assert sleeps == [pytest.approx(clock[0] + sql.STARTUP_SEC - clock[1])]
+    else:
+        assert all(0 < s <= sql.utils._REPLACE_RETRY_MAX_DELAY_SEC for s in sleeps)
 
 
 @pytest.mark.parametrize("db,lock_name", [("money", "usage_attempts.lock"), ("packs", "packs_index.lock")])

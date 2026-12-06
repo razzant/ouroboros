@@ -71,7 +71,7 @@ def scheduled_child(env, tid="launch-child", root="root"):
             "memory_mode": "empty", "budget_drive_root": str(env.data), "_project_scope_none": True}
     write_task_result(env.data, tid, STATUS_SCHEDULED, parent_task_id="parent", root_task_id=root,
                       delegation_role="subagent", result="Subagent accepted and scheduled.")
-    with queue._queue_lock:
+    with queue.bindings_before_q(), queue._queue_lock:  # as admission: its bindings read before Q
         admitted = queue.enqueue_task(task)
     assert not admitted.get("_admission_blocked"), admitted
     return admitted
@@ -526,7 +526,7 @@ def returned_owner_turn(env, tid="lane-return"):
             "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "worker", "task_attempt": 0},
             "metadata": {"client_message_id": "cm-return",
                          "origin_message_ref": {"chat_id": 1, "client_message_id": "cm-return"}}}
-    with queue._queue_lock:
+    with queue.bindings_before_q(), queue._queue_lock:  # as admission: its bindings read before Q
         admitted = queue.enqueue_task(task)
     assert not admitted.get("_admission_blocked"), admitted
     return admitted

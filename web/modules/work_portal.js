@@ -533,7 +533,8 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
     // The typed refusals that leave the work in Main. Their one sentence is the server's 409 `error`
     // (``project_placement.NAMING_REFUSALS``), shown as written; this card only picks its translation key.
     const NAMING_REFUSALS = new Set(['project_name_source_unavailable', 'project_name_unavailable',
-        'continuation_pending', 'continuation_family_too_long']);
+        'project_naming_route_unavailable', 'project_naming_route_confirmation', 'project_naming_route_upgrade',
+        'project_naming_route_engine_scope', 'continuation_pending', 'continuation_family_too_long']);
 
     // Conversion keeps the card: the same node becomes the work's portal (status, latest line, meta,
     // its controls and the Project reference), so the work never disappears from Main. The timeline

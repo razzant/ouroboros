@@ -221,7 +221,8 @@ def test_a_provisioning_refusal_is_definitely_unrun_and_carries_git_s_words(tmp_
     assert handle is None and payload["reason"] == "execution_snapshot_failed"
     assert payload["definitely_unrun"] is True and _startup_refusal_definite(payload)
     assert "GitFailed" in payload["detail"] and "cannot lock ref" in payload["detail"], payload["detail"]
-    assert not set(REFUSAL_FACT_KEYS) & set(payload), "a git failure carries no lock facts"
+    assert set(REFUSAL_FACT_KEYS) & set(payload) == {"workspace_unprepared"}, "a git failure carries no lock facts"
+    assert payload["workspace_unprepared"] is True, "only that its private copy was not prepared"
     assert not [*(tmp_path / "snaps").glob("dlg_*"), *(tmp_path / "snaps").glob(f"{COPIES}/dlg_*")]
 
     def broken(**kw):
@@ -231,6 +232,7 @@ def test_a_provisioning_refusal_is_definitely_unrun_and_carries_git_s_words(tmp_
     _handle, refusal = _provision_snapshot(ctx, drive, str(target), "inv-broken")
     payload = delegate_payload(refusal)
     assert payload["definitely_unrun"] is True and "cause" not in payload and "git exploded" in payload["detail"]
+    assert payload["workspace_unprepared"] is True, "its private copy, the folder its run works in, was not prepared"
     assert _startup_refusal_definite(payload)
 
 
@@ -251,7 +253,7 @@ def test_a_provisioning_refusal_leaves_a_durable_start_failed_row(full_run, monk
     payload = delegate_payload(delegate._delegate_start(ctx, "Implement the fixture."))
 
     assert payload["reason"] == "execution_snapshot_failed" and payload["definitely_unrun"] is True
-    assert "already exists" in payload["detail"]
+    assert "already exists" in payload["detail"] and payload["workspace_unprepared"] is True
     assert facts["requests"] == [], "a refused provision must never POST a run"
     rows = [json.loads(line) for line in custody.event_log_path(custody.custody_root(ctx))
             .read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -259,6 +261,7 @@ def test_a_provisioning_refusal_leaves_a_durable_start_failed_row(full_run, monk
     assert len(failed) == 1 and failed[0]["definite"] is True and failed[0]["invocation_id"]
     assert failed[0]["reason"] == "execution_snapshot_failed" and failed[0]["run_id"] == ""
     assert "git worktree add exited 128: fatal: '/copies/dlg' already exists" in failed[0]["detail"]
+    assert failed[0]["workspace_unprepared"] is True, "the producer's word rides its START_FAILED row too"
 
 
 def test_configured_child_bootstrap_keeps_the_refusal_facts(tmp_path, monkeypatch):
@@ -274,7 +277,7 @@ def test_configured_child_bootstrap_keeps_the_refusal_facts(tmp_path, monkeypatc
     refusal = _fail("delegate_start", "execution_snapshot_failed",
                     f"A private execution snapshot could not be provisioned ({busy}).", definitely_unrun=True,
                     cause="lock_busy", holder=dict(busy.holder), retryable=True, waited_sec=120.0,
-                    retry_hint="wait for the holder and retry delegate_start")
+                    retry_hint="wait for the holder and retry delegate_start", workspace_unprepared=True)
     monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_kw: refusal)
     monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives", lambda selected: [])
 
@@ -288,13 +291,15 @@ def test_configured_child_bootstrap_keeps_the_refusal_facts(tmp_path, monkeypatc
     assert wake == ""  # a definite refusal: the child ends unrun at $0, no model round
     stash = ctx._configured_startup_refusal
     assert stash["reason"] == "execution_snapshot_failed" and stash["cause"] == "lock_busy"
+    assert stash["workspace_unprepared"] is True and task["subagent_availability"]["workspace_unprepared"] is True
     assert stash["holder"]["task"] == "t-other" and "t-other" in stash["detail"]
     availability = task["subagent_availability"]
     assert availability["status"] == "unavailable" and availability["holder"]["pid"] == "4242"
     text, usage = executor_blocked_outcome(
         SubagentExecutorResolution(requested="harness", executor="blocked", reason=stash["reason"]),
         availability=availability)
-    assert "t-other" in text and usage["reason_code"] == "subagent_executor_unavailable"
+    assert "t-other" in text and usage["reason_code"] == "subagent_workspace_unprepared"
+    assert "could not prepare its working folder (execution_snapshot_failed)" in text  # the copy, never the route
 
 
 def test_acting_worktree_add_and_remove_change_only_their_own_record(tmp_path, monkeypatch):

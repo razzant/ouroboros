@@ -155,11 +155,13 @@ def test_publication_receipt_survives_reinstall_before_the_sweep(tmp_path, monke
     assert (state / PUBLICATION_FILENAME).read_bytes() == receipt_bytes
 
 
-def test_explicit_local_delete_still_removes_the_receipt(tmp_path, monkeypatch):
+def test_explicit_local_delete_still_removes_the_receipt(tmp_path, monkeypatch, caplog):
+    from ouroboros.extension_reconcile_queue import list_extension_reconcile_requests
     from ouroboros.service_sign_in import at_data_dir
 
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
     monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", "[]")
+    monkeypatch.setattr("ouroboros.extension_companion.is_server_process", lambda: False)
     data = tmp_path / "data"
     payload = data / "skills" / "external" / "demo"
     (payload / "scripts").mkdir(parents=True)
@@ -172,10 +174,13 @@ def test_explicit_local_delete_still_removes_the_receipt(tmp_path, monkeypatch):
     clients = data / "state" / "sign_in" / "clients.json"
     client_bytes = b'{"v": 1, "clients": []}'
     clients.write_bytes(client_bytes)
+    schedules = data / "state" / "scheduled_tasks.json"
+    scheduled_bytes = b'{"tasks":[{"id":"standing","enabled":true,"trigger":{"type":"cron","expr":"0 9 * * *"}}]}'
+    schedules.write_bytes(scheduled_bytes)
     loaded = skill_loader.find_skill(data, "demo")
 
     # The delete must address the supplied drive, not the ambient sign-in root.
-    with at_data_dir(tmp_path / "ambient-data"):
+    with at_data_dir(tmp_path / "ambient-data"), caplog.at_level("DEBUG", logger="ouroboros.skill_uninstall_state"):
         result = delete_local_skill(data, loaded, payload_root="skills/external/demo")
 
     assert result["ok"] and result["deleted_state"], result
@@ -184,6 +189,10 @@ def test_explicit_local_delete_still_removes_the_receipt(tmp_path, monkeypatch):
     assert all(not path.exists() for path in sign_ins)
     assert {path: path.read_bytes() for path in other_sign_ins} == other_sign_ins
     assert clients.read_bytes() == client_bytes
+    requests = list_extension_reconcile_requests(data)
+    assert [(row["skill"], row["source"], row["reason"]) for row in requests] == [("demo", "worker", "deleted")]
+    assert schedules.read_bytes() == scheduled_bytes
+    assert not [row for row in caplog.records if row.name == "ouroboros.skill_uninstall_state" and row.exc_info]
 
 
 def test_sweep_self_heals_a_reinstalled_skill(tmp_path, monkeypatch):

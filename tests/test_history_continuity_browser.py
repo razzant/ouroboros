@@ -208,13 +208,16 @@ def test_terminal_publication_timing_and_answer_copy(direct_server_with_data, br
                 # facts only when their minutes differ; the full instants are its title and spoken text, no second note.
                 times = rows.locator(':scope > .msg-time').evaluate_all("""ns => ns.map(n => [
                     n.querySelector('[aria-hidden="true"]').textContent, n.title, n.querySelector('.msg-time-full').textContent])""")
-                assert [shown for shown, _, _ in times] == [
-                    'Sep 25, 15:19', 'Ended Sep 24, 18:18 · added Sep 26, 19:21', 'End time not recorded · added Sep 26, 19:21']
+                # A day of another calendar year says its year (owner 28.11, T1): these 2026 days read after 2026 too.
+                year = '' if datetime.now(timezone.utc).year == 2026 else ', 2026'
+                assert [shown for shown, _, _ in times] == [f'Sep 25{year}, 15:19', f'Ended Sep 24{year}, 18:18 · added Sep 26{year}, 19:21',
+                                                            f'End time not recorded · added Sep 26{year}, 19:21']
                 assert all(title == spoken for _, title, spoken in times), times
-                # ICU spells the date/time joint differently per engine; the facts are fixed.
-                assert re.search(r'^Task ended Sep 25, 2026\D+03:19 PM · Notification added Sep 25, 2026\D+03:19 PM$', times[0][1])
-                assert re.search(r'^Task ended Sep 24, 2026\D+06:18 PM · Notification added Sep 26, 2026\D+07:21 PM$', times[1][1])
-                assert re.search(r'^Task end time not recorded · Notification added Sep 26, 2026\D+07:21 PM$', times[2][1])
+                # The full instants in the interface's one calendar (utils.js absoluteTime): the day with its year, the
+                # 24-hour clock.
+                assert times[0][1] == 'Task ended Sep 25, 2026, 15:19 · Notification added Sep 25, 2026, 15:19', times
+                assert times[1][1] == 'Task ended Sep 24, 2026, 18:18 · Notification added Sep 26, 2026, 19:21', times
+                assert times[2][1] == 'Task end time not recorded · Notification added Sep 26, 2026, 19:21', times
                 assert rows.locator(':scope > .msg-provenance:not(.project-answer-limitation)').count() == 0
                 return times
             before = check()
@@ -274,9 +277,9 @@ def test_project_room_terminal_lines_separate_end_and_notification(direct_server
                 return found
 
             found = notes()
-            # ICU spells the date/time joint differently per engine; the facts are fixed.
-            assert re.search(r'Task ended Sep 24, 2026\D+06:18 PM · Notification added Sep 26, 2026\D+07:21 PM', found['late']), found
-            assert re.search(r'Task end time not recorded · Notification added Sep 26, 2026\D+07:25 PM', found['unknown']), found
+            # The full instants in the interface's one calendar (utils.js absoluteTime).
+            assert 'Task ended Sep 24, 2026, 18:18 · Notification added Sep 26, 2026, 19:21' in found['late'], found
+            assert 'Task end time not recorded · Notification added Sep 26, 2026, 19:25' in found['unknown'], found
             assert 'Notification added' not in found['prompt'] and 'Task end' not in found['prompt'], found
             _screenshot(page, tmp_path, f'room-terminal-times-{browser_engine}')
             page.reload(wait_until='domcontentloaded')
@@ -383,14 +386,14 @@ def test_project_card_handled_git_refusal_and_cancel_times(direct_server_with_da
                         if task_id == known:
                             expect(body).to_contain_text(known_reason, use_inner_text=True)
                             expect(body).to_contain_text(re.compile(
-                                r"Task cancelled Sep 24, 2026\D+06:18 PM · Notification added Sep 26, 2026\D+07:21 PM"),
+                                r"Task cancelled Sep 24, 2026, 18:18 · Notification added Sep 26, 2026, 19:21"),
                                 use_inner_text=True)
                             expect(body).not_to_contain_text("Task end time not recorded", use_inner_text=True)
                             shot = "cancel-known-time"
                         else:
                             expect(body).to_contain_text(unknown_reason, use_inner_text=True)
                             expect(body).to_contain_text(re.compile(
-                                r"Task end time not recorded · Notification added Sep 26, 2026\D+07:25 PM"),
+                                r"Task end time not recorded · Notification added Sep 26, 2026, 19:25"),
                                 use_inner_text=True)
                             expect(body).not_to_contain_text(re.compile(r"Task (?:ended|cancelled) "), use_inner_text=True)
                             shot = "cancel-unknown-time"

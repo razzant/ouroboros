@@ -69,7 +69,7 @@ export function largestPartsHtml(parts, rest, key, open) {
     const items = known.map((part) => `<li><span data-i18n-authored>${escapeHtmlText(part.name)}</span><span data-i18n-fmt="storage.size">${escapeHtmlText(formatBytes(part.bytes))}</span></li>`);
     if (rest?.count > 0) items.push(`<li class="storage-parts-rest" data-i18n-fmt="storage.rest">${escapeHtmlText(fmt('and {n} more, {size}', { n: number(rest.count), size: formatBytes(rest.bytes) }))}</li>`);
     return `<details class="activity-history storage-parts" data-key="${escapeHtmlAttr(key)}">
-            <summary data-key="${escapeHtmlAttr(open)}">Largest parts</summary>
+            <summary data-key="${escapeHtmlAttr(open)}"><span class="ui-caret" aria-hidden="true"></span>Largest parts</summary>
             <ul class="storage-parts-list">${items.join('')}</ul>
         </details>`;
 }

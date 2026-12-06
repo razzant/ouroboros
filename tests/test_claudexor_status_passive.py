@@ -292,11 +292,11 @@ def test_status_golden_is_this_producers_answer_to_one_refused_read(metadata_eng
             "providerFamily": "openai", "accessProfilesSupported": ["readonly", "workspace_write"]}]},
         "/v2/harnesses": {"harnesses": []},
         "/v2/credential-profiles": {
-            "profiles": [{"profile": {"harness_id": "codex", "profile_id": "koshak", "enabled": True},
+            "profiles": [{"profile": {"harness_id": "codex", "profile_id": "lagoon", "enabled": True},
                           "status": {"verification": "passed", "verification_source": "vendor"},
                           "identity": {"email": "owner@example.com", "plan": "pro"}}],
             "harnessAccounts": [],
-            "accountPools": [{"harness_id": "codex", "next_up": {"kind": "profile", "profileId": "koshak"}}]},
+            "accountPools": [{"harness_id": "codex", "next_up": {"kind": "profile", "profileId": "lagoon"}}]},
         "/v2/quota": lambda _request: httpx.Response(
             503, json={"code": "quota_probe_failed", "message": "quota read died"}),
     }

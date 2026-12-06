@@ -80,7 +80,7 @@ def _patch_project_registry(monkeypatch):
     import ouroboros.projects_registry as pr
 
     done: dict = {"complete": [], "fail": []}
-    monkeypatch.setattr(pr, "project_task_bindings", lambda root: {})
+    monkeypatch.setattr(pr, "project_task_bindings", lambda root, **_strict: {})
     monkeypatch.setattr(
         pr, "complete_project_deletion",
         lambda root, pid: done["complete"].append(str(pid)),

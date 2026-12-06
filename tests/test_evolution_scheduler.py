@@ -17,6 +17,7 @@ from tests._evolution_state_shared import (
     _CaptureQueue,
     _active_transaction,
 )
+from tests._bindings import break_bindings, heal_bindings
 from tests.worker_pool_support import affirm_ready
 
 
@@ -335,7 +336,6 @@ def test_benchmark_seed_creates_campaign_before_enabling(tmp_path):
 @pytest.fixture
 def refused_evolution(tmp_path, monkeypatch):
     """Real producer/admission/campaign, with only money, Git and chat isolated."""
-    from ouroboros import projects_registry
     from supervisor import evolution_lifecycle as evo, git_ops, queue, state
 
     state.init(tmp_path)
@@ -347,8 +347,7 @@ def refused_evolution(tmp_path, monkeypatch):
     assert state.DRIVE_ROOT == queue.DRIVE_ROOT == git_ops.DRIVE_ROOT == tmp_path
     state.save_state({"owner_chat_id": 1, "evolution_mode_enabled": True, "evolution_owner_stopped": False})
     evo.start_evolution_campaign("Improve", source="owner")
-    bindings = projects_registry._bindings_path(tmp_path)
-    bindings.write_text("{broken", encoding="utf-8")
+    break_bindings(tmp_path)  # the bindings cannot be read: admission refuses and owes the transaction
     git = {"head": "initial-head", "branch": "ouroboros", "calls": []}
 
     def capture(args):
@@ -366,7 +365,7 @@ def refused_evolution(tmp_path, monkeypatch):
     tx = evo._read_evolution_campaign()["active_transaction"]
     assert tx["admission_refused"]["reason"] == "project_routing_fence_lookup_failed"
     assert not queue.PENDING
-    return SimpleNamespace(root=tmp_path, bindings=bindings, git=git, notices=notices, tx=tx)
+    return SimpleNamespace(root=tmp_path, heal=lambda: heal_bindings(tmp_path), git=git, notices=notices, tx=tx)
 
 
 def test_refused_evolution_retains_identity_history_and_campaign_bytes(refused_evolution):
@@ -389,7 +388,7 @@ def test_refused_evolution_admits_once_with_fresh_base_and_cycle(refused_evoluti
 
     refused_evolution.git.update(head="intervening-commit", branch="new-branch")
     state.update_state(lambda live: live.update(evolution_cycle=5))
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     queue.enqueue_evolution_task_if_needed()
     queue.enqueue_evolution_task_if_needed()
     assert len(queue.PENDING) == 1
@@ -414,7 +413,7 @@ def test_refused_evolution_admits_once_with_fresh_base_and_cycle(refused_evoluti
 def test_definite_evolution_receipt_failure_reuses_same_claim(refused_evolution, monkeypatch):
     from supervisor import evolution_lifecycle as evo, queue, task_admission
 
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     real_write = task_admission.write_task_result
     monkeypatch.setattr(task_admission, "write_task_result", lambda *a, **k: None)
     for _ in range(3):
@@ -433,7 +432,7 @@ def test_definite_evolution_receipt_failure_reuses_same_claim(refused_evolution,
 def test_unknown_evolution_receipt_readback_retains_custody(refused_evolution, monkeypatch):
     from supervisor import evolution_lifecycle as evo, queue, task_admission
 
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     def unreadable(*args, **kwargs):
         raise OSError("unreadable receipt")
     monkeypatch.setattr(task_admission, "write_task_result", lambda *a, **k: None)
@@ -462,7 +461,7 @@ def test_refused_evolution_respects_current_controls(refused_evolution, monkeypa
         monkeypatch.setattr(queue, "budget_remaining", lambda *a, **k: 0)
     else:
         evo.pause_evolution_campaign("owner pause")
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     before = list(refused_evolution.git["calls"])
     queue.enqueue_evolution_task_if_needed()
     assert not queue.PENDING
@@ -479,7 +478,7 @@ def test_evolution_starts_on_a_subscription_main_at_the_reached_global_limit(ref
 
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     monkeypatch.setattr(queue, "budget_remaining", lambda *a, **k: 0)
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     queue.enqueue_evolution_task_if_needed()
     assert len(queue.PENDING) == 1
 
@@ -492,7 +491,7 @@ def test_refused_evolution_changed_campaign_does_not_reuse(refused_evolution, fi
     campaign = evo._read_evolution_campaign()
     campaign[field] = value
     assert evo._write_evolution_campaign(campaign)
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     queue.enqueue_evolution_task_if_needed()
     assert len(queue.PENDING) == 1
     task = queue.PENDING[0]
@@ -505,7 +504,7 @@ def test_evolution_refresh_write_failure_cannot_expose_stale_base(refused_evolut
     from ouroboros.task_results import load_task_result
     from supervisor import evolution_lifecycle as evo, queue
 
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     refused_evolution.git["head"] = "newer-head"
     original_write = evo._write_evolution_campaign
     def fail_preparation(campaign, **kwargs):
@@ -534,7 +533,7 @@ def test_evolution_preparation_rechecks_control_before_receipt(refused_evolution
     from ouroboros.task_results import load_task_result
     from supervisor import evolution_lifecycle as evo, queue
 
-    refused_evolution.bindings.write_text('{"bindings": {}}', encoding="utf-8")
+    refused_evolution.heal()
     original_enqueue = queue.enqueue_task
     def enqueue_then_control(*args, **kwargs):
         admitted = original_enqueue(*args, **kwargs)

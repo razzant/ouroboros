@@ -226,12 +226,16 @@ def replace_atomic(
             delay = min(delay * 2, _REPLACE_RETRY_MAX_DELAY_SEC)
 
 
-def read_text_across_replace(path: pathlib.Path | str, *, encoding: str = "utf-8") -> str:
+def read_text_across_replace(path: pathlib.Path | str, *, encoding: str = "utf-8",
+                             deadline: float | None = None) -> str:
     """The reader's side of ``replace_atomic``'s race, under the same bound.
 
     Windows denies an open that meets another thread's replace of the same file
     (PermissionError) although both versions are intact. POSIX has no such race:
     its PermissionError is a real answer and propagates unchanged after the bound.
+    ``deadline`` (a ``time.monotonic()`` absolute) is a caller's own supervision
+    budget capping the denial path: once no budget remains, the pending
+    PermissionError surfaces instead of sleeping past the caller's cutoff.
     """
     delay = _REPLACE_RETRY_INITIAL_DELAY_SEC
     for attempt in range(_REPLACE_RETRY_ATTEMPTS):
@@ -240,7 +244,10 @@ def read_text_across_replace(path: pathlib.Path | str, *, encoding: str = "utf-8
         except PermissionError:
             if attempt == _REPLACE_RETRY_ATTEMPTS - 1:
                 raise
-            time.sleep(delay)
+            pause = delay if deadline is None else min(delay, deadline - time.monotonic())
+            if pause <= 0:
+                raise  # the caller's own cutoff ends the wait; the denial surfaces
+            time.sleep(pause)
             delay = min(delay * 2, _REPLACE_RETRY_MAX_DELAY_SEC)
 
 
@@ -1112,13 +1119,6 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
     if len(s) <= max_chars:
         return s
     return s[: max_chars // 2] + "\n...\n" + s[-max_chars // 2:]
-
-
-def clip_text(text: str, max_chars: int) -> str:
-    if max_chars <= 0 or len(text) <= max_chars:
-        return text
-    half = max(200, max_chars // 2)
-    return text[:half] + "\n...(truncated)...\n" + text[-half:]
 
 
 def short(s: Any, n: int = 120) -> str:

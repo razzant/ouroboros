@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +92,11 @@ def gh_calls(monkeypatch):
             elif route.endswith("/reviews"):
                 output = json.dumps({"id": 1, "body": "text", "state": "COMMENTED", "user": {"login": "fixture"},
                                      "submitted_at": "t", "html_url": f"{BASE}/pull/7#pullrequestreview-1"})
+            elif route.endswith("/actions/runs"):  # GitHub's REST spelling of a commit's runs, each with its attempt.
+                output = json.dumps({"total_count": 1, "workflow_runs": [{
+                    "id": 11, "name": "CI", "path": ".github/workflows/ci.yml", "event": "pull_request",
+                    "status": "completed", "conclusion": "failure", "run_attempt": 1,
+                    "html_url": f"{BASE}/actions/runs/11", "head_sha": SHA}]})
             else:
                 output = "[]"
         elif argv[1:3] == ["pr", "view"]:
@@ -98,8 +104,6 @@ def gh_calls(monkeypatch):
                                  "headRefOid": SHA, "url": f"{BASE}/pull/7"})
         elif argv[1:3] == ["pr", "diff"]:
             output = "diff --git a/x b/x"
-        elif argv[1:3] == ["run", "list"]:
-            output = json.dumps([_run(11, conclusion="failure")])
         elif argv[1:3] == ["run", "view"]:
             output = json.dumps({"jobs": [_job(55, "test", conclusion="failure")]})
         return SimpleNamespace(returncode=0, stdout=output, stderr="")
@@ -116,7 +120,7 @@ _CALLS = [
     ("github_read", {"method": "list", "kind": "pr"}, 1),
     ("github_read", {"method": "get", "kind": "pr", "target": 7, "include": ["diff"]}, 3),
     ("github_write", {"method": "review", "target": 7, "event": "COMMENT", "body": "text"}, 1),
-    ("github_read", {"method": "checks", "target": 7}, 4),
+    ("github_read", {"method": "checks", "target": 7}, 4), ("github_read", {"method": "checks", "target": SHA}, 3),
 ]
 
 
@@ -258,8 +262,8 @@ def test_new_repository_tools_keep_target_through_read_and_readback(
         "update": ["repos/owner/selected/git/ref/heads/release", "repos/owner/selected/pulls/7"],
     }
     assert [argv[2] for argv, _ in complete_gh if argv[1] == "api"] == api_paths.get(operation, [])
-    # A read naming its repository runs every leg, the generic API ones included, in the task's own task_drive.
-    scratch = ctx.task_drive_root() if name == "github_read" and repo else None
+    # A call naming its repository needs no checkout: every leg, the ones that take no repo too, runs in its task_drive.
+    scratch = ctx.task_drive_root() if repo else None
     for argv, kwargs in complete_gh:
         assert kwargs["env"]["GH_HOST"] == "configured.example"
         if argv[1] == "api":
@@ -342,11 +346,11 @@ def test_every_repository_tool_keeps_target_in_all_subcalls(tmp_path, gh_calls, 
     result = entry.handler(ctx, **args, repo=repo)
 
     assert not result.startswith("⚠️"), result
-    # An omitted repo names its one target before the first REST or GraphQL leg; the checks reader has none.
-    assert len(gh_calls) == count + (not repo and args["method"] != "checks")
+    # An omitted repo names its one target before the first REST or GraphQL leg.
+    assert len(gh_calls) == count + (not repo)
     assert "repo" in entry.schema["parameters"]["properties"]
-    # A read naming its repository needs no checkout: every leg, the ones that take no repo too, runs in its task_drive.
-    scratch = ctx.task_drive_root() if name == "github_read" and repo else None
+    # A call naming its repository needs no checkout: every leg, the ones that take no repo too, runs in its task_drive.
+    scratch = ctx.task_drive_root() if repo else None
     for argv, kwargs in gh_calls:
         if argv[1:3] == ["repo", "view"]:
             assert argv[-2:] == ["--json", "nameWithOwner,url"]
@@ -366,14 +370,40 @@ def test_every_repository_tool_keeps_target_in_all_subcalls(tmp_path, gh_calls, 
                 continue
             assert "--repo" not in argv  # gh api has no --repo: the route or the typed fields name the repository.
             assert route.startswith("repos/owner/selected/") and hostname == "github.example" and "{owner}" not in route
-        elif repo:
-            assert argv[-2:] == ["--repo", repo]
+        elif repo or args["method"] == "checks":  # The checks reader names its one repository before its first read.
+            assert argv[-2:] == ["--repo", repo or "github.example/owner/selected"]
         else:
             assert "--repo" not in argv
         assert kwargs["cwd"] == str(scratch or expected_cwd)
         if kind != "system":
             assert "GH_REPO" not in kwargs["env"]
         assert kwargs["env"]["GH_HOST"] == "configured.example"
+
+
+def test_checks_name_a_hostless_repository_once_and_read_it_in_full(tmp_path, gh_calls, monkeypatch):
+    """A hostless OWNER/REPO is named on its host by gh itself, once and before any check is read, in the task's own
+    task_drive; every later read and the printed log command then carry that HOST/OWNER/REPO, whatever GH_HOST, the
+    ambient GH_REPO or the selected Project would choose."""
+    ctx, _project = _context(tmp_path, "queued")
+    monkeypatch.setenv("GH_HOST", "configured.example")
+    monkeypatch.setenv("GH_REPO", "unrelated/wrong-repo")
+    entry = next(item for item in github.get_tools() if item.name == "github_read")
+
+    result = entry.handler(ctx, method="checks", target=7, repo="owner/selected")
+
+    full = "github.example/owner/selected"  # The host the repository view's URL names.
+    assert f"    log of the failed steps: gh run view 11 --log-failed --attempt 1 --repo {full}" in result.splitlines()
+    assert [argv[1:3] for argv, _kwargs in gh_calls] == [
+        ["repo", "view"], ["pr", "view"],
+        ["api", f"repos/owner/selected/actions/runs?head_sha={SHA}&per_page=100&exclude_pull_requests=true"],
+        ["run", "view"], ["api", "repos/owner/selected/check-runs/55/annotations?per_page=100"]]
+    assert gh_calls[0][0] == ["gh", "repo", "view", "owner/selected", "--json", "nameWithOwner,url"]
+    for argv, kwargs in gh_calls:
+        assert kwargs["cwd"] == str(ctx.task_drive_root())
+        if argv[1] == "api":
+            assert _api_parts(argv)[1] == "github.example" and "--repo" not in argv
+        elif argv[1:3] != ["repo", "view"]:
+            assert argv[-2:] == ["--repo", full]
 
 
 @pytest.mark.parametrize("failure", ["note", "fileless", "invalid-workspace-mode"])
@@ -450,7 +480,29 @@ def test_required_target_is_an_error_then_a_valid_call_has_no_stale_failure(tmp_
     assert not gh_calls
     valid = registry.execute_result(name, {**args, "repo": "owner/selected"})
     assert valid.status == "ok" and not _typed_execution_failure(True, valid)
-    assert len(gh_calls) == _count
+    if args.get("method") == "checks":
+        # Resolve the hostless repo once, before reading its checks. The fixture returns successful
+        # responses even for a duplicate run view, so count and destination alone do not prove coverage.
+        calls = [argv for argv, _kwargs in gh_calls]
+        assert len(calls) == _count + 1
+        assert calls[0] == ["gh", "repo", "view", "owner/selected", "--json", "nameWithOwner,url"]
+        *pr_reads, runs, jobs, annotations = calls[1:]
+        target = args["target"]
+        is_pr = isinstance(target, int)
+        assert [argv[1:4] for argv in pr_reads] == ([["pr", "view", str(target)]] if is_pr else [])
+        assert jobs[1:6] == ["run", "view", "11", "--attempt", "1"]
+        for argv in [*pr_reads, jobs]:
+            assert argv[-2:] == ["--repo", "github.example/owner/selected"]
+        sha = SHA if is_pr else target  # The PR fixture returns SHA as its head.
+        for argv, route in (
+            (runs, f"repos/owner/selected/actions/runs?head_sha={sha}&per_page=100&exclude_pull_requests=true"),
+            (annotations, "repos/owner/selected/check-runs/55/annotations?per_page=100"),
+        ):
+            assert argv[1] == "api" and "--repo" not in argv and "--input" not in argv
+            assert "--method" not in argv or argv[argv.index("--method") + 1] == "GET"
+            assert _api_parts(argv) == (route, "github.example", {})
+    else:
+        assert len(gh_calls) == _count
 
 
 @pytest.mark.parametrize("repo", [False, 0, 1])
@@ -620,7 +672,7 @@ def test_pr_merge_snapshot_follows_the_resolved_enterprise_pr(tmp_path, gh_calls
     assert snapshot_calls == [(["gh", "api", "graphql", "--hostname", "github.example", "--input", "-"],
                                {"owner": "owner", "name": "selected", "number": 7})]
     (argv, kwargs), = [(argv, kw) for argv, kw in gh_calls if argv[:3] == ["gh", "pr", "view"]]
-    assert kwargs["cwd"] == str(project) and (argv[-2:] == ["--repo", repo] if repo else "--repo" not in argv)
+    assert kwargs["cwd"] == str(ctx.task_drive_root() if repo else project) and (argv[-2:] == ["--repo", repo] if repo else "--repo" not in argv)
     assert not any("PUT" in argv for argv, _ in gh_calls)
 
 
@@ -752,3 +804,136 @@ def test_a_branch_route_runs_in_the_kept_body_checkout_never_a_folderless_scratc
             assert result.startswith("⚠️ GH_TARGET_UNAVAILABLE:") and not gh_calls, result
             assert (refused.status, refused.meta.get("operation_outcome")) == ("unavailable", "completed_no_effect")
         gh_calls.clear()
+
+
+SLUG = "owner/selected"
+HOST = "github.example"
+REPO = f"{HOST}/{SLUG}"
+PULL = f"repos/{SLUG}/pulls/7"
+
+
+def _write(ctx, **args):
+    entry = next(item for item in github.get_tools() if item.name == "github_write")
+    return entry.handler(ctx, **args)
+
+
+def test_create_pr_names_its_repository_without_a_project_checkout(tmp_path, complete_gh):
+    ctx, project = _context(tmp_path, "queued")
+    project.rmdir()
+
+    result = _write(ctx, repo=SLUG, method="create_pr", title="New title", head="feature", base="main",
+                    body="New body", expect={"head_sha": SHA, "base_sha": MOVED})
+
+    assert "confirmed" in result and "pr.create" in result, result
+    assert {kwargs["cwd"] for _argv, kwargs in complete_gh} == {str(ctx.task_drive_root())}
+    assert not project.exists()
+    (create,) = [argv for argv, _ in complete_gh if argv[1:3] == ["pr", "create"]]
+    assert create[-2:] == ["--repo", SLUG]
+    refs = [_api_parts(argv)[:2] for argv, _ in complete_gh if argv[1] == "api"]
+    assert refs == [(f"repos/{SLUG}/git/ref/heads/{branch}", HOST) for branch in ("feature", "main")]
+
+
+def test_pr_merge_names_its_repository_without_a_project_checkout(tmp_path, monkeypatch):
+    """Exercise registered pr_merge through its real cwd resolver, with only gh's answers faked."""
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests.test_pr_merge_receipts import BASE as MERGE_BASE
+    from tests.test_pr_merge_receipts import HEAD, MERGE, TREE, FakeGh
+
+    ctx, project = _context(tmp_path, "queued")
+    ctx.task_id = ctx.root_task_id = "merge-task"
+    ctx.task_metadata = {"work_kind": "owner"}
+    project.rmdir()
+    write_task_result(ctx.drive_root, ctx.task_id, "running", root_task_id=ctx.task_id)
+    assert not load_task_result(ctx.drive_root, ctx.task_id).get("merge_receipts")
+    fake = FakeGh(ctx.drive_root)
+    fake.pr["url"] = f"{BASE}/pull/7"
+    calls, snapshots = [], []
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-public-token")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "fixture-enterprise-token")
+    monkeypatch.setenv("GH_HOST", "unused.example")
+    monkeypatch.setenv("GH_REPO", "unrelated/default")
+
+    def run(argv, **kw):
+        assert argv[:1] == ["gh"] and Path(kw["cwd"]).is_dir()
+        # Record only the targeting facts, never the subprocess environment.
+        assert kw["env"].get("GH_ENTERPRISE_TOKEN") == "fixture-enterprise-token"
+        calls.append((argv, kw["cwd"]))
+        if argv[1:3] == ["pr", "view"]:
+            assert argv[3] == "7" and argv[-2:] == ["--repo", REPO] and "GH_REPO" not in kw["env"]
+        else:
+            assert argv[1] == "api"
+            route, host, _ = _api_parts(argv)
+            assert host == HOST and route in ("graphql", f"{PULL}/merge", PULL, f"repos/{SLUG}/commits/{MERGE}")
+            if route == "graphql":
+                assert json.loads(kw["input"])["variables"] == {"owner": "owner", "name": "selected", "number": 7}
+                snapshots.append(fake.pr["state"])
+        out = fake(argv[1:], ctx, input_data=kw.get("input"))
+        return subprocess.CompletedProcess(argv, out.exit_code, out.text if out.ok else "", "" if out.ok else out.text)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = _registry(ctx).execute_result("pr_merge", {"repo": REPO, "number": 7, "expected_head_sha": HEAD,
+                                                        "method": "merge"})
+
+    assert result.status == "ok" and "PR #7 merge: merged" in result.text, result.text
+    assert {cwd for _argv, cwd in calls} == {str(ctx.task_drive_root())}
+    assert not project.exists()
+    assert [argv for argv, _ in calls if "PUT" in argv] == [
+        ["gh", "api", f"{PULL}/merge", "--hostname", HOST, "--method", "PUT", "--input", "-"]]
+    (payload,) = fake.merge_payloads
+    assert (payload["sha"], payload["merge_method"]) == (HEAD, "merge")
+    assert fake.intent_seen_at_merge == ["intent_recorded"]
+    assert snapshots == ["OPEN", "MERGED"]
+    (receipt,) = load_task_result(ctx.drive_root, ctx.task_id)["merge_receipts"]
+    assert receipt["state"] == "settled" and receipt["repo"] == {"url": f"{BASE}/pull/7"}
+    assert receipt["requested"] == {"expected_head_sha": HEAD, "method": "merge"}
+    assert [receipt[key]["state"] for key in ("observed_before", "observed_after")] == snapshots
+    assert all((receipt[key]["head_sha"], receipt[key]["base_sha"]) == (HEAD, MERGE_BASE)
+               for key in ("observed_before", "observed_after"))
+    assert receipt["effect"]["ok"] and receipt["outcome"] == {
+        "status": "merged", "attribution": "this_call", "merge_sha": MERGE, "observed_head_sha": HEAD,
+        "merged_at": fake.pr["mergedAt"], "merge_tree": TREE, "merge_parents": [MERGE_BASE, HEAD]}
+    assert receipt["publication"]["body"]["status"] == "published"
+    assert f"receipt_id={receipt['receipt_id']}" in result.text
+
+
+def test_a_literal_branch_in_a_comment_is_data_not_a_route(tmp_path, monkeypatch):
+    ctx, project = _context(tmp_path, "queued")
+    project.rmdir()
+    body = "The documentation calls this placeholder `{branch}`."
+    calls = []
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+
+    def run(argv, **kw):
+        calls.append((argv, kw["cwd"], json.loads(kw["input"])))
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "id": 1, "body": body, "user": {"login": "fixture"}, "created_at": "2026-01-01T00:00:00Z",
+            "html_url": f"{BASE}/issues/7#issuecomment-1", "issue_url": f"{BASE}/issues/7"}), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = _write(ctx, repo=REPO, method="comment", target=7, body=body)
+
+    assert "issue_comment.create" in result and "confirmed" in result, result
+    assert not project.exists()
+    assert calls == [(["gh", "api", "--method", "POST", f"repos/{SLUG}/issues/7/comments", "--hostname", HOST,
+                       "--input", "-"], str(ctx.task_drive_root()), {"body": body})]
+
+
+def test_an_omitted_repository_still_needs_the_project_folder(tmp_path, gh_calls):
+    ctx, project = _context(tmp_path, "queued")
+    project.rmdir()
+
+    result = _write(ctx, method="comment", target=7, body="text")
+
+    assert result.startswith("⚠️ GH_TARGET_UNAVAILABLE:"), result
+    assert not gh_calls
+
+
+def test_a_branch_route_is_not_silently_taken_from_another_checkout(tmp_path, gh_calls):
+    ctx, project = _context(tmp_path, "queued")
+    project.rmdir()
+    entry = next(item for item in github.get_tools() if item.name == "github_read")
+
+    result = entry.handler(ctx, method="api", route="repos/{owner}/{repo}/compare/main...{branch}", repo=REPO)
+
+    assert result.startswith("⚠️ GH_TARGET_UNAVAILABLE:"), result
+    assert not gh_calls

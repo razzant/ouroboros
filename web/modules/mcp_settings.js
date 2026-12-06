@@ -16,8 +16,8 @@ import {
 } from './mcp_header_fields.js';
 import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { controlIcon } from './page_icons.js';
-import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
+import { EXTERNAL_LINK_MARK, controlIcon, doorNameHtml } from './page_icons.js';
+import { CODECS, CONFIRMS, bindSettingRows, commitSetting, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
@@ -307,7 +307,7 @@ function signInRow(server) {
             <button type="button" class="btn btn-default" data-mcp-sign-in-action="sign_out">Sign out</button>`;
     }
     const link = signInLinks.get(server);
-    const opener = link ? `<a href="${escapeHtml(safeExternalUrl(link))}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ↗</a>` : '';
+    const opener = link ? `<a href="${escapeHtml(safeExternalUrl(link))}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ${EXTERNAL_LINK_MARK}</a>` : '';
     const details = `<details class="mcp-sign-in-details"><summary>Details</summary>
             <label class="ui-field-help">If your browser did not come back here after signing in, paste the address it stopped on:
                 <input type="text" class="ui-control" data-mcp-sign-in-returned autocomplete="off" spellcheck="false"></label>
@@ -1031,8 +1031,8 @@ function drawEditor({ keepFocus = true } = {}) {
 
 const VIA = { streamable_http: 'HTTP', sse: 'SSE', stdio: 'Local program' };
 
-/** A server's head on the list: its name, its state in the status's own words and how it is reached; Sign in when
- *  the status asks for it; its switch. Pressing the head opens the server's page. */
+/** A server's head on the list: its name and the sign of where its press leads, its state in the status's own words and
+ *  how it is reached; Sign in when the status asks for it; its switch alone ends it. Pressing the head opens its page. */
 function headHtml(server) {
     const unavailable = mcpStatusEnvelope === null;
     const need = unavailable ? '' : signInNeed(server);
@@ -1040,11 +1040,11 @@ function headHtml(server) {
     return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(pageId(server))}"${need ? ' data-actions' : ''}>
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title">${escapeHtml(serverName(server))}</span>
+            <span class="ui-row-title"><span>${doorNameHtml(serverName(server))}</span></span>
             <span class="ui-row-meta">${stateHtml(server, unavailable)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))}</span></span>
         </button>
         <div class="ui-row-actions">${need ? `<button type="button" class="btn btn-default btn-sm" data-entry-sign-in>${need}</button>` : ''}
-            ${switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}${doorSign()}</div>
+            ${switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
     </div>`;
 }
 
@@ -1086,7 +1086,7 @@ function paintList() {
         : keptHeads + mcpServers.map((server, index) => (isServer(server) && pageId(server) ? headHtml(server)
             : `<div class="ui-row settings-row" data-mcp-invalid="${index}"><p class="ui-row-title">Entry ${index + 1} cannot be read</p>
                 <p class="ui-row-meta"><span>It is kept as it is until you remove it.</span></p>
-                <div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
+                <div class="ui-row-actions"><button type="button" class="btn btn-danger btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
     if (view.heads === heads) return;
     const list = view.el.querySelector('[data-tools-list]');
     const doc = list.ownerDocument;
@@ -1190,8 +1190,8 @@ async function importServers(ctx, result) {
 function mountList(container, { path, ctx }) {
     const custom = (row) => `<button type="button" class="btn btn-default btn-sm" data-tools-action="${escapeHtml(row.id)}">${escapeHtml(row.control.label)}</button>`;
     const rows = (fold) => rowsOf('tools', { fold }).filter((row) => !row.id.startsWith('tools:door:')).map((row) => settingsRow(row, { custom })).join('');
-    container.innerHTML = `<p class="settings-page-lead">Outside services Ouroboros can call.</p>
-        <section class="ui-card settings-card"><div class="settings-rows">${rows(false)}</div></section>
+    container.innerHTML = `<section class="ui-card settings-card"><p class="settings-card-lead">Outside services Ouroboros can call.</p>
+            <div class="settings-rows">${rows(false)}</div></section>
         <section class="ui-card settings-card" data-setting-row="${KEY}">
             <div class="settings-card-head"><h3 class="settings-card-title">Servers</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>

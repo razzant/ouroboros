@@ -106,15 +106,15 @@ def test_child_cannot_address_parent_tool_evidence_to_its_own_room(tmp_path, mon
 
     current = create_project(tmp_path, "child-room", name="Child room")
     foreign = create_project(tmp_path, "parent-room", name="Parent room")
-    bind_task_to_project(tmp_path, "child", current["id"], origin={"absent": "system"})
-    if route.startswith("bound_"):
-        bind_task_to_project(tmp_path, "parent", (foreign if route == "bound_foreign" else current)["id"],
-                             origin={"absent": "system"})
     result = {"_schema_version": 1, "task_id": "parent", "status": "completed"}
     if route != "unknown":
         result["chat_id"] = (foreign if route in {"stored_foreign", "bound_same"} else current)["chat_id"]
     _write(tmp_path / "task_results/parent.json", [result])
-    ensure_current_store(tmp_path)
+    ensure_current_store(tmp_path)  # the store a bind writes into is the one the boot imported
+    bind_task_to_project(tmp_path, "child", current["id"], origin={"absent": "system"})
+    if route.startswith("bound_"):
+        bind_task_to_project(tmp_path, "parent", (foreign if route == "bound_foreign" else current)["id"],
+                             origin={"absent": "system"})
     _write(tmp_path / "logs/progress.jsonl", [{"task_id": "child", "parent_task_id": "parent",
         "root_task_id": "parent", "delegation_role": "subagent", "subagent_event": "completed",
         "content": "Child complete", "chat_id": current["chat_id"], "ts": TS}])
@@ -429,6 +429,189 @@ def test_a_main_parent_with_zero_tools_is_carried_for_its_child_in_main(tmp_path
         "subagent_event": "completed", "delegation_role": "subagent", "parent_task_id": "mpar", "root_task_id": "mpar"}])
     [carrier] = [row for row in _room_read(tmp_path, 1)["messages"] if row["task_id"] == "mpar"]
     assert (carrier["system_type"], carrier["ts"], carrier["task_terminal_status"]) == ("task_evidence", TS, "completed")
+
+
+@pytest.mark.parametrize("kind", ["photo", "video", "document", "links", "quiz", "card"])
+def test_a_parents_delivery_is_no_row_of_its_card_and_takes_no_carrier_away(tmp_path, healthy_main, kind):
+    """A delivery stands alone (#496): beside it, as without it, a settled in-room parent is carried at its child's row,
+    after an owner row between them, never at the delivery's own earlier time."""
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "mpar", "completed", root_task_id="mpar", chat_id=1)
+    write_task_result(tmp_path, "mkid", "completed", delegation_role="subagent", parent_task_id="mpar",
+                      root_task_id="mpar", chat_id=1)
+    extra = {"quiz": {"quiz": {"quiz_id": "q", "question": "?", "options": []}}, "card": {"card": {"card_id": "c"}}}.get(kind, {})
+    delivered, owner, reported = "2026-10-04T09:00:00Z", "2026-10-04T09:30:00Z", "2026-10-04T10:00:00Z"
+    _write(tmp_path / "logs/chat.jsonl", [
+        {"direction": "out", "type": kind, "task_id": "mpar", "text": "shown", "caption": "shown", "ts": delivered, "chat_id": 1,
+         **extra},
+        {"direction": "in", "text": "Owner words between", "ts": owner, "chat_id": 1},
+        {"direction": "out", "task_id": "mkid", "text": "Report", "ts": reported, "chat_id": 1, "delegation_role": "subagent",
+         "parent_task_id": "mpar", "root_task_id": "mpar", "subagent_task_id": "mkid"}])
+    messages = _room_read(tmp_path, 1)["messages"]
+    rows = [row for row in messages if row["task_id"] == "mpar"]
+    assert [(row["system_type"], row.get("task_terminal_status"), row["ts"]) for row in rows] == [
+        (kind, None, delivered), ("task_evidence", "completed", reported)]
+    words = [row["text"] for row in messages if row["text"] in ("Owner words between", "Report")]
+    assert words == ["Owner words between", "Report"] and messages.index(rows[1]) > messages.index(
+        next(row for row in messages if row["text"] == "Owner words between")), "the parent's card comes after the owner row"
+
+
+_SPAR = {"delegation_role": "subagent", "parent_task_id": "spar", "root_task_id": "spar", "subagent_task_id": "skid"}
+_REPORT = {"direction": "out", "task_id": "skid", "text": "Child report", "ts": TS, "chat_id": 1, **_SPAR}
+_STOP = {"direction": "system", "type": "cancel_receipt", "text": "Stop receipt for the reader", "ts": "2026-10-04T09:01:00Z",
+         "chat_id": 1}
+
+
+@pytest.mark.parametrize("rows, carried", [
+    pytest.param([_REPORT], True, id="the-childs-report"),
+    pytest.param([_REPORT, {**_STOP, "task_id": "spar"}], True, id="the-childs-report-and-the-parents-stop-receipt"),
+    pytest.param([{**_STOP, "task_id": "skid", **_SPAR}], False, id="a-stop-receipt-for-the-child-lineage-lent"),
+    pytest.param([{**_STOP, "task_id": "skid"}], False, id="a-stop-receipt-for-the-child"),
+    pytest.param([{"direction": "out", "type": "photo", "task_id": "skid", "text": "shown", "caption": "shown", "ts": TS,
+                   "chat_id": 1, **_SPAR}], False, id="a-childs-photo"),
+])
+def test_only_a_childs_own_row_carries_its_in_room_parent(tmp_path, healthy_main, rows, carried):
+    """CLIENT_CONTRACT §5 (#4549): a child's report places its settled in-room parent (``task_evidence``, zero calls), its
+    parent's own Stop receipt beside it masking nothing; a Stop's receipt only names its task and a delivery stands alone,
+    so neither represents a task nor anchors its parent: no parent card is made up for either."""
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "spar", "cancelled", root_task_id="spar", chat_id=1)
+    write_task_result(tmp_path, "skid", "completed", delegation_role="subagent", parent_task_id="spar",
+                      root_task_id="spar", chat_id=1)
+    _write(tmp_path / "logs/chat.jsonl", rows)
+    messages = _room_read(tmp_path, 1)["messages"]
+    carriers = [(row["task_id"], row.get("task_terminal_status")) for row in messages if row["system_type"] == "task_evidence"]
+    assert carriers == ([("spar", "cancelled")] if carried else [])
+    receipts = [row for row in messages if row["system_type"] == "cancel_receipt"]
+    assert all("task_terminal_status" not in row and "current_outcome" not in row for row in receipts), \
+        "a receipt concludes nothing: no task truth is stamped on it"
+
+
+@pytest.mark.parametrize("task, lineage", [("spar", {}), ("skid", {}), ("skid", _SPAR)],
+                         ids=["a-root", "a-child", "a-child-its-lineage-lent"])
+def test_a_stop_receipt_hides_no_tool_evidence_of_its_own_task(tmp_path, healthy_main, task, lineage):
+    """#4549: a stopped task whose only row on the page is its own Stop receipt keeps the card its recorded tools
+    evidence (``task_evidence``: its outcome, journal and Continue facts), once. The receipt stays a standalone row,
+    stamped with no truth, the room's newest message; a child's still places no card of its settled in-room parent."""
+    from ouroboros.owner_continue import continuation_offer
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    write_task_result(tmp_path, "spar", "cancelled", root_task_id="spar", chat_id=1, cancel_origin={"source": "owner"})
+    write_task_result(tmp_path, "skid", "cancelled", delegation_role="subagent", parent_task_id="spar",
+                      root_task_id="spar", chat_id=1)
+    _write(tmp_path / "logs/chat.jsonl", [{**_STOP, "task_id": task, **lineage}])
+    _write(tmp_path / "logs/tools.jsonl", [_tool(task)])
+    page = _room_read(tmp_path, 1)
+    (receipt,) = [row for row in page["messages"] if row["system_type"] == "cancel_receipt"]
+    (carrier,) = [row for row in page["messages"] if row is not receipt]
+    assert (carrier["system_type"], carrier["task_id"], carrier["ts"], carrier["task_terminal_status"]) == (
+        "task_evidence", task, _STOP["ts"], "cancelled"), "its own evidence alone: no parent is made up"
+    assert [call["key"] for call in carrier["tool_evidence"]["observations"]] == [f"tool:{task}:{task}-call"]
+    assert carrier["continuation_offer"] == continuation_offer(load_task_result(tmp_path, task), task)
+    assert not {"task_terminal_status", "current_outcome", "tool_evidence", "outcome_phase"} & receipt.keys()
+    assert page["window"]["latest_message"] == {"history_id": receipt["history_id"], "out_of_order": False}
+
+
+@pytest.mark.parametrize("kind", ["cancel_receipt", "steer_not_delivered"])
+def test_a_row_that_names_a_child_is_the_newest_message_and_found(tmp_path, healthy_main, kind):
+    """A Stop's receipt names the child it stopped as a routing refusal does: the conversation shows it alone, so it is
+    the room's newest message (``window.latest_message``) and a search finds it, its lineage lent or not (#4549)."""
+    from ouroboros.gateway.chat_search import search_room
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "spar", "cancelled", root_task_id="spar", chat_id=1)
+    write_task_result(tmp_path, "skid", "cancelled", delegation_role="subagent", parent_task_id="spar",
+                      root_task_id="spar", chat_id=1)
+    _write(tmp_path / "logs/chat.jsonl", [_REPORT, {**_STOP, "type": kind, "task_id": "skid", **_SPAR}])
+    page = _room_read(tmp_path, 1)
+    (row,) = [row for row in page["messages"] if row["system_type"] == kind]
+    assert page["window"]["latest_message"] == {"history_id": row["history_id"], "out_of_order": False}
+    assert [found["history_id"] for found in search_room(tmp_path, 1, "Stop receipt")["candidates"]] == [row["history_id"]]
+
+
+# (report's attempt, result's attempt, the report saved with its own end) -> per shape: the report's status and phase as the
+# page shows them, and the row the result's ending rides apart (``current_outcome``), if any.
+_REPORT_CASES = [
+    pytest.param(1, None, True, {True: ("completed", None, "summary"), False: ("completed", None, "report")},
+                 id="a-numbered-report-beside-an-unnumbered-result"),
+    pytest.param(None, 2, True, {True: ("completed", None, "summary"), False: ("completed", None, "report")},
+                 id="an-unnumbered-report-beside-a-numbered-result"),
+    pytest.param(1, 2, True, {True: ("completed", None, "summary"), False: ("completed", None, "report")},
+                 id="two-numbered-attempts"),
+    pytest.param(1, 1, True, {True: ("completed", "error", None), False: ("failed", "error", None)}, id="one-attempt"),
+    pytest.param(None, None, True, {True: ("completed", "error", None), False: ("failed", "error", None)},
+                 id="no-ordinal-anywhere"),
+    # Words saved without an end of their own keep the result's legacy reading, whichever attempt it names.
+    pytest.param(None, 2, False, {True: (None, None, "summary"), False: ("failed", "error", None)},
+                 id="unmarked-words-beside-a-numbered-result"),
+]
+
+
+@pytest.mark.parametrize("publication, stored, marked, expected", _REPORT_CASES)
+@pytest.mark.parametrize("summary", [True, False], ids=["with-its-summary", "alone"])
+def test_a_childs_saved_report_keeps_its_own_end_beside_another_attempts_result(tmp_path, healthy_main, publication,
+                                                                                 stored, marked, expected, summary):
+    """CLIENT_CONTRACT §5 (#4549): a child's report saved with its own end publishes one attempt, numbered or not. Beside
+    a result of another attempt (one side numbered, or two different ordinals) it keeps its words, status, ordinal and
+    lineage, and the result's ending travels apart as ``current_outcome`` (on its summary, else on the report). One
+    attempt, or a wholly unnumbered pair, is revised by its result, and words saved without an end keep its legacy reading."""
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "skid", "failed", delegation_role="subagent", parent_task_id="spar", root_task_id="spar",
+                      chat_id=1, **({} if stored is None else {"task_attempt": stored}))
+    number = {} if publication is None else {"task_attempt": publication}
+    rows = [{**_REPORT, **({"task_terminal_status": "completed"} if marked else {}), **number}]
+    if summary:
+        rows.append({**_SPAR, "direction": "system", "type": "task_summary", "task_id": "skid", "text": "",
+                     "ts": "2026-10-04T09:00:01Z", "chat_id": 1, "task_terminal_status": "completed", "outcome_final": True,
+                     **number})
+    _write(tmp_path / "logs/chat.jsonl", rows)
+    messages = [row for row in _room_read(tmp_path, 1)["messages"] if row["task_id"] == "skid"]
+    (report,) = [row for row in messages if row["text"] == "Child report"]
+    status, phase, apart = expected[summary]
+    assert (report["delegation_role"], report["parent_task_id"], report.get("task_attempt")) == ("subagent", "spar", publication)
+    assert (report.get("task_terminal_status"), report.get("outcome_phase")) == (status, phase)
+    if phase is None:
+        assert not {"outcome_final", "outcome_axes"} & report.keys(), "none of another attempt's facts"
+    assert report.get("outcome_attempt", "unsaid") == (stored if not marked and not summary else "unsaid"), \
+        "only words saved without an end show the result's, under its ordinal"
+    holders = [row for row in messages if "current_outcome" in row]
+    assert [row["system_type"] or "report" for row in holders] == {"summary": ["task_summary"], "report": ["report"],
+                                                                     None: []}[apart], "the ending stands apart, once"
+    for row in holders:
+        assert (row["current_outcome"]["status"], row["current_outcome"].get("task_attempt")) == ("failed", stored)
+
+
+_OWNER = {"execution_owner": {"task_id": "skid", "task_attempt": 1, "kind": "pooled"}}
+
+
+@pytest.mark.parametrize("role", ["assistant", "system"], ids=["the-childs-words", "the-hosts-notice"])
+@pytest.mark.parametrize("result, observed, attempt", [
+    pytest.param({"task_attempt": 1}, False, 1, id="numbered-clock-unknown"),
+    pytest.param({"task_attempt": 1}, True, 1, id="numbered-clock-observed"),
+    pytest.param(_OWNER, True, 1, id="owner-only-clock-observed"),
+    pytest.param(_OWNER, False, 1, id="owner-only-clock-unknown"),
+    pytest.param({}, False, None, id="no-ordinal-anywhere"),
+])
+def test_words_saved_without_an_end_name_the_attempt_whose_ending_they_show(tmp_path, healthy_main, role, result, observed,
+                                                                             attempt):
+    """CLIENT_CONTRACT §5 (#4549): the final agent_task_pipeline.py writes for a child carries its lineage alone. Shown with
+    its result's ending it names that result's attempt beside it (``outcome_attempt``, null where none is recorded),
+    whatever the clock knows and wherever the ordinal is recorded; the row's own identity, time and ordinal stand as saved,
+    and an unknown end is never shown as one."""
+    from ouroboros.task_results import write_task_result
+
+    stored = write_task_result(tmp_path, "skid", "completed", delegation_role="subagent", parent_task_id="spar",
+                               root_task_id="spar", chat_id=1, _terminal_observed=observed, **result)
+    assert (stored["terminal_time"]["source"] != "unknown") is observed
+    _write(tmp_path / "logs/chat.jsonl", [{**_REPORT, "direction": "out" if role == "assistant" else "system"}])
+    (report,) = [row for row in _room_read(tmp_path, 1)["messages"] if row["task_id"] == "skid"]
+    assert (report["role"], report["text"], report["ts"], report["history_id"]) == (role, "Child report", TS, "chat:0")
+    assert "task_attempt" not in report, "another attempt's ordinal is never written into the row"
+    assert (report["task_terminal_status"], report["outcome_final"], report["outcome_attempt"]) == ("completed", True, attempt)
+    assert report.get("terminal_time", {}).get("source") == ("executor_terminal" if observed else None)
 
 
 def test_a_notice_naming_a_child_anchors_no_parent(tmp_path, healthy_main):

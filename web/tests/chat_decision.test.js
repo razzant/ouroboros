@@ -1680,30 +1680,45 @@ function restingOwner() {
     return owner;
 }
 
-test('a routed message shows its receipt at once in the picker\'s box, which opens unseen at rest', () => {
+test('a routed message shows its receipt at once in the picker\'s box, which closes to it shown and opens unseen at rest', async () => {
     const owner = restingOwner();
     const writes = [];
     const fx = fixture({ reading: () => owner, onDomWrite: (mutate, options) => { writes.push(options); return mutate(); } });
     try {
         const bubble = routingBubble();
+        const feed = laidOutFeed();
         assert.equal(fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION), true);
-        const card = layOut(bubble.querySelector('.chat-routing-card'), 200, 400.25, laidOutFeed());
+        const card = layOut(bubble.querySelector('.chat-routing-card'), 200, 400.25, feed);
         const settled = { status: 'delivered', action: 'steer_task', target: 't1', target_label: 'Fix CI' };
         assert.equal(fx.decision.renderRoutingDecision(bubble, settled), true);
         const slot = bubble.querySelector('.chat-settle-slot');
         assert.deepEqual([card.isConnected, slot.style.props.get('--settle-slot-block')], [false, '200.25px'],
             'the picker goes at once; its box stays, measured');
-        assert.match(slot.querySelector('.msg-routing-annotation').textContent, /Steered task/, 'the receipt is at once, in it');
+        const note = slot.querySelector('.msg-routing-annotation');
+        assert.match(note.textContent, /Steered task/, 'the receipt is at once, in it');
         assert.equal(fx.decision.renderRoutingDecision(bubble, settled), false, 'a repeated receipt holds nothing twice');
         assert.equal(owner.tasks.size, 1);
+        // Shown at rest, the box closes to the receipt's own run (the sheet curve's motion is the stylesheet's), and once
+        // that motion is over it opens, moving nothing more.
+        layOut(slot, 200, 400.25, feed);
+        layOut(note, 206, 222.5, feed);
         owner.shown.add(slot);
-        owner.rest();
-        assert.deepEqual([slot.isConnected, owner.tasks.size], [true, 1], 'shown, it holds');
-        owner.shown.clear();
         writes.length = 0;
         owner.rest();
-        assert.deepEqual([slot.isConnected, owner.tasks.size, writes.length], [false, 0, 1], 'unseen, it opens in one viewport write');
-        assert.ok(bubble.querySelector('.msg-routing-annotation').parentNode === bubble, 'the receipt in the bubble\'s own flow');
+        assert.deepEqual([slot.isConnected, slot.dataset.motion, slot.style.props.get('--settle-slot-block'), owner.tasks.size,
+            writes.length], [true, 'shut', '22.5px', 0, 1], 'shown, it closes to the receipt in one viewport write');
+        await turn();
+        assert.deepEqual([slot.isConnected, writes.length], [false, 2], 'its motion over, it opens in one more write');
+        assert.ok(note.parentNode === bubble, 'the receipt in the bubble\'s own flow');
+        // Unseen at rest, a held box opens at once, in one viewport write.
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        layOut(bubble.querySelector('.chat-routing-card'), 200, 400, feed);
+        fx.decision.renderRoutingDecision(bubble, settled);
+        const unseen = bubble.querySelector('.chat-settle-slot');
+        writes.length = 0;
+        owner.rest();
+        assert.deepEqual([unseen.isConnected, unseen.dataset.motion, owner.tasks.size, writes.length], [false, undefined, 0, 1],
+            'unseen, it opens at once in one viewport write');
         // A picker the host asks for again stands at once: the earlier receipt's box opens with it.
         fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
         layOut(bubble.querySelector('.chat-routing-card'), 200, 400, laidOutFeed());
@@ -1735,5 +1750,233 @@ test('settling with nothing to leave holds nothing; a held waiting line\'s box i
         assert.equal(text(slot, 'chat-quiz-answer'), "Owner's answer: " + frame.comment);
         fx.decision.releaseViews(card);
         assert.equal(owner.tasks.size, 0);
+    } finally { fx.restore(); }
+});
+
+test('shown at rest, a held box closes to its record and opens once its own motion ends with the record unchanged; a longer record keeps it', async () => {
+    const owner = restingOwner();
+    const writes = [];
+    // The engine's resize observer, driven by hand: what a box growing back watches.
+    const observers = [], priorObserver = globalThis.ResizeObserver;
+    let reflows = 0;
+    globalThis.ResizeObserver = class { constructor(fn) { this.fn = fn; this.nodes = []; observers.push(this); }
+        observe(node) { this.nodes.push(node); } disconnect() { this.nodes = []; } };
+    const fx = fixture({ reading: () => owner, onDomWrite: (mutate) => { writes.push(mutate); return mutate(); } });
+    // The page as an engine lays it out: the card's 12px gap, and the slot's height transition from the stylesheet.
+    const view = { setTimeout, clearTimeout, requestAnimationFrame: (fn) => setImmediate(fn),
+        getComputedStyle: (node) => ({ rowGap: node.classList?.contains('chat-quiz-card') ? '12px' : 'normal', marginBottom: '0px',
+            transitionProperty: 'height, margin-bottom', transitionDuration: '0.28s, 0.28s', transitionDelay: '0s' }) };
+    const feed = laidOutFeed();
+    const end = (slot, propertyName) => slot.listeners.get('transitionend')({ type: 'transitionend', target: slot, propertyName });
+    // A waiting line laid out 300-340 leaves; the record drawn in its box from its top to `bottom` (none: nothing drawn).
+    const held = (quizId, comment, bottom, attachments = []) => {
+        const card = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true });
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment, attachments });
+        const slot = card.querySelector('.chat-settle-slot');
+        Object.assign(layOut(slot, 300, 340, feed), { ownerDocument: { defaultView: view }, parentElement: card });
+        if (bottom) layOut(slot.querySelector('.chat-quiz-answer'), 300, bottom, feed);
+        owner.shown.add(slot);
+        return [card, slot];
+    };
+    try {
+        const [card, slot] = held('fits', 'Words.', 324);
+        writes.length = 0;
+        owner.rest();
+        assert.deepEqual([slot.dataset.motion, slot.style.props.get('--settle-slot-block'), slot.style.props.get('--settle-slot-end'),
+            owner.tasks.size, writes.length], ['shut', '24px', '0px', 0, 1], 'shown, the box closes to the record in one write');
+        await turn();
+        end(slot, 'margin-bottom');
+        await turn();
+        assert.deepEqual([slot.isConnected, writes.length], [true, 1], 'until its height has moved, the box stays');
+        end(slot, 'height');
+        await turn();
+        assert.deepEqual([slot.isConnected, card.children.includes(card.querySelector('.chat-quiz-answer')), writes.length],
+            [false, true, 2], 'at its end it opens, the record in the card\'s own flow');
+
+        // Nothing drawn in it: the box closes to nothing, the card's gap beside it included, so opening moves nothing.
+        const [, empty] = held('empty', '', 0);
+        owner.rest();
+        assert.deepEqual([empty.style.props.get('--settle-slot-block'), empty.style.props.get('--settle-slot-end')], ['0px', '-12px']);
+        // Released while it closes (the card repainted or retired), it never opens later.
+        const [released] = held('released', 'Words.', 324);
+        owner.rest();
+        writes.length = 0;
+        fx.decision.releaseViews(released);
+        end(released.querySelector('.chat-settle-slot'), 'height');
+        await turn();
+        assert.deepEqual([Boolean(released.querySelector('.chat-settle-slot')), writes.length], [true, 0]);
+
+        // A record longer than its box keeps the box, scrolling in it, until the box opens unseen at rest.
+        const [, long] = held('long', 'First line.\n'.repeat(35), 900);
+        const waiting = owner.tasks.size;
+        owner.rest();
+        assert.deepEqual([long.dataset.motion, long.style.props.get('--settle-slot-block'), owner.tasks.size], [undefined, '40px', waiting],
+            'shown, a longer record holds its box at rest too');
+        owner.shown.delete(long);
+        owner.rest();
+        assert.equal(long.isConnected, false, 'unseen at rest it opens');
+        // Read to its end in the box (a wheel, End, a Find landing on its files), a longer record is no shorter: its
+        // 920px of words and files, scrolled 880px in the 40px box, still hold the box at a shown rest.
+        const [, scrolled] = held('scrolled', 'First line.\n'.repeat(35), 0, [{ name: 'diagram.png' }]);
+        scrolled.scrollTop = 880;
+        layOut(scrolled.querySelector('.chat-quiz-answer'), -580, 320, feed);
+        layOut(scrolled.querySelector('.chat-quiz-answer-files'), 320, 340, feed);
+        const before = owner.tasks.size;
+        owner.rest();
+        assert.deepEqual([scrolled.isConnected, scrolled.dataset.motion, scrolled.style.props.get('--settle-slot-block'), owner.tasks.size],
+            [true, undefined, '40px', before], 'read to its end, a longer record holds its box at a shown rest');
+        owner.shown.delete(scrolled);
+        owner.rest();
+        assert.equal(scrolled.isConnected, false, 'unseen at rest it opens');
+
+        // The record changes while its box closes. Delivered again unchanged, it opens at the motion's end.
+        const [sameCard, same] = held('same', 'Words.', 324);
+        owner.rest();
+        fx.decision.applyQuizStateFrame(sameCard, { task_id: WS_MSG.task_id, quiz_id: 'same', state: 'answered', comment: 'Words.' });
+        end(same, 'height');
+        await turn();
+        assert.equal(same.isConnected, false, 'redelivered unchanged, it opens at the motion\'s end');
+        // Grown but still inside the box (a narrower window wraps it once more), it opens only once the next rest has
+        // closed the box to the record as it runs now, so opening moves nothing.
+        const [, grew] = held('grew', 'Words.', 324);
+        owner.rest();
+        layOut(grew.querySelector('.chat-quiz-answer'), 300, 336, feed);
+        writes.length = 0;
+        end(grew, 'height');
+        await turn();
+        assert.deepEqual([grew.isConnected, writes.length], [true, 0], 'changed, it waits for the next rest');
+        owner.rest();
+        assert.deepEqual([grew.style.props.get('--settle-slot-block'), writes.length], ['36px', 1], 'which closes it to the record');
+        end(grew, 'height');
+        await turn();
+        assert.equal(grew.isConnected, false, 'and then it opens');
+        // Grown past the box (its full words read later), it never opens on screen: the next rest gives the box its held
+        // extent back, where the record scrolls until the box opens unseen. The reader follows the newest message: the
+        // shrink needs nothing (the feed's end comes down by itself), the growth is followed by the room's reflow on each
+        // change of the box, and the reader's own move ends that.
+        Object.assign(owner, { stick: true, resting: true, nearBottom: () => true, reflow: () => { reflows += 1; } });
+        const [, late] = held('late', 'Words.', 324);
+        owner.rest();
+        assert.equal(observers.length, 0, 'a closing box is followed by the feed\'s own end');
+        layOut(late.querySelector('.chat-quiz-answer'), 300, 900, feed);
+        writes.length = 0;
+        end(late, 'height');
+        await turn();
+        assert.deepEqual([late.isConnected, writes.length], [true, 0], 'grown past its box, it does not open');
+        owner.rest();
+        assert.deepEqual([late.style.props.get('--settle-slot-block'), late.style.props.get('--settle-slot-end'), writes.length],
+            ['40px', '0px', 1], 'the next rest gives the box its held extent back');
+        assert.deepEqual(observers.map((o) => o.nodes), [[late]], 'the growing box is watched');
+        observers[0].fn();
+        owner.stick = false;  // the reader scrolls away from the newest message
+        observers[0].fn();
+        assert.equal(reflows, 1, 'followed while the reader follows, never after his own move');
+        end(late, 'height');
+        await turn();
+        assert.deepEqual([observers[0].nodes, reflows], [[], 1], 'its motion over, the watch ends; the reader who left stays away');
+        owner.rest();
+        owner.rest();
+        assert.deepEqual([late.isConnected, late.style.props.get('--settle-slot-block'), writes.length], [true, '40px', 1],
+            'shown, it scrolls in the held box');
+        owner.shown.delete(late);
+        owner.rest();
+        assert.equal(late.isConnected, false, 'unseen at rest it opens');
+        // A stall across the motion's end (a long task, a throttled frame) can end it before the observer hears the box's
+        // last growth: the motion's end follows the newest message once more while the reader still follows at rest.
+        owner.stick = true;
+        const [, stalled] = held('stalled', 'Words.', 324);
+        owner.rest();
+        layOut(stalled.querySelector('.chat-quiz-answer'), 300, 900, feed);
+        end(stalled, 'height');
+        await turn();
+        owner.rest();
+        assert.deepEqual([observers.length, observers[1].nodes, reflows], [2, [stalled], 1], 'growing back, it is watched');
+        end(stalled, 'height');
+        await turn();
+        assert.deepEqual([observers[1].nodes, reflows], [[], 2], 'its last growth unheard, the motion\'s end follows it');
+    } finally { fx.restore(); globalThis.ResizeObserver = priorObserver; }
+});
+
+test('a held box that opens hands focus back to the part it held; focused itself, its going focuses the question', () => {
+    const owner = restingOwner();
+    const fx = fixture({ reading: () => owner });
+    const feed = laidOutFeed();
+    // Answered while it shows, with words and no choice: the words carry the answer row's address (a Reply lands there).
+    const held = (quizId) => {
+        const card = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true });
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment: 'neither',
+            answer_row_address: ANSWER_ROW });
+        const slot = card.querySelector('.chat-settle-slot');
+        return [card, Object.assign(slot, { parentElement: card })];
+    };
+    try {
+        const [card, slot] = held('focus-words');
+        const words = slot.querySelector('.chat-quiz-answer');
+        assert.equal(words.dataset.rowAddress, ANSWER_ROW);
+        words.focus();  // a Reply's landing on the owner's words, in the held box
+        owner.rest();  // unseen at rest, the box opens
+        assert.deepEqual([slot.isConnected, words.parentNode === card, globalThis.document.activeElement === words], [false, true, true],
+            'the words, back in the card\'s flow, keep the focus');
+        const [other, box] = held('focus-box');
+        box.focus();  // the box's own keyboard stop while its record scrolled
+        owner.rest();
+        assert.deepEqual([box.isConnected, globalThis.document.activeElement === other.querySelector('.chat-quiz-question')], [false, true],
+            'the stop goes with the box: focus stays in the card, on its question');
+    } finally { fx.restore(); }
+});
+
+test('a box whose record changed while it closed goes back to its rest task: opened unseen above, fitted again shown', async () => {
+    // The read band as the reading owner draws it: a node of no height is unseen; one above the band can change there.
+    const owner = restingOwner(), above = new Set();
+    owner.unseen = (node) => (!(node?.getBoundingClientRect?.().height > 0) ? true : above.has(node) ? 'above' : !owner.shown.has(node));
+    const writes = [];
+    const fx = fixture({ reading: () => owner, onDomWrite: (mutate, options) => { writes.push(options || null); return mutate(); } });
+    const view = { setTimeout, clearTimeout, requestAnimationFrame: (fn) => setImmediate(fn),
+        getComputedStyle: (node) => ({ rowGap: node.classList?.contains('chat-quiz-card') ? '12px' : 'normal', marginBottom: '0px',
+            transitionProperty: 'height, margin-bottom', transitionDuration: '0.28s, 0.28s', transitionDelay: '0s' }) };
+    const feed = laidOutFeed();
+    const end = (slot) => slot.listeners.get('transitionend')({ type: 'transitionend', target: slot, propertyName: 'height' });
+    // An answer with no words: shown at rest its box (300-340) closes to nothing; meanwhile the full answer arrives
+    // (600px), so when the motion ends the box stands at no height with a record longer than its held extent.
+    const closedOnLate = async (quizId) => {
+        const card = layOut(fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true }),
+            200, 360, feed);
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered' });
+        const slot = card.querySelector('.chat-settle-slot');
+        Object.assign(layOut(slot, 300, 340, feed), { ownerDocument: { defaultView: view }, parentElement: card });
+        const time = layOut(document.createElement('div'), 352, 368, feed);
+        slot.after(time);
+        owner.shown.add(card); owner.shown.add(slot);
+        owner.rest();
+        assert.equal(slot.style.props.get('--settle-slot-block'), '0px');
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment: 'Words.' });
+        layOut(slot.querySelector('.chat-quiz-answer'), 300, 900, feed);
+        layOut(slot, 300, 300, feed);
+        return [card, slot, time];
+    };
+    try {
+        // The reader read on past it: the card is above the band. The next rest opens it there, keeping what follows,
+        // rather than growing the box back above the window.
+        const [card, slot, time] = await closedOnLate('late-above');
+        owner.shown.delete(card); owner.shown.delete(slot); above.add(card);
+        writes.length = 0;
+        end(slot);
+        await turn();
+        assert.deepEqual([slot.isConnected, writes.length], [true, 0], 'changed, it waits for the next rest');
+        owner.rest();
+        assert.deepEqual([slot.isConnected, writes.length, writes[0]?.keep === time, slot.style.props.get('--settle-slot-block')],
+            [false, 1, true, '0px'], 'above the band it opens in one write keeping what follows, never growing first');
+        // Still shown (a box of no height in the band): the card answers for it, so the box is fitted again to its held
+        // extent instead of opening the long record on screen.
+        const [, shown] = await closedOnLate('late-shown');
+        writes.length = 0;
+        end(shown);
+        await turn();
+        owner.rest();
+        assert.deepEqual([shown.isConnected, shown.style.props.get('--settle-slot-block'), writes.length], [true, '40px', 1],
+            'shown, it takes the held extent back');
     } finally { fx.restore(); }
 });

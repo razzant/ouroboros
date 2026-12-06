@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import review_history_view as view
+from ouroboros import review_resident_rows as resident
 from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
 from ouroboros.context_compaction import context_units, unit_kind
 from ouroboros.loop_round_limits import _run_authored_context_view
@@ -21,6 +22,7 @@ from ouroboros.tools.compact_context import _compact_context, record_context_vie
 from tests import _legacy_plan_shared as legacy
 from tests.test_main_authored_context import call
 from tests.test_review_view_integration import _three, _capture, _index, harness as _harness, staged_body as _staged_body
+from tests.test_review_history_view import record_view
 from tests.test_plan_dispute_history import _state, RATIONALE, OWNER_CHOICES
 
 harness = _harness
@@ -318,8 +320,8 @@ def test_obsolete_index_helper_keeps_latest_and_unknown_rows():
     other = view._index_message({"value": 3}, "commit", "/another/repo")
     invalid = deepcopy(current)
     invalid["content"] += "not the bound index"
-    assert view.obsolete_review_index_positions([first, other, current, invalid]) == (0,)
-    assert view.obsolete_review_index_positions([current, invalid]) == ()
+    assert resident.obsolete_review_index_positions([first, other, current, invalid]) == (0,)
+    assert resident.obsolete_review_index_positions([current, invalid]) == ()
 
 
 def test_an_old_settled_fail_outside_the_selected_group_survives_another_history_group(staged_body, tmp_path, monkeypatch):
@@ -369,9 +371,11 @@ def test_an_old_settled_fail_outside_the_selected_group_survives_another_history
     after, receipt, _ = apply_local(ctx, _capture(ctx), FIRST, all_units=True, review_notes=[
         {"bound_decisions": group, "remark": "The closed experiment.", "reason": "I retained its useful conclusion separately from the unresolved parser."}])
     assert receipt["status"] == "applied"
-    shown = _index(after)[-1]
+    shown = record_view(after, records[0])  # the older record's own contribution keeps its FAIL in full
     assert "OPEN CRITIC REASON" in str(shown)
-    assert any(r["decision_kind"] == "actor_history_group" for r in shown["decision_rows"])
+    accounts = _index(after)[-1]  # the task accounts row holds the author's group once
+    assert any(r["decision_kind"] == "actor_history_group" for r in accounts["decision_rows"])
+    assert all(r["decision_kind"] != "actor_history_group" for r in shown["decision_rows"])
     prior = next(e for e in shown["addresses"].values() if e["read"].get("arguments", {}).get("ids") == [records[0]])
     assert "aggregate verdict FAIL" in prior["what"] and "rounds" not in shown
     assert [review_ledger.load_record(drive, rid) for rid in records] == canonical

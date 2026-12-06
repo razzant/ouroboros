@@ -31,26 +31,23 @@ import { normalizeConsciousness } from './consciousness_api.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { allowanceText } from './consciousness_words.js';
+import { continuedRunName as runName } from './task_episodes.js';
 
-function esc(value) {
-    return String(value ?? '').replace(/[&<>"']/g, (c) => (
-        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-    ));
-}
-
+const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 
-/** How long a task has run, in words (DESIGN §6: quantities in human words): «45s» below a minute, then «9 min»,
- * «1 h 30 min»; never «1700s». A duration the row does not carry is '' — unknown is never «0s». */
+/** How long a task has run, in words (DESIGN §6): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
+ * «1700s» or «90 h 28 min». A duration the row does not carry is '' — unknown is never «0s». */
 export function elapsedWords(seconds) {
     const value = Number(seconds);
     if (seconds === null || seconds === '' || !Number.isFinite(value)) return '';
     const total = Math.max(0, Math.round(value));
     if (total < 60) return `${total}s`;
+    const days = Math.floor(total / 86400), dayHours = Math.floor(total % 86400 / 3600);
+    if (days) return dayHours ? fmt('{days} d {hours} h', { days, hours: dayHours }) : fmt('{n} d', { n: days });
     const minutes = Math.round(total / 60);
     if (minutes < 60) return fmt('{n} min', { n: minutes });
-    const hours = Math.floor(minutes / 60);
-    const rest = minutes % 60;
+    const hours = Math.floor(minutes / 60), rest = minutes % 60;
     return rest ? fmt('{hours} h {minutes} min', { hours, minutes: rest }) : fmt('{n} h', { n: hours });
 }
 
@@ -97,18 +94,17 @@ function lateState(a, work) {
     return { budget_paused: 'paused', budget_pausing: 'pausing', unknown: 'status unknown' }[a.phase] || 'running';
 }
 
-/** An answered root whose late work remains (its upkeep, or a review its Pause deferred) names
- * its own work, when it answered, and that only the work after the answer waits — never a generic turn.
+/** An answered root whose late work remains (its upkeep, or a review its Pause deferred): when it answered, and
+ * that only the work after the answer waits — never a generic turn; its row names its own work (liveActivityRowHtml).
  * A confirmed `work` says that state, then its own line (who paused it, what still runs or nobody can confirm). */
-function lateWorkHtml(a, late, work = null) {
+function lateWorkSub(a, late, work = null) {
     const expired = Boolean(a.close_expired) || deadlineExpiredState(work) || a.deadline_expired === true;
     const at = new Date(String(late.answered_at || ''));
     const iso = Number.isNaN(at.getTime()) ? '' : at.toISOString();
     const when = iso ? ` <time datetime="${esc(iso)}" title="${esc(iso)}">${esc(whenLabel(iso))}</time>` : '';
     const line = work ? workLine(work) : '';
     // The state leads: a narrow row's ellipsis may cut the time, never what waits.
-    return { name: esc(late.title || 'Answered task'),
-        sub: `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}` };
+    return `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}`;
 }
 
 /** The name of the work a Presence turn's id belongs to ('' when no work names it): its correspondent's words never are. */
@@ -134,8 +130,6 @@ function closeButtonHtml(taskId, token, nameId = '') {
 
 let nameSeq = 0;
 
-export { indexCloseOffers, indexDeadlineExpired };
-
 export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume = false, work = null) {
     const tailOnly = a === null;
     a ??= {};
@@ -144,12 +138,13 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const spent = started > 0 ? elapsedWords(nowMs / 1000 - started) : '';
     const elapsed = spent ? ` · ${spent}` : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
-    const late = a.late_work && typeof a.late_work === 'object' ? lateWorkHtml(a, a.late_work, truth && work) : null;
+    const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
     const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
-    // A Presence turn or tail-only row says its work's name; another census row uses its producer's suggested_name.
-    const named = !late && (presence || tailOnly ? work?.name : String(a.suggested_name || '').trim());
+    // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's
+    // suggested_name; a continuation, in every phase, as its work is named.
+    const named = runName({ suggested_name: late ? a.late_work.title : presence || tailOnly ? work?.name : a.suggested_name }, work);
     const line = presence && work ? workLine(work) : truth?.secondary || '';
     const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;
     const target = tailOnly ? work.episode.task_id : a.activity_id;
@@ -174,8 +169,8 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const trigger = close || control
         ? `<div class="ui-row-actions activity-row-actions">${close ? closeButtonHtml(target, close, nameId) : ''}${control}</div>` : '';
     return `<div class="ui-row activity-row">
-                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${late ? late.name : esc(named || names[tailOnly ? 'managed_task' : a.kind] || 'Live turn')}</span>
-                <span class="ui-row-meta activity-sub">${late ? late.sub : `${mark}${outcome ? `${slot(outcome)}${line ? ` · ${said(line)}` : ''}`
+                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${esc(named || (late ? 'Answered task' : names[tailOnly ? 'managed_task' : a.kind] || 'Live turn'))}</span>
+                <span class="ui-row-meta activity-sub">${late || `${mark}${outcome ? `${slot(outcome)}${line ? ` · ${said(line)}` : ''}`
                     : said([truth ? truth.word : censusWords(a), line].filter(Boolean).join(' · '))}${elapsed}`}</span>
                 ${trigger}
             </div>`;
@@ -533,15 +528,15 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const t = (q && q.task) || {};
             const ownId = String(q.id || t.id || '');
             const id = esc(ownId);
+            const ownWork = workOfEpisode(census, ownId);
             // A Presence turn's words are its correspondent's, never its name: its saved work says its work's name.
-            // Any other run is named as its card is (the producer's suggested_name), never by its whole order.
-            const named = t._presence_turn ? presenceWorkName(census, ownId) : String(t.suggested_name || t.title || '').trim();
+            // Any other run is named as its card is (its suggested_name; a continuation, its work's), never by its order.
+            const named = t._presence_turn ? presenceWorkName(census, ownId) : runName(t, ownWork);
             const label = esc(named || (t._presence_turn ? 'Live turn' : q.type || ownId || 'task'));
             // The queue and census are independent reads. Compare the same task's attempts; a helper's witness
             // comes from its own member state, not its root. If they cannot be joined, keep the known phase by itself.
             // Names, orders and control targets still address the task, not its attempt.
             const censusRow = ownId ? phases.get(ownId) : undefined;
-            const ownWork = workOfEpisode(census, ownId);
             const member = ownWork ? null : memberState(census, ownId);
             const projected = ownWork || member;
             const censusAttempt = censusRow?.task_attempt ?? member?.queue_attempt;
@@ -568,7 +563,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const waiting = hideQueueFacts ? null : t._budget_pause_hold;
             const heldFacts = shown?.confirmed !== false && shown?.because?.[0]?.code === 'earlier_work_unconfirmed'
                 && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers) : '';
-            const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type ? ` · ${esc(q.type)}` : ''}${rt}`;
+            const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type && q.type !== 'task' ? ` · ${esc(q.type)}` : ''}${rt}`;
             const hold = hideQueueFacts ? null : t.project_admission_hold;
             const projectWait = hold?.label ? ` · ${esc(hold.label)}: ${esc(hold.detail || hold.reason)}` : '';
             // The trigger says what the press offers: a root's work controls, else the card-state set (click handler).
@@ -981,10 +976,17 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         }
     });
 
+    // Its row chosen or the Dashboard shown (a visit sends no tab event, as Costs' return): once the navigation settles, as
+    // a jump names its page right after the visit, Activity reads if its panel has a box (it is the page in front; one
+    // column's list draws none). A jump's two events read once.
+    let settling = false;
     const shown = (event) => {
-        if (event?.detail?.tab === 'activity') refresh();
+        if (settling || (event?.detail?.tab !== 'activity' && event?.detail?.page !== 'dashboard')) return;
+        settling = true;
+        queueMicrotask(() => { settling = false; if (mount.getClientRects().length) refresh(); });
     };
-    window.addEventListener('ouro:dashboard-subtab-shown', shown);
+    const visits = ['ouro:dashboard-subtab-shown', 'ouro:page-shown'];
+    visits.forEach((type) => window.addEventListener(type, shown));
 
     return { refresh, destroy() {
         destroyed = true;
@@ -993,6 +995,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         lastCloseOffers = new Map();
         lastExpiredIds = new Set();
         clearTimeout(migrationTimer);
-        window.removeEventListener('ouro:dashboard-subtab-shown', shown);
+        visits.forEach((type) => window.removeEventListener(type, shown));
     } };
 }

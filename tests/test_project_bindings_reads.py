@@ -1,37 +1,40 @@
-"""Every reader of ``state/project_task_bindings.json`` shares one parse; its one writer reads fresh.
+"""Every whole-map reader of the task bindings shares one projection per revision; a bind moves it by its delta.
 
-The bindings document grows with every bound task (megabytes on long-lived installs) and
-routing, the census and the live-log addressing seam read it per root and per frame.
+The bindings grow with every bound task (thousands of rows on long-lived installs) and routing, the census and the
+live-log addressing seam read them per root and per frame: one process map per ``(epoch, seq)``
+(``store_bindings.projection``), refreshed by the rows written since, never re-read whole while it stands.
 """
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from ouroboros import projects_registry as registry
-from ouroboros import utils
+from ouroboros import store_bindings
+from tests._bindings import load_bindings, save_bindings
 
 
 @pytest.fixture
-def bound(tmp_path, monkeypatch):
-    """A room with one bound task; files are trusted as written (the clock-tick rule has its own case)."""
-    monkeypatch.setattr(utils, "_RACY_NS", 0)
+def bound(tmp_path):
+    """A room with one bound task."""
     registry.bind_task_to_project(tmp_path, "t1", "alpha", origin={"absent": "system"})
-    return tmp_path
+    yield tmp_path
+    store_bindings.forget(tmp_path)
 
 
-def _parses_of_bindings(monkeypatch, root) -> list:
-    text, seen, real = registry._bindings_path(root).read_text(encoding="utf-8"), [], json.loads
-    monkeypatch.setattr(utils.json, "loads", lambda raw, *args, **kwargs: (
-        seen.append(raw) if raw == text else None) or real(raw, *args, **kwargs))
+def _row_reads(monkeypatch) -> list:
+    """The ``where`` of every bindings row read (``store_bindings._Rows``): whole map, delta or addressed."""
+    seen, real = [], store_bindings._Rows.__init__
+
+    def spy(self, txn, where="", params=(), **kwargs):
+        seen.append(where)
+        real(self, txn, where, params, **kwargs)
+
+    monkeypatch.setattr(store_bindings._Rows, "__init__", spy)
     return seen
 
 
 def _read_everything(root) -> None:
-    registry.project_binding_for_task(root, "t1")
-    registry.project_binding_for_task(root, "t1", strict=True)
     registry.project_chat_for_task(root, "t1")
     registry.project_id_for_task(root, "t1", strict=True)
     registry.all_task_project_bindings(root)
@@ -41,43 +44,45 @@ def _read_everything(root) -> None:
     registry.RoomResolver(root, strict=True)("t1")
 
 
-def test_strict_and_lenient_readers_share_one_parse_until_a_bind_moves_it(bound, monkeypatch):
-    parses = _parses_of_bindings(monkeypatch, bound)
-
+def test_whole_map_readers_share_one_projection_until_a_bind_moves_it_by_its_delta(bound, monkeypatch):
+    store_bindings.forget(bound)
+    reads = _row_reads(monkeypatch)
     _read_everything(bound)
-    assert len(parses) == 1
-    shared = registry._load_bindings(bound, strict=True)
-    assert registry._load_bindings(bound) is shared and json.loads(
-        registry._bindings_path(bound).read_text(encoding="utf-8")) == shared  # no reader mutated it
+    assert reads == [""], "one whole read serves every map reader of this revision"
+    shared = store_bindings.projection(bound)
+    assert store_bindings.projection(bound) is shared and registry.RoomResolver(bound).bindings is shared
+    assert load_bindings(bound)["bindings"] == dict(shared), "no reader mutated it"
 
     registry.bind_task_to_project(bound, "t2", "alpha", origin={"absent": "system"})
+    reads.clear()
     assert registry.project_id_for_task(bound, "t2", strict=True) == "alpha"
+    assert reads == ["WHERE b.seq > ?"], "the next reader takes only the rows written since"
+    assert store_bindings.projection(bound) is not shared and list(store_bindings.projection(bound)) == ["t1", "t2"]
     assert registry.project_binding_for_task(bound, "t2")["project_id"] == "alpha"
 
 
 def test_display_bindings_place_a_card_only_by_an_exact_positive_binding(bound):
     """The display map keeps the binding its writer stored and places nothing for any other spelling of one."""
-    path = registry._bindings_path(bound)
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = load_bindings(bound)
     kept = data["bindings"]["t1"]
     odd = {"string-chat": {"project_chat_id": str(kept["project_chat_id"])}, "boolean-chat": {"project_chat_id": True},
            "negative-chat": {"project_chat_id": -5}, "padded-id": {"project_id": " alpha "},
            "number-id": {"project_id": 7}}
     data["bindings"].update({tid: {**kept, **change, "task_id": tid} for tid, change in odd.items()})
-    path.write_text(json.dumps(data), encoding="utf-8")
+    save_bindings(bound, data)
     shown = registry.all_task_project_bindings(bound, strict=True)
     assert set(shown) == {"t1"} and shown["t1"]["project_id"] == "alpha"
     assert registry.all_task_bindings(bound) == {"t1": kept["project_chat_id"]}
 
 
 def test_a_failed_bind_leaves_no_trace_in_any_reader(bound, monkeypatch):
-    _read_everything(bound)  # the shared parse is warm
+    _read_everything(bound)  # the projection is warm
 
-    def refused(_root, _data):
+    def refused(*_args, **_kwargs):
         raise OSError("disk full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(registry, "_save_bindings", refused)
+        patch.setattr(store_bindings, "bind", refused)
         with pytest.raises(OSError):
             registry.bind_task_to_project(bound, "t2", "alpha", origin={"absent": "system"})
 
@@ -86,3 +91,15 @@ def test_a_failed_bind_leaves_no_trace_in_any_reader(bound, monkeypatch):
     assert "t2" not in registry.project_task_bindings(bound) and "t2" not in registry.all_task_project_bindings(bound)
     assert registry.RoomResolver(bound)("t2") == 0
     assert registry.project_chat_for_task(bound, "t1") > 0  # the stored binding still reads
+
+
+def test_a_held_malformed_row_is_unavailable_to_a_strict_reader_and_absent_to_a_display(bound):
+    save_bindings(bound, {"bindings": {**load_bindings(bound)["bindings"], "broken": None}})
+    for read in (lambda: registry.project_binding_for_task(bound, "broken", strict=True),
+                 lambda: registry.project_id_for_task(bound, "broken", strict=True),
+                 lambda: registry.project_chat_for_task(bound, "broken", strict=True),
+                 lambda: registry.project_task_bindings(bound, strict=True)):
+        with pytest.raises(ValueError):
+            read()
+    assert registry.project_binding_for_task(bound, "broken") is None and registry.project_chat_for_task(bound, "broken") == 0
+    assert registry.project_binding_for_task(bound, "absent", strict=True) is None, "an absent row is unbound"

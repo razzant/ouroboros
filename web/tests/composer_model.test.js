@@ -1,15 +1,15 @@
 // The Model capsule (composer_model.js; DESIGN "Composer owner controls"): the first capsule of the row. A room's
-// capsule, the Main chat's included, holds the model its next work starts on; it follows Main until the room chooses,
-// and says so; closed it shows the room's choice, never a running work's model, and its processing tier when that is
-// not Standard. A press, never hover, opens the Model sheet (model_sheet.js) over the page: the pinned and recent
-// models, all sources, and the tier strip at its foot; no row follows Main again. A pick saves at once for its room
+// capsule, the Main chat's included, holds the model its next work starts on; while it follows Main it says so; closed
+// it shows the room's choice, never a running work's model, and its processing tier when that is not Standard. A
+// press, never hover, opens the Model sheet (model_sheet.js) over the page: Main's row in a room (never in the Main
+// chat), the pinned and recent models, all sources, and the tier strip at its foot. A pick saves at once for its room
 // and never writes Main; one that leaves the room on another model arms this window's next message as new work; a
 // tier saves at once, leaves the sheet open and arms nothing; a Pin chooses nothing. The list's own grammar is
 // model_list.test.js; engines, geometry and the sheet's place are the browser lane's.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
-import { CHAT_NOT_READ, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
+import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { closeModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
@@ -34,8 +34,10 @@ const STANDARD = { main: '', default: 'standard' };
 const OR_SOURCE = 'openrouter#r1';
 // The token the fixture's writer answers a saved choice with (composer_controls_fixture.js), as the host's own does.
 const tokenOf = (projectId, model) => `token:${projectId}:${model}`;
-// What a sheet says above its rows while its room still follows Main, before any pick (the fixture's outline form).
+// What a sheet says above the rows a pick is made from (the fixture's outline form): a room's always, under Main's row;
+// the Main chat's while it follows Main, after where that model is set.
 const OWN_ROUTE = 'New tasks here take the model you pick, on Auto across its source’s accounts and with its own context window; running tasks keep theirs.';
+const LEAD = 'lead: A room’s own model runs new tasks on Auto across its source’s accounts and with its own context window, which can be smaller than Main’s; running tasks keep theirs.';
 const FOLLOWS = `lead: This model is set in Settings › Models. ${OWN_ROUTE}`;
 // The window's catalog store with its reads counted; its pins are written as the server keeps them (`savePins` answers
 // instead when given).
@@ -126,7 +128,7 @@ function room({ projectId = 'p7', chatId = 7, choice = { kind: 'main' }, tier = 
         open: async () => { if (!sheet()) await m.press(m.modelHead); await flush(); } };
 }
 
-test('a room follows Main until it chooses, and says so: the name word is Main, the value Main\'s model', () => {
+test('a room that follows Main says so: the name word is Main, the value Main\'s model; its own model names its source', () => {
     const r = room();
     assert.deepEqual([r.name(), r.value(), r.el.dataset.known, r.el.dataset.own], ['Main', 'gpt-6-astra', 'true', 'false']);
     assert.match(r.modelHead.getAttribute('aria-label'), /^Model for new work here: gpt-6-astra, Codex\. Set in Settings › Models\.$/);
@@ -254,9 +256,25 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     const sheet = r.sheet();
     assert.deepEqual([sheet.className, sheet.getAttribute('role'), sheet.getAttribute('aria-label'), sheet.parentNode === r.doc.body],
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
-    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search', 'model-sheet-list', 'model-tier'],
-        'the field, the list, and the tier strip at its foot');
+    // In order, each by the classes it must have: the field (the one search capsule) and its help, the list, and the
+    // tier strip at its foot.
+    const parts = [['chat-model-search', 'ui-search'], ['ui-field-help'], ['model-sheet-list'], ['model-tier']];
+    assert.equal(sheet.children.length, parts.length);
+    parts.forEach((names, at) => names.forEach((name) => assert.ok(sheet.children[at].classList.contains(name), `${at}: ${name}`)));
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
+    // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
+    // stable id of the sheet's own that the field describes itself with.
+    const help = sheet.children[1];
+    assert.equal(help.textContent, 'You can enter a model ID your source supports.');
+    // The overlay's words (web/modules/i18n.js): nothing from the help up is marked for the overlay to leave alone, so
+    // they follow the interface language while the sheet is open.
+    const held = [];
+    for (let node = help; node; node = node.parentElement) {
+        for (const mark of ['i18nSkip', 'i18nAuthored', 'i18nFmt']) if (node.dataset && Object.hasOwn(node.dataset, mark)) held.push(mark);
+    }
+    assert.deepEqual(held, [], 'the help is the overlay\'s words');
+    assert.match(help.id, /^model-sheet-\d+-help$/);
+    assert.equal(r.input().getAttribute('aria-describedby'), help.id);
     assert.match(r.el.innerHTML, /^<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog">/,
         'the head says it opens a dialog');
     assert.deepEqual([r.modelHead.getAttribute('aria-expanded'), r.el.dataset.sheetOpen, r.row.dataset.ownerSheet],
@@ -303,12 +321,12 @@ test('a Pin chooses nothing: it writes the pins alone, keeps the sheet open, and
         'no model is chosen, so no recent is written or read');
     assert.ok(r.sheet(), 'the sheet stays open');
     assert.deepEqual([r.name(), r.el.dataset.own], ['Main', 'false']);
-    assert.deepEqual(r.outline(), [FOLLOWS, '§ Pinned', `route|${GLM} +pin`, '§ Recent', `route|${ASTRA} * -pin`, 'sources'],
+    assert.deepEqual(r.outline(), ['main *', LEAD, '§ Pinned', `route|${GLM} +pin`, '§ Recent', `route|${ASTRA} -pin`, 'sources'],
         'a model listed once: under Pinned');
     await r.pin(`route|${GLM}`);
     await flush();
     assert.deepEqual(r.pinWrites.at(-1), { model_pins: { unpin: [route(GLM)] } });
-    assert.deepEqual(r.outline(), [FOLLOWS, '§ Recent', `route|${ASTRA} * -pin`, `route|${GLM} -pin`, 'sources']);
+    assert.deepEqual(r.outline(), ['main *', LEAD, '§ Recent', `route|${ASTRA} -pin`, `route|${GLM} -pin`, 'sources']);
     r.controls.destroy();
     // A refused pin is said; the list is read again as the server has it.
     const refused = room({ storeOptions: { recents: [route(GLM)], savePins: async () => { throw new Error('Preferences are read-only.'); } } });
@@ -316,7 +334,7 @@ test('a Pin chooses nothing: it writes the pins alone, keeps the sheet open, and
     await refused.pin(`route|${GLM}`);
     await flush();
     assert.deepEqual([refused.toasts.at(-1), refused.store.pins(), Boolean(refused.sheet())], [['Preferences are read-only.', 'error'], [], true]);
-    assert.equal(refused.outline()[1], '§ Recent');
+    assert.equal(refused.outline()[2], '§ Recent');
     refused.controls.destroy();
 });
 
@@ -544,9 +562,10 @@ test('the tiers come with the state body: a price is said where the scope\'s new
     assert.deepEqual(await kimi({ main: 'economy', default: 'standard' }, { projectId: '', chatId: 1 }), ['OpenRouter · $0.60 in / $2.50 out', 0],
         'a model picked in the Main chat is its own too: the default tier, never Main\'s');
     assert.deepEqual(await kimi(STANDARD, { projectId: '', chatId: 1, tier: 'fast' }), ['OpenRouter · paid by key', 0], 'the chat\'s own tier first');
-    // The row current now is Main's model, which this room follows: pressed it changes nothing, so it says the tier
-    // the room's work runs on (Main's), never the one a pick of that model would take.
+    // The row current now in a Main chat that follows Main is Main's model: pressed it changes nothing, so it says the
+    // tier that chat's work runs on (Main's), never the one a pick of that model would take.
     const mainPriced = { ...CATALOG, items: CATALOG.items.map((item) => (item.value === GLM ? { ...item, price: { input: 0.6, output: 2.5 } } : item)) };
+    const MAIN_ROOM = { projectId: '', chatId: 1 };
     const current = async (tiers, options = {}) => {
         const r = room({ tiers, main: GLM, storeOptions: { catalog: mainPriced }, ...options });
         await r.open();
@@ -554,22 +573,25 @@ test('the tiers come with the state body: a price is said where the scope\'s new
         r.controls.destroy();
         return said;
     };
-    assert.equal(await current({ main: 'fast', default: 'standard' }), 'OpenRouter · paid by key', 'Main\'s Fast is priced by its endpoint');
-    assert.equal(await current({ main: 'standard', default: 'fast' }), 'OpenRouter · $0.60 in / $2.50 out', 'Main\'s Standard pays the catalog\'s');
-    assert.equal(await current({ main: 'fast', default: 'standard' }, { projectId: '', chatId: 1 }), 'OpenRouter · paid by key', 'the Main chat\'s too');
-    assert.equal(await current({ main: 'fast', default: 'standard' }, { tier: 'standard' }), 'OpenRouter · $0.60 in / $2.50 out', 'the room\'s own tier first');
+    assert.equal(await current({ main: 'fast', default: 'standard' }, MAIN_ROOM), 'OpenRouter · paid by key', 'Main\'s Fast is priced by its endpoint');
+    assert.equal(await current({ main: 'standard', default: 'fast' }, MAIN_ROOM), 'OpenRouter · $0.60 in / $2.50 out', 'Main\'s Standard pays the catalog\'s');
+    assert.equal(await current({ main: 'fast', default: 'standard' }, { ...MAIN_ROOM, tier: 'standard' }), 'OpenRouter · $0.60 in / $2.50 out', 'the chat\'s own tier first');
+    // In a room that follows Main the same row is a pick of that model as the room's own: the default tier, never Main's.
+    assert.equal(await current({ main: 'fast', default: 'standard' }), 'OpenRouter · $0.60 in / $2.50 out');
+    assert.equal(await current({ main: 'standard', default: 'fast' }), 'OpenRouter · paid by key');
+    assert.equal(await current({ main: 'fast', default: 'standard' }, { tier: 'fast' }), 'OpenRouter · paid by key', 'the room\'s own tier first');
 });
 
 test('nothing but Main to lead offers the way to Settings › Accounts and keys; a failed catalog read says so', async () => {
     const alone = room({ storeOptions: { catalog: { model_sources: CATALOG.model_sources, items: [] } } });
     await alone.open();
-    assert.deepEqual(alone.outline(), [FOLLOWS, '§ Recent', `route|${ASTRA} * -pin`, 'note: Only Main\'s model can lead work here.', 'accounts']);
+    assert.deepEqual(alone.outline(), ['main *', LEAD, '§ Recent', `route|${ASTRA} -pin`, 'note: Only Main\'s model can lead work here.', 'accounts']);
     await alone.take('accounts');
     assert.deepEqual([alone.settingsOpened, alone.sheet()], [['accounts'], null]);
     alone.controls.destroy();
     const failed = room({ storeOptions: { catalog: new Error('offline') } });
     await failed.open();
-    assert.deepEqual(failed.outline(), [FOLLOWS, '§ Recent', `route|${ASTRA} * -pin`, 'note: The model catalog could not be read.', 'accounts']);
+    assert.deepEqual(failed.outline(), ['main *', LEAD, '§ Recent', `route|${ASTRA} -pin`, 'note: The model catalog could not be read.', 'accounts']);
     failed.controls.destroy();
 });
 
@@ -588,8 +610,172 @@ test('a saved choice whose key cannot send keeps Settings\' words; the settings 
     const fine = room({ choice: { kind: 'model', model: GLM, use_local: false } });
     await fine.open();
     await flush();
-    assert.equal(fine.reads.settings, 0, 'a source the catalog lists needs no settings read');
+    assert.equal(fine.reads.settings, 1, 'a listed source needs no settings read for its own words; the one read is Main\'s row pin, asked once per opening');
     fine.controls.destroy();
+});
+
+/* --- a server engine's model: this room's or this chat's own, confirmed on the write that saves it --- */
+
+// The connected computers of a state body (computers.js `computersOf`), models on one of them, and a chat-model writer
+// that refuses such a model with the server's preview (CLIENT_CONTRACT §13 Remote engines) until the owner's answer
+// rides the same write: a room's scope is `room`, the Main chat's `main_chat`. Main the role, its answer and its
+// fallbacks are Settings › Models' (model_roles.test.js).
+const VPS = 'claudexor@vps::codex=gpt-6-astra';
+const VPS_SOL = 'claudexor@vps::codex=gpt-6.1-sol';
+const ENGINES = { engines: [{ name: 'vps', label: 'vps', enabled: true, trusted: true }] };
+const FINGERPRINT = 'f'.repeat(32);
+const STUB = { createElement: (tag) => new ElementStub(tag, STUB), byId: new Map() };
+const remotePreview = (body) => ({ needed: true, fingerprint: FINGERPRINT, recipients: [{ engine: 'vps', label: 'vps',
+    ssh_host: 'owner@vps.invalid', engine_home: '~/.claudexor', store: 'store-vps', source: 'codex',
+    sends: [body.project_id
+        ? { scope: 'room', role: 'lead', model: body.model, room: body.project_id, room_name: body.project_id, carries: 'This room\'s new work' }
+        : { scope: 'main_chat', role: 'lead', model: body.model, carries: 'New work in the Main chat' }] }] });
+const remoteWriter = (sent) => async (body) => {
+    sent.push(body);
+    if (!body.recipient_confirmation) {
+        throw Object.assign(new Error('Not confirmed there. Nothing was saved.'), { status: 409,
+            body: { ok: false, code: 'remote_recipient_unconfirmed', recipients: remotePreview(body) } });
+    }
+    return { ok: true, project_id: body.project_id || '', model_choice: { kind: 'model', model: body.model, use_local: false },
+        choice_token: tokenOf(body.project_id || '', body.model) };
+};
+// The shared dialog as the owner answers it: what it named (its title, the scope it confirms), then the press.
+const answering = (asked, press = () => true) => async (options) => {
+    const shown = STUB.createElement('section');
+    options.content.mount(shown);
+    asked.push([options.title, shown.querySelector('.recipient-send-name')?.textContent]);
+    return press();
+};
+const SCOPES = [['p7', 7, { project_id: 'p7' }, 'p7'], ['', 1, MAIN_CHAT, 'Main chat']];
+
+test('a sheet with a connected server engine says what a model there carries, in a room and in the Main chat alike', async () => {
+    for (const [projectId, chatId] of SCOPES) {
+        const plain = room({ projectId, chatId });
+        await plain.open();
+        assert.equal(plain.sheet().querySelector('.model-sheet-note'), null, 'no connected server engine: nothing is said');
+        plain.controls.destroy();
+        const r = room({ projectId, chatId });
+        r.controls.syncState(r.state({ computers: ENGINES }));
+        await r.open();
+        assert.equal(r.sheet().querySelector('.model-sheet-note').textContent, ROOM_SERVER_NOTE);
+        r.controls.destroy();
+    }
+});
+
+test('a pick of a server engine\'s model asks what goes there and saves it with the answer, for this room or this chat alone', async () => {
+    for (const [projectId, chatId, scope, scopeName] of SCOPES) {
+        const sent = [];
+        const asked = [];
+        const press = { value: true };
+        const r = room({ projectId, chatId, storeOptions: { recents: [route(VPS), route(VPS_SOL)] },
+            model: { save: remoteWriter(sent), askRecipients: answering(asked, () => press.value) } });
+        const body = { kind: 'model', model: VPS, use_local: false, ...scope };
+        await r.open();
+        await r.take(`route|${VPS}`);  // its row in the sheet, pressed
+        assert.deepEqual([r.sheet(), await r.controls.model.pendingSave()], [null, true]);
+        assert.deepEqual(sent, [body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }], 'one change, its answer on the same write');
+        assert.deepEqual(asked, [['What goes to a server engine', scopeName]], 'the scope it confirms is named: this room, or the Main chat');
+        assert.deepEqual([r.value(), r.newWork.armed()?.token], ['gpt-6-astra', tokenOf(projectId, VPS)], 'the next message is new work on it');
+        assert.equal(r.el.querySelector('.chat-capsule-computer').hidden, false, 'closed, the capsule names the computer that answers');
+        assert.match(r.modelHead.getAttribute('aria-label'), /: gpt-6-astra, on vps, /);
+        // Cancel saves nothing: the choice made before stands, and so does what the next message is sent as.
+        press.value = false;
+        sent.length = 0;
+        await r.open();
+        await r.take(`route|${VPS_SOL}`);
+        assert.equal(await r.controls.model.pendingSave(), false);
+        assert.deepEqual([sent.length, r.toasts.at(-1), r.value(), r.newWork.armed()?.token],
+            [1, ['Nothing was changed.', 'info'], 'gpt-6-astra', tokenOf(projectId, VPS)]);
+        r.controls.destroy();
+    }
+});
+
+test('a server engine\'s model held without this room\'s own answer is confirmed by choosing it again; nothing is armed', async () => {
+    for (const [projectId, chatId, scope, scopeName] of SCOPES) {
+        const sent = [];
+        const asked = [];
+        // A new room copies the model, never the answer (CLIENT_CONTRACT §13): the server asks for this one's own.
+        const r = room({ projectId, chatId, choice: { kind: 'model', model: VPS, use_local: false },
+            model: { save: remoteWriter(sent), askRecipients: answering(asked) } });
+        r.controls.syncState(r.state({ computers: ENGINES }));
+        await r.open();
+        assert.equal(r.sheet().querySelector('.model-sheet-note').textContent, ROOM_SERVER_OWN_NOTE, 'the sheet says how');
+        const body = { kind: 'model', model: VPS, use_local: false, ...scope };
+        await r.take(`route|${VPS}`);  // the row it stands on, pressed again
+        assert.equal(await r.controls.model.pendingSave(), true, 'the model it has now, chosen again, is saved again');
+        assert.deepEqual(sent, [body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }]);
+        assert.deepEqual(asked, [['What goes to a server engine', scopeName]]);
+        assert.deepEqual([r.value(), r.newWork.armed()], ['gpt-6-astra', null], 'the same choice arms no new task');
+        r.controls.destroy();
+    }
+    // Following Main, whose model is on a server engine: the Main chat keeps following it (its answer is Settings'); an
+    // ordinary model a room has now, chosen again, changes nothing either.
+    const sent = [];
+    const follower = room({ projectId: '', chatId: 1, main: VPS, model: { save: remoteWriter(sent), askRecipients: answering([]) } });
+    follower.controls.syncState(follower.state({ computers: ENGINES }));
+    await follower.open();
+    assert.equal(follower.sheet().querySelector('.model-sheet-note').textContent, ROOM_SERVER_NOTE);
+    await follower.take(`route|${VPS}`);
+    assert.equal(follower.controls.model.hasPendingSave(), false, 'Main\'s model, pressed, writes nothing');
+    const own = room({ choice: { kind: 'model', model: GLM, use_local: false }, model: { save: remoteWriter(sent) } });
+    await own.open();
+    await own.take(`route|${GLM}`);
+    assert.equal(own.controls.model.hasPendingSave(), false, 'an ordinary model it has now, pressed, changes nothing');
+    assert.deepEqual([sent, follower.name(), follower.newWork.armed(), own.newWork.armed()], [[], 'Main', null, null]);
+    follower.controls.destroy();
+    own.controls.destroy();
+});
+
+test('a room that follows a Main on a server engine pins that model only with its own answer, and follows again without one', async () => {
+    const sent = [];
+    const asked = [];
+    const press = { value: false };
+    const r = room({ main: VPS, model: { save: async (body) => (body.kind === 'main'
+        ? (sent.push(body), { ok: true, project_id: 'p7', model_choice: { kind: 'main' }, choice_token: tokenOf('p7', 'main') })
+        : remoteWriter(sent)(body)), askRecipients: answering(asked, () => press.value) } });
+    r.controls.syncState(r.state({ computers: ENGINES }));
+    const body = { kind: 'model', model: VPS, use_local: false, project_id: 'p7' };
+    await r.open();
+    await r.take(`route|${VPS}`);  // Main's own model: in a room a row is always that route
+    assert.equal(await r.controls.model.pendingSave(), false);
+    assert.deepEqual([sent, asked, r.name(), r.el.dataset.own], [[body], [['What goes to a server engine', 'p7']], 'Main', 'false'],
+        'declined: nothing is saved and the room still follows Main');
+    press.value = true;
+    await r.open();
+    await r.take(`route|${VPS}`);
+    assert.equal(await r.controls.model.pendingSave(), true);
+    assert.deepEqual(sent.at(-1), { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } });
+    assert.deepEqual([r.el.dataset.own, r.newWork.armed()], ['true', null]);
+    await r.open();
+    await r.take('main');
+    assert.equal(await r.controls.model.pendingSave(), true);
+    assert.deepEqual([sent.at(-1), asked.length, r.name()], [{ kind: 'main', project_id: 'p7' }, 2, 'Main'], 'following Main asks nothing here');
+    r.controls.destroy();
+});
+
+test('the closed capsule and its name say a server engine\'s computer by its saved name, a rename included, never by its id', () => {
+    const named = (label) => ({ engines: [{ name: 'vps', label, enabled: true, trusted: true }] });
+    const r = room({ choice: { kind: 'model', model: VPS, use_local: false } });
+    const computer = () => r.el.querySelector('.chat-capsule-computer');
+    r.controls.syncState(r.state({ computers: named('Build box') }));
+    assert.equal(computer().hidden, false);
+    assert.match(computer().innerHTML, /data-computer="vps"[\s\S]*>Build box<\/span>/, 'the list\'s mark: the server glyph and the saved name');
+    assert.match(r.modelHead.getAttribute('aria-label'), /: gpt-6-astra, on Build box, /);
+    r.controls.syncState(r.state({ computers: named('Lab rack') }));
+    assert.match(computer().innerHTML, />Lab rack<\/span>/, 'the same computer renamed is said by its new name');
+    assert.match(r.modelHead.getAttribute('aria-label'), /: gpt-6-astra, on Lab rack, /);
+    assert.doesNotMatch(r.modelHead.getAttribute('aria-label'), /on vps/);
+    r.controls.destroy();
+});
+
+test('the Main chat\'s Ultrafast on a server engine\'s model is asked for that computer\'s profile by name and names no API connection', async () => {
+    const r = room({ projectId: '', chatId: 1, main: VPS, storeOptions: { settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'home' } } } });
+    r.controls.syncState(r.state({ computers: { engines: [{ name: 'vps', label: 'Build box', enabled: true, trusted: true }] } }));
+    assert.equal(await r.controls.model.chooseTier('ultrafast'), true);
+    assert.deepEqual(r.asked.map(({ follows, account }) => [follows, account]), [['profile', 'home']]);
+    assert.match(r.asked[0].source, /(^| · )Build box · Pinned account home$/, 'the question names the computer whose account pays, by its saved name');
+    assert.deepEqual(r.tierPosts(), [{ processing: 'ultrafast', confirmed: { model: VPS, use_local: false, account: 'home' }, scope: 'main_chat' }]);
+    r.controls.destroy();
 });
 
 /* --- the strip follows the scope's own route as it is bound: its transport, its model, its account --- */
@@ -607,7 +793,7 @@ const supports = (r) => Object.fromEntries(tierSegs(r).map((seg) => [seg.dataset
 const means = (r) => r.strip().querySelector('.model-tier-means').textContent;
 const opened = async (r) => { await r.open(); await flush(); await flush(); return r; };
 
-test('what follows Main reads Main\'s own account, its pin or Auto; a room\'s own model reads Auto and never asks for Main\'s pin', async () => {
+test('what follows Main reads Main\'s own account, its pin or Auto; a room\'s own model reads Auto, whatever Main\'s pin', async () => {
     const pinned = (main) => ({ catalog: TWO_ACCOUNTS, settings: main === undefined ? {} : { OUROBOROS_MODEL_ACCOUNTS: { main } } });
     // Auto: Fast on every account, Ultrafast on some of them; Flex is beyond the transport and is not shown.
     const auto = await opened(room({ storeOptions: pinned() }));
@@ -624,9 +810,10 @@ test('what follows Main reads Main\'s own account, its pin or Auto; a room\'s ow
     assert.deepEqual([offered(home), supports(home).ultrafast], [['standard', 'fast', 'ultrafast'], 'listed'],
         'the Main chat that follows Main runs on Main\'s account like any follower');
     home.controls.destroy();
-    // The room's own model, the same one: it runs on Auto whatever Main's pin, and no settings are read for it.
+    // The room's own model, the same one: it runs on Auto whatever Main's pin. The sheet still reads that pin once,
+    // for the account Main's row names, and the room's tiers do not take it.
     const own = await opened(room({ choice: { kind: 'model', model: ASTRA, use_local: false }, storeOptions: pinned('work') }));
-    assert.deepEqual([offered(own), supports(own).ultrafast, own.reads.settings], [['standard', 'fast', 'ultrafast'], 'some', 0]);
+    assert.deepEqual([offered(own), supports(own).ultrafast, own.reads.settings], [['standard', 'fast', 'ultrafast'], 'some', 1]);
     own.controls.destroy();
     // Even without model evidence the sheet reads the pin. An unknown transport offers no new Ultra.
     const single = await opened(room());
@@ -826,26 +1013,27 @@ test('a key model\'s own endpoints are read for the route the sheet is on, when 
     const r = room({ choice: { kind: 'model', model: GLM, use_local: false }, storeOptions: { recents: [route(KIMI), route('x-ai/grok-4.7')], processing } });
     assert.deepEqual(r.reads.processing, [], 'a closed capsule asks nothing');
     await opened(r);
-    assert.deepEqual(r.reads.processing, [GLM], 'the open sheet\'s own route, once; no recent, pinned or listed row');
+    assert.deepEqual(r.reads.processing, [GLM, GLM], 'the open sheet\'s own route alone: asked, then asked again once Main\'s row pin read adopted the settings document and dropped the earlier answer (model_catalog_store detailEpoch); no recent, pinned or listed row');
     assert.deepEqual([offered(r), supports(r)], [['standard', 'fast'], { economy: 'unlisted', standard: 'listed', fast: 'listed', ultrafast: 'unlisted' }],
         'the whole endpoint list leaves Flex and Ultrafast out');
     await r.fire(r.strip(), 'focusin', { type: 'focusin', target: { closest: () => tierSegs(r).find((seg) => seg.dataset.tier === 'fast') } });
     assert.equal(means(r), 'Requests faster processing. It may cost more. Listed at $2 in / $8 out per 1M tokens.', 'what the tier is listed at, the same at every provider');
     r.controls.syncState(r.state());
     await flush();
-    assert.deepEqual(r.reads.processing, [GLM], 'a state body and a repaint ask nothing again');
+    assert.deepEqual(r.reads.processing, [GLM, GLM], 'a state body and a repaint ask nothing again');
     // Another model is picked: the sheet closes with the pick; opened again it asks for the new route alone.
     await r.take(`route|${KIMI}`);
     await r.controls.pendingSave();
     await opened(r);
-    assert.deepEqual([r.reads.processing, offered(r)], [[GLM, KIMI], ['economy', 'standard', 'fast']]);
+    assert.deepEqual([r.reads.processing, offered(r)], [[GLM, GLM, KIMI], ['economy', 'standard', 'fast']],
+        'a reopen after an unchanged generation asks only the new route');
     r.controls.destroy();
     // A subscription route has no such read, and a failed one leaves the tiers unconfirmed, never Standard only.
     const codex = await opened(room({ storeOptions: { processing } }));
     assert.deepEqual(codex.reads.processing, []);
     codex.controls.destroy();
     const offline = await opened(room({ choice: { kind: 'model', model: GLM, use_local: false } }));
-    assert.deepEqual([offline.reads.processing, offered(offline), supports(offline).fast], [[GLM], ['economy', 'standard', 'fast'], 'unknown']);
+    assert.deepEqual([offline.reads.processing, offered(offline), supports(offline).fast], [[GLM, GLM], ['economy', 'standard', 'fast'], 'unknown']);
     assert.equal(means(offline), 'Request Standard processing. Price unknown.');
     offline.controls.destroy();
 });
@@ -864,46 +1052,122 @@ test('a local Main takes what the local adapter can send: Fast is no new choice 
 
 /* --- the choice a room remembers, and the new work a pick arms --- */
 
-test('the sheet has no row to follow Main: the room\'s model now leads the recents, marked, and every row is that route', async () => {
+test('a room\'s sheet starts with Main\'s row, marked while the room follows it; the Main chat\'s has none, and every other row is that route', async () => {
     const r = room({ tiers: { main: 'fast', default: 'standard' }, storeOptions: { recents: [route(GLM), route(ASTRA)], pins: [route(KIMI)] } });
     await r.open();
-    assert.deepEqual(r.outline(), [FOLLOWS, '§ Pinned', `route|${KIMI} +pin`, '§ Recent', `route|${ASTRA} * -pin`, `route|${GLM} -pin`, 'sources']);
-    assert.equal(r.rows().some((entry) => entry.key === 'main'), false);
+    assert.deepEqual(r.outline(), ['main *', LEAD, '§ Pinned', `route|${KIMI} +pin`, '§ Recent', `route|${ASTRA} -pin`, `route|${GLM} -pin`, 'sources']);
     r.controls.destroy();
     const own = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(GLM), route(SOL)] } });
     await own.open();
-    assert.deepEqual(own.outline(), ['§ Recent', `route|${SOL} * -pin`, `route|${GLM} -pin`, 'sources'], 'a room on its own model says no such line');
+    assert.deepEqual(own.outline(), ['main', LEAD, '§ Recent', `route|${SOL} * -pin`, `route|${GLM} -pin`, 'sources'],
+        'its own model is the marked row; the line says what it runs on');
     own.controls.destroy();
     const main = room({ projectId: '', chatId: 1, storeOptions: { recents: [route(GLM)] } });
     await main.open();
     assert.equal(main.sheet().getAttribute('aria-label'), 'Model for new work here and in new rooms');
-    assert.deepEqual(main.outline(), [FOLLOWS, '§ Recent', `route|${ASTRA} * -pin`, `route|${GLM} -pin`, 'sources'], 'the Main chat\'s sheet is a room\'s');
+    assert.deepEqual(main.outline(), [FOLLOWS, '§ Recent', `route|${ASTRA} * -pin`, `route|${GLM} -pin`, 'sources']);
     main.controls.destroy();
+    const chosen = room({ projectId: '', chatId: 1, choice: { kind: 'model', model: SOL, use_local: false } });
+    await chosen.open();
+    assert.deepEqual(chosen.outline(), ['§ Recent', `route|${SOL} * -pin`, 'sources'], 'a Main chat on its own model says no line');
+    chosen.controls.destroy();
 });
 
-test('before a pick the sheet names where its model is set, the pinned account, and what a pick does for new and running tasks', async () => {
-    const pinned = room({ storeOptions: { settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } } } });
-    await pinned.open();
-    await flush();
-    assert.equal(pinned.outline()[0], `lead: This model is set in Settings › Models, on its pinned account work. ${OWN_ROUTE}`);
-    pinned.controls.destroy();
-    // An account not read is never said as pinned, nor as Auto.
-    const unread = room({ storeOptions: { settings: new Error('offline') } });
-    await unread.open();
-    await flush();
-    assert.equal(unread.outline()[0], FOLLOWS);
-    unread.controls.destroy();
+test('the sheet names where Main\'s model is set and its pinned account: in Main\'s row of a room, above the rows of the Main chat', async () => {
+    const pinned = { settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } } };
+    const unread = { settings: new Error('offline') };  // an account not read is never said as pinned, nor as Auto
+    const facts = async (storeOptions, extra = {}) => {
+        const r = room({ storeOptions, ...extra });
+        await r.open();
+        await flush();
+        const said = r.rows().find((entry) => entry.key === 'main');
+        r.controls.destroy();
+        return [said.name, said.facts];
+    };
+    assert.deepEqual(await facts(pinned), ['Main', 'Follows Settings › Models · gpt-6-astra · account work']);
+    assert.deepEqual(await facts(unread), ['Main', 'Follows Settings › Models · gpt-6-astra']);
+    assert.deepEqual(await facts({}, { choice: { kind: 'model', model: SOL, use_local: false } }), ['Main', 'Follows Settings › Models · gpt-6-astra'],
+        'a room on its own model says what following Main would run on');
+    assert.deepEqual(await facts(pinned, { choice: { kind: 'model', model: SOL, use_local: false } }),
+        ['Main', 'Follows Settings › Models · gpt-6-astra · account work'], 'and on which of Main\'s accounts, read for this sheet');
+    const lead = async (storeOptions) => {
+        const r = room({ projectId: '', chatId: 1, storeOptions });
+        await r.open();
+        await flush();
+        const [first] = r.outline();
+        r.controls.destroy();
+        return first;
+    };
+    assert.equal(await lead(pinned), `lead: This model is set in Settings › Models, on its pinned account work. ${OWN_ROUTE}`);
+    assert.equal(await lead(unread), FOLLOWS);
 });
 
-test('the row current now changes nothing: a room that follows Main keeps Main\'s binding, and nothing is armed', async () => {
-    for (const projectId of ['p7', '']) {
+test('the choice current now changes nothing: a room keeps following Main by Main\'s row, a Main chat by the model it follows', async () => {
+    for (const [projectId, row] of [['p7', 'main'], ['', `route|${ASTRA}`]]) {
         const r = room({ projectId, storeOptions: { recents: [route(GLM)] } });
         await r.open();
-        await r.take(`route|${ASTRA}`);  // Main's own model, the row marked current
-        assert.deepEqual([r.modelPosts(), r.sheet(), r.name(), r.el.dataset.own, r.newWork.armed()], [[], null, 'Main', 'false', null],
-            'never a covert move from following Main to a route of the same name');
+        await r.take(row);
+        assert.deepEqual([r.modelPosts(), r.sheet(), r.name(), r.el.dataset.own, r.newWork.armed()], [[], null, 'Main', 'false', null]);
         r.controls.destroy();
     }
+    // Only Main's row follows Main: a pick that names no route is nothing, in a room as in the Main chat.
+    for (const projectId of ['p7', '']) {
+        const r = room({ projectId, choice: { kind: 'model', model: SOL, use_local: false } });
+        for (const none of [undefined, '', {}, { model: ' ' }, ...(projectId ? [] : [null])]) r.controls.model.pick(none);
+        assert.deepEqual([r.controls.model.hasPendingSave(), r.modelPosts()], [false, []]);
+        r.controls.destroy();
+    }
+});
+
+test('a room that follows Main pins the model it runs on: the choice is its own when Main moves, and the next message stays ordinary', async () => {
+    const r = room();
+    await r.open();
+    await r.take(`route|${ASTRA}`);
+    assert.equal(await r.controls.model.pendingSave(), true);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'model', model: ASTRA, use_local: false, project_id: 'p7' }]);
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.own, r.newWork.armed()], ['Codex', 'gpt-6-astra', 'true', null],
+        'the same model: no new task is made of the next message');
+    const pinned = { projects: [{ id: 'p7', model_choice: { kind: 'model', model: ASTRA, use_local: false }, processing_choice: '' }] };
+    r.controls.syncState(r.state({ main_route: route(GLM), ...pinned }));
+    assert.deepEqual([r.name(), r.value()], ['Codex', 'gpt-6-astra'], 'Main moved: the room stays');
+    await r.open();
+    assert.deepEqual(r.outline().slice(0, 4), ['main', LEAD, '§ Recent', `route|${ASTRA} * -pin`]);
+    assert.equal(r.rows()[0].facts, 'Follows Settings › Models · glm-5.3');
+    await r.take(`route|${ASTRA}`);
+    assert.equal(r.modelPosts().length, 1, 'the choice it has now, pressed again, saves nothing');
+    r.controls.destroy();
+});
+
+test('Main\'s row returns a room to following Main, live; only a change of model makes the next message a new task, by Main\'s model', async () => {
+    const r = room({ choice: { kind: 'model', model: SOL, use_local: false } });
+    await r.open();
+    await r.take('main');
+    assert.equal(await r.controls.model.pendingSave(), true);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'main', project_id: 'p7' }], 'the room alone: the Main chat and the role are not written');
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.own], ['Main', 'gpt-6-astra', 'false']);
+    assert.deepEqual(r.newWork.armed(), { token: tokenOf('p7', 'main'), model: 'gpt-6-astra', changed: false });
+    const followed = { projects: [{ id: 'p7', model_choice: { kind: 'main' }, processing_choice: '' }] };
+    r.controls.syncState(r.state({ main_route: route(GLM), ...followed }));
+    assert.deepEqual([r.name(), r.value()], ['Main', 'glm-5.3'], 'Main moved: the room follows');
+    assert.deepEqual(r.newWork.armed(), { token: tokenOf('p7', 'main'), model: 'glm-5.3', changed: false }, 'the choice named is still to follow Main');
+    // Back on the model the room had, the next message is an ordinary one again.
+    r.controls.model.pick(route(SOL));
+    await r.controls.model.pendingSave();
+    assert.equal(r.newWork.armed(), null);
+    r.controls.destroy();
+    // Following Main on the model the room already had moves no model either.
+    const same = room({ choice: { kind: 'model', model: ASTRA, use_local: false } });
+    await same.open();
+    await same.take('main');
+    await same.controls.model.pendingSave();
+    assert.deepEqual([same.modelPosts(), same.name(), same.newWork.armed()], [[{ kind: 'main', project_id: 'p7' }], 'Main', null]);
+    // Another window moved the room meanwhile: following Main from there is another model.
+    same.controls.syncState(same.state({ projects: [{ id: 'p7', model_choice: { kind: 'model', model: GLM, use_local: false }, processing_choice: '' }] }));
+    await same.open();
+    await same.take('main');
+    await same.controls.model.pendingSave();
+    assert.deepEqual(same.newWork.armed(), { token: tokenOf('p7', 'main'), model: 'gpt-6-astra', changed: false });
+    same.controls.destroy();
 });
 
 test('a pick saves at once for its room, the Main chat\'s included, asks nothing and never writes Main', async () => {
@@ -1070,6 +1334,277 @@ test('a copy the owner gave up frees its choice for the next message; a row that
     during.r.controls.destroy();
 });
 
+test('a later pick that armed nothing is still the room\'s choice when the earlier message lands; that message never comes back over it', async () => {
+    // A room on Sol follows Main (Astra) and sends a message naming that choice; while it flies, the room pins Astra,
+    // the model it follows: the same model, so nothing is armed. Given to a work, or refused, the message leaves the
+    // room off Sol on the later choice, which the next message starts on; taken as new work, Astra runs already.
+    for (const [word, armed] of [['released', true], ['settled', true], ['refused', true], ['spent', false]]) {
+        const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(ASTRA)] } });
+        await r.open();
+        await r.take('main');
+        await r.controls.pendingSave();
+        r.newWork.sent('msg-a', tokenOf('p7', 'main'));
+        await r.open();
+        await r.take(`route|${ASTRA}`);
+        await r.controls.pendingSave();
+        assert.equal(r.newWork.armed(), null, 'pinning the model it follows moves no model');
+        if (word === 'spent') r.newWork.settled('msg-a', true);
+        else if (word === 'settled') r.newWork.settled('msg-a', false);
+        else r.newWork[word]('msg-a');
+        assert.deepEqual(r.newWork.armed(), armed ? { token: tokenOf('p7', ASTRA), model: 'gpt-6-astra', changed: false } : null, word);
+        r.controls.destroy();
+    }
+});
+
+test('the earlier message\'s word that comes while the later pin still saves arms as it does after the pin\'s answer', async () => {
+    // The same room and picks as above, the other order: the host's word on the message comes before the pin's answer,
+    // which then arms from what the room stood on, never from the message's choice it read when the pin was pressed.
+    for (const [word, armed] of [['released', true], ['settled', true], ['refused', true], ['spent', false]]) {
+        const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(ASTRA)] } });
+        await r.open();
+        await r.take('main');
+        await r.controls.pendingSave();
+        r.newWork.sent('msg-a', tokenOf('p7', 'main'));
+        let answer;
+        r.modelAnswer.value = new Promise((resolve) => { answer = resolve; });
+        await r.open();
+        await r.take(`route|${ASTRA}`);
+        assert.equal(r.controls.hasPendingSave(), true);
+        if (word === 'spent') r.newWork.settled('msg-a', true);
+        else if (word === 'settled') r.newWork.settled('msg-a', false);
+        else r.newWork[word]('msg-a');
+        answer({ ok: true, project_id: 'p7', model_choice: { kind: 'model', model: ASTRA, use_local: false }, choice_token: tokenOf('p7', ASTRA) });
+        assert.equal(await r.controls.pendingSave(), true);
+        assert.deepEqual(r.newWork.armed(), armed ? { token: tokenOf('p7', ASTRA), model: 'gpt-6-astra', changed: false } : null, word);
+        r.controls.destroy();
+    }
+});
+
+test('back on Sol through a pin of the model it followed, the room never left Sol unless the message started work', async () => {
+    // Sol, Main's row (Astra), a message naming it, Astra pinned (the same model: nothing armed), then Sol again. Given
+    // to a work, given up or refused, nothing started on Astra: Sol is an ordinary message. Taken as new work, it is not.
+    for (const [word, armed] of [['released', false], ['settled', false], ['refused', false], ['spent', true]]) {
+        const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(ASTRA), route(SOL)] } });
+        await r.open();
+        await r.take('main');
+        await r.controls.pendingSave();
+        r.newWork.sent('msg-a', tokenOf('p7', 'main'));
+        for (const model of [ASTRA, SOL]) {
+            await r.open();
+            await r.take(`route|${model}`);
+            await r.controls.pendingSave();
+        }
+        assert.deepEqual(r.newWork.armed(), { token: tokenOf('p7', SOL), model: 'gpt-6.1-sol', changed: false },
+            'while the message is read as taken, Sol is another model than Astra');
+        if (word === 'spent') r.newWork.settled('msg-a', true);
+        else if (word === 'settled') r.newWork.settled('msg-a', false);
+        else r.newWork[word]('msg-a');
+        assert.deepEqual(r.newWork.armed(), armed ? { token: tokenOf('p7', SOL), model: 'gpt-6.1-sol', changed: false } : null, word);
+        r.controls.destroy();
+    }
+});
+
+test('work that followed Main runs on Main wherever it went: a later pick is judged against Main as it is now', async () => {
+    // Work admitted while the room followed Main follows it live (route_choice: a recorded follow re-reads Main's route
+    // on each call). After Main moved to Kimi that work runs on Kimi: Kimi as the room's own model moves nothing, and
+    // Astra, the model the room ran on before its first pick, is another model than that work's.
+    for (const [back, armed] of [[KIMI, null], [ASTRA, 'gpt-6-astra']]) {
+        const r = room({ storeOptions: { recents: [route(GLM), route(KIMI), route(ASTRA)] } });
+        await r.open();
+        await r.take(`route|${GLM}`);
+        await r.controls.pendingSave();
+        r.controls.syncState(r.state({ main_route: route(KIMI),
+            projects: [{ id: 'p7', model_choice: { kind: 'model', model: GLM, use_local: false }, processing_choice: '' }] }));
+        await r.open();
+        await r.take(`route|${back}`);
+        await r.controls.pendingSave();
+        assert.deepEqual(r.newWork.armed(), armed && { token: tokenOf('p7', back), model: armed, changed: false }, back);
+        r.controls.destroy();
+    }
+});
+
+test('Main moving while a room\'s pick still saves is read at once: the pick is judged against Main as it is by then', async () => {
+    // A room following Main (Astra) picks GLM; before the answer comes, Main moves to Kimi. The body's room row still
+    // names the follow, which the save answers for, but Main is read: work that followed Main runs on Kimi now, so
+    // Kimi as the room's own model moves nothing.
+    const r = room({ storeOptions: { recents: [route(GLM), route(KIMI), route(ASTRA)] } });
+    let answer;
+    r.modelAnswer.value = new Promise((resolve) => { answer = resolve; });
+    await r.open();
+    await r.take(`route|${GLM}`);
+    r.controls.syncState(r.state({ main_route: route(KIMI) }));
+    assert.deepEqual([r.controls.hasPendingSave(), r.name(), r.value()], [true, 'Main', 'kimi-k3'], 'Main read while the pick saves');
+    answer();  // the writer's own echo of the pick
+    assert.equal(await r.controls.pendingSave(), true);
+    assert.deepEqual([r.value(), r.newWork.armed()], ['glm-5.3', { token: tokenOf('p7', GLM), model: 'glm-5.3', changed: false }]);
+    await r.open();
+    await r.take(`route|${KIMI}`);
+    await r.controls.pendingSave();
+    assert.equal(r.newWork.armed(), null, 'the model the room\'s work runs on now: an ordinary message');
+    r.controls.destroy();
+    // A room on its own Sol is judged by Sol whatever Main does meanwhile: Kimi is another model, Sol the one it had.
+    const own = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(GLM), route(KIMI), route(SOL)] } });
+    let reply;
+    own.modelAnswer.value = new Promise((resolve) => { reply = resolve; });
+    await own.open();
+    await own.take(`route|${GLM}`);
+    own.controls.syncState(own.state({ main_route: route(KIMI) }));
+    reply();
+    await own.controls.pendingSave();
+    assert.equal(own.value(), 'glm-5.3', 'the body read during the save never put the room back on Sol');
+    for (const [model, armed] of [[KIMI, { token: tokenOf('p7', KIMI), model: 'kimi-k3', changed: false }], [SOL, null]]) {
+        await own.open();
+        await own.take(`route|${model}`);
+        await own.controls.pendingSave();
+        assert.deepEqual(own.newWork.armed(), armed, model);
+    }
+    own.controls.destroy();
+});
+
+test('a Reply that lands after Main moved never changes what a later pick already said', async () => {
+    // Sol, Main's row (Astra), a message naming it, Astra pinned (the model it follows: nothing armed), Main moves to
+    // Kimi, then Sol again. Given to a work as its Reply, that message started nothing: told before the last pick, the
+    // room never left Sol. Told while that pick saves or after it, Sol was picked over the room's saved Astra and stays a
+    // new task. Taken as new work, Sol is another model in every order.
+    const onSol = { token: tokenOf('p7', SOL), model: 'gpt-6.1-sol', changed: false };
+    for (const spent of [false, true]) {
+        for (const when of ['before', 'during', 'after']) {
+            const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(ASTRA), route(SOL)] } });
+            const word = (now) => { if (now === when) r.newWork.settled('msg-a', spent); };
+            await r.open();
+            await r.take('main');
+            await r.controls.pendingSave();
+            r.newWork.sent('msg-a', tokenOf('p7', 'main'));
+            await r.open();
+            await r.take(`route|${ASTRA}`);
+            await r.controls.pendingSave();
+            assert.equal(r.newWork.armed(), null, 'pinning the model it follows moves no model');
+            r.controls.syncState(r.state({ main_route: route(KIMI),
+                projects: [{ id: 'p7', model_choice: { kind: 'model', model: ASTRA, use_local: false }, processing_choice: '' }] }));
+            word('before');
+            let answer;
+            r.modelAnswer.value = new Promise((resolve) => { answer = resolve; });
+            await r.open();
+            await r.take(`route|${SOL}`);
+            word('during');
+            answer();  // the writer's own echo of the pick
+            await r.controls.pendingSave();
+            word('after');
+            assert.deepEqual(r.newWork.armed(), !spent && when === 'before' ? null : onSol,
+                `${spent ? 'taken as new work' : 'given to a work'}, ${when} the pick`);
+            r.controls.destroy();
+        }
+    }
+});
+
+test('Main\'s local model is one model by any spelling: following it from the room\'s own copy of it moves nothing', async () => {
+    // A room registered while Main ran locally holds the local lane as the server stored it (`qwen3` for Main's
+    // `qwen3 (local)`; the configured model's catalog name for a subscription's route with its Local box), while Main's
+    // published route keeps its own spelling. Both run the configured local model.
+    for (const [own, main] of [['qwen3', route('qwen3 (local)', true)], ['qwen3-8b-q4_k_m.gguf', route(SOL, true)]]) {
+        const r = room({ choice: { kind: 'model', model: own, use_local: true } });
+        r.controls.syncState(r.state({ main_route: main }));
+        await r.open();
+        await r.take('main');
+        await r.controls.pendingSave();
+        assert.deepEqual([r.modelPosts(), r.newWork.armed()], [[{ kind: 'main', project_id: 'p7' }], null], own);
+        r.controls.destroy();
+    }
+    // Main's Local box cleared later: Main runs the subscription, so following it from the room's local model moves one.
+    const r = room({ choice: { kind: 'model', model: 'qwen3-8b-q4_k_m.gguf', use_local: true } });
+    r.controls.syncState(r.state({ main_route: route(SOL) }));
+    await r.open();
+    await r.take('main');
+    await r.controls.pendingSave();
+    assert.deepEqual(r.newWork.armed(), { token: tokenOf('p7', 'main'), model: 'gpt-6.1-sol', changed: false });
+    r.controls.destroy();
+});
+
+test('a room following a Main on a subscription with its Local box pins the configured local model, the id a new room starts on', async () => {
+    // Main's route keeps the subscription's id while the local lane runs the configured model; no choice can save
+    // that pair, so the row the room stands on names the catalog's local model, as registration does.
+    const GGUF = 'qwen3-8b-q4_k_m.gguf';
+    const local = { provider_id: 'local', provider: 'Local', id: GGUF, name: GGUF, value: GGUF, use_local: true };
+    const onLocal = (catalog, projectId = 'p7') => room({ projectId, chatId: projectId ? 7 : 1, main: SOL,
+        storeOptions: { catalog, settings: { USE_LOCAL_MAIN: true } } });
+    const r = onLocal({ ...CATALOG, items: [...CATALOG.items, local] });
+    r.controls.syncState(r.state({ main_route: route(SOL, true) }));
+    await r.open();
+    const keys = () => r.rows().map((row) => row.key);
+    assert.deepEqual([keys().includes(`local|${GGUF}`), keys().includes(`local|${SOL}`)], [true, false]);
+    await r.take(`local|${GGUF}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()], [[{ kind: 'model', model: GGUF, use_local: true, project_id: 'p7' }], null],
+        'the lane it ran on: no new work');
+    r.controls.destroy();
+    // A catalog that lists no local model offers no row for the lane: nothing names the pair.
+    const unlisted = onLocal(CATALOG);
+    unlisted.controls.syncState(unlisted.state({ main_route: route(SOL, true) }));
+    await unlisted.open();
+    assert.equal(unlisted.rows().some((row) => row.key === `local|${SOL}`), false);
+    unlisted.controls.destroy();
+    // The Main chat stands on the same row: the catalog's local model, the one row of the lane, marked current. Its
+    // Pin saves that pair, and a press on it is no move at all: it sends nothing and the chat keeps following Main.
+    const listed = { ...CATALOG, items: [...CATALOG.items, local] };
+    const pinned = onLocal(listed, '');
+    pinned.controls.syncState(pinned.state({ main_route: route(SOL, true) }));
+    await pinned.open();
+    assert.deepEqual(pinned.rows().filter((row) => row.key.startsWith('local|')).map((row) => [row.key, row.selected]),
+        [[`local|${GGUF}`, true]]);
+    await pinned.pin(`local|${GGUF}`);
+    await flush();
+    assert.deepEqual([pinned.pinWrites, pinned.modelPosts()], [[{ model_pins: { pin: [route(GGUF, true)] } }], []]);
+    pinned.controls.destroy();
+    const chat = onLocal(listed, '');
+    chat.controls.syncState(chat.state({ main_route: route(SOL, true) }));
+    await chat.open();
+    await chat.take(`local|${GGUF}`);
+    await chat.controls.pendingSave();
+    assert.deepEqual([chat.modelPosts(), chat.newWork.armed(), chat.name()], [[], null, 'Main']);
+    chat.controls.destroy();
+});
+
+// Main's published route states its lane (`main_route.use_local`, its Local box), and a network id may itself end in
+// ` (local)`: under an unticked box such a headed id runs on the network, never on the configured local model.
+const LABELLED_NETWORK = 'openai-compatible@work::my/model (local)';
+const LOCAL_GGUF = 'qwen3-8b-q4_k_m.gguf';
+const WITH_LOCAL = { ...CATALOG, items: [...CATALOG.items,
+    { provider_id: 'local', provider: 'Local', id: LOCAL_GGUF, name: LOCAL_GGUF, value: LOCAL_GGUF, use_local: true }] };
+
+test('a room following a Main on a network id that ends in ` (local)` stands on that route, and pinning it moves no model', async () => {
+    const r = room({ main: LABELLED_NETWORK, storeOptions: { catalog: WITH_LOCAL } });
+    await r.open();
+    assert.equal(r.rows()[1].key, `route|${LABELLED_NETWORK}`, 'Recent names the model the room runs on now');
+    await r.take(`route|${LABELLED_NETWORK}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()],
+        [[{ kind: 'model', model: LABELLED_NETWORK, use_local: false, project_id: 'p7' }], null], 'Main\'s pair, kept: no new work');
+    r.controls.destroy();
+});
+
+test('from a Main on such a network id the configured local model is another model: picking it makes the next message a new task', async () => {
+    const r = room({ main: LABELLED_NETWORK, storeOptions: { catalog: WITH_LOCAL, recents: [route(LOCAL_GGUF, true)] } });
+    await r.open();
+    await r.take(`local|${LOCAL_GGUF}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()?.token],
+        [[{ kind: 'model', model: LOCAL_GGUF, use_local: true, project_id: 'p7' }], tokenOf('p7', LOCAL_GGUF)]);
+    r.controls.destroy();
+});
+
+test('the old unheaded spelling of a local Main keeps its label\'s lane under an unticked box: a follower stands on the local model', async () => {
+    // `qwen3 (local)` saved before Main had its Local box, as the host still reads it for a room it registers
+    // (`owner_effort._effective_main_route`); only a headed id ending so is a network id.
+    const r = room({ main: 'qwen3 (local)', storeOptions: { catalog: WITH_LOCAL } });
+    await r.open();
+    assert.equal(r.rows()[1].key, `local|${LOCAL_GGUF}`);
+    await r.take(`local|${LOCAL_GGUF}`);
+    await r.controls.pendingSave();
+    assert.deepEqual([r.modelPosts(), r.newWork.armed()],
+        [[{ kind: 'model', model: LOCAL_GGUF, use_local: true, project_id: 'p7' }], null], 'the lane it ran on: no new work');
+    r.controls.destroy();
+});
+
 test('back on the model the room had, the next message is an ordinary one again', async () => {
     const r = room({ choice: { kind: 'model', model: SOL, use_local: false }, storeOptions: { recents: [route(GLM), route(SOL)] } });
     await r.open();
@@ -1081,17 +1616,24 @@ test('back on the model the room had, the next message is an ordinary one again'
     await r.controls.pendingSave();
     assert.deepEqual([r.modelPosts().length, r.value(), r.newWork.armed()], [2, 'gpt-6.1-sol', null], 'the room is as it was');
     r.controls.destroy();
-    // A room that followed Main has no row to return to: a model of the same name is that route, and stays armed.
-    const follower = room({ storeOptions: { recents: [route(GLM), route(ASTRA)] } });
-    await follower.open();
-    await follower.take(`route|${GLM}`);
-    await follower.controls.pendingSave();
-    await follower.open();
-    await follower.take(`route|${ASTRA}`);
-    await follower.controls.pendingSave();
-    assert.deepEqual(follower.modelPosts().at(-1), { kind: 'model', model: ASTRA, use_local: false, project_id: 'p7' }, 'never a follow of Main');
-    assert.deepEqual([follower.name(), follower.el.dataset.own, follower.newWork.armed().token], ['Codex', 'true', tokenOf('p7', ASTRA)]);
-    follower.controls.destroy();
+    // A room that followed Main comes back either by Main's row, following it again, or by the model it ran on, which
+    // is then its own; the Main chat has only the second, another choice there, so it stays armed.
+    const MAIN_MODEL = `route|${ASTRA}`;
+    for (const [projectId, row, said] of [['p7', 'main', ['Main', 'false', undefined]], ['p7', MAIN_MODEL, ['Codex', 'true', undefined]],
+        ['', MAIN_MODEL, ['Codex', 'true', tokenOf('', ASTRA)]]]) {
+        const follower = room({ projectId, storeOptions: { recents: [route(GLM), route(ASTRA)] } });
+        await follower.open();
+        await follower.take(`route|${GLM}`);
+        await follower.controls.pendingSave();
+        assert.equal(follower.newWork.armed().token, tokenOf(projectId, GLM));
+        await follower.open();
+        await follower.take(row);
+        await follower.controls.pendingSave();
+        assert.deepEqual(follower.modelPosts().at(-1), { ...(row === 'main' ? { kind: 'main' } : { kind: 'model', model: ASTRA, use_local: false }),
+            ...(projectId ? { project_id: projectId } : MAIN_CHAT) });
+        assert.deepEqual([follower.name(), follower.el.dataset.own, follower.newWork.armed()?.token], said);
+        follower.controls.destroy();
+    }
 });
 
 test('a refused pick arms nothing, and an answer without a token is no word to send on', async () => {
@@ -1156,9 +1698,11 @@ test('two saved choices are one when both follow Main or both name the same rout
 test('the Main chat\'s tier is its own like a room\'s; Ultrafast asks first there, and a cancel writes nothing', async () => {
     const r = await opened(room({ projectId: '', chatId: 1, tiers: { main: 'fast', default: 'standard' }, storeOptions: { catalog: TWO_ACCOUNTS } }));
     assert.deepEqual([r.tierView().checked, r.tierView().ring], [[], ['fast']], 'no tier of its own: Main\'s, as a follower');
-    assert.equal(r.tierView().scope, 'Default · Fast as Main · for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
+    // A new room copies the Main chat's own tier, never Main's it inherits: it starts on Default for its own model.
+    assert.equal(r.tierView().scope, 'Default · Fast as Main · for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own');
     await r.chooseTier('standard');
     await r.controls.pendingSave();
+    assert.equal(r.tierView().scope, 'Standard · for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
     assert.deepEqual([r.tierPosts(), r.asked, r.modelPosts(), r.newWork.armed()], [[{ processing: 'standard', ...MAIN_CHAT }], [], [], null],
         'its own setting, named as the Main chat\'s; no question, no model, no new work');
     assert.deepEqual([r.tierView().checked, r.store.tiers().main, Boolean(r.sheet())], [['standard'], 'fast', true],

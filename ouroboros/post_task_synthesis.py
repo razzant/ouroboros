@@ -18,6 +18,7 @@ import pathlib
 
 from dataclasses import replace
 from typing import Any, Dict
+from ouroboros._outcome_tool_errors import HOST_INTERRUPTED
 from ouroboros.dialogue_provenance import presence_provenance_fields
 from ouroboros.llm_claudexor import propagate_model_error
 from ouroboros.observability import without_finalization_timing
@@ -45,15 +46,22 @@ def _atp():
     return agent_task_pipeline
 
 
+def _counts_as_execution(call) -> bool:
+    return not isinstance(call, dict) or call.get("invocation_not_started") is not True
+
+
 def task_tool_metrics(llm_trace: dict) -> dict:
-    """Project recorded calls once; unknown names never become an empty census."""
+    """Project recorded calls once, less one whose handler a cut batch proved it never entered; unknown names never
+    become an empty census."""
     unavailable = bool(llm_trace.get("loop_evidence_unavailable"))
-    calls = llm_trace.get("tool_calls") or []
+    rows = llm_trace.get("tool_calls") or []
+    calls = [call for call in rows if _counts_as_execution(call)]
     metrics = {
         "tool_calls": None if unavailable else len(calls),
-        "tool_errors": None if unavailable else sum(  # a host refusal alone is not a failed tool
-            1 for call in calls if isinstance(call, dict) and call.get("is_error")
-            and call.get("status") not in SAFETY_HELD_STATUSES and not is_plain_step_refusal(call)),
+        "tool_errors": None if unavailable else sum(  # a host refusal or a control's interruption is no failed tool
+            1 for call in rows if isinstance(call, dict) and call.get("is_error")
+            and call.get("status") not in SAFETY_HELD_STATUSES | {HOST_INTERRUPTED}
+            and not is_plain_step_refusal(call)),
         # The addressing calls among them (tool_capabilities owns the family), so
         # a replayed block can tell a receipt-only turn from real work without
         # a client list of tool names.
@@ -144,7 +152,7 @@ def build_trace_summary(llm_trace: dict) -> str:
     _policy = len(_buckets.get("policy_denials") or [])
     _cosmetic = len(_buckets.get("cosmetic") or [])
     _recovered = len(_buckets.get("recovered") or [])
-    _ignored = len(_buckets.get("ignored") or [])
+    _ignored = [error.get("status") for error in _buckets.get("ignored") or []]
     _held = sum(1 for error in _buckets.get("unresolved") or [] if error.get("status") in SAFETY_HELD_STATUSES)
     _breakdown_bits = [f"{_unresolved - _held} errors"]
     if _held:
@@ -155,10 +163,13 @@ def build_trace_summary(llm_trace: dict) -> str:
         _breakdown_bits.append(f"{_recovered} recovered")
     if _cosmetic:
         _breakdown_bits.append(f"{_cosmetic} cosmetic")
-    if _ignored:
-        _breakdown_bits.append(f"{_ignored} ignored")
+    if _interrupted := _ignored.count(HOST_INTERRUPTED):
+        _breakdown_bits.append(f"{_interrupted} interrupted")
+    if len(_ignored) > _interrupted:
+        _breakdown_bits.append(f"{len(_ignored) - _interrupted} ignored")
 
-    lines: list[str] = [f"## Tool trace ({n} calls, {', '.join(_breakdown_bits)})"]
+    executions = sum(map(_counts_as_execution, tool_calls))
+    lines: list[str] = [f"## Tool trace ({executions} calls, {', '.join(_breakdown_bits)})"]
 
     if not tool_calls:
         lines.append("No tool calls.")
@@ -185,6 +196,7 @@ def build_trace_summary(llm_trace: dict) -> str:
             status = str(tc.get("status") or "").strip()
             if status:
                 facts.append(f"status={status}")
+            facts.extend(f"{key}={tc[key]}" for key in ("control_reason", "invocation_not_started") if tc.get(key))
             if tc.get("exit_code") is not None:
                 facts.append(f"exit_code={tc.get('exit_code')}")
             if tc.get("signal"):
@@ -194,16 +206,17 @@ def build_trace_summary(llm_trace: dict) -> str:
             suffix = ""
             if held:
                 suffix = " → HELD BY SAFETY"
-            elif tc.get("is_error") and not is_plain_step_refusal(tc):
+            elif tc.get("is_error") and status != HOST_INTERRUPTED and not is_plain_step_refusal(tc):
                 suffix = " → ERROR"
             if has_refused_step(tc):
                 suffix += " → FURTHER STEP REFUSED"
             return f"{index + 1}. {name}({args_str}){fact_suffix}{suffix}"
 
         if n > 30:
+            unit = "tool calls" if executions == n else "trace entries"
             shown = (
                 [_fmt_call(i, tool_calls[i]) for i in range(15)]
-                + [f"⚠️ OMISSION NOTE: {n - 30} middle tool calls omitted from trace summary."]
+                + [f"⚠️ OMISSION NOTE: {n - 30} middle {unit} omitted from trace summary."]
                 + [_fmt_call(n - 15 + i, tool_calls[n - 15 + i]) for i in range(15)]
             )
         else:

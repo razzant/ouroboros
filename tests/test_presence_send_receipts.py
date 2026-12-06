@@ -262,9 +262,10 @@ def test_ordinary_project_and_main_receipts_name_only_acceptance(tmp_path):
     assert json.loads(family["show_card"]())["delivery"] == "OK: card accepted for delivery to owner chat."
 
 
-@pytest.mark.parametrize("reader", ["_load_bindings", "project_thread_name"])
+@pytest.mark.parametrize("reader", ["bindings", "project_thread_name"])
 def test_unreadable_delivery_audience_never_guesses_owner_chat(tmp_path, monkeypatch, reader):
     from ouroboros import projects_registry
+    from tests._bindings import break_bindings, heal_bindings
     from tests.test_main_notice import _ctx, _project
 
     chat = _project(tmp_path)
@@ -275,11 +276,18 @@ def test_unreadable_delivery_audience_never_guesses_owner_chat(tmp_path, monkeyp
         raise OSError("registry temporarily unavailable")
 
     with monkeypatch.context() as failure:
-        failure.setattr(projects_registry, reader, unavailable)
-        for name, send in family.items():
-            receipt = _words(name, send())
-            assert "accepted for delivery" in receipt and "destination unavailable" in receipt, name
-            assert "owner chat" not in receipt and "shown" not in receipt, name
+        if reader == "bindings":
+            break_bindings(tmp_path)  # every bindings reader answers typed-unavailable, as after a failed import
+        else:
+            failure.setattr(projects_registry, reader, unavailable)
+        try:
+            for name, send in family.items():
+                receipt = _words(name, send())
+                assert "accepted for delivery" in receipt and "destination unavailable" in receipt, name
+                assert "owner chat" not in receipt and "shown" not in receipt, name
+        finally:
+            if reader == "bindings":
+                heal_bindings(tmp_path)
     assert ctx.event_queue.qsize() == 6 and not ctx.pending_events
     assert {frame["chat_id"] for frame in list(ctx.event_queue.queue)} == {chat}
     assert 'Project room "Launch"' in family["send_user_message"]()

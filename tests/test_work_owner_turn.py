@@ -119,10 +119,14 @@ def test_an_old_body_gives_way_to_the_fresh_one_when_a_binding_lands(gateway):  
 def test_the_projection_reads_the_registry_no_more_for_more_helpers(gateway, monkeypatch):  # noqa: F811
     """The strict room rule is warmed once per measurement and the work projection adds no read of its own: nine held
     helpers cost the registry and bindings exactly what one does."""
+    from ouroboros import store_bindings
+
     outer, nearer = _nested(gateway)
     counts = {"registry": 0, "bindings": 0, "resolver": 0}
+    # Every read of the bindings rows goes through one of the store module's readers.
+    bindings_readers = ("projection", "task_row", "room_rows", "with_texts", "revision", "rooms_since")
     for module, name, key in ((projects_registry, "list_reserved_projects", "registry"),
-                              (projects_registry, "_load_bindings", "bindings")):
+                              *((store_bindings, reader, "bindings") for reader in bindings_readers)):
         real = getattr(module, name)
 
         def counted(*args, _real=real, _key=key, **kwargs):

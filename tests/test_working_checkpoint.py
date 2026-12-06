@@ -53,22 +53,32 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
-def test_checkpoint_for_fallback_exhaustion_keeps_one_selected_frame(tmp_path):
+@pytest.mark.parametrize('failure,cause', [
+    ({'failure_code': 'quota_exhausted'}, 'quota_exhausted'),
+    ({'failure_code': 'transport_unavailable', 'provider_code': 'remote_scope_unconfirmed'}, 'remote_scope_unconfirmed')])
+def test_checkpoint_for_fallback_exhaustion_keeps_one_selected_frame(tmp_path, failure, cause):
     ctx, limit = _loop_ctx(tmp_path)
     ctx.route_wait_on_primary = True
     ctx.route_choice = {'kind': 'following', 'source': 'main'}
     limit.tool_schemas = [{'function': {'name': 'primary_only'}}]
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.primary_route_observation import FALLBACK_TRIAL_KIND
+
     rows = [{'role': 'system', 'content': 'nano'}, {'role': 'user', 'content': 'Reply was length limited.'}]
     schemas = [{'function': {'name': 'nano_only'}}]
-    call = SimpleNamespace(messages=rows, tool_schemas=schemas, model_role='fallback:0', active_model='alternate',
+    # A restored frame keeps the record of selection, not an instruction to take the alternate again.
+    trial = bound_host_row(FALLBACK_TRIAL_KIND, '[SYSTEM NOTICE]\n[Fallback route] At time T the host prepared an alternate request.')
+    call = SimpleNamespace(messages=[*rows, trial], tool_schemas=schemas, model_role='fallback:0', active_model='alternate',
         active_use_local=False, active_context_mode='nano', fallback_is_primary=False,
-        fallback_entry_failure={'failure_code': 'quota_exhausted'})
+        fallback_entry_failure=failure)
     with wc.model_call_scope(limit):
         wc.save_model_call(model_call=call)
     saved = wc.read_working(tmp_path, 'pause-task', 1)[1]
     route = saved['route']
-    assert saved['messages'] == rows and saved['tool_schemas'] == schemas
+    assert saved['messages'] == [*rows, trial] and saved['tool_schemas'] == schemas
+    assert call.messages[-1] is trial  # the live request keeps what it sent
     assert saved['context_model_role'] == route['_lead_role'] == 'fallback:0'
+    assert route['_lead_cause'] == cause  # what a restored card says is what the live one did
     assert route['active_context_mode'] == 'nano' and route['active_model'] == 'alternate'
     assert not route['route_wait_on_primary'] and route['route_choice']['source'] == 'fallback'
     assert ctx.route_wait_on_primary and limit.tool_schemas == [{'function': {'name': 'primary_only'}}]

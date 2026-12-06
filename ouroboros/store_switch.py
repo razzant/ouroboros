@@ -49,7 +49,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from ouroboros import evidence_packs, store, store_import, usage_store
+from ouroboros import evidence_packs, store, store_bindings, store_import, usage_store
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
@@ -102,6 +102,13 @@ def startup_notice(root: Any) -> None:
         owner_chat = int(load_state().get("owner_chat_id") or 0)
         if owner_chat and store.store_ready(root):
             report_outcomes(pathlib.Path(root), owner_chat)
+            if notice := store_bindings.owed_notice(root):  # bindings unreadable (a missing return, a failed import): once
+                from ouroboros.host_notice import fields
+                from supervisor.message_bus import send_with_budget
+
+                send_with_budget(owner_chat, notice, role="system", system_type="storage_switch_notice",
+                                 require_write=True, progress_meta=fields("task_bindings_unavailable"))
+                store_bindings.notice_told(root)
     except Exception:
         log.warning("Storage switch notice remains owed", exc_info=True)
 
@@ -225,6 +232,29 @@ def lacks_wake_chain_reader(repo_dir: Any, target_sha: str) -> bool:
     return target_file_bytes(repo_dir, target_sha, "ouroboros/consciousness_transitions.py") is None
 
 
+def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
+    """Whether the target tree lacks the reader of the task bindings rows, so their file is written back first
+    (``store_bindings.export_for_older_body``). Not one of the ``switch_needs`` (the safe-restart fallback would
+    refuse every recovery point before it); a failed export of bindings refuses the switch at every door, as a
+    store that cannot be handed off does, and an install that never had one writes nothing and proceeds."""
+    return target_file_bytes(repo_dir, target_sha, "ouroboros/store_bindings.py") is None
+
+
+def _bindings_refused(door: str, exc: BaseException) -> UnappliedSwitch:
+    restore = "; use Restore on the Updates page" if door in ("boot_smoke_rollback", "safe_restart_fallback") else ""
+    return UnappliedSwitch(False, "switch refused: the task bindings could not be written for the older version "
+                                  f"({type(exc).__name__}: {exc}){restore}", False)
+
+
+def _abandon_bindings(root: pathlib.Path, exported: bool) -> None:
+    """The switch did not happen: this body's own export goes and binds open again (never raises)."""
+    try:
+        if exported:
+            store_bindings.abandon_export(root)
+    except Exception:
+        log.warning("The task bindings export of an unapplied switch was not withdrawn", exc_info=True)
+
+
 _DEFERRING = ("facts", "dialogue", "threads")  # the needs only the seam meets, at the restart exit (every writer dead)
 
 
@@ -244,17 +274,21 @@ class HistoryHandoff:
     """The unchanged server may resume this transfer, not a same-door neighbour."""
 
     _continue = None
+    _root = None
     checkout_confirmed = False
 
     def prepare(self, root: pathlib.Path) -> str:
         from ouroboros.gateway.history_reader import reader
 
+        self._root = root
         token, refusal = reader.prepare_handoff(root.resolve())
         self._continue = (partial(reader.continue_inline, token) if token is not None else
                           lambda: no_switch_intent(root) and store.forget_handoffs())
         return refusal
 
     def resume_inline(self, *, restored=False) -> None:
+        if restored and self._root is not None:  # the pre-switch body serves on (a rolled-back update included)
+            _abandon_bindings(self._root, True)
         if self._continue is not None and (self.checkout_confirmed or restored):
             self._continue()
 
@@ -288,7 +322,8 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     read a dialogue row held by reference, records the intent and moves nothing (the seam exports and
     switches at the restart exit the door requests next); any other runs the door's own reset now, after the
     accepted wake transitions are written in the form a target without their reader reads (best effort, its
-    outcome logged: ``_export_wake_transitions``). Returns ``(ok, message, deferred)``."""
+    outcome logged: ``_export_wake_transitions``). Remote handoff follows a confirmed checkout, not the intent.
+    Direct Replace keeps its restart check after smoke. Returns ``(ok, message, deferred)``."""
     if refusal := reset_profile_refusal(root, repo_dir, target_sha):
         return UnappliedSwitch(False, refusal, False)
     needs = switch_needs(repo_dir, target_sha)
@@ -302,21 +337,41 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         log.info("Accepted wake transitions before the %s door's reset to %s: %s", door, target_sha[:12],
                  exported.get("status"))
     root = pathlib.Path(root)
+    bindings_out = lacks_bindings_reader(repo_dir, target_sha)
+    if bindings_out:  # under the registry writer lock: the last admitted bind is in it, later binds wait (its fence)
+        try:
+            log.info("Task bindings for the %s door's reset to %s: %s", door, target_sha[:12],
+                     store_bindings.export_for_older_body(root, door=door).get("status"))
+        except Exception as exc:
+            log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
+            return _bindings_refused(door, exc)
     handoff = handoff if handoff is not None else current_history_handoff()
     if refusal := handoff.prepare(root) or _hand_off_stores(root):
         handoff.resume_inline(restored=True)  # the checkout never ran
+        _abandon_bindings(root, bindings_out)
         return UnappliedSwitch(False, f"switch refused: a store could not be handed off ({refusal})", False)
+    after_switch = None if door == "update_replace" else _prepare_remote_switch(root, repo_dir, target_sha, door)
     try:
         outcome = reset()
     except BaseException as exc:
         if getattr(exc, "before_tree_effects", False):
             handoff.resume_inline(restored=True)
+            _abandon_bindings(root, bindings_out)
         raise
     ok, message = outcome
     handoff.checkout_confirmed = ok
     if not ok and getattr(outcome, "before_tree_effects", False):
         handoff.resume_inline(restored=True)
+        _abandon_bindings(root, bindings_out)
         return UnappliedSwitch(False, message, False)
+    if ok and after_switch is not None:
+        try:
+            if rev_parse(repo_dir, "HEAD") == target_sha:
+                after_switch()
+            else:
+                log.warning("No remote handoff for %s: checkout of %s is unconfirmed", door, target_sha[:12])
+        except Exception:
+            log.warning("Remote handoff after %s could not be completed", door, exc_info=True)
     return ok, message, False
 
 
@@ -333,6 +388,30 @@ def inline_history_ready(root: pathlib.Path) -> bool:
         return no_switch_intent(root) and store.store_ready(root)
     except (OSError, sqlite3.OperationalError, store.StoreError):
         return False
+
+
+def _prepare_remote_switch(root: Any, repo_dir: Any, target_sha: str, door: str) -> Optional[Callable[[], Any]]:
+    """Bind the outgoing readers and current facts; the caller owns proof of checkout."""
+    try:
+        from functools import partial
+        from ouroboros import config, remote_deadline, remote_engines
+        from ouroboros.server_control import panic_termination_requested
+
+        # Settings, existing gateways and tunnels are scoped to this installation, not an arbitrary store.
+        if not target_sha or panic_termination_requested() or pathlib.Path(root).resolve() != pathlib.Path(config.DATA_DIR).resolve():
+            return None
+        kinds = remote_engines.target_kinds(repo_dir, target_sha)
+        if kinds == frozenset(remote_engines.BINDING_KINDS):
+            return None
+        sessions = (remote_deadline.current_sessions(root, read_only=True)
+                    if kinds is None or "remote_sessions" not in kinds else None)
+        report = remote_engines.downgrade_report(kinds, drive_root=root, session_records=sessions)
+        action = partial(remote_engines.before_next_generation, target_sha, kinds, door=door,
+                         drive_root=root, session_records=sessions, prepared_report=report)
+        return lambda: None if panic_termination_requested() else action()
+    except Exception:
+        log.warning("Could not prepare remote handoff for %s", door, exc_info=True)
+        return None
 
 
 def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
@@ -536,6 +615,9 @@ def _abandon(root: pathlib.Path, receipt: Dict[str, Any]) -> Dict[str, Any]:
                 txn.set_meta("phase", PUBLISHED)
                 txn.set_meta("export", {"status": "abandoned", "at": utc_now_iso(), **absorbed})
                 restored.setdefault("facts", []).append(str(drive))
+    _abandon_bindings(root, True)  # a no-op without this body's export
+    if isinstance(receipt["steps"].get("bindings"), dict):  # withdrawn: no return of it is owed at the next boot
+        receipt["steps"]["bindings"]["status"] = "abandoned"
     receipt["abandonment"] = {"status": "completed", "at": utc_now_iso(), **restored}
     _write_receipt(root, receipt)
     return restored
@@ -618,6 +700,10 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             _progress(root, "wake_transitions")
             steps["wake_transitions"] = _export_wake_transitions(root)  # a failure is its record, never the switch's
             _write_receipt(root, receipt)
+        if lacks_bindings_reader(repo_dir, intent["target_sha"]):  # before the store retires; a failure fails the export
+            _progress(root, "bindings")
+            steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
+            _write_receipt(root, receipt)
     except (OSError, store.StoreError, UsageAccountingError) as exc:
         receipt["export"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}
         _write_receipt(root, receipt)
@@ -631,6 +717,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
     if refusal:
         return _refuse(root, intent, receipt, f"store hand-off: {refusal}")
+    after_switch = _prepare_remote_switch(root, repo_dir, intent["target_sha"], intent["door"])
     os.unlink(root / INTENT_REL)  # consumed BEFORE the switch: the old body never sees an intent
     store.fsync_directory(root / "state")
     receipt["retired"] = {str(drive): _retire(drive) for drive in roots}
@@ -642,8 +729,12 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         ok, message = False, f"the switching owner returned but HEAD is {head[:12] or 'unreadable'}, not the target " \
                              f"{intent['target_sha'][:12]}: {message}"
     receipt["switched"] = {"ok": bool(ok), "message": str(message), "head": head, "at": utc_now_iso()}
-    _write_receipt(root, receipt)
-    _progress(root, "switched" if ok else "switch_failed", intent=intent, message=str(message))
+    try:
+        _write_receipt(root, receipt)
+        _progress(root, "switched" if ok else "switch_failed", intent=intent, message=str(message))
+    finally:
+        if ok and head and after_switch is not None:
+            after_switch()
     return {"status": "switched" if ok else "switch_failed", "message": str(message), "needs": needs, "exit": 42}
 
 
@@ -811,6 +902,47 @@ def when_ready(root: Any, *steps: Callable[[], Any]) -> None:
     threading.Thread(target=lambda: [_step(step) for step in steps], daemon=True, name="store-ready-steps").start()
 
 
+def restart_preflight(root: Any, repo_dir: Any) -> str:
+    """At a restart REQUEST, while this body still serves and before any teardown (S10a): a checkout already moved
+    outside the doors to a tree without the bindings reader gets the verified export (and its fence) now. A failure
+    refuses the restart, the export having lifted its own fence: this body keeps serving, Restore stays reachable,
+    and the returned refusal tells the owner why. "" lets the restart go on (the exit branch reuses the export)."""
+    try:
+        head = "" if read_switch_intent(root) or not repo_dir else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
+    except Exception:
+        return ""  # unknown here: the restart exit's own branch decides and records it
+    if not head or not lacks_bindings_reader(repo_dir, head):
+        return ""
+    try:
+        log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
+                 store_bindings.export_for_older_body(root, door="checkout").get("status"))
+    except Exception as exc:
+        log.critical("Task bindings not exported for the checked-out older tree %s; the restart is refused", head[:12],
+                     exc_info=True)
+        supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
+        return (f"Restart refused: the task bindings could not be written for the checked-out older version {head[:12]} "
+                f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
+    return ""
+
+
+def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[str, Any]:
+    """A checkout moved outside the doors to a tree without the bindings reader: this still-running body writes the
+    file before the older one starts (unless the restart request's preflight already did, ``restart_preflight``). A
+    failure here, the last line of defence, cannot hold that start (the exit is under way): it is recorded loudly,
+    the bindings stay whole in this store, and the next return merges what the older body wrote."""
+    if not lacks_bindings_reader(repo_dir, head):
+        return {"status": "no_intent"}
+    if done := store_bindings.completed_export(root):
+        return {"status": "no_intent", "bindings": done}
+    wait_ready(root)
+    try:
+        return {"status": "no_intent", "bindings": store_bindings.export_for_older_body(root, door="checkout")}
+    except Exception as exc:
+        log.critical("Task bindings not exported for the checked-out older tree %s", head[:12], exc_info=True)
+        supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
+        return {"status": "no_intent", "bindings_failed": f"{type(exc).__name__}: {exc}"}
+
+
 def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained: bool = False) -> Dict[str, Any]:
     """The seam at the restart exit. ``cleanup`` is ``server._emergency_process_cleanup``'s
     census: ``worker_exits`` the pool's kill census (``supervisor.workers.last_worker_exit_census``),
@@ -847,7 +979,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         head = rev_parse(repo_dir, "HEAD")
         needs = switch_needs(repo_dir, head) if head else {}
         if not any(needs.get(name) for name in _DEFERRING):
-            return {"status": "no_intent"}
+            return _export_for_checkout(root, repo_dir, head) if head else {"status": "no_intent"}
         # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
         # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
         # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.

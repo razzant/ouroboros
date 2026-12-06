@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros"
-version = "7.13.2"
+version = "7.13.3"
 description = "Self-creating AI agent with constitution, background consciousness, and persistent identity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -31,7 +31,8 @@ dependencies = [
     "requests",
     # Runtime self-update and install paths execute ``sys.executable -m pip``.
     # uv-created source/tool environments do not seed pip unless it is declared.
-    "pip",
+    # Floor: pip's vendored CA bundle drops the distrusted emSign ECC Root CA - G3 from 26.2.2.
+    "pip>=26.2.2",
     "httpx[socks]>=0.28",  # SOCKS transport plus socks5h URL support (HTTPX 0.28+).
     # Native process command/tree observations for shared-daemon custody on Windows.
     "psutil>=7.2; sys_platform == 'win32'",
@@ -40,6 +41,8 @@ dependencies = [
     "ddgs",
     "dulwich",
     "huggingface_hub",
+    # Set a floor for unlocked Hub installs; Python 3.10 cache guidance is in docs/DEPLOYMENT.md.
+    "filelock>=4.3.3; python_version >= '3.11'",
     "starlette",
     "python-multipart",
     # Pillow 13 (decoder security fixes) has no Python 3.10 wheels. An installed app whose
@@ -63,6 +66,7 @@ dependencies = [
     "mcp>=1.30,<2.0",
     "PyYAML>=6.0",
     "croniter",
+    "cryptography>=51.0.1",
     # Upper-bounded: tree-sitter 0.25.x + language-pack 1.x changed the grammar/
     # node-type behavior so the WS3 polyglot symbol extraction returned nothing
     # (green locally on 0.23.2/0.9.1, red in CI which pulled the latest). Pin to
@@ -85,7 +89,12 @@ Issues = "https://github.com/razzant/ouroboros/issues"
 "Previous Version (Colab)" = "https://github.com/razzant/ouroboros/tree/legacy-google-colab"
 
 [project.optional-dependencies]
-browser = ["playwright", "playwright-stealth"]
+# Windows needs the driver fix; ordinary pip installs elsewhere may use newer SDKs.
+browser = [
+    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.62.0; sys_platform != 'win32'",
+    "playwright-stealth",
+]
 desktop = [
     "pywebview==5.4",
     "pythonnet==3.0.5; platform_system == 'Windows'",
@@ -99,7 +108,8 @@ linux-desktop = [
 local-model = ["llama-cpp-python"]
 build = ["pyinstaller>=6.0"]
 all = [
-    "playwright",
+    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
     "pywebview==5.4",
     "pythonnet==3.0.5; platform_system == 'Windows'",
@@ -109,10 +119,12 @@ all = [
 ]
 
 [dependency-groups]
-dev = ["ruff>=0.12", "sentry-sdk==2.71.0"]
+dev = ["jinja2>=3.1", "ruff>=0.12", "sentry-sdk==2.71.0"]
 
 [tool.uv]
 required-version = "==0.12.1"
+# Keep the non-Windows lock aligned with Android and Docker without pinning pip extras.
+constraint-dependencies = ["playwright==1.62.0; sys_platform != 'win32'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -142,6 +154,7 @@ include = ["ouroboros*", "supervisor*", "web*"]
 [tool.setuptools.package-data]
 ouroboros = [
     "domains.toml",
+    "unpack_evidence.README.md",
 ]
 web = [
     "*.html",
@@ -168,3 +181,8 @@ target-version = "py310"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# The standalone restore script IS the delivered artifact (published byte-identical beside
+# every pack, #3820): splitting its import line would change what people receive.
+"ouroboros/unpack_evidence.py" = ["E401", "I001"]

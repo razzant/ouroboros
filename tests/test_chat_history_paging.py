@@ -926,18 +926,108 @@ def test_a_malformed_unfinished_boundary_is_an_invalid_cursor(tmp_path, unfinish
         assert status == 400 and payload["reason_code"] == "history_cursor_invalid", unfinished
 
 
-def test_de_roled_recent_child_final_is_enriched_when_older_parent_arrives(tmp_path):
+def _child_below_the_floor(tmp_path, *, child_status, own_lineage=True):
+    """The parent's answer, then its child's final, both below the newest page's progress floor (#496, #4549).
+    ``child_status`` None: the child's stored result is absent; ``own_lineage`` False: a legacy row written without it."""
+    lineage = dict(delegation_role="subagent", parent_task_id="parent", root_task_id="parent", subagent_task_id="child")
     write(tmp_path / "logs" / "chat.jsonl", [
         row(0, direction="out", task_id="parent", ts="2020-01-01T00:00:00Z", task_terminal_status="completed"),
-        row(1, direction="out", task_id="child", ts="2020-01-02T00:00:00Z",
-            delegation_role="subagent", parent_task_id="parent", root_task_id="parent", subagent_task_id="child"),
+        row(1, direction="out", task_id="child", ts="2020-01-02T00:00:00Z", text="the child's whole report",
+            **(lineage if own_lineage else {})),
     ])
     write(tmp_path / "logs" / "progress.jsonl", [row(index, "progress", task_id="other") for index in range(70)])
-    for task in ("parent", "child"):
-        result = tmp_path / "task_results" / f"{task}.json"
-        result.parent.mkdir(exist_ok=True)
-        seed_result(tmp_path, task, {"_schema_version": 1, "task_id": task, "status": "completed"})
+    seed_result(tmp_path, "parent", {"_schema_version": 1, "task_id": "parent", "status": "completed"})
+    if child_status:
+        seed_result(tmp_path, "child", {"_schema_version": 1, "task_id": "child", "status": child_status,
+                                        **({} if own_lineage else lineage)})
+    return list(pages(tmp_path, n_human="1"))
+
+
+@pytest.mark.parametrize("child_status", ["completed", None])
+def test_a_child_final_with_its_own_lineage_stays_on_its_page_and_is_not_sent_again(tmp_path, child_status):
+    """#4549: the newest page shows the child's final with the lineage it was written with (its own card, alone while
+    its parent is off the page), settled or with its result absent (then unfinished, never done); the older page
+    brings the parent's row, which nests that card, and never the child's final again: one row, no duplicate or loss."""
+    loaded = _child_below_the_floor(tmp_path, child_status=child_status)
+    [first] = [message for message in loaded[0]["messages"] if message.get("task_id") == "child"]
+    assert (first["parent_task_id"], first["text"]) == ("parent", "the child's whole report")
+    assert first.get("task_phase") == (None if child_status else "unfinished")
+    assert not [message for message in loaded[0]["messages"] if message.get("task_id") == "parent"]
+    assert any(message.get("task_id") == "parent" for page in loaded[1:] for message in page["messages"])
+    sent = [message["history_id"] for page in loaded for message in page["messages"] if message.get("task_id") == "child"]
+    assert sent == [first["history_id"]]
+
+
+def _child_on_every_read(tmp_path, *, floor):
+    """A child's early words and its report, read on the newest page, an older one and exactly; ``floor``: the newest
+    page's unrelated telemetry is newer than both rows."""
+    lineage = dict(delegation_role="subagent", parent_task_id="parent", root_task_id="parent", subagent_task_id="child")
+    write(tmp_path / "logs" / "chat.jsonl", [
+        row(0, direction="out", task_id="parent", ts="2020-01-01T00:00:00Z", task_terminal_status="completed"),
+        row(1, direction="out", task_id="child", ts="2020-01-02T00:00:00Z", text="early words", **lineage),
+        row(2, direction="out", task_id="child", ts="2020-01-03T00:00:00Z", text="the report", **lineage)])
+    write(tmp_path / "logs" / "progress.jsonl", [row(index, "progress", task_id="other") for index in range(70 if floor else 0)])
+    seed_result(tmp_path, "parent", {"_schema_version": 1, "task_id": "parent", "status": "completed"})
+
+
+def _child_reads(tmp_path):
     loaded = list(pages(tmp_path, n_human="1"))
+    rows = {name: next(message for page in loaded for message in page["messages"] if message["text"] == text)
+            for name, text in (("newest", "the report"), ("older", "early words"))}
+    assert rows["newest"] in loaded[0]["messages"] and rows["older"] not in loaded[0]["messages"]
+    exact = request(tmp_path, around=rows["newest"]["row_address"], n_human="1", n_progress="1")[1]
+    rows["exact"] = next(message for message in exact["messages"] if message["text"] == "the report")
+    return rows
+
+
+@pytest.mark.parametrize("floor", [True, False], ids=["below the floor", "no floor"])
+@pytest.mark.parametrize("outcome", ["absent", "unread"])
+def test_a_childs_unknown_outcome_reads_the_same_on_the_newest_an_older_and_an_exact_page(tmp_path, monkeypatch, floor, outcome):
+    """#4549: no page's floor or quota decides an outcome. A child whose stored result is missing or did not answer keeps
+    the lineage its rows were written with, and its plain words are unfinished on every read: an earlier row, an exact
+    target and a page without a floor are no new evidence of an ending."""
+    _child_on_every_read(tmp_path, floor=floor)
+    if outcome == "unread":
+        load = history._load_terminal_result
+        monkeypatch.setattr(history, "_load_terminal_result", lambda root, task_id, cache: (
+            cache.setdefault(task_id, {}) if task_id == "child" else load(root, task_id, cache)))
+    for name, message in _child_reads(tmp_path).items():
+        assert (message["delegation_role"], message["parent_task_id"], message.get("task_phase")) == (
+            "subagent", "parent", "unfinished"), name
+        assert "task_terminal_status" not in message and not message.get("outcome_final"), name
+
+
+@pytest.mark.parametrize("status, phase", [("completed", "done"), ("failed", "error")])
+def test_a_childs_stored_ending_reads_the_same_on_the_newest_an_older_and_an_exact_page(tmp_path, status, phase):
+    _child_on_every_read(tmp_path, floor=True)
+    seed_result(tmp_path, "child", {"_schema_version": 1, "task_id": "child", "status": status})
+    for name, message in _child_reads(tmp_path).items():
+        assert (message["task_terminal_status"], message["outcome_phase"], message.get("task_phase")) == (status, phase, None), name
+        assert (message["delegation_role"], message["parent_task_id"]) == ("subagent", "parent"), name
+
+
+def test_the_floor_takes_only_the_lineage_an_open_result_lent_never_what_a_row_was_written_with(tmp_path):
+    """Two children with a readable open result, neither placed by the window, both below its floor: the legacy row loses
+    the lineage that result lent it and is deferred; the row written with its own keeps it and stays. Both are open work."""
+    lineage = {"delegation_role": "subagent", "parent_task_id": "gone", "root_task_id": "gone"}
+    rows = [{"task_id": task, "role": "assistant", "system_type": "", "is_progress": False, "text": task, "ts": "2020-01-01T00:00:00Z",
+             "history_id": f"chat:{index}", **extra} for index, (task, extra) in enumerate((
+                 ("legacy", {}), ("written", {**lineage, "subagent_task_id": "written"})))]
+    deferred = set()
+    history._annotate_terminal_task_truth(
+        rows, tmp_path, {task: {"task_id": task, "status": "running", **lineage} for task in ("legacy", "written")},
+        floor="2026-01-01T00:00:00Z", anchored_children=set(), deferred_lineage=deferred)
+    legacy, written = rows
+    assert not any(field in legacy for field in ("delegation_role", "parent_task_id", "root_task_id"))
+    assert (written["delegation_role"], written["parent_task_id"]) == ("subagent", "gone")
+    assert deferred == {"chat:0"} and [message["task_phase"] for message in rows] == ["unfinished", "unfinished"]
+
+
+def test_lineage_an_open_result_lends_a_legacy_final_is_sent_again_by_the_older_page(tmp_path):
+    """A legacy final written without lineage takes it from its task's readable open result: on the newest page,
+    which cannot place that child, the lent lineage is stripped (#496); the older page that brings the parent sends
+    the same row again with it."""
+    loaded = _child_below_the_floor(tmp_path, child_status="running", own_lineage=False)
     first = next(message for message in loaded[0]["messages"] if message.get("task_id") == "child")
     assert "parent_task_id" not in first
     enriched = next(message for page in loaded[1:] for message in page["messages"]

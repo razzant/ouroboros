@@ -242,14 +242,14 @@ def test_a_record_carries_its_story_period_and_a_retold_one_its_marked_block_per
     for ident, fields in dated.items():  # a record reads as it lists, the period beside its room label and teller
         answer = document(tmp_path, {"kind": "record", "id": ident}, length=1)
         assert {key: answer[key] for key in keys} == fields and not set(keys) & set(answer["record"])
-    assert dated[part] == story[part] == {"period": "2026-09-03 00:00 → 2026-09-03 00:09", "period_basis": "rows",
+    assert dated[part] == story[part] == {"period": "2026-09-03 00:00Z → 2026-09-03 00:09Z", "period_basis": "rows",
                                          "source_period": {"start": "2026-09-03T00:00:00+00:00",
                                                            "end": "2026-09-03T00:09:00+00:00", "incomplete": False}}
     assert dated[undated] == story[undated] == {"period": "period unknown", "source_period": None, "period_basis": "rows"}
-    block = {"period": "2026-09-01 00:00 → 2026-09-01 00:05 (block period)", "period_basis": "block",
+    block = {"period": "2026-09-01 00:00Z → 2026-09-01 00:05Z (block period)", "period_basis": "block",
              "source_period": {"start": "2026-09-01T00:00:00+00:00", "end": "2026-09-01T00:05:00+00:00", "incomplete": False}}
-    assert dated["legacy-b00-r777"] == block and story["legacy-b00-r777"]["period"] == "2026-09-01 00:04 → 2026-09-01 00:04"
-    assert dated[account]["period"] == "2026-09-01 00:00 → 2026-09-03 00:03 (partly block period)"
+    assert dated["legacy-b00-r777"] == block and story["legacy-b00-r777"]["period"] == "2026-09-01 00:04Z → 2026-09-01 00:04Z"
+    assert dated[account]["period"] == "2026-09-01 00:00Z → 2026-09-03 00:03Z (partly block period)"
     assert (dated[account]["period_basis"], story[account]["period_basis"]) == ("mixed", "rows")
     members = every(tmp_path, "relations", address={"kind": "record", "id": part}, relation="members")[0]
     cited = every(tmp_path, "relations", address={"kind": "record", "id": alpha}, relation="cited_by")[0]

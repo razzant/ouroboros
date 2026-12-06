@@ -626,7 +626,6 @@ def test_conversion_reuses_own_binding_beside_malformed_neighbor(room, monkeypat
     registry.bind_task_to_project(room.root, "turn", "target", origin={"ref": ref, "text": _OWNER_TEXT})
     raw = corrupt_neighbor(room.root, lifecycle=[], working_dir={"unavailable": True})
     _live_queue(monkeypatch, room.root, {}, [])
-    assert registry.project_id_for_origin(room.root, ref, strict=True) == "target"
     response = _convert(room.root, "turn")
     body = json.loads(response.body)
     assert response.status_code == 200 and body["adopted"] is True, body
@@ -652,8 +651,7 @@ def test_named_strict_readers_preserve_refusal_for_relevant_unknown_authority(ro
     path.write_text("{torn" if corruption == "json" else json.dumps(rows), encoding="utf-8")
     before = path.read_bytes()
     for read in (lambda: registry.get_project(room.root, "target", strict=True),
-                 lambda: registry.get_reserved_project(room.root, "target", strict=True),
-                 lambda: registry.project_id_for_origin(room.root, ref, strict=True)):
+                 lambda: registry.get_reserved_project(room.root, "target", strict=True)):
         with pytest.raises(ValueError):
             read()
         assert path.read_bytes() == before

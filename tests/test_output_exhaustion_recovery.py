@@ -14,6 +14,7 @@ from ouroboros import loop, loop_output_exhaustion as recovery
 from ouroboros.loop_messages import CONTEXT_FACTS_NAME, _record_owner_directive
 from ouroboros.context_budget import bound_host_row
 from ouroboros.llm import LLMClient
+from ouroboros.transcript_prefix import message_digest
 from tests.test_context_fit_v664 import _plan
 from tests.test_context_source_view import BODY, _tool, _observation
 from tests.test_output_exhaustion import (NOTE, _loop_kwargs, _events, _incident_reply, _note_tool, _ScriptedLLM,
@@ -134,6 +135,25 @@ def test_reply_diagnostic_only_on_recovery(tmp_path, monkeypatch, isolated, endp
         assert not _events(tmp_path, "output_recovery_reply")
 
 
+@pytest.mark.parametrize("adopted", [False, True], ids=["acting_route", "adopted_fallback"])
+def test_a_request_read_for_a_spent_reply_is_what_the_next_one_departs_from(
+        tmp_path, monkeypatch, isolated, endpoint, adopted):
+    """The tool set changed before this request, so superseded host rows left there. The provider read it and charged
+    it, and its reply spent the allowance: the informed request extends it. Measured from the request before, the same
+    change would retire rows once more, inside a beginning just paid for."""
+    client, sent = endpoint((["400"] if adopted else []) + ["empty", "answer"])
+    kw, _notes = configured_loop(tmp_path, monkeypatch, client, sources=True)
+    observed = kw["tools"]._ctx._last_context_observation
+    observed["tool_schemas"] = observed["tool_schemas"][:-1]
+    text, usage, _trace = loop.run_llm_loop(**kw)
+    assert text == "done" and len(sent) == 2 + adopted
+    read, informed = ([message_digest(row) for row in body["messages"]] for body in sent[-2:])  # markers are not the prefix
+    assert sent[-2]["model"] == sent[-1]["model"] == ("fallback-fixture" if adopted else "primary-fixture")
+    assert "OLD-HOST OLD-HOST" not in json.dumps(sent[-2]["messages"]), "the change itself is where superseded rows leave"
+    assert informed[:len(read)] == read, "nothing the provider has just read moves"
+    assert usage["prompt_prefix_breaks"] == 1, "one change of sent history, counted with the request that carried it"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_informed_chance_then_one_smaller_real_request_preserves_sources(tmp_path, monkeypatch, isolated, endpoint, stream):
     client, sent = endpoint(["empty", "empty", "answer"], stream=stream)
@@ -152,8 +172,9 @@ def test_informed_chance_then_one_smaller_real_request_preserves_sources(tmp_pat
     events = [r for r in _events(tmp_path, "context_reclaim") if r.get("cause") == "output_exhaustion"]
     assert [(r["rung"], r["status"]) for r in events] == [("host_copies", "applied"), ("bodies", "applied")]
     from ouroboros.artifacts import read_actor_source_bytes
-    snapshots = [json.loads(read_actor_source_bytes(tmp_path, "t-exhaust-loop", e["checkpoint_ref"])) for e in events]
-    assert any(BODY == r.get("content") for snap in snapshots for r in snap["messages"])
+    host, bodies = [json.loads(read_actor_source_bytes(tmp_path, "t-exhaust-loop", e["checkpoint_ref"])) for e in events]
+    assert "messages" not in host and any(r.get("content") == _OLD_HOST for r in host["rows"])
+    assert any(BODY == r.get("content") for r in bodies["messages"])
     assert recovery.KEY not in usage and "forced_finalization" not in trace
     assert any("smaller request" in note for note in notes)
     _assert_recovery_reply(tmp_path, "smaller_request")
@@ -745,15 +766,19 @@ def test_arguments_the_repair_does_not_complete_keep_their_ordinary_path(tmp_pat
 
 def test_a_null_finish_keeps_the_arguments_as_received(tmp_path, monkeypatch, isolated, endpoint):
     """Through the real adapter: a reply that states no finish (``finish_reason`` null) is no stated whole reply, so
-    its literal line break is not repaired; the call takes its ordinary path and fails as before."""
+    its literal line break is not repaired; canonical history keeps the raw arguments as received while the outbound
+    send copy wraps the invalid string as a strict JSON object so strict servers do not 500 on replay."""
     _no_network(monkeypatch)
-    call = {"id": "note-1", "type": "function", "function": {"name": NOTE, "arguments": '{"note": "' + NOTE_VALUE + '"}'}}
+    raw_arguments = '{"note": "' + NOTE_VALUE + '"}'
+    call = {"id": "note-1", "type": "function", "function": {"name": NOTE, "arguments": raw_arguments}}
     client, sent = endpoint([("", None, [call]), "answer"], stream=False)
     kw, saved = _note_loop(tmp_path, monkeypatch, client)
     text, _usage, _trace = loop.run_llm_loop(**kw)
     assert (text, saved, len(sent)) == ("done", [], 2) and not _events(tmp_path, "tool_arguments_repaired")
-    [assistant] = [row for row in sent[1]["messages"] if row.get("tool_calls")]
-    assert assistant["tool_calls"][0]["function"]["arguments"] == '{"note": "' + NOTE_VALUE + '"}'
+    [canonical_assistant] = [row for row in kw["tools"]._ctx.messages if row.get("tool_calls")]
+    assert canonical_assistant["tool_calls"][0]["function"]["arguments"] == raw_arguments
+    [wire_assistant] = [row for row in sent[1]["messages"] if row.get("tool_calls")]
+    assert json.loads(wire_assistant["tool_calls"][0]["function"]["arguments"]) == {"raw": raw_arguments}
     [result] = [row["content"] for row in sent[1]["messages"] if row.get("role") == "tool"]
     assert "TOOL_ARG_ERROR" in result
 

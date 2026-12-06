@@ -125,12 +125,64 @@ def processing_tiers(settings: dict) -> dict:
     return {"main": main, "default": default}
 
 
-def model_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
+def model_role_option(key: str, role: str, *, settings: dict | None = None, model: str | None = None,
+                      use_local: bool | None = None) -> str | int:
     """Read one explicit role (``fallback:<index>`` for a chain entry).
 
     Unlabelled calls use Auto, not Main inferred by string equality. Reviewers
     and configured agents carry their own existing route credential field.
+    ``model`` is the route a send of the role uses: an account pin and an
+    acknowledged window are the own facts of the engine the role's configured
+    route names (``_configured_engine``). On another engine a window reads Auto
+    (0: unknown, discovered there, never a capacity); an account pin is refused
+    typed (``account_pinned_on_another_engine``): it names an account of another
+    computer, and quietly sending under that engine's Auto account instead would
+    spend an account the owner did not choose. A model of another kind (an API key, the local runtime) is no
+    engine of the configured route either: its pin reads Auto, never the configured engine's. Processing is no
+    engine fact. ``use_local`` is the send's real lane, never its text (``parse_model_route``).
     """
+    value = _authored_role_option(key, role, settings=settings)
+    if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
+        return value
+    from ouroboros.provider_models import claudexor_engine, provider_for_model
+
+    if key == MODEL_ACCOUNTS_KEY and provider_for_model(str(model), use_local=use_local) != "claudexor":
+        return ""
+    if claudexor_engine(str(model), use_local=use_local) == _configured_engine(role, settings):
+        return value
+    if key == MODEL_ACCOUNTS_KEY:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        raise ConnectionUnavailable(str(model)[:120], "account_pinned_on_another_engine")
+    return 0
+
+
+def _configured_engine(role: str, settings: dict | None) -> str:
+    """The remote engine the route ``role`` is configured with names ("" for this computer's engine or another kind):
+    a chain entry its own, on the chain's one lane; every other role the route it follows now, by
+    ``route_choice.following_route``'s one slot rule: a missing or blank slot reads blank (the Supervisor's follows
+    Light's, an empty Light Main's), never the shipped model of that slot."""
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.route_choice import box_checked, following_route
+
+    def read(key: str) -> str:
+        default = SETTINGS_DEFAULTS.get(key, "")
+        return str((settings.get(key, default) if settings is not None else runtime_setting(key, default)) or "").strip()
+
+    family, separator, position = role.partition(":")
+    if family == "fallback" and separator:
+        chain = _parse_model_list(read("OUROBOROS_MODEL_FALLBACKS")) if settings is not None else parse_fallback_chain()
+        index = int(position) if position.isdigit() else -1
+        model = chain[index] if 0 <= index < len(chain) else ""
+        local = box_checked(read("USE_LOCAL_FALLBACK"), typed=settings is None)
+    else:
+        model, local = following_route(family, read=lambda key: (
+            settings.get(key) if settings is not None else runtime_setting(key, "")) or "")
+    return claudexor_engine(model, use_local=local)
+
+
+def _authored_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
+    """The role's authored option as saved (``model_role_option`` without a route)."""
     default = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
     raw = (settings or {}).get(key, "") if settings is not None else runtime_setting(key, "")
     options, _canonical = normalize_model_role_options(key, raw)
@@ -141,8 +193,9 @@ def model_role_option(key: str, role: str, *, settings: dict | None = None) -> s
             if options.get(candidate):
                 return options[candidate]
             setting = MODEL_ROLE_SETTINGS[candidate]
-            model = (settings.get(setting, SETTINGS_DEFAULTS[setting]) if settings is not None
-                     else runtime_setting(setting, SETTINGS_DEFAULTS[setting]))
+            # A blank slot inherits, as ``following_route`` reads it: the live view leaves a blank one absent, which
+            # must not read as the shipped model (an inherited Light would then hide the Main it follows).
+            model = settings.get(setting, "") if settings is not None else runtime_setting(setting, "")
             if str(model or "").strip():
                 break
         return default
@@ -209,8 +262,13 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
         pin = ""
     elif pin is None and role == actor_role and actor_role != "main":
         followed = str((cognitive or {}).get("follows_role") or "")  # a nanny following its parent's role: that role's current pin
-        pin = (str(model_role_option(MODEL_ACCOUNTS_KEY, followed) or "") if followed
-               else str((cognitive or route).get("credential_profile_id") or ""))
+        if followed:  # on the engine that role runs on now (a pin is its engine's own)
+            from ouroboros.route_choice import following_route
+
+            model, local = following_route(followed)
+            pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, model=model, use_local=local) or "")
+        else:
+            pin = str((cognitive or route).get("credential_profile_id") or "")
     pin = (overrides or {}).get(role, {}).get("model_account_override", pin)
     return role, pin
 
@@ -222,7 +280,8 @@ def route_binding(model: str, use_local: bool, role: str, *,
     A live owner choice for the role (a wait-card switch) replaces the configured
     route exactly as the send applies it; the account is the configured pin or
     empty Auto, never an observed Auto account, and routes without accounts have
-    none. Equal model strings with different accounts are different routes.
+    none; a pin binds only on its own engine (``model_role_option``). Equal model
+    strings with different accounts are different routes.
     """
     from ouroboros.provider_models import provider_for_model
 
@@ -230,8 +289,8 @@ def route_binding(model: str, use_local: bool, role: str, *,
     model, use_local = str(chosen.get("model", model) or ""), bool(chosen.get("use_local", use_local))
     account = chosen.get("model_account_override")
     if account is None:
-        account = model_role_option(MODEL_ACCOUNTS_KEY, role) if role else ""
-    if use_local or provider_for_model(model) != "claudexor":
+        account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=model, use_local=use_local) if role else ""
+    if provider_for_model(model, use_local=use_local) != "claudexor":
         account = ""
     return model, use_local, str(account or "").strip()
 
@@ -293,11 +352,17 @@ def send_processing_preference(task_metadata: object, model: str, use_local: boo
 
 def send_processing_options(task_metadata: object, model: str, use_local: bool, role: str, *,
                             overrides: dict | None = None) -> dict:
-    """Request options for one send. The API condition is checked on the exact target, not one resolved earlier."""
+    """Request options for one send. The API condition is checked on the exact target, not one resolved earlier.
+
+    A fallback row's send (``fallback:N``) also names the role whose work it serves (``work_role``: the work's own
+    binding, as its tier is), for the built-in lane's template switch (``llm_local.MAIN_WORK_ROLES``)."""
     from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
 
     tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides)
     options = {"processing_preference": tier}
+    if str(role or "").startswith("fallback:"):
+        admitted = task_model_binding({"task_metadata": task_metadata})[0]
+        options["work_role"] = "main" if admitted.startswith("fallback:") else admitted  # a legacy record's: Main
     if tier == "ultrafast" and isinstance(task_metadata, dict):
         carrier = processing_snapshot(task_metadata.get(PROCESSING_KEY)) or {}
         if carrier.get("connection"):
@@ -324,10 +389,18 @@ def moved_send_processing_options(task_metadata: object, captured: object, model
     return send_processing_options(task_metadata, model, use_local, role, overrides=overrides)
 
 
+_CATALOG_MAIN_REVIEW_ROLE = "reviewer:catalog:main"  # ':' cannot occur in a stored catalog id
+
+
+def reviewer_model_role(slot_id: str, subagent_id: str = "") -> str:
+    """A frozen seat's send role; only the direct Main seat keeps the legacy ``reviewer:main`` spelling."""
+    return _CATALOG_MAIN_REVIEW_ROLE if slot_id == subagent_id == "main" else f"reviewer:{slot_id}"
+
+
 def _persisted_role(role: str) -> tuple[str, str]:
-    """``role`` as a wait card persists it: ``(family, identity)``. ``/review`` with no reviewer named
-    and an empty pool run on the direct Main row (reviewer_slot_config.main_review_row): there
-    is no catalog row behind ``reviewer:main``, so its card persists as Main's own role."""
+    """A wait card persists the configured row, or Main's role for the built-in reviewer without a row."""
+    if role == _CATALOG_MAIN_REVIEW_ROLE:
+        return "reviewer", "main"
     family, _, identity = role.partition(":")
     return ("main", "") if (family, identity) == ("reviewer", "main") else (family, identity)
 
@@ -349,24 +422,35 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
     The gateway owns locking and writes. A ``reviewer:<id>`` or ``subagent:<id>``
     role names ONE catalog row by its stored id (a review pool seat's identity is
     its row), and the override changes that row's route — its mark, delivery,
-    effort and every other field stay as the owner saved them.
+    effort and every other field stay as the owner saved them. A model on another
+    computer is saved only for Main, as Settings saves it (``remote_placement.remote_route_error``,
+    judged on this choice alone): an agent's computer is its own setting. A role or row without a local
+    box keeps its lane in its label, so it cannot hold a network id that ends in that label.
     """
     from ouroboros.provider_models import provider_for_model, parse_claudexor_model
+    from ouroboros.remote_placement import remote_route_error
 
     if not isinstance(model, str) or not model.strip():
         raise ValueError("A model is required")
     if not isinstance(credential_profile_id, str) or not isinstance(use_local, bool):
         raise ValueError("Account and local routing must be explicit")
     model, pin = model.strip(), credential_profile_id.strip()
-    subscription = not use_local and provider_for_model(model) == "claudexor"
+    subscription = provider_for_model(model, use_local=use_local) == "claudexor"
     if subscription:
         parse_claudexor_model(model)
     if pin and not subscription:
         raise ValueError("An account pin requires a managed model source")
     result = copy.deepcopy(settings)
     family, identity = _persisted_role(role)
+    local_key = f"USE_LOCAL_{family.upper()}"
+    routed_model = model if local_key in SETTINGS_DEFAULTS else own_lane_text(model, use_local)
+    if not routed_model:
+        raise ValueError(f"{model!r} ends in “ (local)”, which this setting reads as this computer's runtime; "
+                         "change the model for this task only.")
     if family in MODEL_ROLE_SETTINGS:
         key = MODEL_ROLE_SETTINGS[family]
+        if error := remote_route_error({key: model, local_key: use_local}):
+            raise ValueError(error)
         accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, result.get(MODEL_ACCOUNTS_KEY))
         if family == "fallback":
             values = _parse_model_list(result.get(key, ""))
@@ -384,12 +468,9 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
         else:
             if identity:
                 raise ValueError("Unknown model role")
-            result[key], accounts[family] = model, pin
-        local_key = f"USE_LOCAL_{family.upper()}"
+            result[key], accounts[family] = routed_model, pin
         if local_key in SETTINGS_DEFAULTS and family != "fallback":
             result[local_key] = use_local
-        elif local_key not in SETTINGS_DEFAULTS and use_local:
-            result[key] = model if model.endswith(" (local)") else f"{model} (local)"
         result[MODEL_ACCOUNTS_KEY] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, accounts)[1]
         return result
     from ouroboros.configured_subagents import normalize_configured_subagents, configured_subagents_dict
@@ -398,7 +479,6 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
         raise ValueError("This work's model has no Settings slot; change the model for this work only.")
     if family not in ("reviewer", "subagent"):
         raise ValueError("Unknown waiting model role")
-    routed_model = model if not use_local or model.endswith(" (local)") else f"{model} (local)"
     roster = configured_subagents_dict(normalize_configured_subagents(result.get("OUROBOROS_SUBAGENTS"))[0])
     actor = next((item for item in roster["items"] if item["subagent_id"] == identity), None)
     if actor is None:
@@ -411,6 +491,8 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
     if family == "subagent" and (actor.get("route") or {}).get("kind") == "agent_session":
         raise ValueError("This supervisor inherited cognition; switch for this task only, or select an API-model supervisor row to persist its model.")
     actor["route"] = {"kind": "api_model", "target_id": routed_model, "credential_profile_id": pin}
+    if error := remote_route_error({"OUROBOROS_SUBAGENTS": {"enabled": True, "items": [actor]}}):
+        raise ValueError(error)
     actor.pop("access", None)  # Native/API rows have no session access profile.
     result["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(roster)[1]
     return result
@@ -460,13 +542,18 @@ def get_light_model() -> str:
     return str(runtime_setting("OUROBOROS_MODEL_LIGHT", "") or "").strip() or _main_model()
 
 
-def get_safety_model() -> str:
-    """The Safety Supervisor's model labelled with its lane: its own slot, else Light's route by the one rule of
-    a role's slot (``route_choice.following_route``: an empty Light is Main's route unless its own box, checked
-    under a cloud Main, sends it to the local runtime)."""
-    from ouroboros.route_choice import following_route
+def safety_route(read=None) -> tuple[str, bool]:
+    """The Supervisor's effective model and lane, from the same choice for a document and a live send; a local
+    lane's model goes without the label a followed slot may carry."""
+    from ouroboros.route_choice import _runtime, following_route
 
-    return local_lane_label(*following_route("safety"))
+    model, local = following_route("safety", read=_runtime if read is None else read)
+    return (model.removesuffix(" (local)") if local else model), local
+
+
+def get_safety_model() -> str:
+    """The Safety Supervisor's model labelled for display; a sender takes the pair itself."""
+    return local_lane_label(*safety_route())
 
 
 def get_heavy_model() -> str:
@@ -480,27 +567,17 @@ def get_vision_model() -> str:
     return str(runtime_setting("OUROBOROS_MODEL_VISION", "") or "").strip() or _main_model()
 
 
-_SLOT_LOCAL_FLAGS = {"main": "USE_LOCAL_MAIN", "fallback": "USE_LOCAL_FALLBACK"}
-
-
 def local_lane_label(model: object, use_local: bool) -> str:
-    """``model`` labelled ``" (local)"`` when it runs on our local lane (``provider_for_model`` reads the label)."""
+    """``model`` as shown: labelled ``" (local)"`` once on our local lane."""
     text = str(model or "").strip()
     return f"{text} (local)" if text and use_local and not text.endswith(" (local)") else text
 
 
-def slot_lane_label(role: str, model: object) -> str:
-    """A configured slot's model as it routes: labelled local when that slot runs on our local lane.
-
-    The local flag is a separate setting, so a bare id alone does not say which lane
-    carries it. An empty vision slot inherits Main and Main's flag; a vision slot set
-    to a local model is stored with its label already. The Light slot is asked through
-    its one rule instead (``route_choice.following_route``).
-    """
-    if role == "vision" and not str(runtime_setting("OUROBOROS_MODEL_VISION", "") or "").strip():
-        role = "main"
-    flag = str(runtime_setting(_SLOT_LOCAL_FLAGS.get(role, ""), "") or "") if role in _SLOT_LOCAL_FLAGS else ""
-    return local_lane_label(model, flag.strip().lower() in {"1", "true", "yes", "on"})
+def own_lane_text(model: object, use_local: bool) -> str:
+    """``model`` as a place without a local box saves it (an agent row, Vision's or the Supervisor's own slot), where
+    the label is the lane: "" for a network id that itself ends in the label, which such a place would run locally."""
+    text = local_lane_label(model, use_local)
+    return text if use_local or not text.endswith(" (local)") else ""
 
 
 def get_image_input_mode() -> str:

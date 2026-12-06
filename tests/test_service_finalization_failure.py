@@ -9,6 +9,7 @@ import pytest
 
 from ouroboros import loop_budget, loop_forced_finalization
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.service_stop import finalization_evidence
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -32,7 +33,7 @@ def test_pending_stop_reaches_evidence_and_checkpoint_then_success_is_fresh(tmp_
     monkeypatch.setattr(services, "stop_task_services", lambda _ctx: next(results))
 
     assert loop_budget._finalize_task_services(ctx) is True
-    evidence = loop_budget._service_finalization_evidence(ctx.llm_trace)
+    evidence = finalization_evidence(ctx.llm_trace)
     assert [event["kind"] for event in evidence] == ["service_finalization_error", "services_kept"]
     [row] = evidence[0]["services"]
     assert row["lifecycle"] == "cleanup_pending" and row["state"] == "exited"
@@ -47,7 +48,7 @@ def test_pending_stop_reaches_evidence_and_checkpoint_then_success_is_fresh(tmp_
     assert delivery_evidence_fingerprint(tool_ctx, ctx.llm_trace) == before
     assert loop_budget._finalize_task_services(ctx) is True
     assert delivery_evidence_fingerprint(tool_ctx, ctx.llm_trace) != before
-    evidence = loop_budget._service_finalization_evidence(ctx.llm_trace)
+    evidence = finalization_evidence(ctx.llm_trace)
     assert [event["kind"] for event in evidence] == ["service_finalization_error", "services_kept", "services_stopped"]
     assert evidence[-1]["services"][0]["cleanup_dispatched"] is True
     if live:
@@ -119,11 +120,11 @@ def test_ordinary_completion_shows_pending_cleanup_to_the_author_without_veto(tm
 
 def test_the_service_projection_appears_only_when_teardown_recorded_and_keeps_private_paths_out(tmp_path):
     projection = loop_forced_finalization._service_finalization_projection
-    assert projection({"tool_calls": []}, drive_root=tmp_path, task_id="task") == []
+    assert projection(finalization_evidence({"tool_calls": []}), drive_root=tmp_path, task_id="task") == []
     trace = {"tool_calls": [], "verification_events": [{"kind": "services_stopped", "services": [
         {"service_id": "task:svc", "lifecycle": "stopped", "state": "stopped", "pid": 7, "log_path": "/private",
          "artifact_outputs": "report.html is missing: " + "x" * 9000}]}]}
-    shown = projection(trace, drive_root=tmp_path, task_id="task")
+    shown = projection(finalization_evidence(trace), drive_root=tmp_path, task_id="task")
     # Source-complete task facts; the existing context fitting layer owns the bound.
     [row] = shown
     assert row["services"][0]["artifact_outputs"] == trace["verification_events"][0]["services"][0]["artifact_outputs"]
@@ -167,7 +168,7 @@ def test_named_and_automatic_launch_facts_reach_the_final_subject_once(tmp_path,
                         lambda _ctx, _name: services.ServiceStop(automatic, services.STOP_CONFIRMED))
     assert loop_budget._finalize_task_services(turn) is True  # the real automatic teardown
 
-    evidence = loop_budget._service_finalization_evidence(trace)
+    evidence = finalization_evidence(trace)
     assert [row["kind"] for row in evidence] == ["service_stop", "services_stopped"]
     [named_event, automatic_event] = [event for event in trace["verification_events"]
                                      if event["kind"] == "service_stop"]
@@ -190,10 +191,10 @@ def test_named_and_automatic_launch_facts_reach_the_final_subject_once(tmp_path,
             != teardown["service_stop"]["outputs"][0]["files"][0]["download_url"])  # both versions openable
 
     # The final subject names each real launch once, whatever the Stop that produced it.
-    rows = loop_forced_finalization._service_finalization_projection(trace, drive_root=tmp_path, task_id="task")
+    rows = loop_forced_finalization._service_finalization_projection(finalization_evidence(trace), drive_root=tmp_path, task_id="task")
     assert [service["service_stop"]["launch_id"] for row in rows for service in row["services"]] == [
         "launch-a", "launch-b"]
-    shown = loop_forced_finalization._service_finalization_text(trace, drive_root=tmp_path, task_id="task")
+    shown = loop_forced_finalization._service_finalization_text(finalization_evidence(trace), drive_root=tmp_path, task_id="task")
     for marker in ("launch-a", "launch-b", "service-output-a.txt", "service-output-b.txt"):
         assert marker in shown
 
@@ -208,7 +209,7 @@ def test_named_and_automatic_launch_facts_reach_the_final_subject_once(tmp_path,
     changed = json.loads(json.dumps(trace))
     changed["verification_events"][0]["service_stop"]["journal"]["state"] = "unknown"
     assert delivery_evidence_fingerprint(tool_ctx, changed) != fingerprint
-    assert loop_budget._service_finalization_evidence(trace) == evidence  # reading decided nothing
+    assert finalization_evidence(trace) == evidence  # reading decided nothing
 
 
 def test_only_a_host_attested_section_is_a_closure_edge():
@@ -224,11 +225,11 @@ def test_service_disclosure_carries_and_fingerprints_full_projection():
     service = {"service_id": "task:svc", "lifecycle": "cleanup_pending",
                "artifact_outputs": "x" * 10000 + "a"}
     trace = {"verification_events": [{"kind": "service_finalization_error", "services": [service]}]}
-    preview = loop_forced_finalization._service_finalization_text(trace)
+    preview = loop_forced_finalization._service_finalization_text(finalization_evidence(trace))
     loop_forced_finalization._disclose_service_finalization(ctx, trace)
     first_fingerprint = ctx.forced_service_evidence_fingerprint
     service["artifact_outputs"] = "x" * 10000 + "b"
-    assert loop_forced_finalization._service_finalization_text(trace) != preview
+    assert loop_forced_finalization._service_finalization_text(finalization_evidence(trace)) != preview
     loop_forced_finalization._disclose_service_finalization(ctx, trace)
     assert ctx.forced_service_evidence_fingerprint != first_fingerprint
     assert str(ctx.messages).count("[SERVICE_FINALIZATION_EVIDENCE]") == 2
@@ -245,7 +246,7 @@ def test_cleanup_failure_after_long_successes_reaches_the_author_with_every_row(
     ctx = SimpleNamespace(messages=[], forced_service_evidence_fingerprint="", drive_root=tmp_path, task_id="task")
     loop_forced_finalization._disclose_service_finalization(ctx, trace)
     assert "task:late-failure" in str(ctx.messages) and "surviving members: 43" in str(ctx.messages)
-    rows = loop_forced_finalization._service_finalization_projection(trace, drive_root=tmp_path, task_id="task")
+    rows = loop_forced_finalization._service_finalization_projection(finalization_evidence(trace), drive_root=tmp_path, task_id="task")
     assert len(rows[0]["services"]) == 12
     assert rows[-1]["kind"] == pending["kind"]
     assert rows[-1]["services"] == pending["services"]
@@ -360,7 +361,7 @@ def test_many_chatty_services_reach_the_forced_author_by_readable_ref(tmp_path, 
     raw = returned["verification_events"][0]["services"]
     assert all(len(row["log_finalization"]["tail"]) == 80_000 for row in raw[:12])
     # The returned trace projects the same compact, readable rows to any later reader.
-    shown = loop_forced_finalization._service_finalization_projection(returned, drive_root=tmp_path, task_id="parent1")
+    shown = loop_forced_finalization._service_finalization_projection(finalization_evidence(returned), drive_root=tmp_path, task_id="parent1")
     _assert_retained_tails_by_ref(_tool_reader(registry), shown, len(json.dumps(shown)))
 
 
@@ -376,17 +377,17 @@ def test_display_drops_a_tail_only_for_a_readable_source_and_identity_sees_hidde
     changed_log["tail"] = changed_log["tail"][:-len("late line")] + "late line"  # same size, hidden by display
     display = loop_forced_finalization._service_finalization_text
     store = {"drive_root": tmp_path, "task_id": "parent1"}
-    assert display(trace, **store) == display(changed, **store)
-    assert loop_budget._service_finalization_evidence(trace) != loop_budget._service_finalization_evidence(changed)
+    assert display(finalization_evidence(trace), **store) == display(finalization_evidence(changed), **store)
+    assert finalization_evidence(trace) != finalization_evidence(changed)
     ctx = SimpleNamespace(messages=[], forced_service_evidence_fingerprint="", **store)
     loop_forced_finalization._disclose_service_finalization(ctx, trace)
     loop_forced_finalization._disclose_service_finalization(ctx, changed)
     assert str(ctx.messages).count("[SERVICE_FINALIZATION_EVIDENCE]") == 2
     # Without a task store no reader exists for the copy: the tail stays.
-    [row] = json.loads(display(trace))
+    [row] = json.loads(display(finalization_evidence(trace)))
     assert row["services"][0]["log_finalization"] == log
     pathlib.Path(log["full_log_ref"]["path"]).unlink()  # an unreadable blob is no retained source
-    [row] = json.loads(display(trace, **store))
+    [row] = json.loads(display(finalization_evidence(trace), **store))
     shown = row["services"][0]["log_finalization"]
     assert shown["tail"] == log["tail"] and "source_ref" not in shown
     assert shown["full_log_ref"] == {"kind": "txt", "sha256": log["full_log_ref"]["sha256"], "encoding": "gzip",
@@ -416,9 +417,9 @@ def test_a_log_whose_place_cannot_be_learned_now_keeps_its_tail_and_address(tmp_
 
     with monkeypatch.context() as busy:
         busy.setattr(evidence_packs, "blob_bytes", unlocatable)
-        [row] = json.loads(display(trace, **store))
+        [row] = json.loads(display(finalization_evidence(trace), **store))
     assert row["services"][0]["log_finalization"] == log and tasks == ["parent1"], tasks
-    [row] = json.loads(display(trace, **store))
+    [row] = json.loads(display(finalization_evidence(trace), **store))
     shown = row["services"][0]["log_finalization"]
     assert "tail" not in shown and shown["source_ref"]["sha256"] == log["full_log_ref"]["sha256"]
 
@@ -438,7 +439,7 @@ def test_a_retried_stop_shows_one_current_outcome_and_the_trace_keeps_the_rest()
         {"kind": "service_stop", "service_stop": stop_facts("launch-a", confirmed=False)},
         {"kind": "service_stop", "service_stop": stop_facts("launch-a", confirmed=True)},
     ]}
-    evidence = loop_budget._service_finalization_evidence(trace)
+    evidence = finalization_evidence(trace)
     assert [row["kind"] for row in evidence] == ["service_stop"]
     assert evidence[0]["services"][0]["service_stop"]["process"] == {"state": "stopped", "returncode": 0}
     assert len(trace["verification_events"]) == 2  # the pending observation stays in the trace
@@ -450,6 +451,6 @@ def test_a_retried_stop_shows_one_current_outcome_and_the_trace_keeps_the_rest()
              "service_stop": stop_facts("launch-b", confirmed=False)}]},
         {"kind": "service_stop", "service_stop": stop_facts("launch-b", confirmed=True)},
     ]}
-    evidence = loop_budget._service_finalization_evidence(trace)
+    evidence = finalization_evidence(trace)
     assert [row["kind"] for row in evidence] == ["service_stop"]
     assert evidence[0]["services"][0]["service_stop"]["journal"] == {"state": "saved"}

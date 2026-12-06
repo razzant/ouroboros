@@ -10,10 +10,25 @@ from ouroboros.subagent_runtime import (
 )
 
 
+def _passive_computer(name: str, settings) -> dict:
+    """The last passive observation of computer ``name`` (``remote_engines.status``: no host is contacted)."""
+    from ouroboros.remote_engines import status
+
+    try:
+        seen = next((row.get("observation") for row in status(settings) if row.get("name") == name), None)
+    except Exception:  # an unread observation stays unknown, never this Mac's in its place
+        seen = None
+    return {"name": name, "observation": seen or {"state": "unknown"}}
+
+
 def inspect_subagent(subagent_id: str, *, request_kind: str = "text", drive_root=None) -> dict:
-    """Saved row intent and independently dated observations, never selection policy."""
+    """Saved row intent and independently dated observations, never selection policy. ``start`` is what an ordinary
+    start gets (``remote_placement.row_runs_on``); one on another computer reads none of this Mac's engine facts and
+    polls nothing: its availability stays unknown beside that computer's last passive observation, and so does one
+    whose placement cannot be read (``placement_unreadable``), with no computer's facts at all."""
     from ouroboros.gateway.claudexor_passive import _quota_payload
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
+    from ouroboros.remote_placement import row_runs_on
     from ouroboros.route_spec import model_named_effort, route_spec_dict
     from ouroboros.utils import utc_now_iso
 
@@ -37,12 +52,21 @@ def inspect_subagent(subagent_id: str, *, request_kind: str = "text", drive_root
         "effort": named_effort or row.effort or "auto", "recommended_use": row.recommended_use,
         **({"effort_source": "model_name"} if named_effort else {}),
     }
-    result = {"configured": actor, "inspected_at": utc_now_iso(), "request_kind": request_kind,
+    start = row_runs_on(row.subagent_id, route, settings, review=row.review_eligible)
+    result = {"configured": actor, "start": start, "inspected_at": utc_now_iso(), "request_kind": request_kind,
               "availability": {"state": "unknown", "reason": "provider_observations_unavailable"},
               "execution_guaranteed": False}
     from ouroboros.config import DATA_DIR
     from ouroboros.subagent_metrics import read
     result["measurements"] = read(drive_root or DATA_DIR, row.subagent_id)
+    if start.get("runs_on_by") == "placement_unreadable":  # where it starts is not known: no computer's quota answers
+        result["availability"] = {"state": "unknown", "reason": "placement_unreadable"}
+        return result
+    # Placed there, or a route naming its engine: that computer's own facts or none, never this Mac's quota.
+    if elsewhere := start.get("runs_on") or claudexor_engine(route.target_id):
+        result["availability"] = {"state": "unknown", "reason": "remote_engine_unobserved"}
+        result["computer"] = _passive_computer(elsewhere, settings)
+        return result
     if route.is_session:
         harness, _, model = route.target_id.partition("=")
     elif provider_for_model(route.target_id) == "claudexor":
@@ -50,7 +74,7 @@ def inspect_subagent(subagent_id: str, *, request_kind: str = "text", drive_root
     else:
         return result
     model = model or None
-    profile = route.credential_profile_id
+    profile = "" if "row_account" in start else route.credential_profile_id  # another engine's pin names none here
     payload = _quota_payload(model=model, request_kind=request_kind)
     result["engine"] = {key: payload[key] for key in ("reads", "read_errors", "timings_ms")}
     result["engine"]["requested_scope"] = {"model": model, "requestKind": request_kind}

@@ -150,9 +150,8 @@ NAVIGATION_WORDS = {
     BODY_LAYER: {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
-            "The supplied rules and selected sections are the governance evidence this packet delivers. This row "
-            "has no repository tools: any ranges only indexed below were NOT delivered as governance. "
-            "State the uncertainty that remains after reading the supplied evidence."),
+            "This packet delivers the supplied rules and selected sections as governance evidence. This row has no "
+            "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
             "The rules above are the ones this change activates. Available sources below remain complete on disk "

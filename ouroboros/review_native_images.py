@@ -108,8 +108,9 @@ class NativeReviewImages:
         originals = list(_blocks(messages))
         reason = ""
         if originals:
-            reason = own_lane_without_images(slot.model, use_local=bool(slot.use_local))
-            if not reason and _image_input_verdict(slot.model, model_role=f"reviewer:{slot.slot_id}",
+            lane = {"use_local": bool(slot.use_local)}
+            reason = own_lane_without_images(slot.model, **lane)
+            if not reason and _image_input_verdict(slot.model, model_role=f"reviewer:{slot.slot_id}", **lane,
                                                   model_account_override=slot.session_profile) is False:
                 reason = _metadata_says_no(slot.model)
         gaps = {}

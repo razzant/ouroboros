@@ -83,7 +83,7 @@ def test_facts_and_empty_wakes(tmp_path):
     place = connect(tmp_path, wakes=[p.FACT_MENTION])
     assert p.wake_matches(place, [p.FACT_MENTION])
     assert not p.wake_matches(place, ["please mention me"])
-    assert not p.wake_matches(place, [p.FACT_MENTION, p.FACT_FROM_BOT])
+    assert p.wake_matches(place, [p.FACT_MENTION, p.FACT_FROM_BOT])  # a bot's mention matches like a person's
     assert p.wake_matches(replace(place, wakes=place.wakes + (p.WakeItem(p.FACT_FROM_BOT, "owner"),)),
                           [p.FACT_MENTION, p.FACT_FROM_BOT])
     assert not p.wake_matches(replace(place, wakes=()), [p.FACT_LEGACY_ADDRESSED])
@@ -543,9 +543,9 @@ def test_unpublished_connector_declarations_repeat_the_first_dm_instead_of_settl
         reload.setattr("ouroboros.extension_liveness.runtime_state_for_loaded_skill",
                        lambda *_: {"desired_live": True, "reason": "ready", "live_loaded": True})
         assert decide_attention(tmp_path, admission, event) == pending
-    # A bot not selected by the old choice gets no live mail; ordinary group chatter is only background.
+    # A bot's in-scope follow-up reaches a live author exactly like a person's; ordinary group chatter is only background.
     for other, hears in ((replace(event, facts=("any_message",)), False),
-                         (replace(event, actor={"is_bot": True}), None)):
+                         (replace(event, actor={"is_bot": True}), True)):
         decision, details = decide_attention(tmp_path, admission, other)
         assert decision == "silent" and author_hears(decision, details, other) is hears
     assert p.places_path(tmp_path).read_bytes() == before, "the repeated decision settled nothing"
@@ -695,7 +695,7 @@ def test_invalid_revision_is_not_an_unconditional_write(tmp_path, revision):
 
 
 @pytest.mark.parametrize("fact", ["signal.words", "signal.a-b_2", "signal." + "a" * 40])
-def test_signal_choices_persist_and_matching_keeps_bot_gate(tmp_path, monkeypatch, fact):
+def test_signal_choices_persist_and_matching_treats_bots_alike(tmp_path, monkeypatch, fact):
     monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: [{
         "provides": "place", "skill": "slack-bridge", "destination": "vendor:Slack",
         "facts": [{"id": fact, "label": "Chosen words"}]}])
@@ -703,7 +703,7 @@ def test_signal_choices_persist_and_matching_keeps_bot_gate(tmp_path, monkeypatc
     saved = p.edit_place(tmp_path, place.place_id, "add_wake", author="owner", fact=fact)
     assert saved.wakes == (p.WakeItem(fact, "owner"),)
     assert p.wake_matches(saved, [fact]) and not p.wake_matches(saved, ["signal.other"])
-    assert not p.wake_matches(saved, [fact, "from_bot"])
+    assert p.wake_matches(saved, [fact, "from_bot"])  # a bot's signal matches its checked kind
     bots = p.edit_place(tmp_path, place.place_id, "add_wake", author="owner", fact="from_bot")
     assert p.wake_matches(bots, [fact, "from_bot"])
     assert p.wake_matches(bots, ["from_bot"]), "from_bot is itself an OR wake item"

@@ -1,5 +1,5 @@
 """The plain pages of Settings in a browser (docs/DESIGN.md "Settings"; web/modules/settings_ui.js): Permissions and
-checks, Your rules, Appearance, Notifications, Voice and calls, This computer with its Advanced and About.
+checks, Your rules, Appearance, Notifications, Voice and calls, Host computer with its Advanced and About.
 
 Each page is opened by its path, at the owner's window (1087 x 740) and at a phone's (320 x 640), dark and light:
 nothing scrolls sideways and every strip fits its row or wraps inside it. Then the rows that ask first and the ones
@@ -356,7 +356,7 @@ def test_lowering_a_safety_level_asks_and_raising_does_not(subscription_ui):
     _settled(page, "permissions")
     row = setting_row(page, "OUROBOROS_SAFETY_MODE")
     assert row.locator(".ui-segment").all_inner_texts() == ["Off", "Outgoing", "+ Commands"]
-    assert row.locator("[data-setting-meta]").inner_text() == "Shell commands and scripts are read first too. File edits are not."
+    assert row.locator("[data-setting-meta]").inner_text() == "Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits."
     waiting = []
 
     def hold_safety(route):

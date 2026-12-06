@@ -4,9 +4,11 @@
 // chose once, the health sentence in the meta line is live evidence — two axes,
 // never merged. Changing a row's trust never rewrites what is already installed.
 import { bindMenu } from './ui_interactions.js';
+import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { skillSourcesApi } from './api_client.js';
 import { fmt } from './i18n.js';
+import { isBuiltIn } from './skill_card_renderer.js';
 import {
     openAddSourceDialog, openFirstStartDialog, openRemoveSourceDialog, openRenameSourceDialog, openTrustDialog, sourceProblemsHtml,
 } from './skill_dialogs.js';
@@ -37,11 +39,33 @@ export function sourceHealthHtml(source, health) {
 /** Hub rows still waiting for the owner's one-time confirmation of their suggested trust. */
 export const unconfirmedHubRows = (sources = []) => sources.filter((source) => source.kind === 'hub' && source.confirmed === false);
 
+/** A source row's facts line: its address, the count of a list read for it, then its health sentence. */
+function sourceFactsHtml(source, { items = null, health = null, installed = null } = {}) {
+    const meta = [];
+    const state = health || source;
+    const address = sourceAddressText(source);
+    if (address) meta.push(escapeHtml(address));
+    // A count is a fact of a list read for this source: Built in counts what is installed, any other source what its own
+    // catalogue read answered (0 when it answered empty). Unknown, it is never 0: the health sentence says the list is
+    // unread, or, where that sentence reads as read, "count not read" says it once.
+    if (source.kind === 'builtin' ? installed !== null : health?.state === 'ready' && Array.isArray(items)) {
+        const authors = source.kind === 'builtin' ? 0 : new Set(items.map((item) => item.owner).filter(Boolean)).size;
+        meta.push(source.kind === 'builtin' ? `${installed} installed`
+            : `${plural(items.length, 'skill')}${source.kind === 'hub' && source.part !== 'official' && authors > 1 ? ` by ${plural(authors, 'author')}` : ''}`);
+    } else if (source.kind === 'builtin' || (source.kind !== 'registry' && state.state === 'ready' && !state.error && !state.refreshing)) {
+        meta.push('count not read');
+    }
+    const healthHtml = sourceHealthHtml(source, state);
+    if (healthHtml) meta.push(healthHtml);
+    return meta.join(' · ');
+}
+
 /**
- * One source row: name and marks, trust value and ⋮, about and meta (DESIGN §6 row anatomy).
- * `health` is the catalog read's state of this source; without it the row's own state is used.
+ * One source row: name and marks, trust value and ⋯, about and meta (DESIGN §6 row anatomy).
+ * `health` is the catalog read's state of this source; without it the row's own state is used. `items` is the list
+ * that read answered for it (null before one answered), `installed` the built-in skills installed here (null unread).
  */
-export function renderSourceRow(source, { items = [], health = null } = {}) {
+export function renderSourceRow(source, { items = null, health = null, installed = null } = {}) {
     const id = escapeHtml(source.id);
     const marks = [
         source.kind === 'hub' && source.part === 'official' ? officialMarkHtml({ sourceId: source.id }) : '',  // this row's own mark
@@ -49,27 +73,18 @@ export function renderSourceRow(source, { items = [], health = null } = {}) {
         // A row a build's settings supply (B9) — only when the host marks it so.
         source.managed ? chipHtml('Set by your organization', 'neutral') : '',
     ].join('');
-    const meta = [];
     const state = health || source;
-    const address = sourceAddressText(source);
-    if (address) meta.push(escapeHtml(address));
-    // A count is a fact of a list that was read; before that it is unknown, never 0.
-    if (source.kind !== 'registry' && (state.state === 'ready' || items.length)) {
-        const authors = new Set(items.map((item) => item.owner).filter(Boolean)).size;
-        meta.push(`${plural(items.length, 'skill')}${source.kind === 'hub' && source.part !== 'official' && authors > 1 ? ` by ${plural(authors, 'author')}` : ''}`);
-    }
-    const healthHtml = sourceHealthHtml(source, state);
-    if (healthHtml) meta.push(healthHtml);
     const suggested = source.confirmed === false;
+    const more = escapeHtml(`More actions for ${source.name}`);
     return `<div class="skills-source-row" data-source-row="${id}">
         <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong>${marks}</div>
         <div class="skills-source-actions">
-            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''} ›</button>
-            <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${escapeHtml(source.name)}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">⋮</button></div>
+            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''}${doorSignHtml()}</button>
+            <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">${SHELL_ICONS.more}</button></div>
         </div>
         <div class="skills-source-meta">
             <div class="skills-source-about">${escapeHtml(sourceAboutText(source))}</div>
-            <div class="skills-source-facts">${meta.join(' · ')}</div>
+            <div class="skills-source-facts">${sourceFactsHtml(source, { items, health, installed })}</div>
             ${sourceProblemsHtml(Array.isArray(state.problems) ? state.problems : [])}
         </div>
     </div>`;
@@ -96,6 +111,9 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         return map;
     };
     const healthById = () => new Map((catalog?.sources || []).map((health) => [health.id, health]));
+    // How many skills a source's own catalogue read listed; null while that read has not answered for it.
+    const listedCount = (id) => (healthById().get(id)?.state === 'ready' ? (itemsBySource().get(id) || []).length : null);
+    const builtInInstalled = () => host.installedSkills()?.filter(isBuiltIn).length ?? null;
     const installedFrom = (id) => (host.installedSkills() || []).filter((row) => row?.install?.source?.id === id).map((row) => row.name);
 
     function paintMadeHereCopy() {
@@ -117,15 +135,16 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         if (!pane.querySelector('.skills-sources-card')) pane.innerHTML = `
             <section class="ui-card skills-card skills-sources-card"></section>
             <div class="skills-sources-foot">
-                <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it ›</button></p>
-                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks ›</button></p>
-                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources ›</button></p>
+                <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it${doorSignHtml()}</button></p>
+                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks${doorSignHtml(true)}</button></p>
+                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources${doorSignHtml()}</button></p>
             </div>`;
         const card = pane.querySelector('.skills-sources-card');
         const active = document.activeElement;
         const focused = card.contains(active) ? active?.closest('[data-source-action], [data-source-menu]') : null;
         const items = itemsBySource();
         const health = healthById();
+        const installed = builtInInstalled();
         paintMadeHereCopy();
         const pendingRows = unconfirmedHubRows(sources);
         card.innerHTML = `
@@ -137,12 +156,27 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
                 ${problem ? trayHtml({ sentence: `Your saved list of sources couldn’t be used (${escapeHtml(problem)}), so the default sources are shown.` }) : ''}
                 ${pendingRows.length ? trayHtml({ sentence: 'Confirm how skills from the Ouroboros hub install. Suggested choices are shown until you do.',
                     actions: buttonHtml('Confirm…', { tone: 'primary', attrs: 'data-source-action="first_start"' }) }) : ''}
-                <div class="skills-source-rows">${sources.map((source) => renderSourceRow(source, { items: items.get(source.id) || [], health: health.get(source.id) })).join('')}</div>`;
+                <div class="skills-source-rows">${sources.map((source) => renderSourceRow(source, { items: catalog ? items.get(source.id) || [] : null,
+                    health: health.get(source.id), installed })).join('')}</div>`;
         // A row drawn again keeps focus on its current control, not an old one.
         if (focused) {
             const target = [...pane.querySelectorAll('[data-source-action], [data-source-menu]')].find((node) =>
                 ['sourceAction', 'sourceId', 'sourceMenu'].every((key) => node.dataset[key] === focused.dataset[key]));
             (target || pane.querySelector('[data-source-action="add"]'))?.focus({ preventScroll: true });
+        }
+    }
+
+    // The installed list moved: only what counts it is painted again (Built in's facts, the footer's sentence), so every
+    // row stays mounted and an open row menu keeps its ⋯.
+    function repaintInstalledCounts() {
+        if (destroyed) return;
+        paintMadeHereCopy();
+        const installed = builtInInstalled();
+        for (const row of pane.querySelectorAll('[data-source-row]')) {
+            const source = sourceRows().find((item) => item.id === row.dataset.sourceRow);
+            const facts = source?.kind === 'builtin' ? row.querySelector('.skills-source-facts') : null;
+            const words = facts ? sourceFactsHtml(source, { installed }) : '';
+            if (facts && facts.innerHTML !== words) facts.innerHTML = words;
         }
     }
 
@@ -169,12 +203,12 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         if (!catalog) await readCatalog();
         const rows = unconfirmedHubRows(sourceRows());
         if (!rows.length || destroyed || !canOpen()) return;
-        const items = itemsBySource();
+        // A count only from this source's own read list; unread, the words stand without a number.
+        const counted = (id) => (listedCount(id) === null ? 'Skills' : plural(listedCount(id), 'skill'));
         const choice = await openFirstStartDialog(rows.map((row) => ({
             id: row.id, name: row.name, trust: row.trust,
             markHtml: row.part === 'official' ? officialMarkHtml({ control: false }) : '',
-            about: row.part === 'official' ? `${plural((items.get(row.id) || []).length, 'skill')} marked Official by the maintainer`
-                : `${plural((items.get(row.id) || []).length, 'skill')} shared by other people`,
+            about: row.part === 'official' ? `${counted(row.id)} marked Official by the maintainer` : `${counted(row.id)} shared by other people`,
         })));
         if (!choice) return;
         for (const [id, trust] of Object.entries(choice)) await api.update(id, { trust, confirmed: true });
@@ -258,6 +292,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         show: (options) => load(options),
         refresh: () => load({ refresh: true }),
         repaint: render,
+        repaintInstalledCounts,
         confirmFirstStart,
         destroy() {
             destroyed = true;

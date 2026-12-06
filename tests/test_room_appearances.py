@@ -721,6 +721,27 @@ class TestOwnerReplyLink:
         from ouroboros.owner_mailbox import _mailbox_path
         assert not _mailbox_path(room.root, "nova-root").exists()  # appearance is not a tell, wake or Resume
 
+    def test_every_work_reply_past_a_probe_page_stands_in_the_projects_reads_and_its_end(self, room):
+        """A Reply to bound work is indexed under its room and its task, two keys the Project probes. A probe page counts
+        coordinates, never index entries, so past a page of such Replies the whole read, a period and the room's last
+        position hold every one."""
+        from ouroboros.chat_chain import iter_room_rows, last_room_position
+
+        _bound(room.root, "nova-root", "nova", room.nova)
+        rows = [_owner(room.bridge, room.root, f"Reply {index}", room.notice["row_address"],
+                       message_id=f"owner-{index}")[0] for index in range(101)]
+        seq = ds.accepted_row(room.root, 1, "owner-100").seq
+        with ds.transaction(room.root, write=False) as conn:
+            keys = {record["key"] for record in conn.execute(
+                "SELECT key FROM room_appearances WHERE stream='chat' AND seq=?", (seq,))}
+        assert keys == {f"room:{room.nova}", "task:nova-root"}  # each Reply is two entries of the index
+        replies = {row["text"] for row in rows}
+        for period in (None, {"from": rows[0]["ts"], "to": rows[-1]["ts"]}):
+            read = {row["text"] for _address, row, _pos in iter_room_rows(room.root, str(room.nova), period=period)}
+            assert replies <= read, (period, sorted(replies - read))
+        end = max(pos for _address, _row, pos in iter_room_rows(room.root, str(room.nova)))
+        assert last_room_position(room.root, str(room.nova)) == end
+
     @pytest.mark.parametrize("kind", ["proactive_message", "main_notice"])
     def test_unrelated_main_speech_stays_in_main_and_an_addressed_reply_chain_keeps_the_work(self, room, kind):
         # A Main direct turn's ordinary proactive words: not a work address.
@@ -2104,6 +2125,44 @@ class TestContactRepliesPass:
         index = self._index(tmp_path)
         assert room_appearances.run(tmp_path, lambda: False) == {"state": "done", "items": 0}  # once
         assert self._index(tmp_path) == index
+
+    def test_selected_occurrences_follow_the_room_during_derivation(self, tmp_path):
+        from ouroboros import chat_annotations, chat_chain as cc, chronicle_task_coverage, room_appearances
+
+        room, markers = self._older_private_contact(tmp_path)
+        marked = [(row_address(marker.row), marker.row) for marker in markers.values()]
+        reply = markers["notice stamped"].row
+        assert chat_annotations.append_chat_annotation(
+            tmp_path, reply["client_message_id"], action="promote_chat_to_task", target="nova-root", status="scheduled",
+            source_chat_id=1, source_row_address=format_address(row_address(reply)))
+        period = {"from": "2026-10-28T05:00:00Z", "to": "2026-10-28T05:08:00Z"}
+        task = {"task_ids": ["nova-root"]}
+        notice = markers["notice"].row
+        ds.append(tmp_path, "progress", notice)
+        direct = ds.append(tmp_path, "progress", {"chat_id": room, "task_id": "nova-root", "direction": "out",
+                                                  "ts": notice["ts"], "text": "direct progress marker"})
+
+        for derived in (False, True):
+            if derived:
+                assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+            gaps = set()
+            whole = list(cc.iter_room_rows(tmp_path, room, gaps=gaps))
+            lineage = [item for item in whole if item[1].get("task_id") == "nova-root"]
+            assert len(lineage) == (3 if derived else 0)
+            assert (room_appearances.APPEARANCES_DERIVING in gaps) == (not derived)
+            for selectors, expected in ((task, lineage), ({"period": period}, whole), ({**task, "period": period}, lineage)):
+                selected_gaps = set()
+                assert list(cc.iter_room_rows(tmp_path, room, gaps=selected_gaps, **selectors)) == expected
+                assert selected_gaps == gaps
+            assert cc.last_room_position(tmp_path, room) == max((pos for _, _, pos in whole), default=-1)
+            assert cc.held_from(tmp_path, room, marked, 0) == {a["row_sha256"] for a, _, _ in whole}
+            covered = [item for item in whole if item in lineage or item[1].get("client_message_id") == reply["client_message_id"]]
+            assert len(covered) == (4 if derived else 0)
+            assert chronicle_task_coverage.task_rows(tmp_path, str(room), task["task_ids"]) == covered
+            progress = list(cc.room_rows(tmp_path, room, stream="progress"))
+            assert [entry.seq for entry in progress] == [direct.seq]
+            assert list(cc.room_rows(tmp_path, room, stream="progress", only_tasks=task["task_ids"])) == progress
+
 
     def test_a_read_reaching_the_unfinished_pass_names_its_gap_from_the_pass_metadata_alone(self, tmp_path, monkeypatch):
         """Absent pass metadata is unknown below the mark; a cut-short pass leaves exactly ``[next, upper)`` unknown;

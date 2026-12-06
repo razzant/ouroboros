@@ -20,7 +20,9 @@ from tests._cases import chosen_rows
 
 
 @pytest.mark.parametrize('engine,thinking', ROUTES)
-def test_preparation_refusal_is_terminal_without_another_attempt(host_world, monkeypatch, engine, thinking):
+def test_a_preparation_refused_by_its_engine_is_settled_without_another_attempt(host_world, monkeypatch, engine, thinking):
+    """The engine refuses the candidate before any generation while the incumbent serves: the candidate is settled,
+    no retry opens, and the call goes on (credentials, quota and policy codes keep their terminal contract)."""
     async def scenario():
         send = NativeWire.send
         async def refuse(wire, raw):
@@ -31,12 +33,17 @@ def test_preparation_refusal_is_terminal_without_another_attempt(host_world, mon
         monkeypatch.setattr(NativeWire, 'send', refuse)
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
             await request(run)
-            # The refusal ends the call; a third connection would be a retry. 15 s of elapsed time (the span the old
-            # loop nominally had), not a count of sleeps.
-            await run.wait(lambda: run.running.done() or len(run.provider.connections) >= 3, timeout=15)
+            await run.wait(lambda: run.call.preparing is None and not run.call.renewing, timeout=30)
+            # A third connection would be a retry. 15 s of elapsed time (the span the old loop nominally had), not a
+            # count of sleeps.
+            await asyncio.sleep(0)
+            deadline = asyncio.get_running_loop().time() + 15
+            while asyncio.get_running_loop().time() < deadline and len(run.provider.connections) < 3:
+                await asyncio.sleep(.05)
             attempts = len(run.provider.connections)
+            assert not run.running.done() and run.call.session is not None, 'the incumbent goes on serving'
         assert attempts == 2, f'Provider refused connection 2, but {attempts} connections opened'
-        assert run.result[1]['reason_code'] == 'provider_error'
+        assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
 
@@ -109,7 +116,8 @@ def test_mail_durable_before_switch_keeps_its_unanswered_obligation(host_world, 
             assert getattr(run.host, '_pending_mail_answer', False), 'the canonical drain must own its pending answer'
             run.provider.script.append(('say', 'The old connection answered the spoken question.'))
             old.input_end('owner-holds-switch', 'The spoken question.')
-            await run.wait(lambda: run.host.connection_number == 2)
+            # On Gemini that answer lands after the successor's seal, so a fresh fit carries it as its words (#4665, E3).
+            await run.wait(lambda: run.host.connection_number == (3 if engine == 'gemini' else 2))
             await run.quiet()
             assert cancelled.is_set(), 'probe must reach cancellation of the in-flight mailbox drain'
             await run.wait(lambda: any(text in str(row) for row in run.wire.sent))
@@ -137,10 +145,10 @@ def test_waiting_socket_death_is_closed_and_settled_before_quiet(host_world, mon
             assert run.host.connection_number == 1 and run.call.input_open, 'death is observed before any handoff'
             run.provider.script.append(('say', 'Old serving answer.'))
             old.input_end('waiting-owner', 'Words after the idle successor died.')
-            await run.wait(lambda: run.host.connection_number == 3)
+            await run.wait(lambda: 'Old serving answer.' in old.spoken)
             await run.quiet()
-            assert len(run.provider.connections) == 3
-            assert any('Words after the idle successor died.' in str(row) for row in run.wire.sent)
+            assert len(run.provider.connections) == 2 and run.host.connection_number == 1, 'the incumbent kept serving'
+            assert not run.call.renewing and run.call.preparing is None, 'nothing opens again until something changes'
     asyncio.run(scenario())
 
 
@@ -245,6 +253,9 @@ def test_changed_live_option_discards_preparation_once(host_world, monkeypatch, 
             actual = getattr(run.call.session.options, field)
             assert (actual.endswith(value) if field == 'instructions' else actual == value)
             assert len(run.provider.connections) == 3 and run.provider.connections[1].closed
+            # Decided while the incumbent owned its socket: the discarded candidate is replaced by another prepared
+            # ahead, never by a sequential fit after the serving connection is gone (#4555).
+            assert [c['prepared_ahead'] for c in run.host.timing['connections']] == [False, True, True]
     asyncio.run(scenario())
 
 
@@ -320,7 +331,8 @@ def test_handoff_mail_offer_keeps_custody_until_its_write_succeeds(host_world, m
             await run.wait(lambda: any('New room context is in the fitted history' in str(row) for row in run.call.pending_offers))
             run.provider.script.append(('say', 'Old connection answered the spoken owner turn.'))
             old.input_end('owner-holds-mail-switch', 'Synthetic spoken turn before the handoff.')
-            await run.wait(lambda: run.host.connection_number == (3 if break_offer else 2))
+            # A broken offer write, or on Gemini the answer after the successor's seal (#4665, E3), takes one more fit.
+            await run.wait(lambda: run.host.connection_number == (3 if break_offer or engine == 'gemini' else 2))
             # Quiet can precede the offer's actual write. Observe its answer, not a scheduling allowance.
             await run.wait(lambda: bool(run.wire.spoken), 30)
             await run.quiet()

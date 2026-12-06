@@ -896,6 +896,7 @@ def test_cited_settings_scopes_use_owner_writers_and_uncited_attempts_refuse(hos
 
     root = host[0]
     create_project(root, "room", origin="owner_ui")
+    started_with = {"kind": "model", "model": A, "use_local": False}  # Main's model when the room was made
     _tools, ctx = turn(host, monkeypatch)
     ctx.project_id = "room"
     ctx._owner_directives = [{"source": source, "content": "Set that model for it."}]
@@ -903,7 +904,7 @@ def test_cited_settings_scopes_use_owner_writers_and_uncited_attempts_refuse(hos
         monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
         refused = _switch_model(ctx, B, scope=scope)
         assert "requires verified owner_words" in refused
-        assert read_model_choice(root, "room") == {"kind": "main"}
+        assert read_model_choice(root, "room") == started_with
         assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))["OUROBOROS_MODEL"] == A
     result = _switch_model(ctx, B, owner_words="Set that model", scope=scope)
     assert '"ok": true' in result
@@ -979,15 +980,23 @@ def test_a_model_selected_on_a_card_retains_the_press_as_its_basis(host, monkeyp
     from ouroboros.owner_words import answered_card_reply
     from supervisor.events_mind_controls import handle_mind_task_control
 
-    task = queued(host)
-    _, ctx = turn(host, monkeypatch)
     if card_kind == "living":
         act = living_card_input({"card_press": {"task_id": "violet-desk", "card_id": "card_0123456789abcdef",
                                 "request_id": "violet-dates", "submission": {"label": label, "values": {}}}})
-    else:
-        card = {"question": "Which route?", "options": [label, "Wait"], "answered_index": 0, "quiz_id": "violet-route"}
-        act = {"source": "owner_press", "content": "1. " + label, "reply_to": answered_card_reply(card, "route-desk"),
-               "quiz_id": "violet-route"}
+        from ouroboros.owner_words import cited_owner_basis
+
+        assert act["source"] == "owner_card_input" and act["reply_to"]["form"] is None
+        assert "entered_fields" not in act["reply_to"] and "not recorded" in act["content"]
+        view = SimpleNamespace(_owner_directives=[act], task_metadata={})
+        basis, reason = cited_owner_basis(view, label.strip())
+        assert basis is None and reason
+        return
+
+    task = queued(host)
+    _, ctx = turn(host, monkeypatch)
+    card = {"question": "Which route?", "options": [label, "Wait"], "answered_index": 0, "quiz_id": "violet-route"}
+    act = {"source": "owner_press", "content": "1. " + label, "reply_to": answered_card_reply(card, "route-desk"),
+           "quiz_id": "violet-route"}
     ctx._owner_directives = [act]
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: handle_mind_task_control(
         event, SimpleNamespace(DRIVE_ROOT=host[0], bridge=SimpleNamespace(push_log=lambda row: None))))

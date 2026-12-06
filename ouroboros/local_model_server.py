@@ -1,27 +1,79 @@
-"""The owned llama-cpp-python server: an input-measurement route, and a replayed tool call rendered with object
-arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does)."""
+"""The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
+arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does) or prints that
+text without the arguments (Qwen3.5's, #4775), and always for a call the built-in Gemma 4 reader read, a request's own
+template arguments handed to the template
+(``TemplateArgumentsCarrier``), and the environment its managed launch starts with (last-position logits only)."""
 
+import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
 import os
+import traceback
+from collections.abc import Mapping
 from typing import Any
+
+from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
+
+LOCAL_WIRE_MODEL = "local-model"
+LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
+MEASURE_CHAT_PATH = "/extras/measure_chat"
+TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_chat_input``: the template's own raise
+
+# The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
+_TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
+
+
+def template_arguments(payload: Any) -> dict:
+    """The chat template's own arguments a request carries in ``chat_template_kwargs``, the field vLLM, SGLang and
+    llama.cpp read: in ``extra_body`` while the host's SDK candidate holds them there, at the top of the body the
+    server receives. Anything but an object carries none."""
+    if not isinstance(payload, Mapping):
+        return {}
+    extra = payload.get("extra_body")
+    value = (extra["chat_template_kwargs"] if isinstance(extra, Mapping) and "chat_template_kwargs" in extra
+             else payload.get("chat_template_kwargs"))
+    return dict(value) if isinstance(value, Mapping) else {}
 
 
 def input_fingerprint(payload: dict) -> str:
-    """The native formatter's complete input, independent of generation length."""
+    """The native formatter's complete input, independent of generation length: the template's own arguments
+    (``template_arguments``) are part of it whenever a request carries any."""
     keys = ("model", "messages", "functions", "function_call", "tools", "tool_choice")
     value = {key: payload.get(key) for key in keys}
+    if arguments := template_arguments(payload):
+        value["chat_template_kwargs"] = arguments
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                     separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 
-def object_tool_arguments(messages: Any) -> Any:
+class ReplayedArguments(dict):
+    """A replayed call's arguments as the object their JSON text encodes, printing as that text: a template that
+    iterates, indexes, tests or ``tojson``-encodes them gets the mapping, one that interpolates them
+    (``{{ function.arguments }}``) prints the JSON the OpenAI wire carried, and dot access reaches the mapping's keys
+    (``{{ function.arguments.text }}`` an argument named ``text``): the text sits in a private slot."""
+
+    __slots__ = ("__text",)
+
+    def __init__(self, mapping: dict, text: str):
+        super().__init__(mapping)
+        self.__text = text
+
+    def __str__(self) -> str:
+        return self.__text
+
+
+def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False, every: bool = False) -> Any:
     """Messages whose replayed tool-call arguments are objects instead of the JSON text the OpenAI wire carries.
 
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
-    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays."""
+    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays.
+    ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (the ids it issues,
+    ``local_reply_grammar.is_gemma4_call_id``), or with ``every`` all calls, into ``ReplayedArguments``; with
+    ``every`` a call without arguments not read by that reader stays ``"{}"``: ``if arguments`` keeps it, an empty
+    object would hide the whole call."""
     if not isinstance(messages, list):
         return messages
     converted = []
@@ -32,23 +84,90 @@ def object_tool_arguments(messages: Any) -> Any:
             for call in calls:
                 function = call.get("function") if isinstance(call, dict) else None
                 arguments = function.get("arguments") if isinstance(function, dict) else None
-                if isinstance(arguments, str):
+                if isinstance(arguments, str) and (not read_as_gemma4 or every or is_gemma4_call_id(call.get("id"))):
                     try:
                         parsed = json.loads(arguments)
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
                         parsed = None
-                    if isinstance(parsed, dict):
-                        call = {**call, "function": {**function, "arguments": parsed}}
+                    if isinstance(parsed, dict) and (not every or parsed or is_gemma4_call_id(call.get("id"))):
+                        value = ReplayedArguments(parsed, arguments) if read_as_gemma4 else parsed
+                        call = {**call, "function": {**function, "arguments": value}}
                 fixed.append(call)
             message = {**message, "tool_calls": fixed}
         converted.append(message)
     return converted
 
 
-def render_tool_arguments_on_retry(render):
-    """A formatter call that renders messages as given and, only if the template fails on them, again with object
-    arguments: a template that prints the text keeps it, one that needs a mapping gets one (measurement too)."""
+@contextlib.contextmanager
+def _bound_template_arguments(arguments: dict):
+    token = _TEMPLATE_ARGUMENTS.set(arguments)
+    try:
+        yield
+    finally:
+        _TEMPLATE_ARGUMENTS.reset(token)
+
+
+def formatter_with_request_arguments(chat_formatter):
+    """``chat_formatter`` called with the served request's template arguments (``TemplateArgumentsCarrier``) over the
+    ones it is given: the request's own value wins over a model's ``chat_template_kwargs`` default, which 0.3.38 hands
+    its handler as keywords (``server/model.py``). Count and generation reach the selected handler's formatter through
+    this one call, so a count is of what generation renders."""
+    def call(**kwargs):
+        return chat_formatter(**{**kwargs, **_TEMPLATE_ARGUMENTS.get()})
+
+    call.__wrapped__ = chat_formatter
+    return call
+
+
+_CONTROL_VALUE = "ouroborosReplayControl3f9c"  # letters and digits only: nothing a template escapes
+_CONTROL = [{"role": "user", "content": "control"}, {"role": "assistant", "content": "", "tool_calls": [
+    {"id": "call_control_0", "type": "function", "function": {"name": "control", "arguments": json.dumps(
+        {"control": _CONTROL_VALUE})}}]}, {"role": "tool", "tool_call_id": "call_control_0", "content": "ok"}]
+_CONTROL_TOOLS = [{"type": "function", "function": {"name": "control", "description": "Control.", "parameters": {
+    "type": "object", "properties": {"control": {"type": "string"}}}}}]
+
+
+def _shows_control(render, formatter, messages) -> bool | None:
+    try:  # rendered as a tool task's request is: its function declared, no request's template arguments
+        rendered = render(formatter, messages=messages, tools=_CONTROL_TOOLS)
+    except Exception:
+        return None  # a template that fails on the text keeps the retry it had
+    return _CONTROL_VALUE in str(getattr(rendered, "prompt", rendered))
+
+
+def _text_drops_arguments(render, formatter) -> bool:
+    """Whether this template prints a replayed call's arguments only as an object (Qwen3.5's and Qwen3.6's print a
+    text's as ``<function=…>`` with no parameter, #4775): the control value missing from the text render and present
+    in the object render, decided once per formatter and kept on it. The server's ``llama_inner_lock``, held over
+    every count and generation, is the scope of "once"; a formatter called concurrently outside it may decide twice,
+    alike."""
+    known = getattr(formatter, "_ouroboros_text_drops_arguments", None)
+    if known is None:
+        known = _shows_control(render, formatter, _CONTROL) is False and bool(_shows_control(
+            render, formatter, object_tool_arguments(_CONTROL, read_as_gemma4=True, every=True)))
+        with contextlib.suppress(AttributeError, TypeError):
+            formatter._ouroboros_text_drops_arguments = known
+    return known
+
+
+def served_formatter_call(render):
+    """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
+    again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
+    (measurement too). A template that prints a call's arguments only as an object (``_text_drops_arguments``) gets
+    every call with arguments first as its object (``ReplayedArguments``), as the text only if it fails on that.
+
+    A call the built-in Gemma 4 reader read goes first as its object (``ReplayedArguments``): Gemma 4's template writes
+    an object in the notation its model wrote (``call:read_file{path:<|"|>/x<|"|>}``), so the next prompt continues
+    the last, and the JSON text in one it never wrote (``call:read_file{"path": "/x"}``). The reader admits only keys
+    that template prints back as themselves (``local_reply_grammar``). A template that cannot take the object gets
+    such a call as text, as every other call."""
     def call(self, *, messages, **kwargs):
+        read = object_tool_arguments(messages, read_as_gemma4=True, every=_text_drops_arguments(render, self))
+        if read != messages:
+            try:
+                return render(self, messages=read, **kwargs)
+            except Exception:
+                pass  # the text below, as for every other call
         try:
             return render(self, messages=messages, **kwargs)
         except Exception:
@@ -57,17 +176,101 @@ def render_tool_arguments_on_retry(render):
                 raise
             return render(self, messages=objects, **kwargs)
 
-    call._ouroboros_object_arguments = True
+    call._ouroboros_served_call = True
     return call
 
 
-def install_object_tool_arguments() -> None:
-    """Patch this server process's Jinja formatter once (the vendor server renders every model template with it)."""
+class TemplateArgumentsCarrier:
+    """ASGI middleware binding each POST's ``chat_template_kwargs`` (``template_arguments``) while it is served.
+
+    llama-cpp-python 0.3.38 hands a template none of a request's own fields: its request model
+    (``server/types.py`` ``CreateChatCompletionRequest``) ignores fields it does not declare, and
+    ``Llama.create_chat_completion`` (``llama.py``) takes none beyond its own. So the body is read here and replayed
+    to the vendor unchanged, and the selected handler's formatter adds what is bound
+    (``formatter_with_request_arguments``): anyio's worker thread, where the vendor generates, runs in a copy of this
+    context. Recheck on a vendor upgrade."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            return await self.app(scope, receive, send)
+        received = []
+        while True:
+            message = await receive()
+            received.append(message)
+            if message.get("type") != "http.request" or not message.get("more_body"):
+                break
+        body = b"".join(message.get("body", b"") for message in received)
+        try:
+            arguments = template_arguments(json.loads(body)) if b"chat_template_kwargs" in body else {}
+        except ValueError:
+            arguments = {}  # the vendor answers a malformed body itself
+
+        async def replay():
+            return received.pop(0) if received else await receive()
+
+        with _bound_template_arguments(arguments):
+            await self.app(scope, replay, send)
+
+
+def with_template_arguments(app):
+    """``app`` with each request's template arguments carried to its formatter (``TemplateArgumentsCarrier``)."""
+    app.add_middleware(TemplateArgumentsCarrier)
+    return app
+
+
+def with_last_position_logits(environ: Mapping[str, str]) -> dict:
+    """The managed launch's child environment: ``LOGITS_ALL=false`` added unless it configures that choice.
+
+    llama-cpp-python 0.3.38 (``server/settings.py``, ``server/__main__.py``, ``llama.py``) defaults the server's
+    ``logits_all`` to true. ``Llama`` then sizes a float32 array of window x vocabulary (80,000 x 248,320 for
+    Qwen3.5 at ``--n_ctx 80000``: about 79.5 GB of address space by computation) and copies every evaluated token's
+    row into it (about 48.7 GB for a 49k-token input; a run on Apple Silicon on 2026-11-28 went into swap).
+    Sampling reads the native last-position logits either way; only ``logprobs`` reads the array, so with false
+    the vendor refuses a ``logprobs`` request with its own error. Ouroboros never asks the built-in server for
+    logprobs.
+
+    A model setting the command line omits comes from the environment, its name in any letter case.
+    ``local_model.start_server`` passes no ``--logits_all``, ``--draft_model`` or ``--config_file``, so this
+    environment alone decides: an operator's ``LOGITS_ALL`` stays in force (``true`` restores logprobs at that memory
+    cost), and a ``DRAFT_MODEL`` (decoded with every position's logits, the array still sized by ``logits_all``) or a
+    non-empty ``CONFIG_FILE`` (read by its exact name; it owns every model setting, and the vendor reads an empty one
+    as none) keeps the vendor default. ``main`` adds nothing, so a direct vendor command line keeps its own choices.
+    Recheck on a vendor upgrade: a renamed setting would bring the array back unnoticed.
+    """
+    named = {str(key).lower() for key in environ}
+    if named & {"logits_all", "draft_model"} or environ.get("CONFIG_FILE"):
+        return dict(environ)
+    return {**environ, "LOGITS_ALL": "false"}
+
+
+def install_served_formatter_call() -> None:
+    """Patch this server process once, before any model loads: the Jinja formatter renders replayed tool arguments as
+    text first and retries a failed render with objects, or, where its template's text render drops them, objects
+    first (``served_formatter_call``), and every handler built from a formatter after this (a GGUF template,
+    ``hf-tokenizer-config``) hands that formatter the served request's template arguments
+    (``formatter_with_request_arguments``). The formats the vendor registers at import read no template arguments, at
+    count or at generation."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter
-    if not getattr(formatter.__call__, "_ouroboros_object_arguments", False):
-        formatter.__call__ = render_tool_arguments_on_retry(formatter.__call__)
+    if not getattr(formatter.__call__, "_ouroboros_served_call", False):
+        formatter.__call__ = served_formatter_call(formatter.__call__)
+    build = llama_chat_format.chat_formatter_to_chat_completion_handler
+    if not getattr(build, "_ouroboros_served_call", False):
+        def handler_with_request_arguments(chat_formatter):
+            return build(formatter_with_request_arguments(chat_formatter))
+
+        handler_with_request_arguments._ouroboros_served_call = True
+        llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
+
+def _chat_handler(model, chat_format):
+    # Match Llama.create_chat_completion's handler precedence without calling it.
+    return (model.chat_handler or model._chat_handlers.get(model.chat_format)
+            or chat_format.get_chat_completion_handler(model.chat_format))
+
 
 def measure_chat_input(model: Any, payload: dict) -> dict:
     """Render through the selected provider formatter without running inference.
@@ -84,8 +287,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    handler = (model.chat_handler or model._chat_handlers.get(model.chat_format)
-               or llama_chat_format.get_chat_completion_handler(model.chat_format))
+    handler = _chat_handler(model, llama_chat_format)
     generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
     if getattr(handler, "__code__", None) is not generic.__code__:
         return result
@@ -93,24 +295,70 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
     if not callable(formatter):
         return result
     try:
-        formatted = formatter(**{key: payload.get(key) for key in
-            ("messages", "functions", "function_call", "tools", "tool_choice")})
+        with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
+            formatted = formatter(**{key: payload.get(key) for key in
+                ("messages", "functions", "function_call", "tools", "tool_choice")})
         tokens = model.tokenize(formatted.prompt.encode("utf-8"),
                                 add_bos=not formatted.added_special, special=True)
-    except Exception as error:
-        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
+    except Exception as error:  # any failure: the alternating copy is counted too (``llm_local``); the refusal is
+        # only an error raised in the formatter's own ``raise_exception``, the callback the template called (its frame)
+        own = list(traceback.walk_tb(error.__traceback__))[-1][0].f_code.co_name == "raise_exception"  # not by type
+        return {**result, "reason": TEMPLATE_REFUSED if own else f"formatter_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
+            # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed
+            # tail of template markers, never the prompt's own text.
+            "gemma4_tail": gemma4_tail(formatted.prompt),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),
-                "formatter": type(formatter).__name__,
+                "formatter": type(getattr(formatter, "__wrapped__", formatter)).__name__,
                 "rendered_prompt_sha256": hashlib.sha256(formatted.prompt.encode("utf-8")).hexdigest(),
             }}
 
 
+def loaded_chat_status(proxy: Any) -> str:
+    """Observe the loaded selection on the audited llama-cpp-python 0.3.19 and 0.3.38.
+
+    An exact request alias wins; an unmatched name chooses the first configured
+    default even with several aliases. Calling the proxy could load a different
+    model. This is readiness metadata, not an inference test.
+    """
+    import llama_cpp
+
+    if getattr(llama_cpp, "__version__", None) not in ("0.3.19", "0.3.38") or proxy is None:
+        return "unavailable"
+    try:
+        selected = LOCAL_WIRE_MODEL if LOCAL_WIRE_MODEL in proxy else proxy._default_model_alias
+        model = proxy._current_model
+        if not isinstance(selected, str) or not selected:
+            return "unavailable"
+        if model is None or proxy._current_model_alias != selected:
+            return "selected_model_not_loaded"
+        vocab_only, embeddings = model.model_params.vocab_only, model.context_params.embeddings
+        native, context = model._model.model, model._ctx.ctx
+        if type(vocab_only) is not bool or type(embeddings) is not bool or not native or not context:
+            return "unavailable"
+        if vocab_only:
+            return "no_weights"
+        decoder = llama_cpp.llama_model_has_decoder(native)
+        if decoder is False:
+            return "no_decoder"
+        pooling = llama_cpp.llama_pooling_type(context)
+        if type(pooling) is not int:
+            return "unavailable"
+        if embeddings or pooling != llama_cpp.LLAMA_POOLING_TYPE_NONE:
+            return "embedding_or_pooling_mode"  # No positive chat evidence; not a claim that dual use is impossible.
+        if decoder is True and callable(_chat_handler(model, llama_cpp.llama_chat_format)):
+            return "ready"
+    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError):
+        pass  # The loaded objects did not supply the audited metadata contract.
+    return "unavailable"
+
+
 def with_measurement_route(app):
     """Reuse the server's authentication, model proxy and inference exclusion lock."""
+    from anyio import WouldBlock
     from fastapi import Depends
     from llama_cpp.server import app as server_app
     from llama_cpp.server.types import CreateChatCompletionRequest
@@ -121,9 +369,26 @@ def with_measurement_route(app):
         async with server_app.llama_inner_lock:
             yield server_app._llama_proxy
 
-    @app.post("/extras/measure_chat", dependencies=[Depends(server_app.authenticate)])
+    @app.get(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
+    async def readiness():
+        # Never wait behind a live stream or take the outer lock that asks it to stop.
+        lock = server_app.llama_inner_lock
+        try:
+            lock.acquire_nowait()
+        except WouldBlock:
+            status = "unavailable"
+        else:
+            try:
+                status = loaded_chat_status(server_app._llama_proxy)
+            finally:
+                lock.release()
+        return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status}
+
+    @app.post(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
     async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
-        return measure_chat_input(proxy(body.model), body.model_dump())
+        # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
+        counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}
+        return measure_chat_input(proxy(body.model), counted)
 
     return app
 
@@ -132,9 +397,10 @@ def main():
     """Use the vendor's CLI/configuration/uvicorn lifecycle without a second server."""
     from llama_cpp.server import __main__ as server
 
-    install_object_tool_arguments()
+    install_served_formatter_call()
     create_app = server.create_app
-    server.create_app = lambda *args, **kwargs: with_measurement_route(create_app(*args, **kwargs))
+    server.create_app = lambda *args, **kwargs: with_template_arguments(
+        with_measurement_route(create_app(*args, **kwargs)))
     try:
         server.main()
     finally:

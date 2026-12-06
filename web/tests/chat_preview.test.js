@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { createChatPreview, clearChatPreviews, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused,
-    previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY } from '../modules/chat_preview.js';
+    previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { senderLabel, stampNodeTimestamp } from '../modules/chat_activity.js';
 import { stampHistoryNode } from '../modules/chat_history_replay.js';
 import { insertTimelineNode } from '../modules/chat_render_batch.js';
@@ -23,8 +23,8 @@ function fixture(t) {
     const { prior, mount } = installDom();
     t.after(() => restoreDom(prior));
     const storage = memoryStorage(), { values } = storage;
-    const make = ({ room = [1, ''], scope = PREVIEW_SCOPE, kept = () => null } = {}) => createChatPreview({ feed: mount, room, scope,
-        label: senderLabel, storage: () => storage, mutate: fn => fn(), kept });
+    const make = ({ room = [1, ''], scope = PREVIEW_SCOPE, kept = () => null, cardRows } = {}) => createChatPreview({ feed: mount,
+        room, scope, label: senderLabel, storage: () => storage, mutate: fn => fn(), kept, cardRows });
     // A room's stored entry text, and it parsed: when the room was read and its rows.
     const raw = (room = [1, ''], scope = PREVIEW_SCOPE) => values.get(previewEntryKey(scope, room));
     const entry = (room, scope) => (raw(room, scope) === undefined ? undefined : JSON.parse(raw(room, scope)));
@@ -35,6 +35,10 @@ function fixture(t) {
     return { mount, values, storage, make, raw, entry, rows, family, size, painted };
 }
 const row = (id, text, extra = {}) => ({ role: 'assistant', text, history_id: id, ...extra });
+// An entry as this form writes it, and as the form before it did: the same key, no word of its form.
+const FORM = JSON.parse(PREVIEW_RECORD);
+const entryText = (rows, read = 1) => JSON.stringify({ read, ...FORM, rows });
+const olderEntryText = (rows, read = 1) => JSON.stringify({ read, rows });
 
 test('a new room instance paints only the saved words under their speakers: no controls, task facts or credentials', t => {
     const f = fixture(t), first = f.make();
@@ -236,9 +240,9 @@ test('the 80-row preview keeps the same newest rows as the feed when timestamps 
 test('precision survives successive arrivals to a legacy millisecond preview entry', t => {
     const f = fixture(t), preview = f.make();
     const at = Date.parse('2026-11-03T12:00:00.123Z');
-    f.values.set(PREVIEW_KEY, '{"v":3}');
-    f.values.set(previewEntryKey(PREVIEW_SCOPE, [1, '']), JSON.stringify({ read: 1,
-        rows: [{ id: 'legacy', text: 'Still saved', role: 'assistant', speaker: 'Ouroboros', at, pos: ['chat', '90'] }] }));
+    f.values.set(PREVIEW_KEY, PREVIEW_RECORD);
+    f.values.set(previewEntryKey(PREVIEW_SCOPE, [1, '']), entryText([{ id: 'legacy', text: 'Still saved', role: 'assistant',
+        speaker: 'Ouroboros', at, pos: ['chat', '90'] }]));
     const arrival = (id, fraction, offset) => row(id, id, { ts: `2026-11-03T12:00:00.${fraction}Z`,
         history_position: { source: 'chat', offset } });
     preview.append([arrival('last', '123002', 1)]);
@@ -311,32 +315,6 @@ test('a list that says it is complete under its profile takes that profile\'s ro
         { getItem() { throw new Error('denied'); } }));
 });
 
-test('v2 rooms moved into entries were saved before any list was asked: a complete list still takes the ones it omits', t => {
-    // Astra 7: when a list's answer is the first reader of the family, the v2 record moves then; its rooms keep their
-    // order below any time this page could have asked, so that answer, or any asked after, takes the Projects it omits.
-    const f = fixture(t);
-    t.mock.timers.enable({ apis: ['Date'], now: 2000 });
-    const words = text => [{ id: 'chat:1', role: 'user', text, speaker: 'You' }];
-    const v2 = () => f.values.set(PREVIEW_KEY, JSON.stringify({ v: 2, rooms: [
-        { key: JSON.stringify([PREVIEW_SCOPE, [100, 'gone']]), rows: words('Words of a Project deleted since') },
-        { key: JSON.stringify([PREVIEW_SCOPE, [102, 'kept']]), rows: words('A listed Project keeps these') },
-        { key: JSON.stringify([PREVIEW_SCOPE, [1, '']]), rows: words('Main words') }] }));
-    const list = { projects: [{ id: 'kept', lifecycle: 'active' }], complete: true, profile_scope: PREVIEW_SCOPE };
-    const projects = () => f.family().filter(key => key !== PREVIEW_KEY)
-        .map(key => JSON.parse(key.slice(PREVIEW_KEY.length + 1))[1][1]);
-    v2();
-    const asked = Date.now();
-    t.mock.timers.tick(100);
-    forgetUnlistedProjectPreviews(list, asked, f.storage);  // its answer moves the record at 2100
-    assert.deepEqual(projects(), ['kept', ''], 'asked before the record moved');
-    clearChatPreviews(f.storage);
-    v2();
-    assert.equal(f.make({ room: [1, ''] }).show(), true, 'moved by a show');
-    t.mock.timers.tick(100);
-    forgetUnlistedProjectPreviews(list, Date.now(), f.storage);
-    assert.deepEqual(projects(), ['kept', ''], 'asked after the record moved');
-});
-
 test('a refusal anywhere in this document takes every entry and every painted copy, selection or not; nothing else does', t => {
     const f = fixture(t), w = selectionWorld(f);
     f.make({ room: [1, ''] }).save([row('chat:1', 'Main words')]);
@@ -369,11 +347,13 @@ test('a refusal anywhere in this document takes every entry and every painted co
 test('storage refusal, corrupt data and unsupported versions open cold and leave the room working', t => {
     const f = fixture(t), entry = previewEntryKey(PREVIEW_SCOPE, [1, '']);
     const room = (rows) => JSON.stringify(JSON.stringify([PREVIEW_SCOPE, [1, '']])) + `,"rows":${JSON.stringify(rows)}`;
-    for (const [record, text] of [['{', undefined], ['{"v":4}', '{"read":1,"rows":[]}'], [`{"v":2,"rooms":[],"pad":"${'x'.repeat(200000)}"}`, undefined],
+    for (const [record, text] of [['{', undefined], ['{"v":5}', '{"read":1,"rows":[]}'], [`{"v":2,"rooms":[],"pad":"${'x'.repeat(200000)}"}`, undefined],
         [`{"v":1,"rooms":[{"key":${room([{ id: 'chat:1', role: 'user', text: 'x', speaker: 'You' }])}}]}`, undefined],
         [`{"v":2,"rooms":[{"key":${room([{ id: 'chat:1', role: 'intruder', text: 'x', speaker: 'y' }])}}]}`, undefined],
-        ['{"v":3}', '{'], ['{"v":3}', `{"read":1,"rows":[{"id":"chat:1","role":"user","text":"${'x'.repeat(ROOM_CHARS)}","speaker":"You"}]}`],
-        ['{"v":3}', '{"read":1,"rows":[{"id":"chat:1","role":"intruder","text":"x","speaker":"y"}]}']]) {
+        [PREVIEW_RECORD, '{'], [PREVIEW_RECORD, entryText([{ id: 'chat:1', role: 'user', text: 'x'.repeat(ROOM_CHARS), speaker: 'You' }])],
+        [PREVIEW_RECORD, entryText([{ id: 'chat:1', role: 'intruder', text: 'x', speaker: 'y' }])],
+        [PREVIEW_RECORD, olderEntryText([{ id: 'chat:1', role: 'user', text: 'x', speaker: 'You' }])],
+        [PREVIEW_RECORD, JSON.stringify({ read: 1, v: FORM.v + 1, rows: [{ id: 'chat:1', role: 'user', text: 'x', speaker: 'You' }] })]]) {
         f.values.set(PREVIEW_KEY, record);
         if (text !== undefined) f.values.set(entry, text);
         assert.equal(f.make().show(), false, `${record.slice(0, 40)} ${String(text).slice(0, 40)}`);
@@ -681,41 +661,58 @@ test('a room over its own share keeps its newest whole rows; a person\'s text is
     assert.deepEqual(f.rows(), []);
 });
 
-test('no room keeps less than v2 did: the longest answer its one record could hold paints, moved or read anew', t => {
-    // Astra 4: v2 let a room alone fill its one 200,000-character record, its key and frame counted. That answer, moved
-    // into its entry or read again, is kept whole and paints.
+test('no room keeps less than v2 did: the longest answer its one record could hold is kept whole and paints', t => {
+    // Astra 4: v2 let a room alone fill its one 200,000-character record, its key and frame counted. That answer, read
+    // again, is kept whole and paints.
     const f = fixture(t), key = JSON.stringify([PREVIEW_SCOPE, [1, '']]);
     const shell = JSON.stringify({ v: 2, rooms: [{ key, rows: [{ id: 'chat:1', role: 'assistant', text: '', speaker: 'Ouroboros' }] }] });
     const answer = 'x'.repeat(ROOM_CHARS - shell.length);
-    f.values.set(PREVIEW_KEY, shell.replace('"text":""', `"text":"${answer}"`));
-    assert.equal(f.values.get(PREVIEW_KEY).length, ROOM_CHARS, 'a record v2 could write');
-    const moved = f.make();
-    assert.equal(moved.show(), true, 'moved into its entry, it paints');
-    assert.equal(f.painted().children[1].children[1].textContent, answer, 'whole');
-    moved.destroy();
     f.make().save([row('chat:2', answer)]);
     assert.deepEqual(f.rows().map(item => item.text), [answer], 'read anew, it is kept whole');
+    const shown = f.make();
+    assert.equal(shown.show(), true, 'it paints');
+    assert.equal(f.painted().children[1].children[1].textContent, answer, 'whole');
+    shown.destroy();
 });
 
-test('the one v2 record moves into entries once, the order it kept by time read', t => {
+test('an earlier form\'s text is never read again: no row of it says whether a child spoke it (#4549)', t => {
+    // v3's entries and v2's one record kept a reader's working report as a bubble of the conversation.
     const f = fixture(t);
-    t.mock.timers.enable({ apis: ['Date'], now: 5_000_000 });
-    const saved = text => [{ id: 'chat:1', role: 'user', text, speaker: 'You' }];
-    f.values.set(PREVIEW_KEY, JSON.stringify({ v: 2, rooms: [
-        { key: JSON.stringify([PREVIEW_SCOPE, [2, 'p']]), rows: saved('Read last') },
-        { key: JSON.stringify([PREVIEW_SCOPE, [1, '']]), rows: saved('Read first') },
-        { key: JSON.stringify([OTHER_PROFILE, [1, '']]), rows: [...saved('Another profile'), { id: 'chat:2', role: 'intruder' }] }] }));
+    const report = { id: 'chat:7', role: 'assistant', text: 'A reader\'s full working report', speaker: 'Ouroboros' };
+    const v2 = JSON.stringify({ v: 2, rooms: [{ key: JSON.stringify([PREVIEW_SCOPE, [1, '']]), rows: [report] }] });
     f.values.set('ouroboros.theme', 'dark');
-    assert.equal(f.make({ room: [2, 'p'] }).show(), true);
-    assert.equal(f.values.get(PREVIEW_KEY), '{"v":3}', 'the record names the form of entries');
-    assert.deepEqual([f.rows([2, 'p']), f.rows([1, '']), f.rows([1, ''], OTHER_PROFILE)].map(rows => rows.map(item => item.text)),
-        [['Read last'], ['Read first'], ['Another profile']]);
-    assert.ok(f.entry([2, 'p']).read > f.entry([1, '']).read && f.entry([1, '']).read > f.entry([1, ''], OTHER_PROFILE).read);
-    assert.equal(f.values.get('ouroboros.theme'), 'dark');
-    // Once: later opens find the form in place and move nothing again (a show writes nothing).
-    const moved = [...f.values];
-    assert.equal(f.make({ room: [1, ''] }).show(), true);
-    assert.deepEqual([...f.values], moved);
+    for (const record of ['{"v":3}', v2]) {
+        f.values.set(PREVIEW_KEY, record);
+        f.values.set(previewEntryKey(PREVIEW_SCOPE, [1, '']), olderEntryText([report]));
+        assert.equal(f.make().show(), false, `${record.slice(0, 8)} paints nothing`);
+        assert.equal(f.painted(), undefined);
+        assert.deepEqual([...f.values], [['ouroboros.theme', 'dark']], 'its words are gone, not hidden');
+    }
+    // The room's next newest read starts this form's entry.
+    f.make().save([row('chat:8', 'Fresh answer')]);
+    assert.equal(f.values.get(PREVIEW_KEY), PREVIEW_RECORD, 'the record names the form of entries');
+    assert.deepEqual(f.rows().map(item => item.text), ['Fresh answer']);
+});
+
+test('an entry proves its own form: an older tab\'s write under the current record is never painted or merged into (#4549)', t => {
+    // Two tabs of one origin, the older one still running the form before this: it checked its own record, this tab then
+    // took the family over, and the older tab's entry write landed last, under the same key and this form's record.
+    const f = fixture(t), key = previewEntryKey(PREVIEW_SCOPE, [1, '']);
+    const report = { id: 'chat:7', role: 'assistant', text: 'A reader\'s full working report', speaker: 'Ouroboros' };
+    f.values.set(PREVIEW_KEY, '{"v":3}');                                  // the older tab's record, checked
+    f.make().save([row('chat:8', 'This form\'s words')]);                  // this tab's save, between
+    f.values.set(key, olderEntryText([report], 5));                          // the older tab's write, last
+    assert.equal(f.values.get(PREVIEW_KEY), PREVIEW_RECORD, 'the record names this form over the older bytes');
+    const preview = f.make();
+    assert.equal(preview.show(), false, 'the entry does not, so the room opens cold');
+    assert.equal(f.painted(), undefined);
+    preview.append([row('chat:9', 'An arrival')]);
+    assert.equal(f.raw(), olderEntryText([report], 5), 'an arrival is merged into no bytes of another form');
+    // The room's next newest read replaces them; nothing else of the family was touched.
+    preview.save([row('chat:10', 'Read since')]);
+    assert.deepEqual(f.entry(), { read: f.entry().read, ...FORM, rows: f.rows() });
+    assert.deepEqual(f.rows().map(item => item.text), ['Read since']);
+    assert.equal(f.make().show(), true);
 });
 
 test('entries standing without the record are erased before any is read: an older version\'s eraser took the record', t => {
@@ -879,20 +876,83 @@ test('destroy removes the painted copy; later calls are inert', t => {
     assert.equal(JSON.stringify([...f.values]), saved);
 });
 
-test('known limit: card structure is not rebuilt; a completion mirror and a child final stay flat text rows', t => {
-    // Canonical replay draws these inside a work card or as a folded mirror with actions; the preview keeps only their
-    // words under their speakers until that replay replaces it (DESIGN "History edges").
-    const f = fixture(t), preview = f.make();
+test('known limit: a completion mirror stays a flat text row; a row replay put in a card is never saved (#4549)', t => {
+    // Canonical replay draws a completion as a folded mirror with actions; the preview keeps only its words under its
+    // speaker until that replay replaces it (DESIGN "History edges"). It reads no row for its place: what the room's replay
+    // put in a card (chat.js `cardRows`) has no saved row, and everything it drew alone has, whatever task it names.
+    const cardRows = new WeakSet(), f = fixture(t), preview = f.make({ cardRows });
+    const inCard = (...args) => { const drawn = row(...args); cardRows.add(drawn); return drawn; };
+    const child = { task_id: 'child-1', delegation_role: 'subagent', parent_task_id: 'root-1' };
     preview.save([
         row('chat:1', 'Launch › Ship · Completed', { role: 'system', system_type: 'project_completion_summary',
             completion_answer: 'Done: PR #7 merged.', project_id: 'launch', task_id: 'final-task' }),
-        row('chat:2', 'The child found the cause.', { delegation_role: 'subagent', task_id: 'child-1', parent_task_id: 'root-1' }),
+        inCard('chat:2', 'The child found the cause.', child),
+        inCard('chat:3', 'Interrupted by the host', { ...child, role: 'system', system_type: 'terminal_incident', card_row: 'timeline' }),
+        row('chat:4', 'An incident whose card is not here', { ...child, role: 'system', system_type: 'terminal_incident', card_row: 'timeline' }),
+        row('chat:5', 'The chart it drew', { ...child, system_type: 'photo', msg_type: 'photo' }),
+        row('chat:6', 'Task · Not delivered', { ...child, role: 'system', system_type: 'steer_not_delivered' }),
+        row('chat:7', 'Words replay drew as a bubble', child),
     ]);
     const rows = f.rows().map(({ at, ...words }) => words);  // `at`: the moment an untimed row is drawn
     assert.deepEqual(rows, [
         { id: 'chat:1', role: 'system', text: 'Launch › Ship · Completed', speaker: 'System' },
-        { id: 'chat:2', role: 'assistant', text: 'The child found the cause.', speaker: 'Ouroboros' }]);
-    assert.doesNotMatch(f.raw(), /completion_answer|Done: PR|parent_task_id|child-1/);
+        { id: 'chat:4', role: 'system', text: 'An incident whose card is not here', speaker: 'System' },
+        { id: 'chat:5', role: 'assistant', text: 'The chart it drew', speaker: 'Ouroboros' },
+        { id: 'chat:6', role: 'system', text: 'Task · Not delivered', speaker: 'System' },
+        { id: 'chat:7', role: 'assistant', text: 'Words replay drew as a bubble', speaker: 'Ouroboros' }]);
+    assert.doesNotMatch(f.raw(), /completion_answer|Done: PR|parent_task_id|child-1|found the cause|Interrupted by/);
+    // Arrivals follow the same fact.
+    preview.append([inCard('chat:8', 'A late child answer', child), row('chat:9', 'An ordinary reply')]);
+    assert.deepEqual(f.rows().map(item => item.id), ['chat:1', 'chat:4', 'chat:5', 'chat:6', 'chat:7', 'chat:9']);
+});
+
+test('a replay that moves a saved row into a card forgets the room\'s entry and writes no older text (#4549)', t => {
+    const cardRows = new WeakSet(), f = fixture(t);
+    const preview = f.make({ cardRows });
+    preview.save([row('chat:1', 'A question', { role: 'user' }), row('chat:2', 'Same words'), row('chat:3', 'Same words')]);
+    f.make({ room: [2, 'p'], cardRows }).save([row('chat:2', 'Another room\'s row of that id')]);
+    const snapshot = () => [...f.values].map(([key, value]) => `${key}=${value}`).join('\n');
+    const asSaved = snapshot();
+    // A page that moved nothing (its rows stand alone, or were never saved here) writes nothing at all.
+    const moved = row('chat:2', 'Same words', { delegation_role: 'subagent' });
+    const unsaved = row('chat:99', 'Never saved here');
+    cardRows.add(unsaved);
+    preview.placed([moved, unsaved, row('chat:1', 'A question')]);
+    assert.equal(snapshot(), asSaved, 'nothing moved: no write');
+    cardRows.add(moved);
+    preview.placed([moved]);
+    assert.equal(f.raw(), undefined, 'the entry is forgotten, never rewritten');
+    assert.deepEqual(f.rows([2, 'p']).map(item => item.id), ['chat:2'], 'another room keeps its own');
+    const second = f.make();
+    assert.equal(second.show(), false, 'a second opening waits for the room\'s newest window');
+    second.destroy();
+    // Another tab saves the room anew, or erases every preview, between this read and its forgetting: no older text
+    // comes back, and no record is made again.
+    const key = previewEntryKey(PREVIEW_SCOPE, [1, '']), read = f.storage.getItem.bind(f.storage);
+    for (const meanwhile of [() => f.values.set(key, entryText([{ id: 'chat:4', role: 'assistant', text: 'Newer', speaker: 'Ouroboros' }])),
+        () => [...f.values.keys()].forEach(name => f.values.delete(name))]) {
+        preview.save([row('chat:1', 'A question', { role: 'user' }), row('chat:2', 'Same words')]);
+        let raced = false;
+        f.storage.getItem = (name) => { const value = read(name); if (name === key && !raced) { raced = true; meanwhile(); } return value; };
+        preview.placed([moved]);
+        f.storage.getItem = read;
+        assert.ok(raced);
+        assert.doesNotMatch(snapshot(), /Same words|A question/, 'the older words are not written back');
+    }
+    assert.deepEqual(f.family(), [], 'an eraser\'s clear stands');
+    // No entry, an older form's, an unproven profile and a destroyed room have nothing to forget.
+    f.values.set(PREVIEW_KEY, PREVIEW_RECORD);
+    f.values.set(key, olderEntryText([{ id: 'chat:2', role: 'assistant', text: 'x', speaker: 'y' }]));
+    preview.placed([moved]);
+    assert.equal(f.raw(), olderEntryText([{ id: 'chat:2', role: 'assistant', text: 'x', speaker: 'y' }]));
+    f.values.delete(key);
+    preview.placed([moved]);
+    assert.equal(f.raw(), undefined);
+    preview.save([row('chat:2', 'Same words')]);
+    f.make({ scope: '', cardRows }).placed([moved]);
+    preview.destroy();
+    preview.placed([moved]);
+    assert.deepEqual(f.rows().map(item => item.id), ['chat:2']);
 });
 
 test('a host notice is saved as the line its bubble draws, never only its stored phrase (RV4 23)', t => {

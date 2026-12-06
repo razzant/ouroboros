@@ -230,7 +230,7 @@ def test_a_nanny_is_told_once_about_its_open_runs_and_nothing_about_runs_that_en
     sibling gets the open-execution line once (this task's runs, counted from durable custody), and its next finish
     is accepted; the line holds: once the task's own end is recorded, the custody pass cancels that live run."""
     from ouroboros import delegate_custody as custody
-    from ouroboros.loop_nudges import _open_delegated_runs, _pre_delivery_notice
+    from ouroboros.loop_nudges import _open_delegated_runs, _pre_delivery_facts
     from ouroboros.task_results import write_task_result
     from tests._delegated_transport_shared import _LiveRunStub
 
@@ -257,7 +257,7 @@ def test_a_nanny_is_told_once_about_its_open_runs_and_nothing_about_runs_that_en
     nanny, progress = SimpleNamespace(_nanny_route_dispatched=True), []
     tools = _tools(nanny, ["delegate_start", "delegate_wait"])
     assert _run_full(tools, live, "child-1", msgs, [], progress) is True
-    notice = _pre_delivery_notice(tools, live, "child-1", {"tool_calls": []}, [])
+    notice = _pre_delivery_facts(tools, live, "child-1", {"tool_calls": []}, [])[0]
     assert notice and _open_delegated_runs(nanny, "child-1") == 1
     assert "no recorded end" in notice and "still running" in notice, "ending cancels only a run still running"
     assert msgs[-1]["content"] == f"[SYSTEM REMINDER]\n{notice}"
@@ -281,13 +281,13 @@ def test_a_run_with_no_recorded_end_keeps_the_line_though_its_engine_has_ended_i
     The line stays, conditional: the custody pass collects such a run and cancels only those still running."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody_current import run
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from tests._delegated_transport_shared import _LiveRunStub
 
     drive = _custody_drive(tmp_path)
     _emit_started(drive, "run-unknown", "child-1")
     tools = _tools(SimpleNamespace(drive_root=drive), ["delegate_start", "delegate_wait"])
-    notice = _pre_delivery_notice(tools, drive, "child-1", {"tool_calls": []}, [])
+    notice = _pre_delivery_facts(tools, drive, "child-1", {"tool_calls": []}, [])[0]
     assert "no recorded end" in notice and "still running" in notice
     engine = _LiveRunStub(run_id="run-unknown", state="succeeded")
     assert [row["action"] for row in custody.release_task_runs(drive, "child-1", gateway_factory=lambda: engine)] == [

@@ -243,9 +243,9 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_trial_choice
+        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
 
-        state["messages"] = model_call.messages
+        state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
         state["tool_schemas"] = list(model_call.tool_schemas or [])
         role = model_call.model_role or state["context_model_role"]
         state["route"].update(active_model=model_call.active_model, active_model_override=model_call.active_model,
@@ -253,9 +253,8 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
                               active_context_mode=model_call.active_context_mode, active_role_override=role)
         state["context_model_role"] = role
         if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
-            failure = model_call.fallback_entry_failure or {}
             state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
-                                  _lead_role=role, _lead_cause=failure.get("failure_code") or "configured fallback",
+                                  _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
                                   _lead_return_from=None, _lead_episode=None)
             if not primary:
                 state["route"]["route_wait_on_primary"] = False
@@ -336,16 +335,14 @@ def model_call_scope(limit_ctx: Any):
         _MODEL_CALL.reset(token)
 
 
-def save_model_call(*, model_call: Any = None, trial_only: bool = False) -> None:
-    """Usage-only transition: bypass ready's cognition signature, hold on write failure.
-
-    The accepted-response checkpoint later replaces this ready state. Until then recovery sees an unconfirmed
-    dispatch, even if the live receiver got an answer. ``trial_only`` writes only over a configured route's trial
-    claim, as the fallback walk leaves it. Direct calls without a recoverable loop have no working checkpoint.
-    """
+def save_model_call(*, model_call: Any = None, trial_only: bool = False, require_scope: bool = False) -> None:
+    """Persist usage regardless of ready's cognition signature; hold on write failure. Until an accepted-response checkpoint
+    replaces it the dispatch is unconfirmed. ``trial_only`` writes only for a checkpoint trial; ``require_scope`` needs a loop writer."""
     from ouroboros.budget_pause import _hold_until
 
     limit = _MODEL_CALL.get()
+    if require_scope and limit is None:
+        raise RuntimeError("legacy Resume has no working checkpoint scope")
     if limit is not None and (not trial_only or getattr(limit.tools._ctx, "_working_checkpoint_trial", False)):
         _hold_until(limit.tools._ctx, limit.accumulated_usage, HOLD_UNWRITABLE,
                     lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call), rail="working_checkpoint")
@@ -909,6 +906,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     """
     from ouroboros.budget_pause import observe_task_runs
     from ouroboros.owner_wait import rebind_restored_route, restore_continuation_state
+    from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, legacy_resume_send
 
     ctx = tools._ctx
     handoff = state.get("_working_handoff") or {}
@@ -918,10 +916,12 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
                        "_delivery_effective_criteria", "_delivery_material_tool_indices"}},
         "acceptance": {}}, messages, trace, usage, seen)
-    # Retry lineage carries the remaining allowance, never a fresh grant or old money. A new ID keeps
-    # each failure row's own owner (its sources stay the predecessor's) and the captions its request had.
+    # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
+    saved = state.get("usage") or {}
+    if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
+        usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
-    if record := (state.get("usage") or {}).get(TIMEOUT_REPEAT_KEY):
+    if record := saved.get(TIMEOUT_REPEAT_KEY):
         source = str(handoff.get("source_task_id") or ctx.task_id)
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {
             row: {"task_id": source, **record[row]} for row in ("first", "repeat") if isinstance(record.get(row), dict)})}
@@ -929,7 +929,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
             usage.setdefault("_vision_caption_memo", dict(state["usage"].get("_vision_caption_memo") or {}))
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
     for key in OUTPUT_RECOVERY_KEYS:
-        if record := (state.get("usage") or {}).get(key):
+        if record := saved.get(key):
             usage[key] = dict(record)
     # Saved prose is evidence, never permission to skip today's finalization:
     # a restored attempt holds no seal of the interrupted one.

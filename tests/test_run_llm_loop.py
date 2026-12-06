@@ -598,7 +598,7 @@ def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_h
     """Audit 11.11, item 18: a parent finishing while a direct child still runs is told so once, at the door where
     the subagent handoff fires, inside that one message (one return, not two); its second finish is accepted, and
     the record keeps what an unfinished stop already wrote: the orphan note and a degraded execution."""
-    from ouroboros.loop import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.outcomes import derive_loop_outcome
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
     from ouroboros.tools.registry import ToolRegistry
@@ -621,7 +621,7 @@ def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_h
         emit_progress=lambda *_a, **_k: None, incoming_messages=queue.Queue(), task_id="parent1",
         drive_root=tmp_path)
 
-    notice = _pre_delivery_notice(tools, tmp_path, "parent1", trace, [])
+    notice = _pre_delivery_facts(tools, tmp_path, "parent1", trace, [])[0]
     assert sum("child1" in line for line in notice.splitlines()) == 1, "one line names the running child"
     assert result == "Partial: child1 is still running." and len(requests) == 2, "the second finish is accepted"
     [door] = [row for row in requests[1] if "[SUBAGENT_RESULTS" in str(row.get("content") or "")]
@@ -739,3 +739,27 @@ def test_subagent_handoff_reattaches_only_a_child_result_not_yet_handed(tmp_path
                       delegation_role="subagent", role="reviewer", result="second result, revised")
     again = _compute_subagent_handoff(tools, tmp_path, "parent1", "done")
     assert "child2" in again and "second result, revised" in again
+
+
+def test_concurrent_child_result_reads_keep_each_calls_own_handoff_evidence(tmp_path):
+    """Concurrent children publish candidates on their own call, never to a shared pending hash set."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools.control_task_results import _get_task_result
+    from ouroboros.tools.join_ledger import _child_result_sha256
+    from tests.test_native_task_wait import _child, _ctx, _published
+
+    ctx = _ctx(tmp_path)
+    for cid in ("kid-a", "kid-b"):
+        _child(tmp_path, cid, "completed", result=f"Report for {cid}")
+
+    def read(cid):
+        text, typed = _published(ctx, lambda: _get_task_result(ctx, cid))
+        sha = _child_result_sha256(load_effective_task_result(tmp_path, cid))
+        assert f"Report for {cid}" in text
+        assert typed.meta[WHOLE_CHILD_CANDIDATE] == f"{cid}:{sha}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(read, ("kid-a", "kid-b")))

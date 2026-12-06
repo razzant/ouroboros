@@ -123,6 +123,46 @@ def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory():
     assert "| Select text | `(no class)` | modules/chat_row_menu.js |" in text
 
 
+def test_inventory_lists_fixed_names_of_decorative_glyph_controls():
+    text = inv.build_ui_control_inventory()[0]
+    for label, classes, rel in (
+        ("More actions", "chat-plus-btn ui-hit-area", "modules/composer.js"),
+        ("Move fallback up", "btn btn-default", "modules/model_roles.js"),
+        ("Repeat", "btn btn-default btn-sm", "modules/chat_media.js"),
+        ("Photo actions", "btn btn-float btn-sm", "modules/chat_media.js"),
+        # A member of the shell's shared map (SHELL_ICONS) in a source that imports it.
+        ("New project", "nav-projects-add", "modules/pages.js"),
+        ("Move widget: drag or use arrow keys", "btn btn-ghost btn-sm widgets-card-drag", "modules/widgets.js"),
+        ("Close project thread", "shell-icon-control project-panel-close", "app.js"),
+    ):
+        assert f"| [icon] {label} | `{classes}` | {rel} |" in text
+
+
+def test_inventory_does_not_treat_interpolated_words_as_a_decorative_glyph():
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls("""
+        const label = isReady ? fluentIcon('copy') : subjectName;
+        const FIXED_MARK = fluentIcon('copy');
+        <button aria-label="Copy">${label}</button>
+        <button aria-label="Next">${other.label}</button>
+        <button aria-label="Next">${fluentIcon('copy') + subjectName}</button>
+        <button aria-label="${subjectName}" title="Next">${FIXED_MARK}</button>
+        <button aria-label="${escapeHtmlAttr(tr('button.copy', 'Copy'))}">${FIXED_MARK}</button>
+    """)
+    assert rows == [("[icon] Copy", "(no class)")]
+    assert interpolated == 4
+    # The shared map counts only where it is imported and only for its own members; a name said at run time stays so.
+    shared = """
+        <button aria-label="New project">${SHELL_ICONS.plus}</button>
+        <button aria-label="Next">${SHELL_ICONS.sparkle}</button>
+        <button aria-label="${name}">${SHELL_ICONS.back}</button>
+    """
+    imported = "import { SHELL_ICONS } from './page_icons.js';"
+    assert scan_controls(imported + shared) == ([("[icon] New project", "(no class)")], 2)
+    assert scan_controls(shared) == ([], 3)
+
+
 def test_row_menu_entries_are_listed_however_the_menu_is_built():
     """A row menu's [key, label, action] entry is the same control whether the menu appends it,
     unshifts it or splices it in at an index: the inventory lists all three. The push-only
@@ -187,6 +227,44 @@ def test_ui_control_scan_lists_fixed_text_and_only_counts_the_rest():
     ]
     # Run-time text, a nameless icon and a computed label are counted, not invented.
     assert interpolated == 3
+
+
+def test_ui_control_scan_reads_a_doors_drawn_sign_as_a_picture_after_fixed_words():
+    """A door's drawn sign (page_icons.js doorSignHtml) is a picture after its words: a door whose words are fixed is
+    listed by them, a literal or a translated literal's English (#4373 item 8 drew the sign where a typed › stood, and
+    the inventory had lost six doors as run-time text). Words built at run time stay counted, never invented."""
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        """
+        <button type="button" class="skills-read-more ui-hit-area" data-open>Read more${doorSignHtml()}</button>
+        <button type="button" class="consciousness-inline-link" data-edit>${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}</button>
+        <button type="button" class="consciousness-inline-link" data-all>${escapeHtml(fmt('All {n}', { n }))}${doorSignHtml()}</button>
+        """
+    )
+    assert rows == [("Read more", "skills-read-more ui-hit-area"), ("Edit in circle", "consciousness-inline-link")]
+    assert interpolated == 1, "words built at run time are counted, not invented"
+
+
+def test_ui_control_scan_names_a_shared_glyph_control_by_its_fixed_name():
+    """A control holding one of the shell's shared glyphs alone (page_icons.js SHELL_ICONS: the way out ×, the reader's
+    − and +) is icon-only: listed by its fixed accessible name, or a translated name's English, like an inline SVG
+    (#4373 item 7 put several Close and zoom controls on these glyphs, and the inventory had lost them as run-time
+    text). A name that is built at run time, or a glyph chosen at run time, stays counted, never invented."""
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        "import { SHELL_ICONS } from './page_icons.js';\n"
+        """
+        <button type="button" class="btn btn-default btn-glyph" data-zoom aria-label="Zoom out" title="Zoom out">${SHELL_ICONS.minus}</button>
+        <button type="button" class="btn btn-glyph" data-close aria-label="${escapeHtml(tr('places.close', 'Close'))}">${SHELL_ICONS.close}</button>
+        <button type="button" class="attach-remove" aria-label="Remove attachment ${escapeHtml(name)}">${SHELL_ICONS.close}</button>
+        <button type="button" class="btn">${SHELL_ICONS[glyph]}</button>
+        <button type="button" class="btn">${SHELL_ICONS.plus}</button>
+        """
+    )
+    assert rows == [("[icon] Zoom out", "btn btn-default btn-glyph"), ("[icon] Close", "btn btn-glyph")]
+    assert interpolated == 3, "a computed name, a computed glyph and a nameless glyph are counted, not invented"
 
 
 def test_ui_control_scan_lists_a_modules_own_button_factory_by_its_literal_calls():

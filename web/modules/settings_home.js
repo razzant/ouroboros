@@ -14,6 +14,7 @@ import { apiClient, fetchJson, withinRequestLifetime } from './api_client.js';
 import { confirmAndSendRestart, headerBudgetPresentation } from './chat_activity.js';
 import { routeSource, shortName } from './chat_model_routes.js';
 import { accountName, accountRows, claudexorStatus, facetReadState, familyLabel, READ_OK, STATUS_READ_LIFETIME_MS } from './claudexor_status_store.js';
+import { computersFromSettings } from './computers.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { PLACES_CHANGED_EVENT, normalizeConsciousness, parseRoster } from './consciousness_api.js';
 import { headlineView } from './consciousness_dashboard.js';
@@ -180,7 +181,7 @@ function updateWords(update) {
 }
 
 const START_WORDS = { on: 'Starts at sign-in', off: 'Starts by hand', other_copy: 'Another copy starts at sign-in', disabled_by_os: 'Start at sign-in is off in the system' };
-/** This computer: how it starts where the host says so (the desktop app); on a host that does not (a browser, a
+/** Host computer: how it starts where the host says so (the desktop app); on a host that does not (a browser, a
  *  server), who can open it, as the settings read reports what listens now. */
 function computerWords(autostart, settings) {
     if (START_WORDS[autostart?.state]) return fmt(START_WORDS[autostart.state]);
@@ -235,6 +236,11 @@ export function homeAnswers(facts = {}) {
     });
     const accountsAnswer = accountsWords(accounts, settings);
     if (accountsAnswer !== undefined) out.accounts = accountsAnswer;
+    // This Mac's built-in engine and the server engines saved beside it; their state is the page's own read.
+    say('engines', settings, (s) => {
+        const n = computersFromSettings(s)?.engines.length || 0;
+        return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
+    });
     const extensions = extensionsWords(skills, tools);
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
@@ -252,10 +258,11 @@ export function homeAnswers(facts = {}) {
 const fold = (text) => String(text ?? '').normalize('NFKC').toLocaleLowerCase().trim();
 
 /** Everything search can find, each with the words it answers to: the home's rows and the doors to pages no home row
- *  opens, every settings row (its name, meta, aliases, keys and its page's title) and the forms skills registered. */
+ *  opens, every settings row (its name, meta, aliases, keys and its page's title, a title the page had included) and
+ *  the forms skills registered. */
 export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
     const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: '', to: row.to, row: '', glyph: row.glyph,
-        words: [row.name, ...(row.aliases || [])] }));
+        words: [row.name, ...(row.was || []), ...(row.aliases || [])] }));
     // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
     const extensions = { installed: 'Skills', tools: 'MCP servers', sources: 'Sources' };
     for (const row of [...rows, ...handWritten]) {
@@ -263,7 +270,7 @@ export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = 
         const where = first ? `Extensions › ${row.page === first ? extensions[first] : `${extensions[first]} › ${title(row.page)}`}` : title(row.page);
         entries.push({ id: row.id, name: row.name || row.id, where, to: first ? `skills:${row.page}` : row.page, row: row.id,
             glyph: first ? (first === 'tools' ? 'plug' : 'skills') : home.find((door) => door.to === String(row.page).split('/')[0])?.glyph || 'settings',
-            words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where] });
+            words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where, ...(home.find((door) => door.to === row.page)?.was || [])] });
     }
     for (const form of forms) {
         for (const section of form.sections) {
@@ -425,7 +432,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
                     <span class="settings-door-answer section-row-answer" data-overview-answer></span></span>
                 <span class="settings-door-end section-row-end" aria-hidden="true"></span></button>
         </div>
-        <label class="settings-search">${SHELL_ICONS.search}<input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings"></label>
+        <label class="settings-search ui-search">${SHELL_ICONS.search}<input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings"></label>
         <div class="settings-home-list section-list" data-settings-list>${homeGroupsHtml()}</div>
     </div>`;
     const find = (selector) => root.querySelector(selector);

@@ -18,6 +18,9 @@ def world(tmp_path: pathlib.Path, **kwargs: Any) -> Tuple[Any, Any, Dict[str, in
     from tests.test_cache_optimization import _make_env_and_memory
 
     env, memory = _make_env_and_memory(tmp_path)
+    settings_file = memory.drive_root / "settings.json"
+    if not settings_file.exists():
+        settings_file.write_text("{}", encoding="utf-8")
     return env, memory, shared.world(memory.drive_root, activate=False, **kwargs)
 
 

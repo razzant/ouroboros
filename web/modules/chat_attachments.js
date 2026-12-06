@@ -14,13 +14,15 @@ import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { fmt, tr } from './i18n.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { documentReaderKind } from './document_reader.js';
+import { SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
 
 // At most this many `[Attached file: …]` lines ride the message text.
 export const ATTACHMENT_PREVIEW_COUNT = 25;
 const KINDS = new Set(['image', 'video', 'audio', 'file']);
 const DELIVERY_FAILURES = new Set(['too_large', 'download_failed']);
 const UPLOAD_URL_RE = /^\/api\/files\/download\?upload=[0-9a-f]{32}_[^&#\s]+$/;
-const FILE_GLYPH = '<span class="chat-file-glyph" aria-hidden="true">▤</span>';
+const FILE_GLYPH = `<span class="chat-file-glyph" aria-hidden="true">${fileIcon(24)}</span>`;
+const FILE_MORE = `<span class="chat-file-more" aria-hidden="true">${fluentIcon('more-horizontal', 16, 'regular')}</span>`;
 
 /** The generated text tail naming attachments, exactly as the composer sends it. */
 export function attachmentTail(names) {
@@ -147,7 +149,7 @@ function cardHtml(view, atoms, note = '') {
                 <span class="chat-file-name" title="${escapeHtmlAttr(view.name)}">${escapeHtml(view.name)}</span>
                 <span class="chat-file-meta">${escapeHtml(meta)}</span>
             </span>
-            ${kind ? atoms.readLabelHtml(kind) : view.available ? '<span class="chat-file-more" aria-hidden="true">•••</span>' : ''}
+            ${kind ? atoms.readLabelHtml(kind) : view.available ? FILE_MORE : ''}
         </button>
     </div>`;
 }
@@ -249,8 +251,9 @@ async function degrade(atoms, block, node, view) {
 }
 
 /**
- * The composer's staged attachments: badges with a thumbnail for each image,
- * upload on Send, and the one owner of their object URLs — created once when a
+ * The composer's staged attachments: badges with a thumbnail for each image, each
+ * removed by the shared × in its own round button (ui.css .ui-icon-button, named
+ * for its file), upload on Send, and the one owner of their object URLs — created once when a
  * file is staged, revoked when it is removed, sent or the composer is destroyed,
  * and kept across a failed send so the owner can retry.
  */
@@ -270,9 +273,9 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         preview.innerHTML = pending.map((item) => `
             <span class="attach-badge" data-attachment-id="${escapeHtmlAttr(item.id)}">
                 ${item.thumb ? `<img class="attach-thumb" src="${escapeHtmlAttr(item.thumb)}" alt="">`
-                    : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><polyline points="13 2 13 9 20 9"></polyline></svg>'}
+                    : fileIcon(14)}
                 <span class="attach-name" title="${escapeHtmlAttr(item.display_name)}">${escapeHtml(item.display_name)}</span>
-                <button class="attach-remove" type="button" title="Remove" aria-label="Remove attachment ${escapeHtmlAttr(item.display_name)}" data-attachment-remove="${escapeHtmlAttr(item.id)}" ${uploading ? 'disabled aria-disabled="true"' : ''}>×</button>
+                <button class="ui-icon-button attach-remove" type="button" title="Remove" aria-label="Remove attachment ${escapeHtmlAttr(item.display_name)}" data-attachment-remove="${escapeHtmlAttr(item.id)}" ${uploading ? 'disabled aria-disabled="true"' : ''}>${SHELL_ICONS.close}</button>
             </span>
         `).join('');
         preview.querySelectorAll('[data-attachment-remove]').forEach((button) => {

@@ -143,6 +143,16 @@ def last_stream_position(root: Any) -> int:
         return int(row["pos_base"]) + int(row["next_pos"]) - 1
 
 
+def joined_ranges(conn: sqlite3.Connection, upper: int) -> List[List[int]]:
+    """``[lower, upper)`` of every chat segment below ``upper`` that joined the chain at or past the cutover coordinate, in
+    the caller's read: its rows count in the live unit, numbered when they were stored (``dialogue_import._live_rows``),
+    so there alone a position does not follow its coordinate (a resumed import numbers them past later live rows)."""
+    joined = conn.execute("SELECT json_group_array(json_array(base, min(base + size, ?))) FROM import_ledger WHERE "
+                          "stream='chat' AND state='done' AND base<? AND base>=(SELECT cutover_seq FROM streams "
+                          "WHERE stream='chat')", (upper, upper)).fetchone()[0]
+    return json.loads(joined or "[]")
+
+
 def generation_row(root: Any, gen: str, offset: int) -> Optional[Row]:
     """The row a legacy consolidation cursor names: the ``offset``-th stream row counted from
     the first line of generation ``gen`` on, through the following generations

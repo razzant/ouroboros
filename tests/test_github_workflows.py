@@ -189,7 +189,7 @@ def test_run_log_missing_run_id_refusal_keeps_the_selected_repo_in_its_one_recov
 
 def test_list_kind_run_refusal_offers_the_same_repo_aware_recovery(fake, ctx):
     """list(kind='run') is not a list surface; its refusal offers the same one repo-aware REST recovery as the get
-    entry instead of a checks detour, whose gh run list --json attempt field the installed gh 2.45 cannot export."""
+    entry, the route that lists the run ids itself, instead of a checks detour."""
     fake()
 
     text = _read(ctx, "list", "run", repo="github.example/corp/secret")

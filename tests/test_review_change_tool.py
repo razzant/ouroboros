@@ -25,6 +25,7 @@ import pytest
 
 from ouroboros import review_ledger as rl
 from ouroboros import reviewer_slot_config as slots
+from ouroboros.review_projection import panel_observations
 from ouroboros.tools import commit_gate
 from ouroboros.tools import review_change as rc
 from ouroboros.tools.review_subject import ReviewSubjectSpec, review_retry_key, review_round_sha
@@ -105,6 +106,7 @@ class Wave:
     def __init__(self) -> None:
         self.calls: List[SimpleNamespace] = []
         self.failing: set = set()
+        self.reported_models: Dict[str, str] = {}
         self.status = "responded"
         self.last = SimpleNamespace()
 
@@ -124,6 +126,8 @@ class Wave:
                   "raw_text": f"{row.slot_id} {'+'.join(parts)} answer", "cost_usd": 0.01}
         if answered:
             answer["answers"] = answers
+            if row.slot_id in self.reported_models:
+                answer["usage"] = {"reported_model": self.reported_models[row.slot_id]}
         return answer
 
     def __call__(self, ctx: Any, commit_message: str, *, goal: str = "", scope: str = "", review_rebuttal: str = "",
@@ -146,6 +150,10 @@ class Wave:
             efforts={row.slot_id: row.effort for row in (*triad, *coupling)}, prompt=prompt, brief=brief))
         invoke_review_paid_stamp(ctx._review_paid_stamp)
         ctx._last_triad_raw_results = [self._answer(row, parts) for row, parts in seats]
+        # The substrate keeps the wave's own execution rows, each naming the model its seat ran on.
+        ran = "2026-10-07T00:00:01+00:00"
+        ctx._last_review_slot_executions = {row.slot_id: {"ts": ran, "effective": {"model": row.model}}
+                                            for row, _parts in seats}
         plan = [{"slot_id": row.slot_id, "model": row.model, "route": "api_chat", "effort": row.effort or "high",
                  "parts": list(parts), "retrieves": rl.PART_COUPLING in parts,
                  "brief_sha": _sha(brief) if rl.PART_COUPLING in parts else _sha(prompt)} for row, parts in seats]
@@ -582,10 +590,12 @@ def test_reviewer_effort_is_this_waves_order(h: Harness) -> None:
     assert h.wave.calls[-1].efforts == own
 
 
-def test_coupling_only_critics_answer_outside_the_quorum(h: Harness) -> None:
+@pytest.mark.parametrize("critic_model", ["vendor/reported-adviser", ""], ids=["named", "unnamed"])
+def test_coupling_only_critics_answer_outside_the_quorum(h: Harness, critic_model: str) -> None:
     pool = _pool()
     critic = pool[1]
     h.wave.failing = {critic}
+    h.wave.reported_models = {pool[0]: "vendor/reported-assigned", critic: critic_model}
     _stage(h.project, "a.py", "a = 1\n")
     result = h.run(subject="index", reviewers=[pool[0]], coupling_only=[critic], reason="extra eyes")
 
@@ -595,14 +605,21 @@ def test_coupling_only_critics_answer_outside_the_quorum(h: Harness) -> None:
     assert [f["seat_id"] for f in result["findings"]["additional_findings"]] == [critic]
     assert result["findings"]["critical_findings"] == [] and result["panel"]["additional"] == [critic]
     assert {row["seat_id"]: row["additional"] for row in result["rows"]} == {pool[0]: False, critic: True}
-    # NEW-W3: the FINAL record's panel block describes everyone who sat — one assigned seat,
-    # one added critic, two models — while the verdict and its quorum stay the assigned seat's.
+    # Both seats answered. Only reply metadata names a model; the configured and effective
+    # targets are still different even when the adviser answers without reporting a model.
     record = h.written[result["record_id"]]
-    models = {row["seat_id"]: row["observed_model"] for row in record["rows"]}
-    assert len(set(models.values())) == 2, "the fixture seats two different models"
+    rows = {row["seat_id"]: row for row in record["rows"]}
+    assert {sid: row["observed_model"] for sid, row in rows.items()} == {
+        pool[0]: "vendor/reported-assigned", critic: critic_model or rl.UNKNOWN}
+    assert len({row["effective"]["model"] for row in rows.values()}) == 2
     panel = record["panel"]
     assert (panel["seats"], panel["additional_seats"], panel["assigned"], panel["additional"]) == (1, 1, [pool[0]], [critic])
-    assert (panel["distinct_models"], panel["distinct_engines"], panel["single_model_panel"]) == (2, 2, False)
+    known, missing = (2, 0) if critic_model else (1, 1)
+    assert (panel["distinct_models"], panel["distinct_engines"], panel["single_model_panel"]) == (
+        known, 2, False if critic_model else rl.UNKNOWN)
+    _, answers = panel_observations(record)
+    assert answers == {"counted_answers": 1, "adviser_answers": 1,
+                       "known_answer_models": known, "unknown_answer_models": missing}
     assert record["verdict"]["quorum"]["assigned"] == 1 and record["verdict"]["quorum"]["required"] == 1
 
     _stage(h.project, "b.py", "b = 2\n")
@@ -770,6 +787,32 @@ def test_a_code_review_collected_by_its_reference_carries_the_works_allowance_at
     assert (collected["record_id"], collected["reused"], len(h.wave.calls)) == (paid["record_id"], True, 1), collected
     assert collected["code_review_allowance"] == paid["code_review_allowance"], collected.get("code_review_allowance")
     assert (collected["code_review_allowance"]["paid"], collected["code_review_allowance"]["checkout_paid"]) == (1, 1)
+
+
+def test_review_reference_projects_a_later_adviser_answer_from_the_retained_revision(h: Harness) -> None:
+    pool = _pool()
+    _stage(h.project, "a.py", "a = 1\n")
+    h.wave.reported_models = {pool[0]: "vendor/primary", pool[1]: "vendor/adviser"}
+    paid = h.run(subject="index", reviewers=[pool[0]], coupling_only=[pool[1]], reason="another view")
+
+    def later_answer(old):
+        # The late settlement writer updates the seat and cost but retains the panel's old counts.
+        old["panel"].update(distinct_models=2, observed_unknown_seats=0, single_model_panel=False)
+        # Legacy API labels in the additional row must never certify its answering model.
+        old["rows"][1].update(observed_model="vendor/legacy-price-label", reported_model="")
+        old["rows"][0].update(reported_model="vendor/late-primary")
+        return old
+
+    saved = rl.revise_record(h.drive, paid["record_id"], later_answer)
+    text = h.tool(review_reference=paid["review_reference"])
+    result = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+    assert result["revision"] == saved["revision"] and result["cost"] == {"usd": 0.0, "unknown": False}
+    assert {r["seat_id"]: r["observed_model"] for r in result["rows"]} == {pool[0]: "vendor/late-primary", pool[1]: "unknown"}
+    assert result["panel"]["distinct_models"] == 1 and result["panel"]["single_model_panel"] == "unknown"
+    assert result["panel_answers"] == {"counted_answers": 1, "adviser_answers": 1,
+                                       "known_answer_models": 1, "unknown_answer_models": 1}
+    assert result["aggregate"] == paid["aggregate"] and len(h.wave.calls) == 1
+    assert rl.load_record(h.drive, paid["record_id"])["rows"][1]["observed_model"] == "vendor/legacy-price-label"
 
 
 # --- The call surface ---------------------------------------------------------------------

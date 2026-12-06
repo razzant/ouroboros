@@ -53,15 +53,18 @@ def bundled_skills_dir() -> pathlib.Path:
     return pathlib.Path(REPO_DIR) / "skills"
 
 
-def builtin_trust() -> str:
+def builtin_trust(settings: Optional[Dict[str, Any]] = None) -> str:
     """The built-in source's trust: its row in the source list (while no list is saved, the derived row
-    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row)."""
+    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row). ``settings``:
+    a document the caller already read (strictly), so both answers come from that one read."""
     from ouroboros.config import get_trust_native_seeded_skills
-    from ouroboros.skill_sources import BUILTIN_ID, load_sources, source_by_id
+    from ouroboros.skill_sources import BUILTIN_ID, _flag, load_sources, source_by_id
 
-    row = source_by_id(load_sources(), BUILTIN_ID)
+    row = source_by_id(load_sources(settings), BUILTIN_ID)
     if row is not None:
         return str(row["trust"])
+    if settings is not None:
+        return "trusted" if _flag(settings, "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true") else "review"
     return "trusted" if get_trust_native_seeded_skills() else "review"
 
 
@@ -117,14 +120,14 @@ def _legacy_remote_line(drive: pathlib.Path, seed: pathlib.Path, target: pathlib
 
 def _write_record(drive_root: pathlib.Path, name: str, *, version: str, digest: str, base_digest: Optional[str],
                   turn_on_when_ready: bool, installed_by: str, reason: str = "", task_id: str = "",
-                  converted: bool = False) -> Dict[str, Any]:
+                  converted: bool = False, basis: str = "") -> Dict[str, Any]:
     from ouroboros.skill_install_record import write_install_record
 
     record: Dict[str, Any] = {
         "source": dict(BUILTIN_SOURCE),
         "entry": name,
         "release": {"version": version, "digest": digest, "path": f"skills/{name}"},
-        "basis": builtin_trust(),
+        "basis": basis or builtin_trust(),
         "official": True,  # the app's own bundled release, exactly as shipped
         "installed_by": installed_by,
         "turn_on_when_ready": bool(turn_on_when_ready),
@@ -207,7 +210,7 @@ def install_builtin_skill(
     legacy_remote = _legacy_remote_line(drive, seed, target)
     staging = pathlib.Path(tempfile.mkdtemp(prefix=f"{name}-", dir=str(staging_root)))
     try:
-        shutil.copytree(seed, staging / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(seed, staging / name, ignore=SHIPPED_IGNORE)
         (staging / name / SEED_MARKER).write_text(f"seeded_from={seed_root.name}\nsource=builtin\n{legacy_remote}",
                                                   encoding="utf-8")
         from ouroboros.marketplace.fetcher import land_staged_tree
@@ -245,7 +248,10 @@ def _changed_since_install(drive_root: pathlib.Path, name: str, target: pathlib.
     from ouroboros.skill_install_record import read_install_record
     from ouroboros.skill_loader import compute_content_hash
 
-    record = read_install_record(drive_root, name) or {}
+    record = read_install_record(drive_root, name)
+    if record is None and _reset_offer(drive_root):
+        return True  # a copy a Reset kept that no conversion proved (one discovery skipped, too) stays as it is
+    record = record or {}
     base = str(record.get("base_digest") or "")
     if not base:
         return True if record.get("modified") else None
@@ -253,6 +259,60 @@ def _changed_since_install(drive_root: pathlib.Path, name: str, target: pathlib.
         return compute_content_hash(target) != base
     except Exception:
         return True
+
+
+def _reset_offer(drive_root: pathlib.Path) -> bool:
+    """Whether a Reset's starter offer governs this root (its copies kept from before are not the app's yet)."""
+    from ouroboros.skill_starter import read_marker
+
+    try:
+        return bool(read_marker(pathlib.Path(drive_root)).get("reset_id"))
+    except Exception:  # noqa: BLE001 — unreadable: nothing proves a kept copy is the app's
+        return True
+
+
+SHIPPED_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")  # what a built-in landing never copies
+
+
+def not_shipped(rel: str) -> bool:
+    """Whether a built-in landing leaves the bundled path ``rel`` behind (``SHIPPED_IGNORE`` matches a part of it)."""
+    return any(SHIPPED_IGNORE("", [part]) for part in pathlib.PurePosixPath(rel).parts)
+
+
+def bundled_release_digest(seed: pathlib.Path, manifest: Any = None) -> str:
+    """Release digest of a bundled built-in over the files its landing copies: the catalog, the expected release and
+    the landed copy name one set. With nothing left behind it is the ordinary digest; a manifest entry or script the
+    landing would not copy raises (a declaration is never left out of a digest)."""
+    from ouroboros.skill_discovery_reuse import declared_entries
+    from ouroboros.skill_identity import _payload_file_digests, release_declaration, release_digest_from_file_digests
+    from ouroboros.skill_loader import _iter_payload_files
+    from ouroboros.skill_source_catalog import read_manifest, tree_release_digest
+
+    manifest = manifest if manifest is not None else read_manifest(seed)
+    if manifest is None:
+        raise ValueError(f"{pathlib.Path(seed).name}: no readable SKILL.md or skill.json")
+    for rel in declared_entries(manifest.entry, manifest.scripts):
+        if not_shipped(rel):
+            raise ValueError(f"{pathlib.Path(seed).name}: declares {rel}, which a built-in landing does not copy")
+    root = pathlib.Path(seed).resolve()
+    walked = _iter_payload_files(root, manifest_entry=manifest.entry, manifest_scripts=manifest.scripts)
+    if not any(not_shipped(path.relative_to(root).as_posix()) for path in walked):
+        return tree_release_digest(seed, manifest)
+    pairs = _payload_file_digests(root, manifest_entry=manifest.entry, manifest_scripts=manifest.scripts)
+    return release_digest_from_file_digests([pair for pair in pairs if not not_shipped(pair[0])],
+                                            release_declaration(root, manifest))
+
+
+def bundled_release_match(seed: pathlib.Path, target: pathlib.Path) -> str:
+    """The bundled release digest when ``target`` holds exactly the app's bundled bytes of ``seed`` (its own
+    launcher note and dependency environment aside), else ""."""
+    from ouroboros.skill_source_install import _matches_retained_release
+
+    try:
+        digest = bundled_release_digest(seed)
+    except Exception:  # noqa: BLE001 — an unreadable bundle proves nothing
+        return ""
+    return digest if _matches_retained_release(seed, target, digest, bucket="native") else ""
 
 
 def reseed_changed_builtins(drive_root: pathlib.Path, *, seed_dir: Optional[pathlib.Path] = None,
@@ -367,9 +427,13 @@ def record_converted_builtin(drive_root: pathlib.Path, skill: Any, legacy: Any, 
     current bytes) become the installed release. A stale native-seed verdict proves local
     edits, so the unknown original is recorded and reseeding preserves the copy. Without
     that evidence the bundled release supplies the base at the same version; otherwise
-    the legacy version reseed still applies. Existing records are never rewritten.
+    the legacy version reseed still applies. After a Reset only a copy holding exactly the bundled bytes becomes
+    that release (built-in trust read strictly: an unreadable policy defers the conversion; never turned on here);
+    any other is recorded as modified. Existing
+    records are never rewritten.
     """
     from ouroboros.skill_install_record import read_install_record, write_install_record
+    from ouroboros.skill_starter import read_marker
     from ouroboros.skill_loader import compute_content_hash
     from ouroboros.utils import read_json_dict
     from ouroboros.skill_loader import skill_state_dir_path
@@ -379,15 +443,30 @@ def record_converted_builtin(drive_root: pathlib.Path, skill: Any, legacy: Any, 
     if read_install_record(pathlib.Path(drive_root), skill.name) is not None:
         return False
     review = read_json_dict(skill_state_dir_path(pathlib.Path(drive_root), skill.name) / "review.json") or {}
-    if review.get("review_profile") == "native_seed" and review.get("content_hash") not in set(legacy or ()):
+    stale = review.get("review_profile") == "native_seed" and review.get("content_hash") not in set(legacy or ())
+    reset = bool(read_marker(drive_root).get("reset_id"))
+    seed = pathlib.Path(seed_dir or bundled_skills_dir()) / skill.name
+    if reset and _is_seed(seed) and (digest := bundled_release_match(seed, pathlib.Path(skill.skill_dir))):
+        # The kept bytes are exactly the bundled release: it is the app's own copy under today's built-in trust, read
+        # strictly. An unreadable policy raises (``SettingsDocumentUnknown``): no record, and the conversion, which
+        # keeps no receipt while a skill failed, runs again at the next start.
+        from ouroboros.settings_integrity import skill_settings
+
+        trust = builtin_trust(skill_settings(strict=True))
+        _write_record(pathlib.Path(drive_root), skill.name, version=_version(seed), digest=digest, base_digest=digest,
+                      turn_on_when_ready=False, installed_by="ouroboros", converted=True, basis=trust)
+        return True
+    if stale or reset:
+        # A seed note surviving Reset gives neither a release identity nor authority over these bytes.
         write_install_record(pathlib.Path(drive_root), skill.name, {
             "source": dict(BUILTIN_SOURCE), "entry": skill.name, "basis": "review", "legacy": True,
             "release": {"version": str(skill.manifest.version or ""), "digest": ""}, "base_digest": "",
             "modified": True, "official": False, "installed_by": "ouroboros", "turn_on_when_ready": False,
             "converted_from": SEED_MARKER,
         })
-        log.warning("Built-in skill %s changed after native seeding; original unknown, installed files retained",
-                    skill.name)
+        if stale:
+            log.warning("Built-in skill %s changed after native seeding; original unknown, installed files retained",
+                        skill.name)
         return True
     covered = (str(review.get("review_profile") or "") == "native_seed"
                and str(review.get("content_hash") or "") in set(legacy or ()))
@@ -647,8 +726,10 @@ def _reconcile_bundle(drive: pathlib.Path, seed_root: pathlib.Path, repo: pathli
 
 __all__ = [
     "BUILTIN_SOURCE",
+    "SHIPPED_IGNORE",
     "applies_here",
     "builtin_trust",
+    "bundled_release_digest",
     "bundled_skills_dir",
     "ensure_builtin_skills",
     "install_builtin_skill",

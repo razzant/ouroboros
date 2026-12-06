@@ -181,8 +181,9 @@ test('the chip opens its Shade and switches nothing; the Shade reads the wakes o
         const toggle = shade.querySelector('.cx-toggle');
         assert.equal(toggle.textContent, 'Turn off');
         const doors = shade.querySelectorAll('.cx-door');
-        assert.deepEqual(doors.map((door) => [door.textContent, door.hidden]),
-            [['Dashboard ›', false], ['Costs ›', true], ['Evolution ›', true]], 'Costs › only while the allowance is the next step');
+        // Each door's words are its name and its sign is drawn after them, ↗: it leaves the Shade for a page of Dashboard.
+        assert.deepEqual(doors.map((door) => [door.textContent, door.hidden, door.querySelector('.ui-door-sign')?.hasAttribute('data-out')]),
+            [['Dashboard', false, true], ['Costs', true, true], ['Evolution', true, true]], 'Costs only while the allowance is the next step');
 
         toggle.click();
         await new Promise((resolve) => setTimeout(resolve, 0));  // the switch reads what it would change first
@@ -198,7 +199,7 @@ test('the chip opens its Shade and switches nothing; the Shade reads the wakes o
         status.update(answer({ status: 'disabled' }, { bg_consciousness_enabled: false, evolution_enabled: true }));
         assert.deepEqual([toggle.textContent, toggle.disabled], ['Turn on', false]);
         assert.equal(status.chip.querySelector('.cx-chip-word').textContent, 'Evolving');
-        assert.equal(doors[2].hidden, false, 'Evolution › while a campaign runs');
+        assert.equal(doors[2].hidden, false, 'Evolution while a campaign runs');
 
         // A door closes the Shade and opens its Dashboard tab.
         doors[2].parentElement.listeners.get('click')[0]({ target: { closest: () => doors[2] } });
@@ -224,7 +225,7 @@ test('the Costs door stands where its limit is the next step: under the Shade wh
         status.update(answer({ status: 'allowance_exhausted', detail: 'Daily allowance spent.' }));
         status.chip.click();
         await new Promise((resolve) => setTimeout(resolve, 0));
-        const costs = status.shade.querySelectorAll('.cx-door').find((door) => door.textContent === 'Costs ›');
+        const costs = status.shade.querySelectorAll('.cx-door').find((door) => door.textContent === 'Costs');
         const block = status.shade.querySelector('.cx-held');
         assert.deepEqual([costs.hidden, block.hidden], [false, true], 'new starts wait for the allowance: the Shade\'s own door');
         const held = { status: 'wake_paused', live_wake_task_id: 'w1', live_wake_held: true, position: 'Also on its own and in places',
@@ -328,14 +329,16 @@ test('the held wake\'s block offers exactly its work\'s controls on the shared t
         await new Promise((resolve) => setTimeout(resolve, 0));
         // The total budget holds it: raising that budget leads, and Resume stays pressable, neutral (the server refuses
         // honestly while nothing is left).
-        assert.deepEqual(actions(), ['Costs ›', 'Resume', 'Stop now', `door:${WAKE}`]);
-        assert.deepEqual([button('Costs ›').classList.contains('btn-primary'), button('Resume').classList.contains('btn-primary'),
+        assert.deepEqual(actions(), ['Costs', 'Resume', 'Stop now', `door:${WAKE}`]);
+        assert.deepEqual([button('Costs').classList.contains('btn-primary'), button('Resume').classList.contains('btn-primary'),
             button('Resume').classList.contains('btn-default'), button('Resume').disabled], [true, false, true, false]);
         assert.equal(button('Stop now').dataset.taskControlDirect, '1', 'its one action after the shared confirmation');
+        assert.equal(button('Costs').querySelector('.ui-door-sign')?.hasAttribute('data-out'), true,
+            'from the Shade, Costs is another section: its sign is ↗, drawn after its word');
         // Held at its allowance: Resume is the one primary, Costs follows the controls.
         status.update(heldBy('allowance'));
-        assert.deepEqual(actions(), ['Resume', 'Stop now', 'Costs ›', `door:${WAKE}`]);
-        assert.deepEqual([button('Resume').classList.contains('btn-primary'), button('Costs ›').classList.contains('btn-primary')],
+        assert.deepEqual(actions(), ['Resume', 'Stop now', 'Costs', `door:${WAKE}`]);
+        assert.deepEqual([button('Resume').classList.contains('btn-primary'), button('Costs').classList.contains('btn-primary')],
             [true, false]);
         // Only what the server offers: a Pause someone chose with a Stop alone, then nothing but the door, then no work at all.
         status.update(heldBy('owner', [OFFERED[1]]));
@@ -653,7 +656,7 @@ test('a passed deadline says the shared expired word and offers Close, without t
     const { env, status, block, button } = await openHeld(current);
     try {
         const said = () => [block.querySelector('.cx-held-word').textContent, block.querySelector('.cx-held-note').hidden,
-            block.querySelector('.cx-held-advice').hidden, Boolean(button('Costs ›'))];
+            block.querySelector('.cx-held-advice').hidden, Boolean(button('Costs'))];
         assert.deepEqual(said(), ['Paused', false, false, true], 'a current pause keeps its advice and the Costs lead');
         status.update({ ...heldBy('total_budget', [{ action: 'close', target: WAKE, close_expired: token }, OFFERED[1]]), ...budget });
         assert.deepEqual(said(), ['Deadline expired', true, true, false]);
@@ -678,14 +681,14 @@ test('the block says Resume\'s estimated room at an allowance and whether the to
         const byBudget = (accounting) => ({ ...heldBy('total_budget'), ...(accounting ? { accounting } : {}) });
         status.update(byBudget({ available: true, limit_usd: 62700, remaining_known_usd: 0 }));
         assert.equal(advice(), 'The total budget has nothing left now: raise it in Costs, then Resume.');
-        assert.deepEqual([button('Costs ›').classList.contains('btn-primary'), button('Resume').classList.contains('btn-primary')], [true, false]);
+        assert.deepEqual([button('Costs').classList.contains('btn-primary'), button('Resume').classList.contains('btn-primary')], [true, false]);
         status.update(byBudget({ available: true, limit_usd: 62700, remaining_known_usd: 2379.5 }));
         assert.equal(advice(), 'The total budget has $2,379 left now: Resume continues it.');
-        assert.deepEqual([button('Resume').classList.contains('btn-primary'), button('Costs ›').classList.contains('btn-primary')], [true, false]);
+        assert.deepEqual([button('Resume').classList.contains('btn-primary'), button('Costs').classList.contains('btn-primary')], [true, false]);
         assert.equal(status.shade.querySelector('.cx-held-actions').children[0], button('Resume'), 'Resume leads');
         status.update(byBudget(null));
         assert.equal(advice(), '', 'a body that does not say the budget claims neither');
-        assert.equal(button('Costs ›').classList.contains('btn-primary'), true, 'the decided default: Costs leads');
+        assert.equal(button('Costs').classList.contains('btn-primary'), true, 'the decided default: Costs leads');
         status.destroy();
     } finally {
         restoreDom(env.prior);

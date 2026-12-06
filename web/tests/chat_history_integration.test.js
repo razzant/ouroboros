@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
-import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY } from '../modules/chat_preview.js';
+import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 
 const TS = '2026-09-12T12:00:00.000Z';
@@ -1053,6 +1053,144 @@ test('only an admitted newest read writes the saved preview; ↓\'s latest page 
     assert.deepEqual(savedTexts(), ['Bounded newest']);
 });
 
+// One invariant for the saved text (#4549): it keeps exactly the rows this window's replay drew standing alone, as that
+// replay drew them (chat.js `cardRows`), so the next opening paints nothing a card holds as the conversation's: a child's
+// words (its lineage from its own row, a sibling or its parent's scheduling row) or a host row placed in its card.
+test('the saved text keeps exactly the bubbles replay drew: never a card\'s rows, always deliveries, notices and a lone incident', async (t) => {
+    const kid = (id, extra = {}) => ({ task_id: id, subagent_task_id: id, parent_task_id: 'root-1', root_task_id: 'root-1',
+        delegation_role: 'subagent', ...extra });
+    const photo = { system_type: 'photo', msg_type: 'photo', mime: 'image/png', caption: 'KID_A_PHOTO',
+        download_url: `/api/tasks/kid-a/artifacts/chat-media-${'a'.repeat(64)}.png` };
+    // A child's host incident is placed in its card (`card_row`); where the page has no such card it stands alone.
+    const incident = (id) => kid(id, { role: 'system', system_type: 'terminal_incident', card_row: 'timeline',
+        card_row_id: `final:${id}:terminal_incident` });
+    const rows = [
+        row('chat:1', 'OWNER_ASKS', { role: 'user' }),
+        // The parent's scheduling row names its child: the only lineage kid-s has on this page.
+        row('progress:2', 'kid-s scheduled', { ...kid('kid-s'), task_id: 'root-1', is_progress: true, subagent_event: 'scheduled',
+            history_position: { source: 'progress', offset: 2 } }),
+        row('chat:3', 'KID_S_ANSWER', { task_id: 'kid-s' }),
+        row('chat:4', 'KID_A_LINE', kid('kid-a', { system_type: 'proactive_message' })),
+        row('chat:5', 'KID_A_ANSWER', kid('kid-a', { task_terminal_status: 'completed' })),
+        row('chat:6', 'KID_U_WORDS', kid('kid-u', { parent_task_id: 'gone', task_phase: 'unfinished' })),
+        row('chat:7', 'KID_A_PHOTO', kid('kid-a', photo)),
+        row('chat:8', 'STEER_NOT_DELIVERED', { role: 'system', system_type: 'steer_not_delivered', task_id: 'kid-a' }),
+        row('chat:9', 'ROOT_ANSWER', { task_id: 'root-1', root_task_id: 'root-1', delegation_role: 'root',
+            task_terminal_status: 'completed' }),
+        row('chat:10', 'SYSTEM_NOTE', { role: 'system' }),
+        row('chat:11', 'KID_A_INCIDENT', incident('kid-a')),
+        row('chat:12', 'LONE_INCIDENT', incident('kid-elsewhere')),
+        // The owner's row naming a child's open task is the owner's, whatever phase that task lends its rows.
+        row('chat:13', 'OWNER_NAMES_KID', { role: 'user', task_id: 'kid-u', task_phase: 'unfinished' }),
+    ];
+    const f = fixture(t, page(rows));
+    await f.refresh();
+    // A delivered photo keeps its row's identity on its gallery item, inside its bubble.
+    const rowIds = (node) => [node.dataset?.historyId, ...(node.children || []).flatMap(rowIds)].filter(Boolean);
+    const drawn = f.bubbles().map((node) => rowIds(node)[0]).filter(Boolean).sort();
+    assert.deepEqual(drawn, ['chat:1', 'chat:10', 'chat:12', 'chat:13', 'chat:7', 'chat:8', 'chat:9'], 'the rest are in their cards');
+    assert.deepEqual(savedRows().map((item) => item.id).sort(), drawn, 'the saved text is exactly what was drawn');
+    assert.equal(walkCard(f.messages, 'kid-elsewhere'), null, 'the lone incident mints no card');
+    for (const id of ['kid-s', 'kid-a', 'kid-u']) assert.ok(walkCard(f.messages, id), `${id} has its card`);
+    // A child whose ending is not confirmed keeps its words in its card, never called done (#4549).
+    const unsure = walkCard(f.messages, 'kid-u');
+    assert.notEqual(unsure.dataset.finished, '1');
+    assert.notEqual(unsure.querySelector('[data-live-phase]')?.dataset.phase, 'done');
+    assert.equal(unsure.dataset.inert, '1');
+    assert.match(unsure.querySelector('[data-live-meta]')?.innerHTML || '', /Activity unconfirmed/);
+    unsure.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+    const walk = (node) => [node, ...(node.children || []).flatMap(walk)];
+    assert.deepEqual(walk(unsure).filter((node) => String(node.className || '').includes('chat-live-line'))
+        .map((node) => node.dataset.liveLineKey), ['history-chat-6'], 'its words are a line of its card');
+    assert.equal(unsure.parentNode, f.messages, 'shown alone: its parent has no evidence here');
+    assert.equal(walkCard(f.messages, 'gone'), null, 'and it mints no parent');
+});
+
+// #4549: a legacy report without lineage stands as a bubble until an older page sends it again with the lineage it
+// recovered, or teaches that lineage by another row (a pruned result: no read sends the report again). Its card takes it
+// then: one place in the feed, and none in the text another window paints before its own read: the older page forgets
+// that text, the next newest read writes it again.
+for (const [by, older] of [
+    ['its own row, sent again', (report, lineage) => [{ ...report, ...lineage, task_phase: 'unfinished' }]],
+    ['its parent\'s scheduling row', (report, lineage) => [row('progress:2', 'kid-1 scheduled', { ...lineage, task_id: 'root-1',
+        is_progress: true, subagent_event: 'scheduled', history_position: { source: 'progress', offset: 2 } })]],
+]) test(`a report whose lineage comes with ${by} leaves the feed and the saved text at once, alone`, async (t) => {
+    offScreen(t);
+    const lineage = { subagent_task_id: 'kid-1', parent_task_id: 'root-1', root_task_id: 'root-1', delegation_role: 'subagent' };
+    const report = row('chat:20', 'SAME WORDS', { task_id: 'kid-1', ts: '2026-09-12T12:00:01.000Z' });
+    const newest = page([report, row('chat:21', 'SAME WORDS', { ts: '2026-09-12T12:00:02.000Z' }),
+        row('chat:30', 'ROOT_DIGEST', { task_id: 'root-1', task_terminal_status: 'completed', ts: '2026-09-12T12:00:03.000Z' })],
+    'page:recent', 'page:older');
+    const f = fixture(t, newest, async () => page(older(report, lineage), 'page:older'));
+    await f.refresh();
+    const ids = () => f.bubbles().map((node) => node.dataset.historyId);
+    assert.deepEqual(ids(), ['chat:20', 'chat:21', 'chat:30']);
+    await f.clickOlder();
+    assert.ok(walkCard(f.messages, 'kid-1'), 'the child has its card');
+    assert.deepEqual(ids(), ['chat:21', 'chat:30'], 'the report left the feed, the same words beside it did not');
+    assert.equal(localStorage.getItem(PREVIEW_ROOM), null, 'the older page that moved it writes no older text');
+    await f.refresh(newest);
+    assert.deepEqual(ids(), ['chat:21', 'chat:30']);
+    assert.deepEqual(savedRows().map((item) => item.id), ['chat:21', 'chat:30'], 'and the saved text, by its id alone');
+});
+
+test('a held report an older page\'s scheduling row proves a child\'s stays, already out of the saved text (#4549)', async (t) => {
+    const lineage = { subagent_task_id: 'kid-1', parent_task_id: 'root-1', root_task_id: 'root-1', delegation_role: 'subagent' };
+    const report = row('chat:20', 'LEGACY_REPORT', { task_id: 'kid-1' });
+    const newest = page([report, row('chat:30', 'ROOT_DIGEST', { task_id: 'root-1', task_terminal_status: 'completed' })],
+        'page:recent', 'page:older');
+    const f = fixture(t, newest, async () => page([row('progress:2', 'kid-1 scheduled', { ...lineage, task_id: 'root-1',
+        is_progress: true, subagent_event: 'scheduled', history_position: { source: 'progress', offset: 2 } })], 'page:older'));
+    await f.refresh();
+    await f.clickOlder();  // on screen: the reader keeps it
+    assert.deepEqual(f.bubbles().map((node) => node.dataset.historyId), ['chat:20', 'chat:30']);
+    assert.equal(localStorage.getItem(PREVIEW_ROOM), null, 'another window paints no copy of it');
+    assert.ok(walkCard(f.messages, 'kid-1'), 'its card waits for it');
+});
+
+// The parent's control (R5, Neon): a known child's row that stays standing alone, a question here, is no row replay
+// moves. A second read updates it where it is, on screen or off, and neither holds it back nor draws it again.
+test('a known child\'s question is updated in its own node by every read, on screen or off (#4549)', async (t) => {
+    const lineage = { subagent_task_id: 'kid-q', parent_task_id: 'root-1', root_task_id: 'root-1', delegation_role: 'subagent' };
+    const quiz = (extra) => ({ quiz_id: 'q-60', state: 'answered', answered_index: 0, ...extra });
+    const rows = (extra = {}) => page([
+        row('chat:50', 'KID_REPORT', { task_id: 'kid-q', ...lineage, task_terminal_status: 'completed' }),
+        row('chat:60', 'Merge now?', { msg_type: 'quiz', task_id: 'kid-q', ...lineage,
+            quiz: { ...quiz(extra), options: [{ label: 'Yes' }, { label: 'No' }] } }),
+        { role: 'system', text: '', is_progress: false, system_type: 'quiz_answer', task_id: 'kid-q', ts: TS, quiz: quiz(extra) },
+    ]);
+    const owed = { kind: 'answer', state: 'owed' };
+    const f = fixture(t, rows({ question_delivery: owed }));
+    await f.refresh();
+    const cardOf = () => f.messages.children.flatMap((node) => node.children || [])
+        .find((node) => node.classList?.contains('chat-quiz-card') && node.dataset.quizId === 'q-60');
+    const card = cardOf();
+    const status = () => cardOf().querySelector('.chat-quiz-status-text').textContent;
+    assert.equal(status(), 'Answer recorded · delivery pending');
+    await f.refresh(rows());  // on screen
+    assert.equal(cardOf(), card, 'the same node');
+    assert.equal(status(), 'You answered', 'updated by the read, not held back');
+    offScreen(t);
+    await f.refresh(rows({ question_delivery: owed }));
+    assert.equal(cardOf(), card, 'off screen too: never released and drawn again');
+    assert.equal(status(), 'Answer recorded · delivery pending');
+});
+
+test('a selected report stays where it is until it can move, already out of the saved text', async (t) => {
+    const lineage = { subagent_task_id: 'kid-1', parent_task_id: 'root-1', root_task_id: 'root-1', delegation_role: 'subagent' };
+    const report = row('chat:20', 'LEGACY_REPORT', { task_id: 'kid-1' });
+    const newest = page([report, row('chat:30', 'ROOT_DIGEST', { task_id: 'root-1', task_terminal_status: 'completed' })],
+        'page:recent', 'page:older');
+    const f = fixture(t, newest, async () => page([{ ...report, ...lineage, task_phase: 'unfinished' }], 'page:older'));
+    await f.refresh();
+    await f.clickOlder();  // on screen: the reader keeps it
+    assert.deepEqual(f.bubbles().map((node) => node.dataset.historyId), ['chat:20', 'chat:30']);
+    assert.equal(localStorage.getItem(PREVIEW_ROOM), null, 'another window paints no copy of it');
+    await f.refresh(newest);
+    assert.deepEqual(f.bubbles().map((node) => node.dataset.historyId), ['chat:20', 'chat:30'], 'still held here');
+    assert.deepEqual(savedRows().map((item) => item.id), ['chat:30'], 'the next newest read saves the digest alone');
+});
+
 test('a newest read answered after its room left writes nothing', async (t) => {
     const f = fixture(t, page([row('chat:100', 'Read while shown')]));
     await f.refresh();
@@ -1069,8 +1207,8 @@ test('a newest read answered after its room left writes nothing', async (t) => {
 });
 
 const seedPreview = (rows) => () => {
-    localStorage.setItem(PREVIEW_KEY, '{"v":3}');
-    localStorage.setItem(PREVIEW_ROOM, JSON.stringify({ read: 1, rows }));
+    localStorage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+    localStorage.setItem(PREVIEW_ROOM, JSON.stringify({ read: 1, ...JSON.parse(PREVIEW_RECORD), rows }));
 };
 const SAVED_ROWS = [{ id: 'chat:5', role: 'user', text: 'Saved question', speaker: 'You' },
     { id: 'chat:6', role: 'assistant', text: 'Saved <b>answer</b>\nsecond line', speaker: 'Ouroboros' }];

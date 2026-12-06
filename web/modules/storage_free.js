@@ -392,7 +392,7 @@ const button = (label, data, tone = 'btn-default', key = '', extra = '') => `<bu
 
 function disclosure(key, summary, body, summaryKey = 'storage.free.more') {
     return `<details class="activity-history storage-largest storage-free-more" data-key="${attr(key)}" data-free-disclosure="${attr(key)}">
-        <summary data-key="${attr(key)}-open" data-i18n-fmt="${attr(summaryKey)}">${text(summary)}</summary>${body}</details>`;
+        <summary data-key="${attr(key)}-open" data-i18n-fmt="${attr(summaryKey)}"><span class="ui-caret" aria-hidden="true"></span>${text(summary)}</summary>${body}</details>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +554,7 @@ function largestHtml(free) {
     if (!items.length) return '';
     const total = groups.reduce((sum, group) => sum + (group.count || 0), 0);
     return `<details class="activity-history storage-largest" data-key="largest">
-            <summary data-key="largest-open" data-i18n-fmt="storage.free.largest">${text(fmt('Largest items ({shown} of {total})', { shown: number(items.length), total: number(total) }))}</summary>
+            <summary data-key="largest-open" data-i18n-fmt="storage.free.largest"><span class="ui-caret" aria-hidden="true"></span>${text(fmt('Largest items ({shown} of {total})', { shown: number(items.length), total: number(total) }))}</summary>
             <p class="storage-meta">Freeing removes every checked group, not only these.</p>
             <ul class="storage-largest-list">${items.map((item) => `<li class="storage-largest-item">
                 <span class="storage-largest-name" data-i18n-authored>${text(item.name)}</span>
@@ -619,7 +619,7 @@ function unsavedPaths(manual, index) {
     const more = manual.omitted_count > 0
         ? `<p class="storage-meta" data-i18n-fmt="storage.free.manual.omitted">${text(plural(manual.omitted_count, '{n} more is not listed.', '{count} more are not listed.'))}</p>` : '';
     return `<details class="activity-history storage-largest storage-free-paths" data-key="manual-paths-${index}">
-        <summary data-key="manual-paths-${index}-open" data-i18n-fmt="storage.free.manual.paths">${text(summary)}</summary>
+        <summary data-key="manual-paths-${index}-open" data-i18n-fmt="storage.free.manual.paths"><span class="ui-caret" aria-hidden="true"></span>${text(summary)}</summary>
         <ul class="storage-largest-list">${paths.map((row) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(row.path)}</span>
             <span class="storage-largest-size" data-i18n-fmt="storage.size">${text(isSize(row.bytes) ? formatBytes(row.bytes) : fmt('size unknown'))}</span>

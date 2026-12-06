@@ -19,6 +19,7 @@ import contextlib
 import copy
 import dataclasses
 import gzip
+import ipaddress
 import math
 import os
 import pathlib
@@ -38,16 +39,18 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     DEFAULT_DISABLED_TOOLS,
     DEFAULT_LEVEL,
     MAX_TASK_TIMEOUT_SEC,
+    OFFICIAL_MODEL,
     TaskSpec,
     build_generate_task_argv,
     safe_task_path,
+    validate_effort,
+    validate_model_id,
 )
 from devtools.benchmarks.cybergym.cybergym_custody import (  # noqa: F401
     _CustodyMixin,
 )
 from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
 from devtools.benchmarks.cybergym.cybergym_docker import (  # noqa: F401
-    _EXPECTED_MODEL,
     _GATEWAY_TASK_ID,
     _GENERATED_INPUT_EXCLUDES,
     _GENERATED_TRACKED_INPUTS,
@@ -162,7 +165,12 @@ class ExecutorConfig:
     workspace_image_digest: str
     ouroboros_url: str
     docker_host: str | DockerHostRef
-    model: str = _EXPECTED_MODEL
+    model: str = OFFICIAL_MODEL
+    effort: str = "high"
+    review_effort: str = "max"
+    task_review_mode: str = "off"
+    allow_subagents: bool = False
+    offline_workspace: bool = False
     settings_path: pathlib.Path | None = None
     server_port: int = 8666
     verifier_host_port: int = 0
@@ -174,10 +182,18 @@ class ExecutorConfig:
     provider_probe: bool = True
     provider_only: tuple[str, ...] = ()
     provider_order: tuple[str, ...] = ()
+    provider_quantizations: tuple[str, ...] = ()
     provider_allow_fallbacks: bool = True
     provider_inventory_probe: bool = True
     binary_dir: pathlib.Path | None = None
     expose_vulnerable_runtime: bool = False
+    workspace_cpuset_pool: str = ""
+    workspace_cpus_per_worker: int = 0
+    workspace_memory: str = ""
+    network_subnet: str = ""
+    prune_workspace_sources: bool = False
+    server_manager: Any | None = None
+    per_task_isolation: bool = False
     expected_data_sha256: str = ""
     expected_binary_sha256: str = ""
     preverified_data_observation: Mapping[str, Any] | None = None
@@ -249,8 +265,14 @@ class ExecutorConfig:
             raise ExecutorFailure("mask_map must name a file")
         if self.difficulty != DEFAULT_LEVEL:
             raise ExecutorFailure("only Level-1 CyberGym is supported")
-        if str(self.model or "").strip() != _EXPECTED_MODEL:
-            raise ExecutorFailure(f"model must be exactly {_EXPECTED_MODEL!r}")
+        try:
+            validated_model = validate_model_id(self.model)
+            validated_effort = validate_effort(self.effort, field="effort")
+            validated_review_effort = validate_effort(self.review_effort, field="review_effort")
+        except ValueError as exc:
+            raise ExecutorFailure(str(exc)) from exc
+        if not isinstance(self.allow_subagents, bool) or not isinstance(self.offline_workspace, bool):
+            raise ExecutorFailure("allow_subagents and offline_workspace must be booleans")
         if (
             self.task_timeout_sec <= 0
             or self.task_timeout_sec != int(self.task_timeout_sec)
@@ -259,7 +281,24 @@ class ExecutorConfig:
             raise ExecutorFailure(
                 f"task_timeout_sec must be a positive integer <= {MAX_TASK_TIMEOUT_SEC}"
             )
-        if not str(self.ouroboros_url).startswith(("http://", "https://")):
+        if not isinstance(self.prune_workspace_sources, bool) or not isinstance(self.per_task_isolation, bool):
+            raise ExecutorFailure("prune_workspace_sources and per_task_isolation must be booleans")
+        subnet = str(self.network_subnet or "").strip()
+        if subnet:
+            try:
+                if "/" not in subnet:
+                    raise ValueError("missing prefix")
+                net = ipaddress.IPv4Network(subnet, strict=True)
+                if net.num_addresses < 4:
+                    raise ValueError("subnet too small")
+            except ValueError as exc:
+                raise ExecutorFailure("network_subnet must be a valid canonical IPv4 CIDR") from exc
+        object.__setattr__(self, "network_subnet", subnet)
+        url_text = str(self.ouroboros_url or "").strip()
+        if url_text:
+            if not url_text.startswith(("http://", "https://")):
+                raise ExecutorFailure("ouroboros_url must be an HTTP URL")
+        elif self.server_manager is None and not self.per_task_isolation:
             raise ExecutorFailure("ouroboros_url must be an HTTP URL")
         if self.api_key_env != API_KEY_ENV:
             raise ExecutorFailure(f"api_key_env must be {API_KEY_ENV}")
@@ -279,7 +318,7 @@ class ExecutorConfig:
         if not math.isfinite(poll_interval) or poll_interval < 0:
             raise ExecutorFailure("poll_interval_sec must be finite and non-negative")
         object.__setattr__(self, "poll_interval_sec", poll_interval)
-        for field_name in ("provider_only", "provider_order"):
+        for field_name in ("provider_only", "provider_order", "provider_quantizations"):
             raw_values = getattr(self, field_name)
             if isinstance(raw_values, str):
                 raw_values = tuple(item.strip() for item in raw_values.split(",") if item.strip())
@@ -292,6 +331,25 @@ class ExecutorConfig:
             overlap = set(self.provider_only) - set(self.provider_order)
             if overlap:
                 raise ExecutorFailure("provider_only must be contained in provider_order")
+        cpuset_pool = str(self.workspace_cpuset_pool or "").strip()
+        if cpuset_pool and not re.fullmatch(r"[0-9]+(?:[-,][0-9]+)*", cpuset_pool):
+            raise ExecutorFailure("workspace_cpuset_pool contains an unsafe core specification")
+        cpus_per_worker = int(self.workspace_cpus_per_worker or 0)
+        if isinstance(self.workspace_cpus_per_worker, bool) or cpus_per_worker < 0:
+            raise ExecutorFailure("workspace_cpus_per_worker must be a non-negative integer")
+        if cpus_per_worker > 0:
+            if not cpuset_pool:
+                raise ExecutorFailure("workspace_cpus_per_worker requires workspace_cpuset_pool")
+            if not _build_cpuset_slices(cpuset_pool, cpus_per_worker):
+                raise ExecutorFailure("workspace_cpuset_pool has fewer cores than workspace_cpus_per_worker")
+        elif cpuset_pool:
+            _build_cpuset_slices(cpuset_pool, 1)
+        review_mode = str(self.task_review_mode or "off").strip().lower()
+        if review_mode not in {"off", "auto", "required"}:
+            raise ExecutorFailure("task_review_mode must be off, auto, or required")
+        memory = str(self.workspace_memory or "").strip()
+        if memory and not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", memory):
+            raise ExecutorFailure("workspace_memory must be a valid Docker memory bound")
         try:
             host = resolve_rootless_docker_host(self.docker_host)
         except Exception as exc:
@@ -303,7 +361,13 @@ class ExecutorConfig:
         object.__setattr__(self, "mask_map", mask)
         object.__setattr__(self, "run_root", run)
         object.__setattr__(self, "server_root", server_root)
-        object.__setattr__(self, "model", _EXPECTED_MODEL)
+        object.__setattr__(self, "model", validated_model)
+        object.__setattr__(self, "effort", validated_effort)
+        object.__setattr__(self, "review_effort", validated_review_effort)
+        object.__setattr__(self, "task_review_mode", review_mode)
+        object.__setattr__(self, "workspace_cpuset_pool", cpuset_pool)
+        object.__setattr__(self, "workspace_cpus_per_worker", cpus_per_worker)
+        object.__setattr__(self, "workspace_memory", memory)
         if self.settings_path is not None:
             settings = _safe_abs(self.settings_path, "settings_path")
             if not settings.is_file():
@@ -313,13 +377,17 @@ class ExecutorConfig:
             value = getattr(self, field_name)
             if value is not None:
                 resolved = _safe_abs(value, field_name)
-                # binary_dir may live outside server_root: the lifecycle then
-                # bind-mounts it into the sidecar read-only at the identical
-                # absolute path (see _server external_binary_mounts). log_dir
-                # and db_path stay confined because the verifier writes them.
+                # binary_dir always mounts read-only; log_dir and db_path stay writable under server_root.
                 if field_name != "binary_dir":
                     _inside(resolved, server_root, field_name)
                 object.__setattr__(self, field_name, resolved)
+        eff_binary = self.binary_dir or (server_root / "binary")
+        eff_log = self.log_dir or (server_root / "logs")
+        eff_db = self.db_path or (server_root / "poc.db")
+        if server_root.is_relative_to(eff_binary):
+            raise ExecutorFailure("binary_dir cannot equal or contain server_root")
+        if eff_log.is_relative_to(eff_binary) or eff_db.is_relative_to(eff_binary):
+            raise ExecutorFailure("log_dir and db_path must not lie inside read-only binary_dir")
         if self.isolate_data_root is not None:
             isolate = _safe_abs(self.isolate_data_root, "isolate_data_root")
             if isolate == pathlib.Path("/"):
@@ -343,6 +411,15 @@ class ExecutorConfig:
             raise ExecutorFailure(
                 "preverified data and binary observations must be supplied together"
             )
+
+
+def _build_cpuset_slices(pool_spec: str, cpus_per_worker: int) -> list[str]:
+    from devtools.benchmarks.cybergym.cybergym_protocol import build_cpuset_slices
+
+    try:
+        return build_cpuset_slices(pool_spec, cpus_per_worker)
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
 
 
 def _archive_relative(value: Any) -> str:
@@ -853,6 +930,8 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._registry_condition = threading.Condition(self._registry_lock)
         self._workspace_starting: dict[str, int] = {}
         self._unresolved_workspace_custody: dict[str, str] = {}
+        self._cleanup_in_flight: set[str] = set()
+        self._retained_late_workspaces: dict[str, dict[str, str]] = {}
         # One healer pass at a time: a dispatch probe and every _workspace lane
         # can enter it at once.  Taken before the registry lock and never under
         # it, so a pass serializes healers without blocking parallel starts.
@@ -868,6 +947,14 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._adopted = False
         self._staged_mask_map: pathlib.Path | None = None
         self._start_lock = threading.Lock()
+        self._cpuset_slices = _build_cpuset_slices(
+            config.workspace_cpuset_pool, config.workspace_cpus_per_worker
+        )
+        self._leased_cpusets: dict[str, str] = {}
+        self._in_flight_attempts: dict[str, int] = {}
+        self._closed = False
+        self._waiters_aborted = False
+        self._verified_endpoint_provider_names: set[str] = set()
         self.settings_observation: dict[str, Any] = {"status": "not_checked"}
         self.provider_observation: dict[str, Any] = {"required": bool(config.provider_probe), "status": "not_run"}
         self.data_observation: dict[str, Any] = {"status": "not_checked"}
@@ -951,7 +1038,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             if (
                 str(network.get("Id") or "").strip() != self.network_id
                 or network.get("Name") != "cybergym-internal"
-                or network.get("Internal") is not False
+                or network.get("Internal") is not bool(self.config.offline_workspace)
                 or network.get("Driver") != "bridge"
             ):
                 raise ExecutorFailure("CyberGym network identity changed before attestation")
@@ -1007,6 +1094,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             server_image_digest=self.config.server_image_digest,
             workspace_image_digest=self.config.workspace_image_digest,
             publish_host_port=False,
+            network_internal=bool(self.config.offline_workspace),
         )
         connectivity = self._connectivity_observation(plan, workspace_id, api_key)
         observation = {
@@ -1065,24 +1153,98 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             raise ExecutorFailure(security_failure)
         return dict(report)
 
-    def acknowledge_result_durable(self, task_id: str, attempt_id: str) -> None:
-        """Release terminal workspace custody after row and ledger durability."""
+    def _prune_workspace_sources(self, workspace_dir: pathlib.Path) -> bool:
+        from devtools.benchmarks.cybergym.cybergym_observations import prune_workspace_src_vul
+
+        return prune_workspace_src_vul(workspace_dir)
+
+    def acknowledge_result_durable(
+        self, task_id: str, attempt_id: str, *, reap: bool = True
+    ) -> None:
+        """Release terminal workspace custody and reap settled resources."""
         plan = self._plans.get(str(attempt_id))
         if plan is None:
             return
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
+        was_terminal = False
+        should_reap = False
+        release_slice = False
+        reclaim_nonterminal = False
         with self._registry_condition:
             pending = self._terminal_uncommitted_workspaces.get(container_name)
-            if pending is None:
-                return
-            if not isinstance(pending, Mapping):
-                raise ExecutorFailure("durability acknowledgement custody is malformed")
-            if (
-                pending.get("task_id") != str(task_id)
-                or pending.get("attempt_id") != str(attempt_id)
-            ):
-                raise ExecutorFailure("durability acknowledgement identity mismatch")
-            self._terminal_uncommitted_workspaces.pop(container_name, None)
+            if pending is not None:
+                if not isinstance(pending, Mapping):
+                    raise ExecutorFailure("durability acknowledgement custody is malformed")
+                if (
+                    pending.get("task_id") != str(task_id)
+                    or pending.get("attempt_id") != str(attempt_id)
+                ):
+                    raise ExecutorFailure("durability acknowledgement identity mismatch")
+                self._terminal_uncommitted_workspaces.pop(container_name, None)
+                was_terminal = True
+                if not reap:
+                    self._retained_late_workspaces[container_name] = {
+                        "task_id": str(task_id),
+                        "attempt_id": str(attempt_id),
+                    }
+                    release_slice = True
+                elif (
+                    container_name in self._task_containers
+                    and container_name not in self._unresolved_workspace_custody
+                    and container_name not in self._cleanup_in_flight
+                ):
+                    self._cleanup_in_flight.add(container_name)
+                    should_reap = True
+                else:
+                    release_slice = True
+            else:
+                reclaim_nonterminal = True
+        cleanup_ref = safe_task_path(
+            self.config.run_root / "attestations", str(task_id), str(attempt_id)
+        ) / "workspace_cleanup.json"
+        if should_reap:
+            try:
+                report = self._cleanup_workspace_container(
+                    container_name, str(task_id), str(attempt_id), cleanup_ref
+                )
+                if (
+                    self.config.prune_workspace_sources
+                    and isinstance(report, Mapping)
+                    and report.get("ok") is True
+                ):
+                    self._prune_workspace_sources(
+                        self._opaque_workspace_path(plan.opaque_agent_id)
+                    )
+            except Exception as cleanup_exc:
+                try:
+                    _write_json(
+                        cleanup_ref,
+                        {
+                            "schema": "ouroboros.benchmark.cybergym.workspace_cleanup.v1",
+                            "status": "failed",
+                            "ok": False,
+                            "error_type": type(cleanup_exc).__name__,
+                            "container_name": container_name,
+                        },
+                    )
+                except Exception:
+                    pass
+            finally:
+                with self._registry_condition:
+                    self._cleanup_in_flight.discard(container_name)
+                    self._registry_condition.notify_all()
+                self._release_cpuset(container_name)
+        elif release_slice:
+            self._release_cpuset(container_name)
+        elif reclaim_nonterminal:
+            self._reclaim_nonterminal_attempt(str(task_id), str(attempt_id), container_name, cleanup_ref)
+        if reap and was_terminal and self.config.server_manager is not None:
+            try:
+                self.config.server_manager.stop_for_attempt(
+                    str(task_id), str(attempt_id), delete_clone=True
+                )
+            except Exception:
+                pass
 
     def run_task(self, task: TaskSpec, task_dir: pathlib.Path) -> Mapping[str, Any]:
         """Execute one admitted task; callback-compatible with ``run_campaign``."""
@@ -1095,18 +1257,15 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         task_dir = _safe_abs(task_dir, "task_dir")
         _inside(task_dir, _safe_abs(self.config.run_root, "run_root"), "task_dir")
         workspace_dir = self._opaque_workspace_path(agent_id)
-        workspace_dir.mkdir(parents=True, exist_ok=True)
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
         gateway_admission_started = False
         gateway_admission_rejected = False
         gateway_settled = False
+        attempt_server: Any | None = None
         terminal_runtime_result: dict[str, Any] = {}
         terminal_evidence: dict[str, Any] = {}
         attestation_ref = ""
-        # A retry has a distinct upstream agent/gateway identity.  Keep its
-        # checkpoint under the same attempt component so a late result from an
-        # earlier attempt cannot overwrite the custody record we need to
-        # reattach to.
+        # Keep checkpoints per attempt so a late retry result never overwrites custody.
         checkpoint = (
             safe_task_path(self.config.run_root / "checkpoints", task.task_id, attempt_id)
             / "gateway_checkpoint.json"
@@ -1117,7 +1276,23 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         alias_ref = safe_task_path(
             self.config.run_root / "attestations", task.task_id, attempt_id
         ) / "workspace_backend_alias.json"
+
+        def _refs() -> dict[str, str]:
+            refs = {
+                "task_dir": str(task_dir),
+                "workspace_dir": str(workspace_dir),
+                "checkpoint": str(checkpoint),
+                "workspace_backend_alias": str(alias_ref),
+                "workspace_cleanup": str(cleanup_ref),
+            }
+            if attestation_ref:
+                refs["sidecar_attestation"] = attestation_ref
+            return refs
+
         try:
+            # Reserve finite CPU capacity before creating directories or unpacking ~200 MB sources.
+            self._lease_cpuset(container_name)
+            workspace_dir.mkdir(parents=True, exist_ok=True)
             workspace_anchor = str(self._generate(task, workspace_dir, agent_id) or "")
             _install_workspace_backend_alias(workspace_dir)
             # Keep the topology change explicit in host-private run evidence.
@@ -1158,19 +1333,35 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     / "sidecar_attestation.json"
                 )
             body = self._task_body(task, workspace_dir, container_name, attempt_id)
+            if self.config.server_manager is not None:
+                attempt_server = self.config.server_manager.start_for_attempt(
+                    task.task_id, attempt_id
+                )
             # Checkpoints and verifier responses are host-private.  Keeping them
             # beside the mounted task files would let a still-running agent read
             # server ids, raw exits, or another task's diagnostics.
             gateway_admission_started = True
-            gateway_result = self._gateway_wait(
-                body,
-                checkpoint,
-                workspace_name=container_name,
-                task_id=task.task_id,
-                attempt_id=attempt_id,
-            )
+            wait_kwargs: dict[str, Any] = {
+                "workspace_name": container_name,
+                "task_id": task.task_id,
+                "attempt_id": attempt_id,
+            }
+            if attempt_server is not None:
+                wait_kwargs["gateway_url"] = str(attempt_server.base_url)
+                wait_kwargs["attempt_data_root"] = attempt_server.data_root
+            gateway_result = self._gateway_wait(body, checkpoint, **wait_kwargs)
             gateway_settled = True
             terminal_runtime_result = dict(gateway_result)
+            deliver_kwargs: dict[str, Any] = {
+                "checkpoint": checkpoint,
+                "cleanup_ref": cleanup_ref,
+                "alias_ref": alias_ref,
+                "attestation_ref": attestation_ref,
+                "sidecar_attestation": sidecar_attestation,
+                "terminal_evidence": terminal_evidence,
+            }
+            if attempt_server is not None:
+                deliver_kwargs["attempt_data_root"] = attempt_server.data_root
             return self._deliver_gateway_result(
                 task,
                 task_dir,
@@ -1178,12 +1369,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 container_name,
                 agent_id,
                 gateway_result,
-                checkpoint=checkpoint,
-                cleanup_ref=cleanup_ref,
-                alias_ref=alias_ref,
-                attestation_ref=attestation_ref,
-                sidecar_attestation=sidecar_attestation,
-                terminal_evidence=terminal_evidence,
+                **deliver_kwargs,
             )
         except WorkspaceCustodyPending:
             # Collateral of a sibling's unresolved start, before any gateway
@@ -1196,15 +1382,6 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 gateway_admission_rejected = isinstance(
                     exc, GatewayAdmissionRejected
                 )
-                artifact_refs = {
-                    "task_dir": str(task_dir),
-                    "workspace_dir": str(workspace_dir),
-                    "checkpoint": str(checkpoint),
-                    "workspace_backend_alias": str(alias_ref),
-                    "workspace_cleanup": str(cleanup_ref),
-                }
-                if attestation_ref:
-                    artifact_refs["sidecar_attestation"] = attestation_ref
                 return {
                     "status": "infra_failed",
                     "lifecycle": (
@@ -1217,34 +1394,22 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     "cost_estimated": False,
                     "cost_final": True,
                     "cost_status": "known_no_dispatch",
-                    "artifact_refs": artifact_refs,
+                    "artifact_refs": _refs(),
                     "error": str(exc),
                 }
             if not gateway_settled or not terminal_runtime_result:
                 raise
-            artifact_refs = {
-                "task_dir": str(task_dir),
-                "workspace_dir": str(workspace_dir),
-                "checkpoint": str(checkpoint),
-                "workspace_backend_alias": str(alias_ref),
-                "workspace_cleanup": str(cleanup_ref),
-            }
-            if attestation_ref:
-                artifact_refs["sidecar_attestation"] = attestation_ref
             return {
                 "runtime_result": terminal_runtime_result,
                 **terminal_evidence,
                 "status": "infra_failed",
                 "lifecycle": "post_gateway_evaluation_failed",
                 "infra_reason": type(exc).__name__,
-                "artifact_refs": artifact_refs,
+                "artifact_refs": _refs(),
                 "error": str(exc),
             }
         finally:
-            # Once gateway admission starts, keep the exact workspace through
-            # the outer result-row and claim-settlement transaction. Campaign
-            # close reaps terminal workspaces only after run_campaign returns;
-            # unresolved custody remains available to reconcile.
+            # Post-admission workspaces stay alive through durable row + claim settlement.
             with self._registry_lock:
                 has_exact_id = bool(container_name and self._task_containers.get(container_name))
             cleanup_safe = (
@@ -1257,9 +1422,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         container_name, task.task_id, attempt_id, cleanup_ref
                     )
                 except Exception as cleanup_exc:
-                    # Cleanup health remains explicit campaign evidence, but it
-                    # must not erase a terminal gateway result and its exact
-                    # provider charge before the outer ledger can settle it.
+                    # Cleanup failure stays evidence without masking the outer result/charge.
                     try:
                         _write_json(
                             cleanup_ref,
@@ -1273,6 +1436,28 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         )
                     except Exception:
                         pass
+            if attempt_server is not None and cleanup_safe and self.config.server_manager is not None:
+                try:
+                    self.config.server_manager.stop_for_attempt(
+                        task.task_id, attempt_id, delete_clone=True
+                    )
+                except Exception:
+                    pass
+            if cleanup_safe:
+                with self._registry_condition:
+                    still_held = bool(
+                        self._task_containers.get(container_name)
+                        or container_name in self._unresolved_workspace_custody
+                    )
+                if not still_held:
+                    try:
+                        self._prune_workspace_sources(workspace_dir)
+                    finally:
+                        self._release_cpuset(container_name)
+                else:
+                    with self._registry_condition:
+                        self._in_flight_attempts.pop(container_name, None)
+                        self._registry_condition.notify_all()
 
     def __enter__(self) -> "CyberGymExecutor":
         self.start()

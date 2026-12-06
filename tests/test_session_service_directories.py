@@ -462,8 +462,9 @@ def test_new_start_replaces_missing_scratch_but_never_adopts_a_replacement(tmp_p
 
 
 @pytest.mark.parametrize("layout", ["direct", "headless", "nested"])
-def test_existing_drive_settlement_retires_only_its_short_scratch(tmp_path, layout):
+def test_existing_drive_settlement_retires_only_its_short_scratch(tmp_path, layout, request):
     from ouroboros import task_custody
+    from ouroboros.maintenance_jobs import HOLD_EXAMPLE_CHARS
     from tests._shared import retire_synthetic_retention
 
     data = tmp_path / "data"
@@ -484,11 +485,14 @@ def test_existing_drive_settlement_retires_only_its_short_scratch(tmp_path, layo
         destination.mkdir(parents=True)
         (retired / SESSION_SCRATCH_DIRNAME).rename(destination / SESSION_SCRATCH_DIRNAME)
     reason = "producer could not prove process exit"
-    test_environment.retain_tree(held.scratch, reason)
+    assert test_environment.retain_tree(held.scratch, reason)
+    request.addfinalizer(lambda: retire_synthetic_retention(held.scratch, reason))
     # The producer's retention is never deleted, and no longer holds the custodied drive in the trash.
     report = task_custody.remove_custody_trash(data)
     assert (report["removed"], report["stuck"]) == (1, {}) and [hold["class"] for hold in report["holds"]] == ["producer_retained"]
-    assert report["holds"][0]["example"].startswith(str(pathlib.Path(held.scratch).parent)) and report["holds"][0]["count"] == 1
+    example = f"{pathlib.Path(held.scratch).parent}: {reason}"
+    assert report["holds"][0]["example"] == example[:HOLD_EXAMPLE_CHARS]
+    assert report["holds"][0]["count"] == 1
     assert not retired.exists() and not pathlib.Path(first.scratch).exists()
     assert (pathlib.Path(held.scratch) / test_environment.RETENTION_MARKER).is_file()
     assert pathlib.Path(sibling.scratch).is_dir()

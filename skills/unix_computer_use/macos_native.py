@@ -49,7 +49,7 @@ import sys
 import time
 from collections import deque
 from ctypes import POINTER, Structure, byref, c_char_p, c_double, c_float, c_int32, c_long, c_size_t, c_ubyte, c_uint32, c_ulong, c_void_p, create_string_buffer
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 _AS_PATH = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
 _CF_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
@@ -88,13 +88,22 @@ class CGRect(Structure):
 # lsappinfo: fresh application facts without AppKit (format is Apple's CLI output, parsed loosely)
 # ----------------------------------------------------------------------------------------------
 
-def _sh(cmd: list[str], timeout: float = 5.0) -> tuple[int, str]:
-    """(exit code, stdout); a process that could not run answers (-1, '') so the caller renders an unknown."""
+def _sh(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    """(exit code, stdout, stderr); -1 with a diagnostic when no exit was read."""
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        return int(proc.returncode), proc.stdout or ""
-    except Exception:  # noqa: BLE001 - the caller renders an unknown
-        return -1, ""
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except Exception as exc:  # noqa: BLE001 - the caller renders an unknown
+        return -1, "", f"{type(exc).__name__}: {exc}"
+
+
+def _system_events_problem(rc: int, stderr: str) -> dict[str, str]:
+    """Name an osascript failure by process outcome and terminal code, never translated wording."""
+    if rc > 0 and re.search(r"\(-1743\)\s*\Z", stderr):
+        return {"reason": "automation_denied",
+                "error": "macOS refused Automation of System Events (-1743); this does not show whether a prompt appeared"}
+    return {"reason": "automation_outcome_unknown" if rc < 0 else "automation_failed",
+            "error": f"System Events Apple Event: {stderr.strip()[:200] or f'osascript exit {rc}'}"}
 
 
 def parse_info(text: str) -> dict[str, Any]:
@@ -113,11 +122,11 @@ def parse_info(text: str) -> dict[str, Any]:
 
 
 def front_app() -> dict[str, Any] | None:
-    _rc, asn_text = _sh([_LSAPPINFO, "front"])
+    _rc, asn_text, _err = _sh([_LSAPPINFO, "front"])
     asn = asn_text.strip()
     if not asn:
         return None
-    _rc, text = _sh([_LSAPPINFO, "info", "-only", "pid", "-only", "bundleid", "-only", "name", asn])
+    _rc, text, _err = _sh([_LSAPPINFO, "info", "-only", "pid", "-only", "bundleid", "-only", "name", asn])
     info = parse_info(text)
     return info if info.get("pid") else None
 
@@ -141,7 +150,7 @@ def parse_list(text: str) -> list[dict[str, Any]]:
 
 def running_apps() -> tuple[list[dict[str, Any]], str]:
     """(applications, error): an inventory that could not be read is an error, never an empty desktop."""
-    rc, text = _sh([_LSAPPINFO, "list"], timeout=8.0)
+    rc, text, _err = _sh([_LSAPPINFO, "list"], timeout=8.0)
     apps = parse_list(text)
     if rc != 0 or not text.strip():
         return apps, f"lsappinfo list gave no inventory (exit {rc})"
@@ -1350,13 +1359,8 @@ def _wait_front(pid: int, wait_ms: int) -> tuple[dict[str, Any] | None, int]:
     return front or None, int((time.monotonic() - t0) * 1000)
 
 
-def _activate_pid(ax: _AX, pid: int, wait_ms: int) -> tuple[str, dict[str, Any] | None, int]:
-    """Bring ``pid`` forward: each mechanism is accepted only after a fresh read shows the target in front;
-    an accepted-but-ignored request (macOS 14+ may ignore activation from a background process) falls through
-    to the next one. Returns (mechanism that worked or the last one tried, front read, waited_ms)."""
-    waited_total = 0
-    front: dict[str, Any] | None = None
-    tried = "none"
+def _activation_requests(ax: _AX, pid: int) -> Iterator[tuple[str, dict[str, str]]]:
+    """Submit one activation at a time; macOS can accept and ignore a background request."""
     if ax.AXIsProcessTrusted():
         app = ax.AXUIElementCreateApplication(pid)
         try:
@@ -1365,30 +1369,19 @@ def _activate_pid(ax: _AX, pid: int, wait_ms: int) -> tuple[str, dict[str, Any] 
         finally:
             ax.CFRelease(app)
         if accepted:
-            tried = "ax_frontmost"
-            front, waited = _wait_front(pid, wait_ms)
-            waited_total += waited
-            if front and front.get("pid") == pid:
-                return tried, front, waited_total
+            yield "ax_frontmost", {}
     try:
         from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication  # type: ignore
 
         running = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        accepted = running is not None and bool(running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
+        if running is not None and running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps):
+            yield "nsrunningapplication", {}
     except Exception:  # noqa: BLE001 - pyobjc absent or refused; the next mechanism follows
-        accepted = False
-    if accepted:
-        tried = "nsrunningapplication"
-        front, waited = _wait_front(pid, wait_ms)
-        waited_total += waited
-        if front and front.get("pid") == pid:
-            return tried, front, waited_total
-    # System Events needs the Automation grant for this helper's parent; macOS may show a one-time consent prompt.
-    _sh(["/usr/bin/osascript", "-e",
-         f'tell application "System Events" to set frontmost of (first process whose unix id is {int(pid)}) to true'], timeout=5)
-    tried = "system_events"
-    front, waited = _wait_front(pid, wait_ms)
-    return tried, front, waited_total + waited
+        pass
+    # This one request may display the native consent prompt.
+    rc, _, err = _sh(["/usr/bin/osascript", "-e",
+                      f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'])
+    yield "system_events", _system_events_problem(rc, err) if rc else {}
 
 
 def op_activate(query: str, wait_ms: int = 2000) -> dict[str, Any]:
@@ -1396,23 +1389,31 @@ def op_activate(query: str, wait_ms: int = 2000) -> dict[str, Any]:
     if not resolved["ok"]:
         return resolved
     target = resolved["candidates"][0]
-    before = front_app() or None
+    pid = int(target["pid"])
+    before = front_app()
     out: dict[str, Any] = {"ok": True, "target": target, "front_before": before}
-    if before and before.get("pid") == target["pid"]:
+    if before and before.get("pid") == pid:
         out.update({"activated": False, "already_front": True, "verified": True, "front": before, "waited_ms": 0})
         return out
-    method, front, waited = _activate_pid(_AX(), int(target["pid"]), int(wait_ms))
-    verified = bool(front and front.get("pid") == target["pid"])
-    # A switch is observed only when the front was read as another application before: with the before
-    # read unknown the target is verified in front, but whether anything changed is unknown.
-    activated: bool | None = (verified and before.get("pid") != target["pid"]) if before else (None if verified else False)
-    out.update({"activated": activated, "verified": verified, "method": method, "front": front or None, "waited_ms": waited})
+    waited = 0
+    for method, problem in _activation_requests(_AX(), pid):
+        front, delay = (front_app(), 0) if problem else _wait_front(pid, int(wait_ms))
+        waited += delay
+        verified = bool(front and front.get("pid") == pid)
+        if problem or verified:
+            break
+    out.update({"verified": verified, "method": method, "front": front, "waited_ms": waited})
+    if problem:
+        return {**out, "ok": False, **problem, "activated": None}
+    if front is None:
+        return {**out, "ok": False, "reason": "front_unread", "activated": None,
+                "error": "lsappinfo named no frontmost application after the switch"}
     if not verified:
-        out["ok"] = False
-        if front is None:
-            out.update({"reason": "front_unread", "activated": None, "error": "lsappinfo named no frontmost application after the switch"})
-        else:
-            out["reason"] = "not_frontmost_after_activate"
+        return {**out, "ok": False, "reason": "not_frontmost_after_activate", "activated": False}
+    # A switch requires a known different front before the request.
+    out["activated"] = True if before else None
+    if method == "system_events":
+        out["permissions_available"] = ["automation_system_events"]
     return out
 
 

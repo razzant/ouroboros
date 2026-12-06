@@ -17,6 +17,7 @@ from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 @pytest.mark.parametrize("action", ["hurry", "finalize", "stop_now"])
 def test_activity_direct_turn_reaches_shared_control_endpoint(direct_server_with_data, monkeypatch, action):
     from playwright.sync_api import sync_playwright
+    from ouroboros.queue_observation import load_queue_document
     from tests import fixtures_mock_llm
 
     monkeypatch.setattr(fixtures_mock_llm, "HOLD_SECONDS", 90)
@@ -67,7 +68,14 @@ def test_activity_direct_turn_reaches_shared_control_endpoint(direct_server_with
                 rows = {part: [q for q in queue[part] if (q.get("id") or q.get("task", {}).get("id")) == task_id]
                         for part in ("running", "pending")}
                 assert len(rows["running"]) == 1 and not rows["pending"], (rows, queue)
-                owner = rows["running"][0]["task"]["_execution_owner"]
+                # The list is a closed projection (#4789): it names the turn as a direct one; the execution
+                # owner's record (it carries the data root and the process) is read where the queue publishes
+                # it, in the queue document itself.
+                assert rows["running"][0]["task"].get("_is_direct_chat") is True, rows
+                published = [row for row in load_queue_document(direct_server_with_data["data_dir"]).get("running") or []
+                             if isinstance(row, dict) and row.get("id") == task_id]
+                assert len(published) == 1, published
+                owner = published[0]["task"]["_execution_owner"]
                 assert (owner["kind"], owner["lane"]) == ("direct", "conversation"), owner
                 page.click('[data-nav-page="dashboard"]')
                 page.click('[data-dashboard-tab="activity"]')

@@ -241,7 +241,7 @@ test('enabling asks the desktop app, not the browser, and the answer reaches Set
         extra: { request_native_notifications: () => { asked += 1; return { available: true, status: 'authorized', platform: 'macos' }; } },
     });
     fx.notifier.configure({ shell: { desktop: true, version: '7.7.0', native: { status: 'not_determined' } } });
-    assert.match(status.textContent, /off/);
+    assert.match(status.textContent, /^Off\. Turn it on/);
     await fx.notifier.setPref('enabled', true);
     assert.equal(asked, 1);
     assert.equal(fx.browserAsks(), 0);

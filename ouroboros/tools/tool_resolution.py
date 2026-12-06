@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING
 from ouroboros.process_interpreters import record_interpreter_resolution, resolve_process_python
 from ouroboros.shell_parse import VERIFY_RUN_KINDS, verify_run_kind
 
+from ouroboros.tools.arg_feedback import (
+    arg_name_hints,
+    missing_public_params,
+    shown_arg_name,
+)
 from ouroboros.tools.tool_result import ToolResult
 
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
@@ -504,16 +509,22 @@ def _normalize_tool_call_args(entry: "ToolEntry", args: dict[str, Any]) -> None:
         args.pop("root")
 
 
-def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any) -> str:
+def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any, registry: Any = None) -> str:
     """Normalize and validate only the model-visible builtin argument surface.
 
     This runs after capability/lineage availability checks but before path
     normalization, target selection, Python predispatch, or target-sensitive
     guards. Private dispatch carriers therefore cannot be supplied by the model
     and invalid public calls cannot trigger target work before rejection.
+    A refused key and a forgotten required field are explained HERE, before any
+    target is touched, in the names ``registry`` shows this caller (without one,
+    the entry's own); that view never changes what is accepted. The late
+    signature bind in the invocation gate keeps the generic message.
     """
 
+    supplied = {str(key) for key in args}  # normalization may move or drop a name the call did send
     _normalize_tool_call_args(entry, args)
+    supplied.update(str(key) for key in args)
     public_params = set(_entry_public_params(entry))
     # A handler may name a bounded set of execution-only parameters outside its
     # model-visible schema: a former wire shape, or another spelling with exactly one
@@ -527,19 +538,20 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
         if str(name)
     }
     accepted_params = public_params | hidden_legacy
-    if _entry_has_public_param_schema(entry) and any(key not in accepted_params for key in args):
-        return _format_tool_arg_error(
-            entry,
-            rejected=tuple(sorted(
-                str(key)
-                for key in args
-                if key not in accepted_params and not str(key).startswith("_")
-            )),
-        )
+    if _entry_has_public_param_schema(entry):
+        unknown = [str(key) for key in args if key not in accepted_params]
+        if unknown:
+            return _format_tool_arg_error(
+                entry,
+                rejected=tuple(unknown),
+                supplied=frozenset(supplied),
+                registry=registry,
+                args=args,
+            )
     try:
         inspect.signature(entry.handler).bind(object(), **args)
     except TypeError:
-        return _format_tool_arg_error(entry)
+        return _format_bind_failure(entry, args, registry)
     if entry.name == "verify_and_record":
         from ouroboros.tools.verify import verify_command_argument_error
 
@@ -841,19 +853,61 @@ def _binding_error_text(name: str, root: str, exc: Exception) -> str | ToolResul
     return text
 
 
-def _format_tool_arg_error(entry: "ToolEntry", *, rejected: tuple[str, ...] = ()) -> str:
-    params = _entry_public_params(entry)
+def _shown_parameters(entry: "ToolEntry", registry: Any) -> Dict[str, Any]:
+    """The ``parameters`` this caller is shown: the registry's projection for its profile, else the entry's own."""
+    schema = entry.schema if registry is None else registry._schema_for_entry(entry)["function"]
+    parameters = schema.get("parameters") if isinstance(schema, dict) else None
+    return parameters if isinstance(parameters, dict) else {}
+
+
+def _format_tool_arg_error(entry: "ToolEntry", *, rejected: tuple[str, ...] = (),
+                           supplied: frozenset[str] = frozenset(), registry: Any = None,
+                           args: Dict[str, Any] | None = None) -> str:
+    """The text of a refusal already made: it decides nothing and prints no argument value."""
+    shown = _shown_parameters(entry, registry)
+    properties = shown.get("properties")
+    params = [str(name) for name in properties] if isinstance(properties, dict) else _entry_public_params(entry)
     accepted = ", ".join(params) if params else "none"
-    # Naming the refused key is the actionable half of the repair hint; a
-    # signature-bind refusal cannot name one, and a PRIVATE dispatch carrier is
-    # never echoed back.
-    named = f"unsupported argument(s): {', '.join(rejected)}. " if rejected else ""
-    hint = (" Use cwd=system_repo or cwd=system_repo/subdir, not root."
-            if "root" in rejected and entry.name in {"run_command", "run_script", "start_service"} else "")
+    # ``rejected`` holds every refused key; only those safe to repeat are listed. The
+    # later invocation gate passes no keys, names or registry and gets the generic form.
+    listed = [text for name in sorted(rejected) if (text := shown_arg_name(name, params))]
+    # A slipped NAME is explained, never applied: the call stays the model's to make.
+    # Without the registry's catalog another tool's real parameter cannot be told
+    # from a slip, so nothing is guessed.
+    root_note = "root" in rejected and "cwd" in params and entry.name in {"run_command", "run_script", "start_service"}
+    hints: list[tuple[str, str]] = []
+    if rejected and registry is not None:
+        vocabulary = {name for other in registry._entries.values() for name in _entry_public_params(other)}
+        # The existing root guidance already points to cwd; a second key cannot unambiguously claim it.
+        hints = arg_name_hints(rejected, params, supplied=supplied | {"cwd"} if root_note else supplied,
+                               vocabulary=vocabulary)
+    guess = "".join(f"Did you mean '{candidate}' for '{slipped}'? " for slipped, candidate in hints)
+    renamed = {candidate for _, candidate in hints}  # a field this reply renames a key to is not also forgotten
+    # ``args`` is the refused call itself (the generic form has none): beside the refused keys the reply
+    # also names the required fields the call forgot, read from the projection above.
+    missing = ([name for name in missing_public_params(entry.handler, shown, args) if name not in renamed]
+               if args is not None else [])
+    named = ((f"unsupported argument(s): {', '.join(listed)}. " if listed else "")
+             + (f"missing required argument(s): {', '.join(missing)}. " if missing else ""))
+    hint = ""
+    if root_note:
+        hint = (" Use cwd=system_repo or cwd=system_repo/subdir, not root."
+                if len(rejected) == 1 and "cwd" not in supplied
+                else " Choose the working directory with cwd, not root.")
     return (
         f"⚠️ TOOL_ARG_ERROR ({entry.name}): invalid arguments for {entry.name}. "
-        f"{named}Accepted parameters: {accepted}.{hint}"
+        f"{named}{guess}Accepted parameters: {accepted}.{hint}"
     )
+
+
+def _format_bind_failure(entry: "ToolEntry", args: Dict[str, Any], registry: Any = None) -> str:
+    """The message for a call the handler's OWN signature refused.
+
+    Nothing here refuses on its own: the signature already did. The shown
+    schema only NAMES what the call forgot, and only for a field the handler
+    declares with no default. A call the signature accepts is never refused here.
+    """
+    return _format_tool_arg_error(entry, args=args, registry=registry)
 
 
 def _resolve_python_predispatch(

@@ -53,8 +53,9 @@ from ouroboros.request_wire_recovery import (
 
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
 from ouroboros._usage_response import (
-    cache_pricing_usage, cache_write_split, cache_write_total, malformed_token_counts, native_prompt_tokens,
-    observed_processing_mode, reported_price, text_token_counts,
+    _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
+    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
+    text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -262,25 +263,16 @@ class _AnthropicLaneMixin:
                     if target is not None else None
                 )
                 if assistant_blocks is None:
+                    from ouroboros.llm_messages import normalize_tool_call_arguments_object
+
                     assistant_blocks = self._anthropic_blocks_from_content(msg.get("content"))
                     for tool_call in msg.get("tool_calls") or []:
                         function = tool_call.get("function") or {}
-                        raw_args = function.get("arguments")
-                        parsed_args: Any = {}
-                        if isinstance(raw_args, str):
-                            try:
-                                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                            except Exception:
-                                parsed_args = {"raw": raw_args}
-                        elif raw_args is not None:
-                            parsed_args = raw_args
-                        if not isinstance(parsed_args, dict):
-                            parsed_args = {"value": parsed_args}
                         assistant_blocks.append({
                             "type": "tool_use",
                             "id": str(tool_call.get("id") or ""),
                             "name": str(function.get("name") or ""),
-                            "input": parsed_args,
+                            "input": normalize_tool_call_arguments_object(function.get("arguments")),
                         })
                 self._coalesce_anthropic_message(anthropic_messages, "assistant", assistant_blocks)
                 continue
@@ -392,6 +384,8 @@ class _AnthropicLaneMixin:
             "provider": "anthropic",
             "resolved_model": str(target.get("usage_model") or target.get("resolved_model") or ""),
         }
+        if (reported_model := _bounded_response_metadata_label(resp_dict.get("model"))) is not None:
+            usage["reported_model"] = reported_model  # the reply's own ``model``; ``resolved_model`` stays the priced target
         # The counters above keep their billing shape; events read what was REPORTED (#1578).
         usage[REPORTED_TOKENS_KEY] = anthropic_token_counts({**raw_usage, "cache_creation_input_tokens": reported_written})
         for key in ("speed", "service_tier", "processing"):
@@ -404,6 +398,8 @@ class _AnthropicLaneMixin:
             usage["prompt_cache_ttl"] = prompt_cache_ttl
         if write_split:
             usage["cache_write_tokens_by_ttl"] = write_split
+        if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
+            usage["wire_layout"] = dict(target["wire_layout"])
         amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
         if basis:
             usage["cost_basis"] = basis
@@ -455,6 +451,7 @@ class _AnthropicLaneMixin:
         stop_reason = resp_dict.get("stop_reason")
         if stop_reason:
             message["stop_reason"] = str(stop_reason)
+        preserve_round_finish(usage, message, present="stop_reason" in resp_dict, value=stop_reason)
         if isinstance(details := resp_dict.get("stop_details"), dict):  # a refusal's category and explanation: a call fact
             usage["stop_details"] = {key: details.get(key) for key in ("category", "explanation")}
         message = retain_native_assistant_content(message, content_blocks, target)
@@ -504,7 +501,9 @@ class _AnthropicLaneMixin:
         if remote_kwargs.get("stream"):
             payload["stream"] = True
         apply_processing_preference(target, payload)
-        self._cache_declared_system_context(source_messages, payload)
+        target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape
+        if layout := self._cache_declared_system_context(source_messages, payload):
+            target["wire_layout"] = layout
         return payload
 
     @request_wire_scoped
@@ -551,7 +550,14 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
+                single_send = single_physical_send_active()
+
                 def receive(sent):
+                    if single_send and 300 <= sent.status_code < 400:
+                        # The first request received a reply; it cannot be released as unsent.
+                        sent.close()
+                        raise requests.HTTPError(f"Model endpoint redirect not followed (HTTP {sent.status_code})",
+                                                 response=sent)
                     if sent.status_code >= 400:
                         body_preview = (sent.text or "")[:2000]
                         error = requests.HTTPError(
@@ -568,6 +574,7 @@ class _AnthropicLaneMixin:
                     from ouroboros.net_transport import requests_verify_kwargs
                     return receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)}, json=candidate,
                                           timeout=physical_dispatch_timeout(request_timeout),
+                                          **({"allow_redirects": False} if single_send else {}),
                                           **requests_verify_kwargs(),
                                           **({"stream": True} if candidate.get("stream") else {})))
 

@@ -144,6 +144,33 @@ def test_the_design_bible_is_charged_by_its_served_form_never_as_my_knowledge():
     assert "design bible" in line.split("my human's")[1].split(";")[0] and "design bible" not in line.split("my human's")[0].split("mine:")[-1]
 
 
+def test_the_world_map_is_charged_to_core_by_its_served_form_never_to_knowledge():
+    """WORLD rides the changing block after its declared head: whole or at its headings it is my core's by the form the
+    request carries, never knowledge or runtime facts. The expected tokens are counted by hand, ``(escaped characters + 5) // 4``."""
+    from ouroboros.section_floor import HostSection, rendered_texts
+
+    world = HostSection("world", "W" * 8_000, "H" * 40)
+    head = (HostSection("knowledge_index", "k" * 1_200),)
+    core = dataclasses.replace(_core(), dynamic_head_text="\n\n".join(head), dynamic_head_sections=head,
+                               dynamic_text=world.full_text, dynamic_sections=(world,))
+
+    def measure(addressed):  # as ``context_fit`` calls it: the texts as rendered and the same forms
+        return mf.max_room_fact(None, rendered_texts(core, addressed), (), story=100, fixed=4_000, schemas=500,
+                                window=100_000, reserve=1_000, work=2_000, ratio=1.0, allowance=5_000,
+                                addressed=addressed)
+
+    whole, headings = measure({}), measure({"world": world.operative_view})
+    parts = [dict(fact["parts"]) for fact in (whole, headings)]
+    # SYSTEM 13 characters, BIBLE 12, the stable block 8: 4 + 4 + 3; WORLD 2,001 whole, 11 at its headings
+    assert [part["core"] for part in parts] == [11 + 2_001, 11 + 11]
+    assert [part["knowledge"] for part in parts] == [301, 301]
+    assert [part["runtime facts"] for part in parts] == [0, 0]  # WORLD is core's, never the changing block's remainder
+    # What WORLD gave up at one fixed size is the remainder's: the split adds up and no need moves
+    assert [part["assignment"] for part in parts] == [1_187, 1_187 + 2_001 - 11]
+    assert [sum(part.values()) for part in parts] == [4_000 - 500] * 2
+    assert [(fact["zero_need"], fact["need"]) for fact in (whole, headings)] == [(7_000, 7_100)] * 2
+
+
 def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tmp_path, monkeypatch):
     core = _core(root=tmp_path)
     held = _fact(_start(core, 2_000_000, monkeypatch))

@@ -102,7 +102,17 @@ def test_readonly_source_permissions_do_not_prevent_exact_session_input(tmp_path
 
 
 def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_path, monkeypatch):
-    from ouroboros import artifacts, claudexor_daemon, delegate_custody, safety
+    """An input the host could not copy refuses the start before anything is recorded or sent, and the refusal says
+    its inputs were not prepared (``inputs_unprepared``), never its folder. A configured child whose first start is
+    so refused ends unrun at $0: its parent reads that its input files could not be prepared and no request to start
+    its model was sent, with the producer's own cause, never that its route cannot run, another model or a sign-in;
+    its trace and its card name that one cause."""
+    from types import SimpleNamespace
+
+    from ouroboros import artifacts, claudexor_daemon, delegate_custody, safety, subagent_bootstrap, subagent_runtime
+    from ouroboros.agent_dispatch import _blocked_executor_terminal
+    from ouroboros.project_dialogue import _completion_verdict
+    from ouroboros.subagent_dispatch_notes import _fill_executor_blocked_caps
     from ouroboros.tools.registry import ToolRegistry
 
     ctx = _payload_ctx(tmp_path, monkeypatch)
@@ -118,11 +128,139 @@ def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_pa
     monkeypatch.setattr(artifacts, "stream_artifact_file", unavailable)
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     registry.set_context(ctx)
-    result = json.loads(registry.execute("delegate_start", {
+    refused = registry.execute_result("delegate_start", {
         "subagent_id": "payload-session", "access": "readonly", "prompt": "Read notes.",
-    }))
+    })
+    result = json.loads(refused.text)
     assert result["reason"] == "readonly_inputs_unavailable" and result["definitely_unrun"] is True
+    assert "workspace_unprepared" not in result, "an input that could not be copied is its own cause, not the folder"
+    assert result["inputs_unprepared"] is True and "input verification failed" in result["detail"], result
     assert "request" not in seen and not delegate_custody.pending_invocations(ctx.drive_root)
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_k: refused)
+    monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives", lambda _selected: [{"subagent_id": "b"}])
+    child, task = SimpleNamespace(task_id="child"), {"configured_subagent": {"selected_subagent_id": "a"}}
+    assert subagent_bootstrap._pre_start_leaf(child, task, {}) == "", "a definite refusal: the child ends unrun"
+    assert task["subagent_availability"]["inputs_unprepared"] is True, "the producer's word rides the record"
+    cap_info = {}
+    _fill_executor_blocked_caps(child, cap_info, None, task)
+    text, usage, trace = _blocked_executor_terminal(cap_info, task)  # the child's own $0 terminal, its parent's read
+    assert text.startswith("⚠️ SUBAGENT_UNAVAILABLE: this subagent could not start: Ouroboros could not prepare its "
+                           "input files (readonly_inputs_unavailable), so no request to start its model was sent. "
+                           + result["detail"]), text
+    assert text.endswith("By itself this says nothing about whether its route is available or needs a new sign-in; "
+                         "this subagent can be scheduled again once the cause above is cleared."), text
+    assert "route cannot run" not in text and "working folder" not in text and '"b"' not in text, text
+    assert (usage["reason_code"], usage["unavailable_reason"], trace["reasoning_notes"]) == (
+        "subagent_inputs_unprepared", "readonly_inputs_unavailable", ["subagent_inputs_unprepared"]), (usage, trace)
+    record = {"status": "failed", "reason_code": usage["reason_code"], "outcome_axes": {"execution": {
+        "status": usage["execution_status"], "reason_code": usage["reason_code"]}}}
+    assert _completion_verdict(record, {}) == "No start sent: input files not prepared; nothing was spent."
+
+
+@pytest.mark.parametrize("refused", ["invocation_folder", "task_scratch"])
+def test_a_folderless_readers_working_folder_that_cannot_be_made_says_no_start_was_sent(tmp_path, monkeypatch, refused):
+    """A configured read-only helper in a folderless Project works in its own folder under its task's scratch. When
+    that folder cannot be made (here the OS refuses exactly that ``mkdir``: the invocation's own folder, as a
+    read-only container would, or on a full disk the task's scratch itself, which the start only names until it
+    stages its inputs; a refusal by mode bits alone would not hold under Windows or root), nothing is staged,
+    recorded or sent: the refusal says its working folder was not prepared, and the child ends unrun at $0 with
+    that cause, never a bare tool error, never told that its route cannot run or offered another model."""
+    import errno
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_daemon, delegate_custody, safety, subagent_bootstrap, subagent_runtime
+    from ouroboros.agent_dispatch import executor_blocked_outcome
+    from ouroboros.delegate_readonly_inputs import CONTAINER
+    from ouroboros.subagents import SubagentExecutorResolution
+    from ouroboros.tool_access import folderless_scratch_dir
+    from ouroboros.tools.registry import ToolRegistry
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    scratch = folderless_scratch_dir(ctx, create=False)
+    container = scratch / CONTAINER
+    if refused == "invocation_folder":
+        (ctx.active_repo_dir() / "notes.txt").write_text("permitted input", encoding="utf-8")
+        container.mkdir(parents=True)
+    seen, refused_at, real_mkdir = {}, [], pathlib.Path.mkdir
+
+    def mkdir(path, *args, **kwargs):  # the one folder this case cannot make
+        if refused == "invocation_folder" and path.parent.resolve() == container.resolve():
+            refused_at.append(path.name)
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        if refused == "task_scratch" and path.resolve() == scratch.resolve() and not path.exists():
+            refused_at.append(path.name)
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: _StartStub(seen))
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    with monkeypatch.context() as patched:
+        patched.setattr(pathlib.Path, "mkdir", mkdir)
+        refused_start = registry.execute_result("delegate_start", {
+            "subagent_id": "payload-session", "access": "readonly", "prompt": "Read notes."})
+    result = json.loads(refused_start.text)
+    if refused == "task_scratch":  # its first and only attempt: authority named the scratch without making it
+        assert refused_at == [scratch.name] and not scratch.exists(), "refused at that one step, nothing made"
+    else:
+        assert len(refused_at) == 1 and list(container.iterdir()) == [], "refused at that one step, nothing made there"
+    assert (result["reason"], result["definitely_unrun"], result["workspace_unprepared"]) == (
+        "readonly_inputs_unavailable", True, True), result
+    assert "inputs_unprepared" not in result, "the folder's own word, never also its inputs'"
+    assert "request" not in seen and not delegate_custody.pending_invocations(ctx.drive_root)
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_k: refused_start)
+    monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives", lambda _selected: [{"subagent_id": "b"}])
+    child, task = SimpleNamespace(task_id="child"), {"configured_subagent": {"selected_subagent_id": "a"}}
+    assert subagent_bootstrap._pre_start_leaf(child, task, {}) == "", "a definite refusal: the child ends unrun"
+    text, usage = executor_blocked_outcome(SubagentExecutorResolution("harness", "blocked", reason=result["reason"]),
+                                           availability=task["subagent_availability"], task_id="child")
+    assert ("could not prepare its working folder (readonly_inputs_unavailable), so no request to start its model "
+            "was sent") in text and '"b"' not in text, text
+    assert usage["reason_code"] == "subagent_workspace_unprepared", usage
+
+
+@pytest.mark.parametrize("start", ["fresh", "plan_turn"])
+@pytest.mark.parametrize("managed", [False, True], ids=["service_folder", "work_domain_folder"])
+def test_only_the_folder_a_reader_works_in_is_named_unprepared_never_its_inputs_staging(tmp_path, monkeypatch,
+                                                                                        start, managed):
+    """A fresh folderless reader works in a folder made for it: under its task's scratch (the
+    task's own container, refused here because it is no folder of the task's, a link elsewhere), or, managed, the
+    work-domain folder that becomes its scope (refused here by a full disk). Either failing says its working folder
+    was not prepared. A plan-thread turn keeps the folder its thread was created on: the same container or work-domain
+    folder only stages its inputs, so the same failure stays the inputs' (``readonly_inputs_unavailable`` alone).
+    Each refuses before anything is recorded or sent."""
+    import errno
+    from types import SimpleNamespace
+
+    from ouroboros import work_domain, workspace_preflight
+    from ouroboros.delegate_readonly_inputs import CONTAINER, start_inputs
+    from ouroboros.tool_access import folderless_scratch_dir
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    selected = folderless_scratch_dir(ctx) / "notes.txt"  # a turn's selection, staged beside its thread's folder
+    selected.write_text("permitted input", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if managed:
+        def disk_full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(work_domain, "managed", lambda: True)
+        monkeypatch.setattr(workspace_preflight, "_session_scratch", disk_full)
+    else:
+        (folderless_scratch_dir(ctx) / CONTAINER).symlink_to(elsewhere, target_is_directory=True)
+    turn = start == "plan_turn"
+    _inputs, refusal = start_inputs(ctx, SimpleNamespace(access="readonly", investigation=False), "inv-1",
+                                    [{"root": "task_drive", "path": str(selected)}] if turn else None, None,
+                                    str(tmp_path / "thread-folder") if turn else None)
+    result = json.loads(refusal.text)
+    assert (result["reason"], result["definitely_unrun"]) == ("readonly_inputs_unavailable", True), result
+    assert result.get("workspace_unprepared") is (None if turn else True), result
+    assert result.get("inputs_unprepared") is (True if turn else None), "one word: the inputs' or the folder's"
+    assert list(elsewhere.iterdir()) == [], "nothing was made in a folder that is not the task's"
 
 
 @pytest.mark.parametrize("change", ["edited", "deleted"])

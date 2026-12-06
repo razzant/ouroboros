@@ -219,4 +219,7 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
         if catalog == "held":
             holder.join(10)
     assert not [item for item in mismatches if item.startswith("unreadable_")], mismatches
-    assert receipts[0]["dispatched"]["model"] == "model-a" and receipts[0]["observed"]["model"] == "model-a"
+    # Both receipts were read from the pack: the prompt's slot names the sent model, and the response's usage names
+    # the target the reply was bound and priced under. Which model answered is the reply's own claim
+    # (``observed.model``), and this reply names none.
+    assert receipts[0]["dispatched"]["model"] == "model-a" and receipts[0]["api_response_target"] == "model-a"
