@@ -12,10 +12,11 @@ import pytest
 @pytest.mark.parametrize("surface", ["http", "ws", "ws_chat", "external", "external_correlated"])
 def test_panic_reaches_emergency_owner_with_stalled_normal_consumer(tmp_path, surface):
     from ouroboros.test_environment import isolated_environment
+    from tests._shared import suite_python
 
     repo = pathlib.Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        [sys.executable, "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
+        [suite_python(), "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
         env=isolated_environment(tmp_path, repo), capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PANIC_INGRESS_OK" in result.stdout
@@ -24,8 +25,9 @@ def test_panic_reaches_emergency_owner_with_stalled_normal_consumer(tmp_path, su
 @pytest.mark.parametrize("surface", ["http_unbound", "ws_unbound", "ws_chat_unbound", "external_unbound"])
 def test_panic_unavailable_never_enters_ordinary_admission(tmp_path, surface):
     from ouroboros.test_environment import isolated_environment
+    from tests._shared import suite_python
     repo = pathlib.Path(__file__).resolve().parents[1]
-    result = subprocess.run([sys.executable, "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
+    result = subprocess.run([suite_python(), "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
                             env=isolated_environment(tmp_path, repo), capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PANIC_INGRESS_OK" in result.stdout

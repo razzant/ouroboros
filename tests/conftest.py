@@ -70,6 +70,11 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # beneath) each worker's own sibling root. Fence their common parent: the
     # launcher's root under safe_test, the invoking temp directory otherwise.
     _PYTEST_DEFAULTS["GIT_CEILING_DIRECTORIES"] = str(_PYTEST_ROOT.parent)
+    # A commit gate's process already reads that run's verified copy of the managed packages as its user site
+    # (ouroboros/preflight_packages.py): its children keep that one, whatever PYTHONPATH they set, and no other.
+    if _managed_base := _environment["active_managed_user_base"](sys.modules.get("site")):
+        _PYTEST_DEFAULTS["PYTHONUSERBASE"] = _managed_base
+        del _PYTEST_DEFAULTS["PYTHONNOUSERSITE"]
     os.environ.update(_PYTEST_DEFAULTS)
     # Run identities, never lane controls: launcher authority, the isolated review's run cap /
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.

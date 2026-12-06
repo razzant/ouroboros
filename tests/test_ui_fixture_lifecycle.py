@@ -27,6 +27,7 @@ from ouroboros.subagent_worktrees import _force_rmtree
 from ouroboros.test_environment import RETENTION_MARKER
 from ouroboros.test_evidence import EVIDENCE_ENV
 from tests import test_ui_smoke_playwright as ui
+from tests._shared import suite_python
 from tests.candidate_checkout import SENTINEL_PATH, VERSION_PATH, CandidateError, candidate_checkout
 from tests.test_candidate_checkout import source as source_fixture
 
@@ -703,7 +704,7 @@ def test_a_real_signal_timeout_in_the_fixtures_readiness_wait_keeps_its_log_past
     evidence = diagnostic_directory(tmp_path / "evidence", "startup-timeout-" + scenario)
     done = subprocess.run(
         [sys.executable, "-I", "-S", str(_REPO / "scripts" / "safe_test.py"), "--evidence-dir", str(evidence), "--",
-         sys.executable, str(entry), "tests/", "-p", "tests.conftest", "-o", "addopts=", "--rootdir", str(suite),
+         suite_python(), str(entry), "tests/", "-p", "tests.conftest", "-o", "addopts=", "--rootdir", str(suite),
          "--confcutdir", str(suite), "-q", "--tb=short", "-p", "no:cacheprovider"],
         cwd=_REPO, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     output = done.stdout + done.stderr

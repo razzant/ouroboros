@@ -13,6 +13,7 @@ from ouroboros import test_selection
 from ouroboros.preflight_inventory import MODULE
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from tests.ci_verdicts import SESSION_UNAVAILABLE
+from tests._shared import suite_python
 from tests.test_preflight_runner import _make_repo
 
 WINDOWS_COMMAND_LINE = 32_767  # CreateProcess takes a command line shorter than this, terminator included
@@ -331,7 +332,7 @@ def test_cli_wrapper_owns_a_selected_run_and_keeps_its_full_inventory(tmp_path):
     env = {**os.environ, "OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS": "1", "OUROBOROS_PREFLIGHT_REQUIRE_NODE": "1",
            "FIXTURE_API_KEY": "must-not-cross", "OUROBOROS_TEST_EVIDENCE_ROOT": str(evidence),
            "OUROBOROS_PREFLIGHT_TEST_WORKERS": "2", "OURO_TEST_WORKER_BUDGET": "2"}
-    result = subprocess.run([sys.executable, str(repo / "scripts/run_tests.py"), "--selected", "--base", "HEAD"],
+    result = subprocess.run([suite_python(), str(repo / "scripts/run_tests.py"), "--selected", "--base", "HEAD"],
                             cwd=repo, env=env, capture_output=True, text=True, timeout=300)
     (evidence / "launcher.stdout").write_text(result.stdout, encoding="utf-8")
     (evidence / "launcher.stderr").write_text(result.stderr, encoding="utf-8")

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import _contributor_packet_shared as shared
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 _PREFLIGHT_ANSWER = json.dumps([{"item": "code_quality", "verdict": "PASS", "severity": "advisory",
@@ -496,7 +497,7 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     container = ProcessContainer(lifeline=True, overload=True)
     proc = None
     try:
-        proc = container.spawn([sys.executable, "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
+        proc = container.spawn([suite_python(), "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output, _ = proc.communicate(timeout=240)
     finally:

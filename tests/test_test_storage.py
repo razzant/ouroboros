@@ -13,6 +13,7 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 from ouroboros.test_environment import declare_scratch, retain_tree
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -108,7 +109,7 @@ def test_probe(tmp_path):
     print('STDOUT_HEAD' + 'o' * 100_000 + 'STDOUT_TAIL', flush=True)
     sys.stderr.write('STDERR_HEAD' + 'e' * 100_000 + 'STDERR_TAIL\\n')
     assert ''' + str(not red) + "\n", encoding="utf-8")
-    args = [sys.executable, "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(probe),
+    args = [suite_python(), "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(probe),
             "--confcutdir", str(probe), "-o", "addopts=", "-q", "-s", str(probe)]
     result, evidence = _safe(tmp_path, args, keep=keep)
     assert result.returncode == int(red), result.stderr
@@ -473,7 +474,7 @@ def test_nested():
     assert run.returncode == 0, run.stderr
     print(run.stderr, flush=True)
 ''')
-    result, evidence = _safe(tmp_path, [sys.executable, '-m', 'pytest', '-p', 'tests.conftest',
+    result, evidence = _safe(tmp_path, [suite_python(), '-m', 'pytest', '-p', 'tests.conftest',
         '--rootdir', str(probe), '--confcutdir', str(probe), '-o', 'addopts=', '-q', '-s', str(probe)])
     assert result.returncode == 0, result.stdout + result.stderr
     record = json.loads((evidence / 'result.json').read_text())

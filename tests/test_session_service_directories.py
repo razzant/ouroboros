@@ -40,6 +40,7 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
+from tests._shared import suite_python
 
 GRANTED = {"accessControl": {"auxiliaryWritableRoots": True}}
 CACHES = (("uv", "UV_CACHE_DIR"), ("pip", "PIP_CACHE_DIR"), ("npm", "npm_config_cache"))
@@ -586,7 +587,7 @@ def test_real_bus_through_safe_test_uses_the_actual_short_grant(tmp_path, monkey
     repo = pathlib.Path(__file__).resolve().parents[1]
     evidence = evidence_directory(repo)  # the outer safe_test's durable destination, not tmp_path
     command = [sys.executable, "-I", "-S", str(repo / "scripts/safe_test.py"), "--temp-parent", str(scratch),
-               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", sys.executable,
+               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", suite_python(),
                "-m", "pytest", "-q", "-o", "addopts=", "tests/test_replay_membership_real_bus.py"]
     (evidence / "consumer-command.json").write_text(json.dumps(command), encoding="utf-8")
     (evidence / "start-request.json").write_text(json.dumps(request), encoding="utf-8")
