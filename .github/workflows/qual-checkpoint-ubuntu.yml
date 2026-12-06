@@ -1,0 +1,65 @@
+name: Checkpoint Ubuntu qualification combined (one QA ref)
+
+on:
+  push:
+    branches: [qual/checkpoint-ubuntu-r5-once]
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint-ubuntu:
+    if: ${{ github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - name: Select this runner's temporary paths
+        shell: bash
+        run: |
+          printf 'CHECKPOINT_QA_OUT=%s/checkpoint-qa-report\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/checkpoint-qa-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify product commit, tree and exact QA overlay before setup
+        shell: bash
+        run: python3 -I -S qa-checkpoints/run.py identity "$CHECKPOINT_QA_OUT"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install only the locked Playwright Chromium and WebKit test engines
+        timeout-minutes: 50
+        shell: bash
+        run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Run one serial selection in the disposable test profile
+        id: suite
+        timeout-minutes: 50
+        shell: bash
+        env:
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+        run: |
+          set -euo pipefail
+          py="$PWD/.venv/bin/python"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/checkpoint-qa-raw" --timeout 2700 -- \
+            "$py" qa-checkpoints/run.py test "$CHECKPOINT_QA_OUT"
+      - name: Reconcile exact cases, phases, B7 counters and both work lists' evidence
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        env:
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        run: python3 -I -S qa-checkpoints/run.py report "$CHECKPOINT_QA_OUT" "$SUITE_OUTCOME"
+      - name: Upload addressed synthetic evidence, including partial outcomes
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: checkpoint-qa-combined-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkpoint-qa-report/
+          if-no-files-found: error
+          retention-days: 14
