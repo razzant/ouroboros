@@ -10,6 +10,7 @@ import { buildModelIndex, describeRoute, sameRoute } from '../modules/chat_model
 import { GENERIC_HARNESS_MARK } from '../modules/harness_presentation.js';
 import { applyPayload } from '../modules/i18n.js';
 import { createModelList, modelSearchField, routeFacts } from '../modules/model_list.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { modelSheetOutline, modelSheetRows } from './composer_controls_fixture.js';
 import { domDouble } from './dom_double.js';
 
@@ -80,12 +81,20 @@ test('the field is a combobox over the grid; the grid names itself and every cel
     const { doc } = domDouble({ parseHtml: true });
     const { label, input } = modelSearchField(doc, 'models-list');
     assert.ok(label.classList.contains('chat-model-search') && label.contains(input));
+    // The one search capsule (ui.css .ui-search) with the shared magnifier before the field (owner decision 27.11.2026):
+    // the glyph drawn is the search glyph itself, not merely one of the same set.
+    assert.ok(label.classList.contains('ui-search'));
+    const [glyph, field] = label.children;
+    assert.deepEqual([label.children.length, field === input], [2, true]);
+    assert.equal(glyph.querySelector('path')?.getAttribute('d'), / d="([^"]+)"/.exec(SHELL_ICONS.search)[1], 'the shared magnifier');
     assert.ok(input.classList.contains('chat-model-query'));
     assert.deepEqual(['role', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-autocomplete', 'aria-label', 'autocomplete', 'spellcheck']
         .map((name) => input.getAttribute(name)), ['combobox', 'grid', 'models-list', 'true', 'list', 'Search models', 'off', 'false']);
     assert.equal(input.dataset.i18nSkip, '', 'its placeholder may name a source: the overlay leaves it to the list');
     const l = mountList();
     assert.deepEqual([l.grid.getAttribute('role'), l.grid.getAttribute('aria-label'), l.grid.id], ['grid', 'Models', 'models-list']);
+    // The field drives the rows; their scroller is never a Tab stop (DESIGN: Tab leaves for the tier), however long.
+    assert.equal(l.grid.querySelector('.chat-model-rows').getAttribute('tabindex'), '-1');
     assert.equal(l.input.placeholder, 'Model or source');
     const rowNode = l.row(key(OTHER));
     assert.equal(rowNode.getAttribute('role'), 'row');
@@ -131,7 +140,19 @@ test('without a query a room\'s list is Main to follow, the pinned models, the r
         `${key(PINNED)} -pin`, `${key(RECENT)} -pin`]);
 });
 
-test('a composer\'s list has no Main row: the model in force is a row like any other, marked, under its one lead line', () => {
+test('a room\'s composer says its one line between Main\'s row and the models; while it follows Main only that row is marked', () => {
+    const facts = () => 'Follows Settings › Models · model-main';
+    const l = mountList({ lead: () => 'A pick is this room\'s own.', mainFacts: facts, recents: [MAIN, RECENT] });
+    assert.deepEqual(l.outline().slice(0, 5), ['main *', 'lead: A pick is this room\'s own.', '§ Recent', `${key(MAIN)} -pin`, `${key(RECENT)} -pin`]);
+    assert.equal(l.entry('main').facts, facts());
+    l.press(key(MAIN));
+    l.press('main');
+    assert.deepEqual(l.said.routes, [MAIN, null], 'Main\'s model is that route; only Main\'s row follows Main');
+    l.type('other');
+    assert.deepEqual([l.entry('main'), l.outline().some((entry) => entry.startsWith('lead: '))], [undefined, false], 'a search shows neither');
+});
+
+test('a list without Main\'s row (the Main chat\'s): the model in force is a row like any other, marked, under its one lead line', () => {
     const l = mountList({ mainRow: false, follows: false, lead: () => 'Follows Main. A pick leaves it.',
         store: storeOf({ pins: [PINNED] }), recents: [MAIN, RECENT] });
     assert.deepEqual(l.outline(), ['lead: Follows Main. A pick leaves it.', '§ Pinned', `${key(PINNED)} +pin`,
@@ -306,6 +327,8 @@ test('a catalog price is said only where the row\'s context pays the catalog\'s 
     const followed = [];
     const work = mountList({ store, main: opus, mainRow: 'follow', tierOf: (seen, options) => { followed.push([seen.model, options]); return 'standard'; } });
     assert.deepEqual([work.entry('main').facts, followed[0]], ['Follows Main · claude-opus-5.5', [OPUS.value, { main: true }]]);
+    assert.deepEqual(followed.find(([model, options]) => model === OPUS.value && !options.main), [OPUS.value, { current: false }],
+        'while the scope follows Main, the row of its model is a pick of that model, not the choice current now');
     assert.equal(routeFacts(describeRoute(store.index(), opus)), 'OpenRouter · $4 in / $20 out');
 });
 
@@ -504,4 +527,11 @@ test('a connected computer\'s source leads a work in the sheet: its models, its 
     assert.ok(remoteRow, 'its model is listed under it');
     assert.match(remoteRow, /data-computer="vps"/);
     assert.match(remoteRow, /<svg class="model-source-mark"/, 'with Codex\'s mark from that computer\'s descriptor');
+    l.list.destroy();
+    // Main on that computer: its row tells where Main is set and names the computer, as every row of its route does.
+    const followed = mountList({ store, main: route('claudexor@vps::codex=gpt-6-remote'), current: ASTRA,
+        mainFacts: () => 'Follows Settings › Models · gpt-6-remote' });
+    const html = followed.grid.innerHTML;
+    const main = html.slice(html.indexOf('data-row="main"'), html.indexOf('role="row"', html.indexOf('data-row="main"')));
+    assert.match(main, /Follows Settings › Models · gpt-6-remote · <span class="computer-mark" data-computer="vps">[\s\S]*build-box/);
 });

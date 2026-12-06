@@ -152,6 +152,24 @@ def _verified(home: pathlib.Path, expected: Dict[str, str]) -> bool:
     return bool(expected) and found == expected
 
 
+def drop_work_environment(name: str, content_hash: str) -> None:
+    """Before a Reset adopts a kept copy of ``name`` holding release ``content_hash`` (its first verified match only):
+    remove the dependency build (``_BUILT``) of that release's own work copy, which ``materialize_skill`` keeps
+    across copies, so the adopted release builds its own. The copy's payload (verified again by
+    ``materialize_skill`` before any use), its record, other releases' copies and every other work file stay. Without
+    a work domain, or a reviewed release, nothing is there."""
+    if not work_domain.managed() or not content_hash:
+        return
+    try:
+        home = _home(name, content_hash)
+    except work_domain.WorkDomainRefused:
+        return  # the domain keeps no copies
+    if work_domain.is_dir(home):
+        for entry, _kind in work_domain.entries(home):
+            if entry in _BUILT:
+                work_domain.remove_tree(home / entry)
+
+
 def materialize_skill(drive_root: Any, loaded: Any, content_hash: str) -> pathlib.Path:
     """The work copy of an installed skill's reviewed payload, ``<staging_root>/skills/<name>/<content_hash>``.
 

@@ -83,6 +83,62 @@ def test_a_waking_active_place_opens_the_call_under_its_place(tmp_path, place, o
     assert _open(tmp_path, binding_id=place.place_id, event=_event(source_event_id="e2", facts=["mention"])).call_id
 
 
+def test_a_bot_call_still_needs_explicit_bot_opt_in(tmp_path, place, opened, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros import place_intake
+
+    policy = Mock(wraps=place_intake.decide_attention)
+    monkeypatch.setattr(place_intake, "decide_attention", policy)
+    bot = _event(facts=["mention"], actor={"platform_actor_id": "club-bot", "is_bot": True})
+    with pytest.raises(door.PresenceCallRefused) as refused:
+        _open(tmp_path, event=bot)
+    assert refused.value.code == "place_no_wake_match" and opened["hubs"] == opened["started"] == []
+
+    p.edit_place(tmp_path, place.place_id, "add_wake", author="owner", fact="from_bot")
+    result = _open(tmp_path, event={**bot, "source_event_id": "second-mention"})
+    assert opened["started"] == [result.task_id] and [hub.call_id for hub in opened["hubs"]] == [result.call_id]
+    assert [call.kwargs for call in policy.call_args_list] == [{"active_only": True, "call": True}] * 2
+
+
+def test_a_bot_calls_opt_in_holds_where_its_turn_rereads_choices_before_starting(focus):
+    """The worker reads the owner's choices again just before a call's voice turn starts: a bot's call needs
+    ``from_bot`` there as at the door, so a call the door admitted never starts once the owner unchecked it, while the
+    same bot mention as ordinary text still wakes as a person's would. With ``from_bot`` selected the call starts."""
+    from dataclasses import replace
+
+    from ouroboros import call_protocol as cp
+    from ouroboros.live_conversation import LiveConversationTurn
+    from ouroboros.presence_runner import PresenceTurnGate, capture_presence_event, run_presence_turn
+
+    root, place, admission, event = focus
+    turn = object.__new__(LiveConversationTurn)  # no provider or configuration reads
+    turn.spec = cp.CallSpec("bot-call", 1, "synthetic", "synthetic", presence_binding_id=admission.binding_id)
+    turn.model, turn.request = "synthetic::voice", {"kind": "live_conversation", "call_id": "bot-call"}
+    started = []
+
+    class Started(Exception):
+        """The turn passed its reread and reached its agent; nothing past that runs here."""
+
+    def agent(**_kwargs):
+        started.append(True)
+        raise Started
+
+    def run(source_event_id, *, call):
+        bot = replace(event, source_event_id=source_event_id, actor={"platform_actor_id": "b1", "is_bot": True})
+        capture_presence_event(admission, bot, drive_root=root)  # heard first, as both doors do
+        return run_presence_turn(admission=admission, event=bot, repo_dir=root, drive_root=root, agent_factory=agent,
+                                 gate=PresenceTurnGate(2), live_turn=turn if call else None)
+
+    assert run("bot-1", call=True).outcome == "silent" and not started  # from_bot unchecked after the door
+    with pytest.raises(Started):  # the same mention as text: a bot wakes as a person does
+        run("bot-2", call=False)
+    p.edit_place(root, place.place_id, "add_wake", author="owner", fact="from_bot")
+    with pytest.raises(Started):
+        run("bot-3", call=True)
+    assert started == [True, True]
+
+
 @pytest.mark.parametrize("change, facts, autonomy, code", [
     (("set_state", {"state": "silent"}), ["mention"], "act", "place_silent"),
     (("set_state", {"state": "paused"}), ["mention"], "act", "place_paused"),

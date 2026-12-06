@@ -96,7 +96,10 @@ test('the Updates panel reads only fields the published update letter shape decl
     const promised = pythonClassFields(repoFile('ouroboros/gateway/management_contracts.py'), 'UpdateLetter');
     assert.ok(promised.size >= 8, 'too few fields found — the regex or the source moved');
     // Ordinary and optional-chained reads on the panel must both be in that shape.
-    const read = new Set([...moduleFile('updates.js').matchAll(/\bletter\??\.([a-z_]+)/g)].map((m) => m[1]));
+    // Whole names: a wire field is snake_case; `observedOffer` is the panel's own note on its kept view (#4723), set and
+    // read in updates.js alone, never a field of the letter the server sends.
+    const read = new Set([...moduleFile('updates.js').matchAll(/\bletter\??\.([A-Za-z_]+)/g)].map((m) => m[1]));
+    assert.ok(read.delete('observedOffer'), 'the panel no longer keeps its observed offer on the letter view');
     assert.ok(read.size >= 6, 'no letter reads found — the regex or the module moved');
     const unknown = [...read].filter((field) => !promised.has(field));
     assert.deepEqual(unknown, [], `updates.js reads letter fields the public shape does not declare: ${unknown}`);

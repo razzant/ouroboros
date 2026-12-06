@@ -133,20 +133,28 @@ test('the headline card says the money of the last 24 hours alone; where it went
 });
 
 test('a state that cannot wake wears its failure mark and offers Restart; starting is said without alarm', () => {
-    const stopped = normalizeConsciousness({ enabled: true, status: 'stopped',
-        detail: 'Cannot wake: Ouroboros did not finish starting. Restart Ouroboros.' });
+    const stopped = normalizeConsciousness({ enabled: null, saved_enabled: true, status: 'stopped',
+        position: 'Saved switch: On', detail: 'Cannot wake: Ouroboros did not finish starting. Restart Ouroboros.' });
     const html = summaryHtml(stopped);
+    assert.match(html, /Saved switch: On/);
+    assert.match(html, /Cannot wake: Ouroboros did not finish starting/);
     assert.match(html, /data-shape="dot" data-hue="failed"/);
     assert.match(html, /data-cx-act="restart">Restart</);
-    assert.ok(html.indexOf('data-cx-act="restart"') < html.indexOf('data-cx-act="toggle"'), 'the next step leads the actions');
-    const starting = summaryHtml(normalizeConsciousness({ enabled: true, status: 'starting',
-        detail: 'Waits for Ouroboros to finish starting.' }));
-    assert.doesNotMatch(starting, /data-hue="failed"|data-cx-act="restart"/);
+    assert.doesNotMatch(html, /data-cx-act="toggle"/);
+    const legacy = summaryHtml(normalizeConsciousness({ enabled: true, status: 'stopped',
+        position: 'Also on its own', detail: stopped.detail }));
+    assert.match(legacy, /Saved switch: On/);
+    assert.match(legacy, /data-cx-act="restart">Restart</);
+    assert.doesNotMatch(legacy, /Also on its own|data-cx-act="toggle"/);
+    const starting = summaryHtml(normalizeConsciousness({ enabled: null, saved_enabled: true, status: 'starting',
+        position: 'Saved switch: On', detail: 'Waits for Ouroboros to finish starting.' }));
+    assert.match(starting, /Waits for Ouroboros to finish starting/);
+    assert.doesNotMatch(starting, /data-hue="failed"|data-cx-act="restart"|data-cx-act="toggle"/);
     assert.doesNotMatch(summaryHtml(normalizeConsciousness({ enabled: false, status: 'stopped', detail: 'Off.' })), /data-cx-act="restart"/);
     // One mark per state for the bar's chip and this headline (consciousness_words.consciousnessMark).
     assert.deepEqual(consciousnessMark(stopped), { shape: 'dot', hue: 'failed' });
-    assert.deepEqual(consciousnessMark({ ...stopped, status: 'allowance_exhausted' }), { shape: 'dot', hue: 'owner' });
-    assert.deepEqual(consciousnessMark({ ...stopped, status: 'thinking' }), { shape: 'moving', hue: 'ink' });
+    assert.deepEqual(consciousnessMark(normalizeConsciousness({ enabled: true, status: 'allowance_exhausted' })), { shape: 'dot', hue: 'owner' });
+    assert.deepEqual(consciousnessMark(normalizeConsciousness({ enabled: true, status: 'thinking' })), { shape: 'moving', hue: 'ink' });
     assert.deepEqual(consciousnessMark({ ...stopped, enabled: false }), { shape: 'none', hue: 'ink' });
     // A held wake keeps the word `wake_paused`; its mark follows the cause its records prove: every spending limit is
     // the owner's move (amber), an explicit Pause two bars, a sleep or a wake only queued the still mark, and an
@@ -738,11 +746,13 @@ test('a held own wake is its own block under the headline, its controls those of
         assert.match(summary, /consciousness-headline">Also on its own and in places.*data-hue="owner"/);
         const labels = () => block.querySelector('.cx-held-actions').children
             .map((node) => (node.classList.contains('cx-held-door') ? 'door' : node.textContent));
-        assert.deepEqual(labels(), ['Costs ›', 'Resume', 'Stop now', 'door']);
+        assert.deepEqual(labels(), ['Costs', 'Resume', 'Stop now', 'door']);
+        assert.equal(block.querySelector('.cx-held-costs .ui-door-sign')?.hasAttribute('data-out'), false,
+            'on Dashboard, Costs is a page beside this one: its sign is the chevron, drawn after its word');
         // The page's snapshot changes (its Resume or Stop pressed elsewhere): the block follows it, no read of its own.
         latest = { works: [work([])] };
         watchers.forEach((watcher) => watcher());
-        assert.deepEqual(labels(), ['Costs ›', 'door']);
+        assert.deepEqual(labels(), ['Costs', 'door']);
         block.querySelector('.cx-held-actions').children[0].click();
         assert.deepEqual(tabs, [['costs', 'TOTAL_BUDGET']], 'Costs at the total budget\'s row');
         // No held wake: no block, and the head says the state again.
@@ -788,16 +798,16 @@ test('the Dashboard block keeps the last confirmed controls, disabled, across a 
         const block = holder.querySelector('.cx-held');
         const controls = () => block.querySelector('.cx-held-actions').children
             .filter((node) => !node.classList.contains('cx-held-door')).map((node) => `${node.textContent}${node.disabled ? ' (disabled)' : ''}`);
-        assert.deepEqual(controls(), ['Resume', 'Stop now', 'Costs ›']);
+        assert.deepEqual(controls(), ['Resume', 'Stop now', 'Costs']);
         assert.equal(gates, 1, 'a block for a new task first asks the page for one fresh state read');
         // A retired or failed read empties the page's snapshot: the last controls stay, disabled, never vanish.
         latest = null;
         tell();
-        assert.deepEqual(controls(), ['Resume (disabled)', 'Stop now (disabled)', 'Costs ›']);
+        assert.deepEqual(controls(), ['Resume (disabled)', 'Stop now (disabled)', 'Costs']);
         // A newer body that no longer offers Resume removes it.
         latest = body(held, [STOP]);
         tell();
-        assert.deepEqual(controls(), ['Stop now', 'Costs ›']);
+        assert.deepEqual(controls(), ['Stop now', 'Costs']);
         assert.equal(gates, 1, 'the same task asks for no second read');
         // The same wake resumed elsewhere: the newest state says it runs, its Stop still offered. The block's old reason
         // never stands beside the running work's Stop; the tab reads its own facts again.

@@ -1664,3 +1664,115 @@ def test_review_admission_uses_the_effective_openrouter_override(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "configured")
     with pytest.raises(CredentialMissing):
         resolve_target("openai/gpt-5", api_key_override="", require_configured=True)
+
+
+def _sdk_account_env(monkeypatch, organization=None, project=None, custom=None):
+    for name, value in (("OPENAI_ORG_ID", organization), ("OPENAI_PROJECT_ID", project), ("OPENAI_CUSTOM_HEADERS", custom)):
+        monkeypatch.delenv(name, raising=False) if value is None else monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def sent_account(monkeypatch):
+    """``send(sdk)``: the (organization, project) headers one real SDK request put on the wire (a local peer)."""
+    import asyncio
+    import httpx
+    from ouroboros import net_transport
+
+    def peer(request):
+        seen.append((request.headers.get("OpenAI-Organization"), request.headers.get("OpenAI-Project")))
+        return httpx.Response(200, json={})
+
+    def send(sdk):
+        answer = sdk.post("/chat/completions", cast_to=object, body={})
+        if asyncio.iscoroutine(answer):
+            asyncio.run(answer)
+        return seen[-1]
+
+    seen = []
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(peer))
+    monkeypatch.setattr(net_transport, "keepalive_http_client", lambda async_client=False, **_kw: (
+        httpx.AsyncClient if async_client else httpx.Client)(transport=httpx.MockTransport(peer)))
+    return send
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("no_proxy", [False, True])
+@pytest.mark.parametrize("env,resolved", [
+    (("org-a", "proj-a"), ("org-a", "proj-a")), (("org-a", None), ("org-a", None)), ((), (None, None)), (("", ""), ("", "")),
+    ((None, None, "openai-organization: org-c\nOpenAI-Project:proj-c"), ("org-c", "proj-c")),
+    (("org-a", "proj-a", "X-Trace: 1\nOPENAI-PROJECT: proj-c"), ("org-a", "proj-c")),
+])
+@pytest.mark.parametrize("later", [("org-b", "proj-b", "openai-organization: org-d\nopenai-project: proj-d"), ()])
+def test_openai_sends_the_account_its_target_resolved(monkeypatch, sent_account, env, resolved, later, no_proxy,
+                                                      asynchronous):
+    """The SDK reads OPENAI_ORG_ID, OPENAI_PROJECT_ID and OPENAI_CUSTOM_HEADERS (whose lines, in any case, overlay
+    the two) as it is built: a change since the target was resolved, a removal included, must not send to an account
+    the recipient never named."""
+    client = LLMClient()
+    _sdk_account_env(monkeypatch, *env)
+    target = client._resolve_remote_target("openai::gpt-4.1")
+    _sdk_account_env(monkeypatch, *later)
+    if no_proxy:
+        sdk, _http = (client._make_no_proxy_async_client if asynchronous else client._make_no_proxy_client)(target)
+    else:
+        sdk = (client._get_async_remote_client if asynchronous else client._get_remote_client)(target)
+    assert sent_account(sdk) == resolved
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_openai_account_change_rotates_client_and_opaque_recipient_together(monkeypatch, sent_account, asynchronous):
+    from ouroboros.llm_attempt import recipient_scope
+
+    client = LLMClient()
+    lane = client._get_async_remote_client if asynchronous else client._get_remote_client
+
+    def resolve(*account):
+        _sdk_account_env(monkeypatch, *account)
+        target = client._resolve_remote_target("openai::gpt-4.1")
+        return lane(target), recipient_scope(target)
+
+    accounts = {(): (None, None), ("org-a", "proj-a"): ("org-a", "proj-a"), ("org-b", "proj-a"): ("org-b", "proj-a"),
+                ("org-a", "proj-b"): ("org-a", "proj-b"),
+                ("org-a", "proj-a", "OpenAI-Organization: org-c"): ("org-c", "proj-a")}  # the SDK's own override
+    first = {account: resolve(*account) for account in accounts}
+    assert len({id(sdk) for sdk, _ in first.values()}) == len({scope for _, scope in first.values()}) == len(accounts)
+    for account, headers in accounts.items():
+        sdk, scope = resolve(*account)
+        assert sdk is first[account][0] and scope == first[account][1]  # unchanged: reused, the same recipient
+        assert sent_account(sdk) == headers
+        assert len(scope) == 24 and not set(scope) - set("0123456789abcdef")  # a digest, no identifier in clear
+    # the same effective pair is the same recipient and client, whichever variable names it or what else it carries
+    for account in (("org-x", "proj-a", "openai-organization: org-a"), ("org-a", "proj-a", "X-Trace: 1"),
+                    (None, None, "OpenAI-Organization: org-a\nopenai-project: proj-a")):
+        sdk, scope = resolve(*account)
+        assert sdk is first[("org-a", "proj-a")][0] and scope == first[("org-a", "proj-a")][1]
+        assert sent_account(sdk) == ("org-a", "proj-a")
+
+
+def test_openai_routed_account_header_still_decides(monkeypatch, sent_account):
+    client = LLMClient()
+    _sdk_account_env(monkeypatch, "org-a", "proj-a", "openai-project: proj-c")
+    target = {**client._resolve_remote_target("openai::gpt-4.1"), "default_headers": {"OpenAI-Project": "proj-routed"}}
+    _sdk_account_env(monkeypatch, "org-b", None, "openai-organization: org-d\nopenai-project: proj-d")
+    assert sent_account(client._get_remote_client(target)) == ("org-a", "proj-routed")
+
+
+@pytest.mark.parametrize("model,settings", [
+    ("openai-compatible::m", {"OPENAI_COMPATIBLE_BASE_URL": "https://compatible.invalid/v1",
+                              "OPENAI_COMPATIBLE_API_KEY": "synthetic-key"}),
+    ("deepseek::deepseek-chat", {"DEEPSEEK_API_KEY": "synthetic-key"}),
+])
+def test_openai_account_binds_no_other_provider(monkeypatch, sent_account, model, settings):
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.llm_routing import resolve_target
+
+    client, seen = LLMClient(), []
+    for account in ((), ("org-a", "proj-a")):
+        _sdk_account_env(monkeypatch, *account)
+        target = resolve_target(model, settings)
+        assert "sdk_account" not in target
+        seen.append((client._get_remote_client(target), recipient_scope(target)))
+    assert seen[0] == seen[1] and seen[0][1]
+    routed = {**target, "default_headers": {"OpenAI-Organization": "org-routed"}}  # a configured header still decides
+    assert sent_account(client._get_remote_client(routed)) == ("org-routed", "proj-a")

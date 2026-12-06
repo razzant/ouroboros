@@ -29,7 +29,7 @@ from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; 
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
     TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
-    schedule_report_run, server_incident_view,
+    schedule_report_run, terminal_incident_view,
 )
 
 log = logging.getLogger(__name__)
@@ -79,9 +79,7 @@ TERMINAL_MESSAGE_ID = re.compile(r"(?:final|cancel|cascade):(?P<task>[^:]+):(?P<
 
 
 def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Retain the terminal text, routed chat and identity after the send returned.
-
-    The immutable source binds exact text; failed capture dedupes only, proving no bytes."""
+    """Retain exact terminal text, actual room and the sender's room choice after its return."""
     match = _TERMINAL_ANSWER_ID.fullmatch(delivery_id)
     task_id = str(emitted.get("task_id") or "")
     text = emitted.get("text")
@@ -97,6 +95,11 @@ def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str
         record.update({key: dict(emitted[key]) for key in ("routing", "presence_delivery")
                        if isinstance(emitted.get(key), dict)})
         record.update({"terminal_record": emitted["terminal_record"]} if isinstance(emitted.get("terminal_record"), str) else {})
+        if type(resolved := emitted.get("resolved_chat_id")) is type(emitted["chat_id"]) is int:
+            record["resolved_chat_id"] = resolved
+        if (type(attempt := emitted.get("task_attempt")) is int and attempt >= 0
+                and not emitted.get("is_progress") and not record["system_type"] and record["role"] != "system"):
+            record["task_attempt"] = attempt
         ref = store_actor_source_bytes(
             pathlib.Path(drive_root), task_id, category="context_checkpoints", source_id="terminal-delivery",
             data=json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"), extension="json")
@@ -105,6 +108,8 @@ def _capture_emitted_answer(drive_root: Any, delivery_id: str, emitted: Dict[str
         return None
     return {"task_id": task_id, "chat_id": record["chat_id"], "sent_at": record["sent_at"],
             "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text_chars": len(text),
+            **({"task_attempt": attempt, "terminal_origin": record["terminal_origin"]} if "task_attempt" in record else {}),
+            **({"resolved_chat_id": resolved} if "resolved_chat_id" in record else {}),
             "basis": record["basis"], "source_ref": ref}
 
 
@@ -112,15 +117,11 @@ def terminal_answer_receipts(drive_root: Any, task_id: str) -> Dict[str, Any]:
     """What the host can PROVE it emitted as one task's terminal answer, and what it still owes.
 
     ``delivered`` lists exact text digests, routed chats and retained sources
-    captured after sends (``final:`` ids only). Owed rows and ids without
-    receipts prove no bytes. Membership covers every terminal-message family
-    (``final:``, the Stop/reap ``cancel:`` receipt, the ``cascade:`` digest), so a
-    pending salvage answer is debt too. ``state`` is ``owed`` while any such
-    message is still owed — debt outranks every older or technical receipt —
-    then ``exhausted`` when the host gave up delivering one (its payload stays
-    in the registry), then ``delivered`` (at least one receipt), else
-    ``unknown``; an unreadable registry answers ``unknown`` with
-    ``registry: "unreadable"``. Never inferred from the task result or an id digest.
+    captured after sends, including outstanding bindings. Bare ids prove no bytes.
+    All terminal-message families (``final:``, ``cancel:``, ``cascade:``) count toward debt.
+    State is ``owed`` for any such pending row, else ``exhausted`` for a retained
+    give-up, else ``delivered`` for a receipt, else ``unknown``. Unreadable
+    registry answers ``unknown`` with ``registry: "unreadable"``.
     """
     fact: Dict[str, Any] = {"source": "terminal_delivery_registry", "state": "unknown", "delivered": [],
                             "unverified_delivery_ids": [], "owed_delivery_ids": [], "owed": [], "exhausted": []}
@@ -128,7 +129,8 @@ def terminal_answer_receipts(drive_root: Any, task_id: str) -> Dict[str, Any]:
         data = _read_registry(drive_root)
         receipts, pending = _mapping_rows(data, "receipts", strict=True), _mapping_rows(data, "pending", strict=True)
         exhausted = _mapping_rows(data, "exhausted", strict=True)
-        delivered = _delivered_rows(data, strict=True)
+        bindings = _mapping_rows(data, "answer_bindings", strict=True)
+        delivered = dict.fromkeys([*_delivered_rows(data, strict=True), *bindings])
     except Exception:
         log.debug("terminal-delivery registry unreadable for %s", task_id, exc_info=True)
         fact["registry"] = "unreadable"
@@ -139,7 +141,7 @@ def terminal_answer_receipts(drive_root: Any, task_id: str) -> Dict[str, Any]:
         return match is not None and match.group("task") == str(task_id)
 
     for did in (item for item in delivered if answer(item)):
-        receipt = receipts.get(did)
+        receipt = bindings.get(did, receipts.get(did))
         if isinstance(receipt, dict) and receipt.get("text_sha256") and isinstance(receipt.get("source_ref"), dict):
             fact["delivered"].append({"delivery_id": did, **receipt})
         else:
@@ -175,7 +177,8 @@ def already_delivered(drive_root: Any, delivery_id: str, *, task_id: str = "", p
 
         if publication_token:  # the bounded id cache cannot attest a different attempt
             return main_delivery_recorded(drive_root, did, task_id=task_id, publication_token=publication_token)
-        return did in _delivered_rows(_read_registry(drive_root))
+        data = _read_registry(drive_root)
+        return did in _delivered_rows(data) or did in _mapping_rows(data, "answer_bindings", strict=True)
     except Exception:
         # Fail open toward delivery: a broken registry read must never cost the
         # only owner-visible answer ("never lost" outranks "never doubled").
@@ -185,11 +188,9 @@ def already_delivered(drive_root: Any, delivery_id: str, *, task_id: str = "", p
 
 def register_delivery(drive_root: Any, delivery_id: str, *, emitted: Optional[Dict[str, Any]] = None,
                       strict: bool = False) -> bool:
-    """After send, retain exact bytes/ack and atomically retire the owed row.
-
-    The same write supersedes what a delivered Stop receipt replaced (``supersede_host_notices``).
-    Return whether the bounded delivered-id registry gained an id. Strict callers
-    retain debt on any receipt failure; legacy callers still count the live send.
+    """After send, commit the receipt and any binding debt when retiring the transport debt.
+    The same write supersedes replaced Stop notices. Return whether the id was added;
+    strict callers retain transport debt on receipt failure.
     """
     did = str(delivery_id or "").strip()
     if not did:
@@ -228,7 +229,8 @@ def register_delivery(drive_root: Any, delivery_id: str, *, emitted: Optional[Di
             evicted.extend(evict_over_cap(pending, exhausted))
         # A real receipt retires only ITS exhausted or superseded mark: the message reached the chat after all.
         was_retired = any([marks.pop(did, None) is not None for marks in (exhausted, superseded)])
-        new_receipt = receipt is not None and did not in receipts
+        new_receipt = (receipt is not None and did not in receipts
+                       and did not in _mapping_rows(current, "answer_bindings", strict=True))
         if new_receipt:
             receipts[did] = receipt
         if did not in rows:
@@ -236,7 +238,8 @@ def register_delivery(drive_root: Any, delivery_id: str, *, emitted: Optional[Di
             fresh["value"] = True
         elif not (had_pending or new_receipt or was_retired):
             return None
-        return _registry_document(current, rows, pending, receipts=receipts, exhausted=exhausted, superseded=superseded)
+        return _registry_document(current, rows, pending, receipts=receipts, exhausted=exhausted,
+                                  superseded=superseded, received=(did, receipt) if new_receipt else None)
 
     try:
         update_json_locked(_registry_path(drive_root), _mutate, strict_existing_dict=True,
@@ -448,10 +451,11 @@ def pending_deliveries(
 
 
 def _kept_send_facts(drive_root: Any) -> List[Dict[str, Any]]:
-    """Given-up or replaced rows whose send returned anyway, as receipt repairs: they carry no payload to send.
-    Main's own receipt stays with its canonical projection."""
+    """Continue local bindings and read late sends whose receipts still need capture."""
     try:
+        from ouroboros.terminal_outbox import reconcile_recovered_answer_bindings
         data = _read_registry(drive_root)
+        reconcile_recovered_answer_bindings(drive_root, _mapping_rows(data, "answer_bindings", strict=True))
         delivered = set(_delivered_rows(data))
         return [{"delivery_id": did, "task_id": row.get("task_id"), "emitted": row["emitted"], "delivery_deferred": True}
                 for key in ("exhausted", "superseded") for did, row in _mapping_rows(data, key).items()
@@ -887,6 +891,7 @@ def build_completed_result_event(
         return None
     from ouroboros.owner_stop_receipt import terminal_event_fields
     from ouroboros.task_finalization import terminal_custody_notice_text
+    from ouroboros.terminal_time import source_task_attempt
 
     runs = [str(rid) for rid in (unreconciled_runs or []) if str(rid)]
     custody = terminal_custody_notice_text(stored or {})
@@ -895,19 +900,17 @@ def build_completed_result_event(
         custody = "\n\n".join(part for part in (note, custody) if part)
     if quiet and not (core_text := custody):  # a silent wake's or older schedule's row is custody alone
         return None
-    event = {
-        "type": "send_message", "chat_id": chat_id, "task_id": tid, "text": core_text,
-        # A re-delivered copy that drops markdown renders as a different message.
-        "format": "markdown",
-        "delivery_id": delivery_id_for(tid, core_text),
-        **({"terminal_custody_notice": custody} if custody and not quiet else {}),
-        **({} if quiet else terminal_event_fields(drive_root, tid)),  # Wrap up's receipt row (#1564)
-    }
+    # A re-delivered copy that drops markdown renders as a different message.
     return project_terminal_result_event(
-        pathlib.Path(drive_root), task_row, tid,
-        result_text=core_text,
+        pathlib.Path(drive_root), task_row, tid, result_text=core_text,
         terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE if quiet else (stored or {}).get("terminal_origin"),
-        base_event=event, provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),
+        base_event={
+            "type": "send_message", "chat_id": chat_id, "text": core_text, "format": "markdown",
+            **({"task_attempt": n} if (n := source_task_attempt(stored or {}, recovered=True)) is not None else {}),
+            **({"terminal_custody_notice": custody} if custody and not quiet else {}),
+            **({} if quiet else terminal_event_fields(drive_root, tid)),  # Wrap up's receipt row (#1564)
+        },
+        provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),
         provider_cause=str((stored or {}).get("terminal_provider_cause") or "") if not quiet else "",
     )
 
@@ -947,16 +950,16 @@ def project_terminal_result_event(
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
         salvage = origin == TERMINAL_ORIGIN_HOST_SALVAGE
         meta = dict(event["progress_meta"]) if isinstance(event.get("progress_meta"), dict) else {}
-        server_line, server_notice = server_incident_view(provider_cause, provider_notice)
+        line, notice_fields = terminal_incident_view(provider_cause, provider_notice)
         if not salvage and (provider_notice != core_text or "notice" in meta):
-            server_line = ""  # a different host notice never acquires the incident's words
-        if server_line:
-            meta.update(server_notice)
+            line = ""  # a different host notice never acquires the incident's words
+        if line:
+            meta.update(notice_fields)
             if not salvage:
-                event.update(text=server_line, log_text=server_line, terminal_record=core_text)
+                event.update(text=line, log_text=line, terminal_record=core_text)
         receipt = _HOST_SALVAGE_RECEIPT
-        if server_line:
-            receipt = server_line + " Intermediate output is saved in the task details."
+        if line:
+            receipt = line + " Intermediate output is saved in the task details."
         elif provider_notice:
             receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
         event.update({

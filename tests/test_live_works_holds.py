@@ -118,17 +118,15 @@ def test_runs_still_working_under_a_settled_root_are_its_typed_tails(tmp_path):
     assert live_works_present(tmp_path)["other_live_work"] == [row]
 
 
-def test_an_ended_root_under_a_pause_states_its_stops_own_press_once_and_only_where_that_is_proven(tmp_path, monkeypatch):
-    """Beside the listed works, the same stop: the press that made it once where its fence names its author, every
-    other fact as ``unlisted_live_work`` reads it. The fences are what ``owner_pause.next_fence`` writes. The head's
-    rows are copies: where Presence marks one, the dicts the producer returned stay as it returned them."""
+def test_an_ended_root_under_a_pause_projects_closed_stop_without_repeating_own_press(tmp_path, monkeypatch):
+    """Beside the listed works, the same closed stop projection: the press that made it stands once on ``by``,
+    without raw ``requests`` maps. The head's rows are copies: where Presence marks one, producer dicts stay untouched."""
     from ouroboros import peer_roster
-    from ouroboros.live_works import OWN_PRESS
     from ouroboros.owner_pause import next_fence
 
     by = {"actor": "ouroboros", "task_id": "m1", "text": "pausing for the update", "at": "2026-11-20T10:00:00Z"}
-    fences = {"t": next_fence("t", {}, "r2", {"by": by}),  # names its author: its entry under requests only repeats the stop
-              "u": next_fence("u", {}, "r2", {})}  # a press that names nobody claims none: nothing proves a repeat
+    fences = {"t": next_fence("t", {}, "r2", {"by": by}),  # names its author: single own press stands once on by
+              "u": next_fence("u", {}, "r2", {})}  # a press that names nobody claims none
     for task_id, fence in fences.items():
         write_task_result(tmp_path, task_id, "failed", title=f"Ended {task_id}", chat_id=1, owner_pause=fence)
     write_task_result(tmp_path, "v", "failed", title="Ended v", chat_id=1)  # no Pause at all: a row without a stop
@@ -137,8 +135,9 @@ def test_an_ended_root_under_a_pause_states_its_stops_own_press_once_and_only_wh
     full = unlisted_live_work(tmp_path, set())
     t_stop = full[0]["stop"]
     assert [row["work_id"] for row in full] == ["t", "u", "v"] and "stop" not in full[2]
-    assert t_stop["requests"] == {"r2": {"by": by, "fence_id": t_stop["fence_id"], "generation": 1}}  # recorded twice
-    # t and v are also live place turns: Presence marks their rows in the head, the mark beside the press where there is one.
+    assert t_stop["by"] == by and "requests" not in t_stop and "other_presses" not in t_stop
+    assert "by" not in full[1]["stop"] and "requests" not in full[1]["stop"]
+    # t and v are also live place turns: Presence marks their rows in the head.
     roster, unlisted, produced = peer_roster.independent_roots, peer_roster.unlisted_live_work, []
 
     def produce(root, listed):  # what the producer returned, as it returned it
@@ -151,10 +150,10 @@ def test_an_ended_root_under_a_pause_states_its_stops_own_press_once_and_only_wh
     present = live_works_present(tmp_path)
     t, u, v = present["other_live_work"]
     assert present["works"] == [] and (t["work_id"], u["work_id"], v["work_id"]) == ("t", "u", "v")
-    assert t == {**full[0], "kind": "inline_presence", "stop": {**t_stop, "requests": {"r2": OWN_PRESS}}}
-    assert u == full[1] and "by" not in u["stop"]  # whole: its one entry stays as recorded
+    assert t == {**full[0], "kind": "inline_presence"}
+    assert u == full[1] and "by" not in u["stop"]
     assert v == {**full[2], "kind": "inline_presence"}
-    assert produced == [full]  # the producer's own dicts: unmarked, the press still recorded twice
+    assert produced == [full]  # the producer's own dicts stay unmarked
     assert unlisted_live_work(tmp_path, set()) == full  # the recorded rows are never rewritten
 
 

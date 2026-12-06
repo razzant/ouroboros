@@ -98,7 +98,7 @@ def test_review_lifecycle_rejects_identity_collision_before_state_write(tmp_path
     assert payload["status"] == "pending"
     assert payload["executable_review"] is False
     assert "collision" in payload["error"].lower()
-    assert (payload["total_tokens"], payload["cost_usd"]) == (0, 0.0)
+    assert (payload["total_tokens"], payload["total_usd"]) == (0, 0.0)
     assert payload["deps_status"] == "not_run"
     assert not (drive_root / "state" / "skills" / "alpha").exists()
 
@@ -1290,6 +1290,34 @@ def test_detached_auth_failure_keeps_sign_in_action_in_card(tmp_path, monkeypatc
     current = runner.skill_review_ui_projection(root, "alpha")["current"]
     assert current["dispatch_refusal_code"] == "missing_credential"
     assert current["content_hash"] == "digest"
+
+
+def test_a_settled_wave_lends_its_ending_but_not_its_badges_to_another_job(tmp_path, monkeypatch):
+    """An old-format checkpoint (wave_pending, completed) reads how its wave ended from the settled record. The
+    record's execution badges stay with the job that record names: a continuation job j2 of record r, first run as
+    j1, never shows the answer of a seat it did not run."""
+    import json
+
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.utils import atomic_write_json
+
+    root = tmp_path / "drive"
+    record = {"surface": "skill", "state": "settled", "record_id": "r", "subject": {"skill": "alpha", "tree_sha": "digest"},
+              "brief": {"skill": {"job_id": "j1"}}, "verdict": {"aggregate": "PASS"},
+              "rows": [{"seat_id": "s2", "status": "responded", "effective": {
+                  "source": "reviewer_slot_last_execution", "route": "agent_session:codex", "model": "model-x"}}]}
+    monkeypatch.setattr("ouroboros.tools.review_skill.skill_record_rows", lambda *a, **k: [record])
+    monkeypatch.setattr("ouroboros.review_ledger.load_record", lambda *a: record)
+    shown = {}
+    for job_id in ("j1", "j2"):
+        atomic_write_json(runner.review_job_state_path(root, "alpha"), {
+            "status": "completed", "wave_pending": True, "job_id": job_id, "record_id": "r", "content_hash": "digest",
+            "reused": False, "executions": [{"kind": "harness", "harness_id": "claude", "model": "model-own"}]})
+        runner._UI_PROJECTION_CACHE.clear()
+        shown[job_id] = runner.skill_review_ui_projection(root, "alpha")["current"]
+    assert shown["j2"]["status"] == "completed" and shown["j2"]["review_status"] == shown["j1"]["review_status"]
+    assert "model-x" in json.dumps(shown["j1"]["executions"]) and "model-own" not in json.dumps(shown["j1"]["executions"])
+    assert "model-x" not in json.dumps(shown["j2"]["executions"]) and "model-own" in json.dumps(shown["j2"]["executions"])
 
 
 @pytest.mark.parametrize("heartbeat_lag,awake_lag", [(360, None), (10800, 15)])

@@ -202,7 +202,7 @@ def test_skill_progress_and_price_are_bound_to_one_wave(root):  # noqa: F811
     ledger_rows(root)
     assert review_price(root, "critic", MODEL).usd == 5
     assert review_price(root, "critic", MODEL, category=SKILL_USAGE_CATEGORY).reviews == 1
-    assert skill_review_progress(root, "weather", "skill") == {"rounds": 2, "total_tokens": 214, "cost_usd": None, "priced_usd": .2}
+    assert skill_review_progress(root, "weather", "skill") == {"rounds": 2, "total_tokens": 214, "total_usd": None, "priced_usd": .2}
 
     subject = SimpleNamespace(tree_sha="a", delivery={"seats": {"critic": {"delivery": "retrieving", "brief_chars": 334}}})
     for wave, known, is_unknown, tokens in [("skill", 0.2, True, 214), ("other", 0.0, False, 107)]:
@@ -214,7 +214,7 @@ def test_skill_progress_and_price_are_bound_to_one_wave(root):  # noqa: F811
         outcome = _outcome_from_result(SimpleNamespace(name="weather"), subject, result, usage_root=root, rebuttal_sha="")
         assert outcome.prompt_chars == 334 and outcome.total_tokens == tokens
         save_review_state(root, "weather", SkillReviewState(content_hash="a", total_tokens=outcome.total_tokens,
-                          cost_usd=outcome.cost_usd, seats=outcome.seats))
+                          cost_usd=outcome.total_usd, seats=outcome.seats))
         saved = load_review_state(root, "weather")
         assert saved.cost_usd == (None if is_unknown else known) and saved.total_tokens == tokens
         assert f"{tokens} tokens, " + ("cost unknown" if is_unknown else "$0.00") in render_skill_review_block(outcome)
@@ -245,7 +245,7 @@ def test_settled_skill_cost_includes_verdict_extraction_and_unclosed_sends(root)
         for reused in (False, True):
             outcome = _outcome_from_result(SimpleNamespace(name="weather"), SimpleNamespace(tree_sha="a", delivery={}),
                                            review_result(record, reused=reused), usage_root=root, rebuttal_sha="")
-            assert outcome.cost_usd == expected
+            assert outcome.total_usd == expected
         detail = _render_ledger_review_detail(root, "weather", record)
         assert ("$0.30" if expected is not None else "cost unknown") in detail["markdown"]
         written = review_ledger.write_record(root, {**record, "record_id": wave})
@@ -258,7 +258,7 @@ def test_cost_unknown_when_an_undispatched_roster_is_incomplete(root):  # noqa: 
 
     partial = {"aggregate": "NOT_DISPATCHED", "panel": {"assigned": ["one", "two"]},
                "rows": [{"seat_id": "one", "operation_state": "not_dispatched"}]}
-    assert skill_result_usage(root, "weather", partial).get("cost_usd") is None
+    assert skill_result_usage(root, "weather", partial).get("total_usd") is None
 
 
 def test_history_never_attributes_another_purchase_in_a_shared_legacy_wave(root):  # noqa: F811
@@ -293,21 +293,21 @@ def test_skill_price_needs_the_waves_own_session_receipt(root):  # noqa: F811
     other = custody.RunCustody(run_id="other-review", task_id="t", root_task_id="t", review_skill="weather",
                                review_wave_id="other", route_id="test")
     assert custody.record_started(root, other)
-    assert skill_result_usage(root, "weather", record)["cost_usd"] == .04
+    assert skill_result_usage(root, "weather", record)["total_usd"] == .04
     record["rows"].append({"seat_id": "session", "outcome": {"usage_ref": {"delegated_run_id": "owed-session"}}})
-    assert skill_result_usage(root, "weather", record)["cost_usd"] is None  # seat known, custody still missing
+    assert skill_result_usage(root, "weather", record)["total_usd"] is None  # seat known, custody still missing
     run = custody.RunCustody(run_id="owed-session", task_id="t", root_task_id="t", review_skill="weather",
                              review_wave_id=wave, review_slot_id="session", route_id="test")
     assert custody.record_started(root, run)
-    assert skill_result_usage(root, "weather", record)["cost_usd"] is None
+    assert skill_result_usage(root, "weather", record)["total_usd"] is None
     assert review_ledger.write_record(root, record)["cost"] == {"usd": .04, "unknown": True}
 
     # A collected receipt gets counted once; the other review's live run is irrelevant.
     usage_accounting.record_subscription_session(run.run_id, drive_root=root, route="test", task_id="t",
         root_task_id="t", review_skill="weather", review_wave_id=wave, review_slot_id="session", spend_usd=.30)
-    assert skill_result_usage(root, "weather", record)["cost_usd"] is None  # the session is still live
+    assert skill_result_usage(root, "weather", record)["total_usd"] is None  # the session is still live
     custody.emit(root, custody.SETTLED, {"run_id": run.run_id, "task_id": "t", "state": "succeeded"})
-    assert skill_result_usage(root, "weather", record)["cost_usd"] == pytest.approx(.34)
+    assert skill_result_usage(root, "weather", record)["total_usd"] == pytest.approx(.34)
 
 
 def test_partial_mixed_panel_keeps_only_the_measured_subtotal(root):  # noqa: F811
@@ -414,11 +414,42 @@ def test_settled_verdict_keeps_bill_partial_until_adviser_finishes(root):  # noq
     assert record["cost"] == {"usd": .06, "unknown": True}
     read = review_result(record, reused=True)
     assert read["aggregate"] == "PASS" and read["cost"]["usd"] == 0
-    assert skill_result_usage(root, "weather", read)["cost_usd"] is None
+    assert skill_result_usage(root, "weather", read)["total_usd"] is None
     charge(.12)
     record = review_ledger.revise_record(root, wave, lambda r: {**r, "rows": [voter, {
         **adviser, "operation_state": "responded", "status": "responded"}]})
     assert record["cost"] == {"usd": pytest.approx(.18), "unknown": False}
+
+
+def test_a_continuation_never_sent_keeps_the_answered_advisers_measured_bill(root, monkeypatch):  # noqa: F811
+    """The only counted seat stopped with its call still open, its continuation was never sent (NOT_DISPATCHED),
+    and the additional seat had answered for a measured $0.04 under this purchase. The record and its free read keep
+    that subtotal while the whole bill stays unknown; only a wave that bought nothing at all reads as $0."""
+    from ouroboros import review_ledger
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.skill_exec import _handle_review_skill
+    from tests.test_skill_exec import _build_skill
+
+    wave = "continued-purchase"
+    stopped = [dict(row, review_skill="weather") for row in _attempt(1, wave=wave, row="voter", model=MODEL,
+                                                                     cost=None, settled=False)]
+    answered = _attempt(2, wave=wave, row="adviser", model=MODEL, cost=.04, review_skill="weather",
+                        prompt_tokens=12, completion_tokens=2)
+    write_journal(root, stopped + answered)
+    ledger_rows(root)
+    rows = [{"seat_id": "voter", "operation_state": "not_dispatched", "prior_operations": [{"operation_id": "op-1"}]},
+            {"seat_id": "adviser", "additional": True, "operation_state": "responded", "status": "responded"}]
+    record = review_ledger.write_record(root, {"record_id": wave, "review_wave_id": wave, "task_id": "t",
+        "subject": {"skill": "weather", "tree_sha": "bytes"}, "surface": "skill", "state": "settled",
+        "verdict": {"aggregate": "NOT_DISPATCHED"}, "panel": {"assigned": ["voter"], "additional": ["adviser"]},
+        "rows": rows})
+    assert record["cost"] == {"usd": .04, "unknown": True}
+    _build_skill(root / "skills" / "external", "weather")
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    read = _handle_review_skill(ToolContext(repo_dir=root, drive_root=root, task_id="t"), skill="weather",
+                                review_reference={"record_id": wave, "content_hash": "bytes"})
+    detail = json.loads(read.split("\n", 1)[1])
+    assert detail["cost"] == {"usd": 0, "unknown": False} and detail["wave_cost"] == record["cost"]
 
 
 def test_result_only_and_unidentified_past_panels_have_no_commit_price(root):  # noqa: F811

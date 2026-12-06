@@ -110,10 +110,10 @@ def _lead_one_over_the_whole_schema(schema):
     return "l" * max(1, MAX_CUSTOM_DESCRIPTION_CHARS - len(_SCHEMA_CLAUSE + _schema_text(schema)))
 
 
-def _assert_validator_parity(schema, cases, validator_class):
+def _assert_validator_parity(schema, cases, validator_class, *, lead=None):
     tool = copy.deepcopy(_tools()[0])
     tool["function"]["parameters"] = schema
-    tool["function"]["description"] = _lead_one_over_the_whole_schema(schema)
+    tool["function"]["description"] = lead or _lead_one_over_the_whole_schema(schema)
     compact = _projected_schema(project_function_tools_to_openai_custom([tool]), "probe")
     validator_class.check_schema(schema)
     validator_class.check_schema(compact)
@@ -141,11 +141,11 @@ def test_projection_is_deterministic_structural_and_schema_bound():
     assert first.schema_binding("probe").schema()["properties"]["marker"]["description"]
 
 
-def test_a_tool_that_fits_whole_keeps_its_field_prose_and_a_larger_one_sends_structure_alone():
+def test_a_tool_that_fits_whole_keeps_its_wire_and_a_larger_one_keeps_structure_lead_and_whole_fields():
     """OpenAI bounds custom.description in code points, and the schema inside it is all the model reads of a
     tool's fields. Up to the bound a tool's lead and whole schema go as the function dialect sends them, every
     annotation included and non-ASCII prose as written, one character each; one character over, the same tool
-    sends its structure alone with its lead still whole. The schema bound for argument validation is the
+    keeps its lead whole and restores whole eligible fields in the remaining room. The bound schema is the
     original either way."""
     tool = copy.deepcopy(_tools()[0])
     function = tool["function"]
@@ -168,7 +168,11 @@ def test_a_tool_that_fits_whole_keeps_its_field_prose_and_a_larger_one_sends_str
     assert at_the_bound == lead + "\n" + _SCHEMA_CLAUSE + _schema_text(function["parameters"])
     assert "я" * room in at_the_bound and '"default":"ok"' in at_the_bound and '"x-note":"kept"' in at_the_bound
     assert _projected_schema(project_function_tools_to_openai_custom([tool]), "probe") == function["parameters"]
-    assert projected("я" * (room + 1)) == lead + "\n" + _SCHEMA_CLAUSE + canonical_json(structure)
+    structure["properties"]["marker"]["default"] = "ok"
+    just_over = copy.deepcopy(structure)
+    just_over["properties"]["marker"]["description"] = "я" * (room + 1)
+    assert projected("я" * (room + 1)) == lead + "\n" + _SCHEMA_CLAUSE + _schema_text(just_over)
+    assert projected("я" * (room + 100)) == lead + "\n" + _SCHEMA_CLAUSE + canonical_json(structure)
     # A tool without a lead is its schema alone, under the same bound.
     assert projected("p", description=None) == _SCHEMA_CLAUSE + _schema_text(function["parameters"])
 
@@ -253,6 +257,12 @@ def test_compaction_preserves_draft7_dependency_behavior_and_nested_schemas():
         },
         "description": "root schema prose",
     }
+    # Keep this case a structure-only witness, independently of greedy packing.
+    structure = copy.deepcopy(schema)
+    del structure["description"]
+    del structure["definitions"]["description"]["description"]
+    del structure["dependencies"]["mode"]["description"]
+    lead = "l" * (MAX_CUSTOM_DESCRIPTION_CHARS - len(_SCHEMA_CLAUSE + _schema_text(structure)) - 1)
     compact = _assert_validator_parity(schema, [
         ({}, True),
         ({"description": "present"}, False),
@@ -263,7 +273,7 @@ def test_compaction_preserves_draft7_dependency_behavior_and_nested_schemas():
         ({"mode": "on", "detail": {}}, False),
         ({"x-count": 3}, True),
         ({"x-count": "3"}, False),
-    ], Draft7Validator)
+    ], Draft7Validator, lead=lead)
 
     assert compact["dependencies"]["description"] == ["title"]
     assert "description" not in compact["definitions"]["description"]
@@ -874,8 +884,7 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
 
 @pytest.mark.parametrize("name", ["knowledge_read", "knowledge_write"])
 def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(name):
-    """A tool that does not fit the custom description bound whole goes without parameter descriptions,
-    so every knowledge mode must be explained in the tool's own lead, unclipped."""
+    """Even when a field description needs a separate read, every mode stays in the unclipped lead."""
     from ouroboros.tools.knowledge import get_tools
 
     entry = next(entry for entry in get_tools() if entry.name == name)
@@ -908,14 +917,15 @@ _DELEGATION_LEAD_WORDS = {
                        "Read-only", "PRIVATE SNAPSHOT", "in_place", "integrate_delegated_patch",
                        "workspace_capture", "Only integrate_delegated_patch applies copies", "reject there too",
                        "continue_from", "subagent_id", "Subscription is requested",
-                       "skill_payload", "may not see owner sessions", "starts the leaf before the first round",
+                       "skill_payload", "may not see owner sessions", "attempts a start before the first round",
+                       "read its receipt",
                        "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours"],
 }
 
 
 @pytest.mark.parametrize("name", sorted(_DELEGATION_LEAD_WORDS))
 def test_delegation_leads_carry_named_notes_and_floor_semantics(name):
-    """On the custom wire only the lead and the bare schema structure arrive (parameter prose is stripped),
+    """Parameter prose may not fit beside the structure on the custom wire,
     so the named-notes choice and the pre-call floor — access, writable surfaces, shared/isolated mutation
     and its integration tool, cost, recovery lookup-vs-continuation, data — must live in the lead itself,
     unclipped. Semantic word/phrase checks, not exact sentences, so a faithful rephrase still passes."""
@@ -969,3 +979,39 @@ def test_memory_text_tools_project_whole_where_parameter_prose_does_not_arrive(n
     if name.startswith(("update_", "workpad_write")):
         assert lead.index("mode='edit'") < lead.index("mode='overwrite'")  # edit first
         assert "content" not in entry.schema["parameters"].get("required", [])
+
+
+def test_direct_openai_projections_normalize_function_rung_and_keep_custom_input_raw():
+    """D4a: on direct OpenAI Chat, the function rung normalizes malformed historical function arguments
+    to strict JSON objects while the custom rung leaves custom.input verbatim."""
+    import copy
+    import json
+    from ouroboros.openai_chat_dispatch import direct_openai_context_projections
+
+    raw_cut = '{"path": "unterminated'
+    tools = [{"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    }}]
+    messages = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": raw_cut}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(messages)
+    projections = direct_openai_context_projections(
+        messages, tools, provider="openai", reasoning_effort="high", tool_choice="auto",
+    )
+    assert messages == before
+    assert len(projections) == 2
+    (fn_msgs, _fn_tools), (custom_msgs, _custom_tools) = projections
+    # Custom rung keeps raw custom.input untouched.
+    assert custom_msgs[1]["tool_calls"][0]["type"] == "custom"
+    assert custom_msgs[1]["tool_calls"][0]["custom"]["input"] == raw_cut
+    # Function rung normalizes malformed function.arguments to strict JSON object.
+    fn_call = fn_msgs[1]["tool_calls"][0]
+    assert fn_call["type"] == "function"
+    assert json.loads(fn_call["function"]["arguments"]) == {"raw": raw_cut}

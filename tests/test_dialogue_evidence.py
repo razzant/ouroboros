@@ -82,7 +82,7 @@ def test_a_live_card_input_mailbox_delivery_reads_its_typed_input(tmp_path):
     record_submission(tmp_path, card_id, request_id="notes-1", action_id="save", label=label,
                       values=values, once=False, revision=1)
     record_submission(tmp_path, card_id, request_id="go-1", action_id="go", label="Just go",
-                      values={}, once=False, revision=1)
+                      values=None, once=False, revision=1)
     frame = f"[Card input] The owner pressed «{label}» on your card «Map notes» (card {card_id})."
     assert write_owner_message(tmp_path, frame, "root", msg_id=f"card_input:{card_id}:notes-1",
                                kind=KIND_CARD_INPUT, card_press={"task_id": asker, "card_id": card_id, "request_id": "notes-1"})
@@ -91,13 +91,19 @@ def test_a_live_card_input_mailbox_delivery_reads_its_typed_input(tmp_path):
                                card_press={"task_id": asker, "card_id": card_id, "request_id": "go-1"})
     rows = {row.get("source_input", {}).get("source"): row for row in read_room_source(tmp_path, 1, task_id="root")["rows"]
             if row.get("stream") == "mailbox"}
-    assert set(rows) == {"owner_mailbox", "owner_press"}
-    form, press = rows["owner_mailbox"], rows["owner_press"]
-    assert form["author"] == "Owner" and form["text"] == "first line\n2" and label not in form["text"]
+    assert set(rows) == {"owner_card_input", "owner_press"}
+    form, press = rows["owner_card_input"], rows["owner_press"]
+    assert form["msg_id"] == f"card_input:{card_id}:notes-1"
+    assert form["author"] == "host" and "was typed is not recorded" in form["text"]
+    assert f"«{label}» pressed" in form["text"] and "wrote no words" not in form["text"]
+    assert all(str(value) not in form["text"] for value in values.values())
     assert form["display_text"] == frame and form["source_input"]["submitted_values"] == values
     assert form["source_input"]["source_task_id"] == asker and form["source_input"]["card_id"] == card_id
+    assert form["source_input"]["pressed"] == label and "entered_fields" not in form["source_input"]
+    assert press["msg_id"] == f"card_input:{card_id}:go-1"
     assert press["author"] == "host" and "pressed «Just go»" in press["text"] and "wrote no words" in press["text"]
     assert press["display_text"] == "[Card input] The owner pressed «Just go»."
+    assert "submitted_values" not in press["source_input"]
 
 
 def test_unknown_room_is_an_explicit_gap_and_chat_selectors_keep_the_room_text(tmp_path):
@@ -314,19 +320,24 @@ def test_opening_keeps_display_separate_from_accepted_input(tmp_path, kind):
         # Ordinary dedup sees the very same raw string (the clicked label), not coverage of the owner's act.
         assert draft["task_owner_words"]["rows"] == [accepted]
     else:
-        assert typed["source"] == "owner_mailbox" and typed["pressed"] == label
+        assert typed["source"] == "owner_card_input" and typed["pressed"] == label
         assert typed["card_id"] == card_id and typed["submitted_values"] == values
-        assert authority["input"]["reply_to"]["submitted_values"] == words[0]["answer_input"]["submitted_values"] == values
-        assert evidence["text"] == words[0]["text"] == values["notes"] + "\n2"
-        assert '"notes": " first line\\nsecond line ", "copies": 2' in words_block(words[0])
+        target, answer = authority["input"]["reply_to"], words[0]["answer_input"]
+        assert target["submitted_values"] == answer["submitted_values"] == values
+        assert target["address"] == answer["reply_address"] == f"card {card_id} of task {asker}"
+        assert all("entered_fields" not in reading for reading in (typed, target, answer))
+        assert evidence["author"] == "host" and evidence["text"] == f"(host record: {words[0]['text']})"
+        assert words[0]["text"] == authority["input"]["content"]
+        assert "was typed is not recorded" in words[0]["text"] and "wrote no words" not in evidence["text"]
+        assert all(str(value) not in evidence["text"] for value in values.values())
+        data = f"[Host record: submitted fields (JSON): {json.dumps(values, ensure_ascii=False)}; independently entered fields: not recorded]"
+        assert data in words_block(words[0]).splitlines()
         from ouroboros.project_dialogue import opening_view, project_origin_rows
 
         [origin] = project_origin_rows(tmp_path, project["chat_id"])
         host_lines = opening_view(origin)["host_lines"]
         assert any("the card my human answered" in line for line in host_lines), host_lines
-        assert any(line.startswith("[Host record: submitted fields (JSON): ") and '"copies": 2' in line
-                   for line in host_lines), host_lines
-        assert label not in evidence["text"] and label in words[1]["text"]
+        assert data in host_lines and label in words[1]["text"]
         # This same physical row can subsequently be read without its card store; the accepted binding still wins.
         dialogue_store.append(tmp_path, "chat", original)
         [physical] = read_room_source(tmp_path, project["chat_id"])["rows"]

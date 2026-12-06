@@ -1,8 +1,9 @@
 /** A room's bar, declared once (docs/DESIGN.md §10 "Page header"): what has a state, and the emergency exit. Main's bar
  * holds the room's status, the consciousness chip, Restart, Panic and the budget; a Project's bar the status, the chip
- * and Panic. There is no More and no ⋯: a command lives in the Shade of the state it changes (consciousness in the
+ * and Panic. There is no separate More or ⋯: a command lives in the Shade of the state it changes (consciousness in the
  * chip's), and a narrow bar moves Restart and the budget into the room status's Shade
- * (page_header.js `bindHeaderControlPlacement`). Each control keeps one node and one handler wherever it stands. */
+ * (page_header.js `bindHeaderControlPlacement`), the status then ending in ⋯ instead of its caret (room_work.js); a
+ * bar that moves nothing keeps the caret. Each control keeps one node and one handler wherever it stands. */
 import { confirmAndSendRestart, headerBudgetPresentation, sendPanic } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createConsciousnessStatus } from './consciousness_status.js';

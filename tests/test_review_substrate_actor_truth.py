@@ -131,6 +131,77 @@ def test_compact_review_projection_redacts_public_reasons_before_truncation():
     assert "***REDACTED***" in panel["reason"]
 
 
+class _ReplyModelLLM:
+    """Every send has its own target; its reply names another model, names none, names one without a
+    readable verdict, or never comes although the send left."""
+
+    def chat(self, **kwargs):
+        from ouroboros.llm import LLMClient
+        from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+        sent = str(kwargs["model"])
+        if sent == "sent/lost":
+            error = RuntimeError("no answer arrived")
+            error.physical_attempt_capture = PhysicalAttemptCapture(
+                attempt_id="lost-send", model=sent, provider="openai", state="settled",
+                candidate_measurement_kind="opaque",
+            )
+            raise error
+        verdict = json.dumps({"verdict": "PASS", "findings": [], "summary": "Checked."})
+        reply = {
+            "id": "reply", "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0},
+            "choices": [{"message": {"content": "not json" if sent == "sent/unreadable" else verdict},
+                         "finish_reason": "stop"}],
+        }
+        if sent != "sent/unnamed":
+            reply["model"] = "vendor/served-2026"
+        return object.__new__(LLMClient)._normalize_remote_response(
+            reply, {"provider": "openai", "usage_model": sent, "resolved_model": sent}, skip_cost_fetch=True)
+
+
+def test_a_raw_card_keeps_the_sent_target_apart_from_the_model_a_readable_reply_names(tmp_path):
+    """The engine's record stays under the target it sent and priced. The card made from it shows as the
+    model only what a readable reply names for itself; the target stays the request and the route that ran."""
+    from ouroboros.review_substrate import compact_review_projection
+    from tests.test_review_record_card_projection import _render
+
+    seats = ("another", "unnamed", "unreadable", "lost")
+    result = run_review_request(
+        ReviewRequest(
+            surface="task_acceptance", goal="g", subject="candidate",
+            policy={"min_successful_slots": 2}, task_id="reply-model",
+        ),
+        slots=[ReviewSlot(seat, f"sent/{seat}") for seat in seats],
+        drive_root=tmp_path,
+        llm=_ReplyModelLLM(),
+    )
+    assert {actor["slot_id"]: actor["model"] for actor in result.actors} == {seat: f"sent/{seat}" for seat in seats}
+
+    [panel] = compact_review_projection([{**result.__dict__, "authority": "host_root"}])["panels"]
+    actors = {actor["slot_id"]: actor for actor in panel["actors"]}
+    shown = _render("reply-model", {"panels": [panel]})
+    lines = {line.split(":")[0]: line for line in shown["card"].splitlines()}
+    for seat, model, transport, parse in (
+        ("another", "vendor/served-2026", "success", "valid"),
+        ("unnamed", "", "success", "valid"),
+        ("unreadable", "", "success", "malformed"),
+        ("lost", "", "provider_transport_error", "malformed"),
+    ):
+        actor = actors[seat]
+        assert (actor["model"], actor["requested_model"]) == (model, f"sent/{seat}"), seat
+        assert (actor["transport_status"], actor["parse_status"]) == (transport, parse), seat
+        assert actor["executions"] == [{"kind": "api", "model": f"sent/{seat}"}], seat
+        words = model or f"not reported · requested=sent/{seat}"
+        assert f" · model={words} · transport={transport} · parse={parse} · " in lines[f"Reviewer {seat}"], lines
+    # A saved run has no record id, so no ledger row reads it: its one attempt prints that same text and,
+    # as what ran, the routes that were sent.
+    [group] = shown["groups"]
+    [attempt] = group["attempts"]
+    assert group["surface"] == "task_acceptance" and "panel" not in attempt
+    assert shown["card"] in attempt["detailText"]
+    assert [run["model"] for run in attempt["executions"]] == [f"sent/{seat}" for seat in seats]
+
+
 class _MixedPassPassFailLLM:
     def chat(self, **kwargs):
         if str(kwargs.get("model") or "").endswith("-2"):

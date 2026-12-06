@@ -19,6 +19,7 @@ import {
     reviewReady,
     safeExternalHrefAttr as safeExternalUrl,
 } from './utils.js';
+import { EXTERNAL_LINK_MARK, SHELL_ICONS } from './page_icons.js';
 import { installedTime } from './ui_helpers.js';
 import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
@@ -201,7 +202,7 @@ function reviewProgressLine(skill) {
     if (!job || !['running', 'queued'].includes(job.lifecycle_status)
         || (skill.lifecycle_kind === 'review' && skill.lifecycle_job_id && job.job_id !== skill.lifecycle_job_id)
         || earlierReviewFiles(skill, job)) return '';
-    const { rounds, total_tokens: tokens, cost_usd: usd } = job.progress || {};
+    const { rounds, total_tokens: tokens, total_usd: usd } = job.progress || {};
     const age = relativeAge(job.started_at);
     return [Number.isInteger(rounds) ? plural(rounds, 'round') : '',
         Number.isInteger(tokens) ? `${tokens.toLocaleString()} tokens` : '',
@@ -423,7 +424,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const connection = accessRefusal === 'connection_unavailable';
         const engine = connection && job.dispatch_refusal_settings === 'engines';
         const page = engine ? 'Claudexor engines' : 'Accounts and keys';
-        chip = chipHtml(connection ? 'Reviewer connection unavailable' : 'Reviewer needs access', 'warn');
+        if (!pending) chip = chipHtml(connection ? 'Reviewer connection unavailable' : 'Reviewer needs access', 'warn');
         needs = true;
         trays.push(trayHtml({ sentence: connection ? `Check the reviewer’s connection in ${page}, then retry the review.`
             : 'Add the reviewer’s API key or sign in, then retry the review.',
@@ -808,6 +809,25 @@ function liveRow(skill, live) {
     return detailRow('Running', `${state}${process}${stopped ? ` · ${stopped}` : ''}${unknown ? ` · ${unknown}` : ''}`);
 }
 
+function standingToolsRow(skill, standingSkills) {
+    if (skill.type !== 'extension' || skill.lifecycle_virtual) return '';
+    const token = String(skill.standing_pin_token || '').trim();
+    const hasServerFact = typeof skill.schemas_at_start === 'boolean';
+    const hasSetFact = Boolean(standingSkills && typeof standingSkills.has === 'function');
+    const known = hasServerFact || hasSetFact;
+    const pinned = hasServerFact
+        ? skill.schemas_at_start
+        : (hasSetFact && (standingSkills.has(skill.name) || (token && standingSkills.has(token))));
+    const toolCount = Number(skill.tool_count || 0) || (Array.isArray(skill.tool_surfaces) ? skill.tool_surfaces.length : 0);
+    if (!toolCount && !pinned) return '';
+    const safeName = escapeHtml(skill.name);
+    const safeToken = escapeHtml(token);
+    const tokenAttr = safeToken ? ` data-standing-token="${safeToken}"` : '';
+    const collidesAttr = skill.standing_name_collides ? ' data-standing-collides="true"' : '';
+    const note = !known ? 'Reading…' : pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
+    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr}${collidesAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
+}
+
 function publicationSection(skill) {
     const published = skill.published && typeof skill.published === 'object' ? skill.published : null;
     const submission = published && {
@@ -830,7 +850,7 @@ function provenanceRows(skill) {
     if (prov.slug) parts.push(`slug <code>${escapeHtml(prov.slug)}</code>`);
     if (prov.license) parts.push(`license ${escapeHtml(prov.license)}`);
     const href = safeExternalUrl(prov.homepage);
-    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>homepage ↗</a>`);
+    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>homepage ${EXTERNAL_LINK_MARK}</a>`);
     const warnings = (prov.adapter_warnings || []).map((msg) => `<li>${escapeHtml(msg)}</li>`).join('');
     return detailRow('ClawHub', parts.join(' · '))
         + (warnings ? `<details class="ui-disclosure skills-card-warnings"><summary>Adapter warnings</summary><ul>${warnings}</ul></details>` : '');
@@ -907,7 +927,7 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false, reaso
     } else if (skill.removal === 'delete') {
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-delete-local" ${actionAttrs(skill.name, 'delete', `data-payload-root="${escapeHtml(skill.payload_root || '')}"`)}>Delete</button>`);
     }
-    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${name}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>⋮</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
+    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${name}" title="More actions for ${name}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
 }
 
 function contributionVisibilityHtml(skill, options = {}) {
@@ -1004,6 +1024,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
                 ${manifestUnread(skill) ? '' : detailRow('Can use', escapeHtml(declaredPermissionWords(skill.permissions).join(' · ') || 'Nothing beyond its own folder'))}
                 ${manifestUnread(skill) ? '' : accessRows(skill)}
                 ${toolsRow(skill)}
+                ${standingToolsRow(skill, options.standingSkills)}
                 ${detailRow(tr('skills.id', 'ID'), `<code data-i18n-authored>${escapeHtml(skill.name)}</code>`)}
                 ${installRecordRows(skill)}
                 ${liveRow(skill, live)}
@@ -1071,11 +1092,16 @@ function patchSkillTrays(target, source) {
         && node.dataset.skillAction === action && node.dataset.hostModuleKey === focused.dataset.hostModuleKey)?.focus({ preventScroll: true });
 }
 
+/** The installed card `renderInstalledSkillCard` draws, as an element of `doc`. */
+export function installedSkillCardElement(doc, skill, reviewing, repairing, live, options) {
+    const template = doc.createElement('template');
+    template.innerHTML = renderInstalledSkillCard(skill, reviewing, repairing, live, options);
+    return template.content.firstElementChild;
+}
+
 /** Patch only state-derived facts; forms, open disclosures and open menus keep their identity. */
 export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing, live, options, menu = card) {
-    const template = card.ownerDocument.createElement('template');
-    template.innerHTML = renderInstalledSkillCard(skill, reviewing, repairing, live, options);
-    const next = template.content.firstElementChild;
+    const next = installedSkillCardElement(card.ownerDocument, skill, reviewing, repairing, live, options);
     function attributes(target, source, preserveDisabled = false) {
         for (const attr of [...target.attributes]) {
             if (preserveDisabled && attr.name === 'disabled') continue;
@@ -1103,6 +1129,7 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         } else if (target && !source) target.remove();
         else if (target && source && selector === '[data-skill-detail-contributions]') patchContributionRows(target, source);
         else if (target && source && target.innerHTML !== source.innerHTML) {
+            if (selector === '[data-skill-detail-facts]' && target.querySelector('.skills-standing-toggle[data-skill-pending="true"]')) continue;
             // Returning to a control marks it for keyboard or pointer focus. That local mark alone is not a
             // change in the host's facts: leave the live control (and its blur listener) where it is.
             if (target.querySelector('[data-return-focus]')) {

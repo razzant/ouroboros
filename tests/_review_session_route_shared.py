@@ -226,6 +226,35 @@ def _agent_slot(**overrides):
     return ReviewSlot(**base)
 
 
+def elapse_during_review_preparation(monkeypatch, elapsed, *, opened=1000.0, slot_id=None):
+    """Advance the first request's slot clock during preparation; leave other seats real if named."""
+    from ouroboros import effort_evidence, model_wait, review_custody, review_execution, review_substrate
+
+    now = [opened]
+    real_now = model_wait.monotonic_now
+
+    def slot_now(review_slot_id=None):
+        if slot_id is None:
+            return now[0]
+        if review_slot_id is None:
+            review_slot_id = getattr(model_wait.current_usage_scope(), "review_slot_id", "")
+        return now[0] if review_slot_id == slot_id else real_now(review_slot_id)
+
+    readers = (review_custody, review_execution)
+    if slot_id is not None:
+        readers += (model_wait, review_substrate)
+    for reader in readers:
+        monkeypatch.setattr(reader, "monotonic_now", slot_now)
+    negotiate = effort_evidence.session_prompt_cache_ttl_request
+
+    def timed(*args, **kwargs):
+        facts = negotiate(*args, **kwargs)
+        now[0] = opened + elapsed
+        return facts
+
+    monkeypatch.setattr(effort_evidence, "session_prompt_cache_ttl_request", timed)
+
+
 def _run_session_directly(tmp_path, **overrides):
     """Call the shared session runner with explicit knobs (the B-class surface)."""
     from ouroboros.review_execution import (

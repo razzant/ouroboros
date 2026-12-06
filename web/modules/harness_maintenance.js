@@ -133,7 +133,7 @@ export function programsUnknownHtml({ starts = '', busy = false, error = '', rea
 /** What that press does to the engine, from the status as last read: a runtime not known ready is prepared first. */
 export const wakeWords = (payload) => (String(payload?.daemon?.runtime?.state || '') === 'ready'
     ? 'starts the agent daemon' : 'prepares and starts the agent daemon');
-const DETAILS_CARET = '<svg class="settings-disclosure-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
+const DETAILS_CARET = '<span class="ui-caret settings-disclosure-caret" aria-hidden="true"></span>';
 const offeredAction = (entry) => entry?.actions?.[entry.selection?.path ? 'update' : 'install'];
 const returnVersion = (entry, operation) => operation?.outcome === 'changed' && entry?.actions?.exactVersion?.available
     ? operation.before?.version : null;

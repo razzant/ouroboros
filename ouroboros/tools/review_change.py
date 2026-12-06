@@ -386,11 +386,10 @@ class _Wave:
     record_id: str
     label: str
     usage_wave_id: str = ""  # skill purchases, including an identical retry after no verdict
-    # The open attempt row of this same round on this task that the wave collects
-    # instead of paying again (review_change_custody.pending_round_attempt); None = new.
+    # The open attempt this wave collects. None for a new round.
     rejoin: Any = None
-    # The test execution exhibit an in-process caller supplied, bound to ``frozen``
-    # (preflight_receipts.bind_execution_exhibit); a tool call never supplies one.
+    capture_started_at: str = ""
+    # Test execution supplied by the in-process caller, bound to the frozen subject.
     execution: Dict[str, Any] = dataclasses.field(default_factory=lambda: {"status": "unobserved"})
 
 
@@ -742,6 +741,8 @@ def _assigned_verdict(record: Any, outcome: Dict[str, Any]) -> Dict[str, Any]:
 def _finish_record(record: Any, wave: _Wave, outcome: Dict[str, Any], *, reuse_key: str,
                    retention: Optional[Dict[str, Any]] = None) -> None:
     record.subject = {**dict(record.subject or {}), **subject_facts(wave.frozen, retention)}
+    if wave.capture_started_at:
+        record.subject["capture_started_at"] = wave.capture_started_at
     record.brief = {**dict(record.brief or {}), "author_questions": list(wave.request.author_questions),
                     "checklist": {"layer": wave.layer, "body_fact": str(wave.fact.body), "how": str(wave.fact.how),
                                   "treat_as_body": wave.request.treat_as_body,
@@ -819,7 +820,7 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     with contextlib.suppress(Exception):
         bind_reviewer_slot_record_id(dict(facts.get("slot_executions") or {}), str(payload.get("record_id") or ""))
     durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
-    result = review_result(payload, reused=False)
+    result = _result_with_stopped_offers(ctx, payload, reused=False)
     result["durable"] = durable
     if wave.request.surface == SKILL:
         result["paid"] = bool((outcome.get("attempt") or {}).get("paid"))
@@ -830,12 +831,35 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     return result
 
 
+def _result_with_stopped_offers(ctx: ToolContext, record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
+    """First delivery and reuse read the original attempt's roster, like collection, without repairing it."""
+    result = review_result(record, reused=reused)
+    if not (offers := result["continuable_seats"]):
+        return result
+    from ouroboros.store import StoreError
+    from ouroboros.tools.review_collection import offered_now, resolve_reference
+
+    try:
+        root, attempt, _ = resolve_reference(ctx, result["review_reference"])
+    except (OSError, StoreError, ValueError) as exc:
+        result["continuable_seats"] = []
+        result["continuation_unavailable"] = [
+            {**{key: offer[key] for key in ("seat_id", "operation_id", "run_id")},
+             "reason": "roster_unavailable", "message": f"roster_unavailable: {exc}"} for offer in offers]
+    else:
+        result.update(offered_now(ctx, root, attempt, record))
+    return result
+
+
 def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
     """The tool's answer (contract item 3), read from one ledger record."""
     from ouroboros.review_continuation import continuable_seats
+    from ouroboros.review_execution_projection import ledger_seat_for_read, ledger_seat_model
+    from ouroboros.review_projection import panel_observations
 
     verdict = dict(record.get("verdict") or {})
     checklist = dict((record.get("brief") or {}).get("checklist") or {})
+    models, answers = panel_observations(record)
     skill_usage = {}
     if record.get("surface") == SKILL:
         delivery = ((record.get("brief") or {}).get("skill") or {}).get("delivery") or {}
@@ -850,8 +874,10 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
                              "surface": record.get("surface") if record.get("surface") in SINGLE_QUESTION else "change"},
         "aggregate": str(verdict.get("aggregate") or ""), "per_question": dict(verdict.get("per_question") or {}),
         "per_row": dict(verdict.get("per_row") or {}),  # each seat's own verdict word, as the record reduced it
-        "quorum": dict(verdict.get("quorum") or {}), "panel": dict(record.get("panel") or {}),
-        "rows": list(record.get("rows") or []), "subject": dict(record.get("subject") or {}),
+        "quorum": dict(verdict.get("quorum") or {}), "panel": {**dict(record.get("panel") or {}), **models},
+        **({"panel_answers": answers} if answers else {}),
+        "rows": [{**ledger_seat_for_read(row), "observed_model": ledger_seat_model(row) or "unknown"} if isinstance(row, dict) else row
+                 for row in record.get("rows") or []], "subject": dict(record.get("subject") or {}),
         "checklist": {"layer": str(checklist.get("layer") or "core"),
                       "body_fact": str(checklist.get("body_fact") or "unknown"),
                       "how": str(checklist.get("how") or "unknown"),
@@ -874,9 +900,10 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
 def _words_since_reuse(ctx: ToolContext, record: Dict[str, Any]) -> Dict[str, Any]:
     """One host fact beside a reused verdict: my human's rows this run holds now that no retained brief of that
     record names (``owner_relay.words_unseen_in``: by identity; a brief that cannot be read back names every
-    row). Nothing is held and no seat is bought: the author judges whether they change what was asked."""
+    row), each as every section prints it (``owner_words.words_block``: a form whose typing went unrecorded reads
+    as the host's data). Nothing is held and no seat is bought: the author judges whether they change what was asked."""
     from ouroboros.owner_relay import words_unseen_in
-    from ouroboros.owner_words import words_stamp
+    from ouroboros.owner_words import words_block
     from ouroboros.review_ledger import read_source
 
     briefs: List[str] = []
@@ -889,9 +916,9 @@ def _words_since_reuse(ctx: ToolContext, record: Dict[str, Any]) -> Dict[str, An
                 continue  # an unreadable brief names nothing as seen
     unseen = words_unseen_in(ctx, "\n".join(briefs))
     return {"owner_words_since_review": {
-        "host_fact": "This reused review's seats were not sent these words of your human; nothing is held or "
+        "host_fact": "This reused review's seats were not sent these owner input records; nothing is held or "
                      "bought again: judge whether they change what was asked.",
-        "rows": [f"{words_stamp(row)}\n{row['text']}" for row in unseen]}} if unseen else {}
+        "rows": [words_block(row) for row in unseen]}} if unseen else {}
 
 
 def _cycles_exhausted(ctx: ToolContext, wave: _Wave, held: int = 0) -> Optional[Dict[str, Any]]:
@@ -1060,6 +1087,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "layer": layer_for(fact), "body_fact": str(fact.body), "body_how": str(fact.how),
         "enforcement": RECORDED_REVIEW_AUTHORITY,
         "structured": {"started_ts": started, "rows": [system_seat_plan(row)]},
+        "slot_executions": dict(getattr(ctx, "_last_review_slot_executions", {}) or {}),  # the model the review ran on
         "triad_raw": [] if refused else [{
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
@@ -1209,6 +1237,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         return keys.get(key, key)
     reading = (contextlib.nullcontext(result) if request.subject in SINGLE_QUESTION
                else _read_subject(ctx, spec, request, retention, task_id, unfrozen, round_key_of))
+    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
     with reading as frozen:
         if not str(getattr(frozen, "diff_text", "") or "").strip():
             raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
@@ -1216,7 +1245,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         # decided its advisers' round above). An absent or changed row cannot substitute a new operation for this one; a continuation
         # recorded on the round outranks its cached roster (projected first, then rejoined).
         round_key = rejoin_key or round_key_of(frozen)
-        from ouroboros.review_state import make_repo_key
+        from ouroboros.review_state import make_repo_key, replay_look_head
         from ouroboros.tools.review_collection import repair_round
         from ouroboros.tools.review_change_custody import review_state_root
 
@@ -1240,13 +1269,14 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                                                      rejoin=rejoin),
                                        execution=bind_execution_exhibit(supplied_execution, frozen,
                                                                         public=public_execution))
-            wave = dataclasses.replace(wave, retry_key=round_key)
+            wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
             if rejoin is not None:
                 wave = _rejoin_wave(ctx, wave, rejoin)
             else:
                 prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
                 if prior is not None:
-                    return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
+                    replay_look_head(ledger_root(ctx), prior["record"])
+                    return {**_result_with_stopped_offers(ctx, prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
                             **_allowance(ctx, wave)}
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:
@@ -1255,22 +1285,32 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
 
                 if (reserve_hit := review_deadline_reserve_exhausted(ctx)) is not None and wave.enforcement != "blocking":
                     return _refuse_deadline_reserve(ctx, wave, reserve_hit)
-            with _wave_context(ctx, wave):
-                outcome = _dispatch(ctx, wave)
-                forensic = _forensic(ctx)
-                forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
-                retention.update(_checkout_custody(ctx, forensic))
-                if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
-                    from ouroboros.tools.review_brief_coupling import release_wave_copies
+            from ouroboros.review_wave import producers_reading
 
-                    release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
-                from ouroboros import review_pause
+            try:
+                return _run_change_wave(ctx, wave, retention, unfrozen)
+            finally:
+                # A seat that registered before an interruption still reads the frozen checkout.
+                retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))
 
-                kind = request.surface if request.surface in SINGLE_QUESTION else "change"
-                settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
-                review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
-                                                  durable=settled.get("durable"), skill_lifecycle=kind == SKILL)
-            return {**settled, **_allowance(ctx, wave)}
+
+def _run_change_wave(ctx, wave, retention, unfrozen):
+    from ouroboros import review_pause
+
+    with _wave_context(ctx, wave):
+        outcome = _dispatch(ctx, wave)
+        forensic = _forensic(ctx)
+        forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
+        retention.update(_checkout_custody(ctx, forensic))
+        if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
+            from ouroboros.tools.review_brief_coupling import release_wave_copies
+
+            release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
+        kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
+        settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
+        review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
+                                          durable=settled.get("durable"), skill_lifecycle=kind == SKILL)
+    return {**settled, **_allowance(ctx, wave)}
 
 
 @contextlib.contextmanager
@@ -1374,12 +1414,19 @@ def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> st
 
 
 def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, continue_seats: Any = None,
-                          _resolved_binding: Any = None, **args: Any) -> str:
+                          author_conclusion: Any = None, _resolved_binding: Any = None, **args: Any) -> str:
     from ouroboros.review_continuation import ContinuationRefused
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.review_waiting import publish_delivery
-    from ouroboros.tools.review_collection import collect_change
+    from ouroboros.tools.review_collection import collect_change, conclude_change
 
+    if author_conclusion is not None:  # the author's $0 word on a recorded code review's change (owner 1A)
+        try:
+            if review_reference is None or args or continue_seats is not None:
+                raise ValueError("author_conclusion goes with the exact review_reference alone")
+            return json.dumps(conclude_change(ctx, review_reference, author_conclusion), ensure_ascii=False, indent=2)
+        except (ValueError, LookupError) as exc:
+            return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     if review_reference is None and continue_seats is not None:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", ["continue_seats needs the exact review_reference"],
                                 effect="No reviewer was dispatched.")
@@ -1468,6 +1515,7 @@ def _names(description: str) -> Dict[str, Any]:
 
 def get_tools() -> List[ToolEntry]:
     from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+    from ouroboros.review_doctrine import CONCLUSION_STATES
     from ouroboros.review_waiting import wake_on_schema
     properties = {
         "wake_on": wake_on_schema(),
@@ -1478,6 +1526,13 @@ def get_tools() -> List[ToolEntry]:
         # The lead fits the direct-OpenAI custom description bound by a few characters (#2628): the seat
         # shape lives in the prose and in parse_selections' $0 refusal, not in this wire's schema clause.
         "continue_seats": {"type": "array", "items": {"type": "object"}, "description": CONTINUE_SEATS_SCHEMA["description"]},
+        # The same bound: its shape lives in this prose and in conclude_change's $0 refusal (Astra RQ1 F12).
+        "author_conclusion": {"type": "object", "description": (
+            "With review_reference alone, $0: {state: " + " | ".join(CONCLUSION_STATES) + ", rationale}: that code "
+            "review's change was given up, merged with no pr_merge receipt, or is in work (again, or beyond the one "
+            "delivery a merge ends). No seat is sent; no verdict, answer, standing, brief or card changes; a window "
+            "that cannot hold the work may show a concluded review's decisions as their list, each reviewer's words "
+            "one read away.")},
         "root": _string("The bound repository: the active workspace or the system repository.",
                         enum=list(ROOTS), default="active_workspace"),
         "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),

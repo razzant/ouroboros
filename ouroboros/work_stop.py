@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ouroboros.deadline_utils import task_deadline
+from ouroboros.work_stop_view import PAUSE_DISPLAY_KEYS, refusal_view, stop_view
 
 log = logging.getLogger(__name__)
 
@@ -195,28 +196,27 @@ def current_stop(task: dict | None, fences: dict | None = None) -> dict:
 
 
 def _display_task(task: dict) -> dict:
-    """Join the display snapshot's locator with its current durable point."""
-    source = dict(task)
+    """Join the display snapshot's locator with its current durable point (public policy keys only)."""
     from ouroboros.budget_pause import saved_budget_pause
-    pause = saved_budget_pause(source)
+    source, pause = dict(task), saved_budget_pause(task)
     if pause.get("state") in {"pausing", "paused", "resume_granted"}:
-        source["_budget_pause"] = {"reason": "budget", **pause, **(source.get("_budget_pause") or {})}
+        slim = {key: pause[key] for key in PAUSE_DISPLAY_KEYS if key in pause}
+        source["_budget_pause"] = {"reason": "budget", **slim, **(source.get("_budget_pause") or {})}
     return source
 
 
 def stop_presentation(task: dict, fences: dict | None = None) -> dict:
-    """The same stop, reason, author and release rule for every surface. No storage probes."""
+    """The same closed stop, reason, author and release rule for every surface. No storage probes."""
     from ouroboros.control_actor import pause_author
 
     task = _display_task(task)
-    stop = task.get("stop") if isinstance(task.get("stop"), dict) else current_stop(task, fences)
-    refusal = task.get("refusal") or continuation_refusal(task)
+    raw_stop = task.get("stop") if isinstance(task.get("stop"), dict) else current_stop(task, fences)
+    raw_refusal = task.get("refusal") or continuation_refusal(task)
     point = pause_marker(task)
-    if not stop and not refusal and point.get("reason") and record_policy(point)["cause"] == "refusal":
-        refusal = {key: point[key] for key in ("reason", "refusal_basis") if key in point}
-    cause = stop.get("cause")
-    code = _CAUSE_CODES.get(cause, "held")
-    author = pause_author(stop)
+    if not raw_stop and not raw_refusal and point.get("reason") and record_policy(point)["cause"] == "refusal":
+        raw_refusal = {key: point[key] for key in ("reason", "refusal_basis") if key in point}
+    author, stop, refusal = pause_author(raw_stop), stop_view(raw_stop), refusal_view(raw_refusal)
+    cause, code = stop.get("cause"), _CAUSE_CODES.get(stop.get("cause"), "held")
     if cause == "pause":
         code = {"owner": "paused_by_owner", "ouroboros": "paused_by_mind"}.get(author["actor"], code)
     elif cause == "app_stop" and stop.get("door") == "owner_restart":
@@ -397,13 +397,19 @@ def queue_control(drive_root: Any, row: dict, fences: dict, *, running: bool = F
 def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
     """What a restored queue row needs, read as the work projection reads it (``queue_control``): ``paused`` (an
     owner, money or authority pause stands), ``resume`` (another stop or a refusal holds it until a Resume),
-    ``continues`` (only admission or a wait stands before it), ``expired`` (stopped past its hard deadline: Resume
-    refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it needs is unreadable)."""
+    ``continues`` (only admission or a wait stands before it), ``not_starting`` (its Project hold promises no start:
+    ``project_admission.HOLD_LABELS``, or its host is retrying the write of its outcome), ``expired``
+    (stopped past its hard deadline: Resume refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it
+    needs is unreadable)."""
+    from ouroboros.project_admission import HOLD_LABELS, project_hold_fact
+
     control = queue_control(drive_root, row, fences)
     if control["phase"] == "unknown":
         return "unknown"
     if control["phase"] == "queued" or control["view"].get("waiting"):
-        return "continues"
+        if isinstance(row.get("_terminalization_retry"), dict):  # only the result write is retried
+            return "not_starting"
+        return "not_starting" if project_hold_fact(row).get("reason") in HOLD_LABELS else "continues"
     cause = (control["view"].get("stop") or {}).get("cause")
     if (deadline := task_deadline(row)) is not None and deadline <= datetime.now(timezone.utc):
         return "expired"
@@ -429,8 +435,8 @@ def restored_rows_text(drive_root: Any, pending: Any, fences: dict) -> str:
     except Exception:
         log.warning("Restored queue rows were not classified; the startup notice keeps its count alone", exc_info=True)
         return ""
-    words = {"continues": "continuing by themselves", "resume": "waiting for Resume", "paused": "still paused",
-             "expired": "deadline expired"}
+    words = {"continues": "continuing by themselves", "not_starting": "not starting by themselves",
+             "resume": "waiting for Resume", "paused": "still paused", "expired": "deadline expired"}
     parts = "; ".join(f"{text}: {classes.count(key)}" for key, text in words.items() if key in classes)
     return f"{parts[0].upper()}{parts[1:]}." if parts and "unknown" not in classes else ""
 
@@ -801,13 +807,20 @@ def unsafe_replay_response(observation: dict) -> dict:
 
 
 def resume_outcome(outcome: dict) -> dict:
-    """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted
-    Resume also names the damaged records its Pause did not wait for (``membership_gaps``)."""
+    """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted Resume also names
+    the Project hold it leaves and the damaged records its Pause did not wait for (``membership_gaps``), and a
+    Resume refused as not paused names the Project hold that keeps it queued instead."""
+    from ouroboros.project_admission import hold_after_resume
+
+    hold = outcome.get("project_admission_hold")
+    if held := hold_after_resume(hold):  # its words ride beside its label, said whole by every door
+        outcome = {**outcome, "project_admission_hold": {**hold, "explanation": held.strip()}}
     if outcome.get("ok"):
-        if not outcome.get("membership_gaps"):
-            return outcome
         from ouroboros.pause_notices import gap_words
-        return {**outcome, "message": "Resume accepted." + gap_words(outcome["membership_gaps"])}
+        words = held + gap_words(outcome.get("membership_gaps"))
+        return {**outcome, "message": "Resume accepted." + words} if words else outcome
+    if held and outcome.get("error") == "task_not_budget_paused":  # the code stays; the words name what holds it
+        return {**outcome, "message": "Resume refused: it is not paused." + held}
     if outcome.get("runs") and not outcome.get("blockers"):
         outcome = {**outcome, "blockers": [{"kind": "delegated_run", **run} for run in outcome["runs"]]}
     error = str(outcome.get("error") or "")
@@ -905,11 +918,11 @@ def attempt_record(outcome: dict, *, at: str, answered_at: str, by: dict, contro
             "answer": {key: value for key, value in outcome.items() if key != "acceptable_unknown"}}
 
 
-def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
+def resume_asked(q: Any, task_id: str, *, selected_by: str = "", request_id: str = ""):
     """Before the Resume door acts: when it was asked and the control it answers about, read as the census reads the
     task (``queue_control`` over a copy of its queue row, else the tree's own Pause over its id). Returns the keeper
     of its answer: ``answered(outcome)`` keeps it as the task's latest attempt (``ATTEMPT_KEY``) and returns it unchanged,
-    whatever happens.
+    whatever happens. A child's request id, when present, correlates this answer only.
 
     A newer stop landing while the door works is another control, so this answer is never said beside it. ``at``
     orders the attempts: an answer landing after a newer one's never replaces it. Who asked is what the call bound:
@@ -945,6 +958,8 @@ def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
     def answered(outcome: dict) -> dict:
         record = attempt_record(outcome, at=at, answered_at=utc_now_iso(), by=by, control=control,
                                 selected_by=selected_by)
+        if request_id and selected_by:
+            record["request_id"] = request_id  # observation of this request only, never authority
         written = _keep_attempt(root, task_id, record)
         if by["actor"] == "owner" or written and by["actor"] == "host":
             from ouroboros.utils import append_jsonl
@@ -959,6 +974,67 @@ def resume_asked(q: Any, task_id: str, *, selected_by: str = ""):
         return outcome
 
     return answered
+
+
+def read_resume_attempt(root: pathlib.Path, task_id: str) -> dict:
+    """Read only one child's current answer, without materializing its result or walking history."""
+    import json
+
+    from ouroboros.store import open_store
+
+    with open_store(root, write=False) as txn:
+        row = txn.conn.execute("SELECT json_extract(body, ?) FROM task_bodies WHERE task_id=?",
+                               (f"$.{ATTEMPT_KEY}", task_id)).fetchone()
+    value = json.loads(row[0]) if row and isinstance(row[0], str) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _child_resume_outcome_path(root: pathlib.Path, requester: str, request_id: str) -> pathlib.Path:
+    from ouroboros.task_results import validate_task_id
+
+    return root / "task_drives" / validate_task_id(requester) / "child_resume" / f"{validate_task_id(request_id)}.json"
+
+
+def keep_child_resume_outcome(root: pathlib.Path, requester: str, task_id: str, request_id: str, outcome: dict) -> None:
+    """Keep the exact answer outside the current-store lock; the requester consumes it separately."""
+    from ouroboros.utils import atomic_write_json
+
+    ok = outcome.get("ok")
+    if not (requester and task_id and request_id):
+        return
+    error = outcome.get("error")
+    record = {"request_id": request_id, "selected_by": requester, "target_task_id": task_id,
+              "ok": ok if type(ok) is bool else None,
+              "answer": {"error": error} if isinstance(error, str) else {}}
+    try:
+        path = _child_resume_outcome_path(root, requester, request_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, record, fsync=True)
+    except (OSError, ValueError):
+        log.warning("The child Resume answer %s for %s could not be retained", request_id, requester, exc_info=True)
+
+
+def read_child_resume_outcome(root: pathlib.Path, requester: str, task_id: str, request_id: str) -> dict:
+    """One original answer, never a projection of the child's current permissions or liveness."""
+    import json
+
+    try:
+        record = json.loads(_child_resume_outcome_path(root, requester, request_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = read_resume_attempt(root, task_id)  # the latest answer is written only AFTER the file's one write attempt
+        if type(record.get("ok")) is not bool:
+            return {}
+    else:
+        if (not isinstance(record, dict) or record.get("target_task_id") != task_id or "ok" not in record
+                or (record["ok"] is not None and type(record["ok"]) is not bool)):
+            return {}
+    if (record.get("request_id"), record.get("selected_by")) != (request_id, requester):
+        return {}
+    return record
+
+
+def retire_child_resume_outcome(root: pathlib.Path, requester: str, request_id: str) -> None:
+    _child_resume_outcome_path(root, requester, request_id).unlink(missing_ok=True)
 
 
 def _keep_attempt(root: pathlib.Path, task_id: str, record: dict) -> bool:

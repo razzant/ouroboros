@@ -69,6 +69,11 @@ _FORCED_REASONS = frozenset({"startup", "pre_restart_exit", "server_shutdown"})
 #: The process-ending doors: their publication embeds every row whole, without the shared table,
 #: so an older body restores it after a rollback (the restart exit; the shutdown kill of every door).
 _EXPORT_REASONS = frozenset({"pre_restart_exit", "server_shutdown"})
+#: A restored probe's own publication. Once an export was taken while the process is ending (``_supervisor_stop``, set
+#: first by the teardown, a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded),
+#: a late one (a writer still open because the loop outlived the teardown's bounded join) keeps that export's form.
+#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+_LOCATED_REASON = "legacy_park_receipt_located"
 _ALIVE_NAME = "queue.alive"
 _SNAPSHOT_NAME = "queue_snapshot.json"
 _DISPATCH_NAME = "queue_dispatch.json"
@@ -85,7 +90,8 @@ _REPORTED_TASK_FACTS = ("model_waits", "focus")
 # must never resurrect their permissions. published and census describe successful writes only.
 # Failed writes require a complete rewrite. The tick accounts for each failure once.
 _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": None, "census": None,
-                          "capture_seq": 0, "published_seq": 0, "write_failed": False,
+                          "park_confirmations": (0, []), "park_activity": {}, "park_activity_captured": set(),
+                          "process_export": False, "capture_seq": 0, "published_seq": 0, "write_failed": False,
                           "failed_writes": 0, "failures_answered": 0, "failed_streak": 0,
                           "alive_heartbeats": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
 #: Consecutive failed writes after which the tick answers False on every tick until a write lands: the supervisor
@@ -149,6 +155,7 @@ class _TickWriter:
             thread.join(timeout)
 
     def _run(self) -> None:
+        journal = None  # retain the scanned live prefix across retries, not across writer generations
         while True:
             with self.wake:
                 while not (self.closed or self.capture is not None or self.refresh is not None or self.syncs):
@@ -161,9 +168,36 @@ class _TickWriter:
                     return
             try:
                 if capture is not None:
-                    _publish(capture, writer=self)  # a publication certifies too: the refresh is subsumed
+                    _publish(capture, writer=self)
                 elif refresh is not None:
                     _refresh_alive(*refresh)
+                if self is _WRITER and not _STATE["write_failed"]:
+                    # A barrier may have published ahead of this tick. Retry only
+                    # the receipts of the latest certified snapshot, outside Q.
+                    from supervisor.park_confirmation import (
+                        ParkJournal, finish_exact_park, pending_membership, retry_park_activity,
+                    )
+                    revision, receipts = _STATE["park_confirmations"]
+                    if not (receipts or pending_park_activity()):
+                        journal = None  # a quiet tick takes Q once
+                    else:
+                        journal = journal or ParkJournal()
+                        retry_park_activity(_queue(), journal)
+                        contains = pending_membership(_queue())
+                        remaining = []
+                        for entry in receipts:
+                            if self is not _WRITER:
+                                break
+                            try:
+                                if finish_exact_park(_queue(), *entry, persisted=True, revision=revision,
+                                                     pending_members=contains, journal=journal):
+                                    continue
+                            except Exception:
+                                log.warning("Could not finish the park of %s", entry[0].get("id"), exc_info=True)
+                            remaining.append(entry)
+                        receipts[:] = remaining
+                        if not receipts and not pending_park_activity():
+                            journal = None
             except Exception:
                 log.warning("queue publisher thread: the write failed", exc_info=True)
             for done in syncs:
@@ -176,9 +210,10 @@ _WRITER = _TickWriter()
 def reset() -> None:
     """A new queue generation (``queue.init``): nothing marked, nothing published, no tick publisher, no writer."""
     global _PUBLISHER, _WRITER
-    _STATE.update(revision=0, published=0, reason="", kept=None, census=None, capture_seq=0, published_seq=0,
-                  write_failed=False, failed_writes=0, failures_answered=0, failed_streak=0, alive_heartbeats=None,
-                  alive_pool=None, alive_written_at=0.0, waits={})
+    _STATE.update(revision=0, published=0, reason="", kept=None, census=None, park_confirmations=(0, []),
+                  park_activity={}, park_activity_captured=set(), process_export=False,
+                  capture_seq=0, published_seq=0, write_failed=False, failed_writes=0, failures_answered=0, failed_streak=0,
+                  alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
     _PUBLISHER = None
     ended, _WRITER = _WRITER, _TickWriter()  # rebound first: a capture of the ended generation is refused by identity
     ended.stop()
@@ -222,6 +257,102 @@ def mark_dirty_locked(reason: str) -> None:
     """Record a memory transition while Q is held, including at a synchronous publication door."""
     _STATE["revision"] += 1
     _STATE["reason"] = reason
+
+
+class _ParkActivityReceipt(dict):
+    """Process-local attempt state is not part of the JSON carried across Restart."""
+
+    __slots__ = ("attempted", "needs_rollback_check")
+
+
+def stage_park_activity(event, not_before, *, ticket=None):
+    """Under Q: a handoff captures outstanding delivery; a still-live card can restage the same event."""
+    pending = _STATE["park_activity"]
+    key = event["event_id"]
+    if key not in pending:
+        previous = ticket.activity if ticket is not None else None
+        receipt = _ParkActivityReceipt(event=_frozen(event), not_before=not_before)
+        receipt.attempted = previous is not None and previous["event"]["event_id"] == key and previous.attempted
+        receipt.needs_rollback_check = False
+        pending[key] = receipt
+    receipt = pending[key]
+    if ticket is not None:
+        ticket.activity = receipt
+    return receipt
+
+
+def withdraw_park_activity(receipt):
+    """Under Q, in the hold that staged it: an undone grant takes back the supersession it staged; no sender read
+    it, and a failed barrier's copy is forgotten with it."""
+    key = receipt["event"]["event_id"]
+    if _STATE["park_activity"].get(key) is receipt:
+        del _STATE["park_activity"][key]
+        _STATE["park_activity_captured"].discard(key)
+
+
+def park_certified(task, ticket):
+    """Under Q: a written capture carried this very ticket on this very task. A ParkTicket keeps the fact after it
+    leaves its task; a write of a later capture that no longer held it certifies nothing for it."""
+    return getattr(ticket, "certified", False) or any(
+        item is task and held is ticket for item, _marker, held in _STATE["park_confirmations"][1])
+
+
+def current_park_activity(event_id):
+    with _queue()._queue_lock:
+        return _STATE["park_activity"].get(event_id)
+
+
+def pending_park_activity():
+    with _queue()._queue_lock:
+        return list(_STATE["park_activity"].values())
+
+
+def retain_park_activity(receipt):
+    """An actual append failure needs publication even if no handoff occurs."""
+    with _queue()._queue_lock:
+        key = receipt["event"]["event_id"]
+        if _STATE["park_activity"].get(key) is receipt and key not in _STATE["park_activity_captured"]:
+            mark_dirty_locked("park_activity_pending")
+
+
+def complete_park_activity(receipt):
+    with _queue()._queue_lock:
+        pending = _STATE["park_activity"]
+        key = receipt["event"]["event_id"]
+        if pending.get(key) is receipt:
+            del pending[key]
+            captured = _STATE["park_activity_captured"]
+            if key in captured:
+                captured.remove(key)
+                mark_dirty_locked("park_activity_appended")  # forget even a still-in-flight snapshot copy
+
+
+def restore_park_activity(saved):
+    """Restore diagnostic debt even for a settled task. It never becomes a task or a grant. A failed Resume barrier
+    can have written its supersession notice before a later write failed. Read off Q: confirmed rollback drops the
+    notice; an unreadable row leaves the receipt owed, but not ready to send. True when the debt this process holds
+    or must republish changed."""
+    if not isinstance(saved, list):
+        return False
+    from supervisor.park_confirmation import _PARK_TYPES, rolled_back_supersession
+
+    kept, dropped = [], False
+    for receipt in saved:
+        event = receipt.get("event") if isinstance(receipt, dict) else None
+        if (isinstance(event, dict) and isinstance(event.get("type"), str) and event["type"] in _PARK_TYPES
+                and all(isinstance(event.get(key), str) and event[key] for key in ("event_id", "task_id", "pause_id"))):
+            rolled_back = rolled_back_supersession(_queue().DRIVE_ROOT, event)
+            if rolled_back:
+                log.info("Saved park notice %s dropped: its Resume was rolled back", event["event_id"])
+                dropped = True
+                continue
+            bound = receipt.get("not_before")
+            kept.append((event, bound if isinstance(bound, str) else "", rolled_back is None))
+    with _queue()._queue_lock:
+        for event, bound, needs_check in kept:
+            stage_park_activity(event, bound).needs_rollback_check = needs_check
+            _STATE["park_activity_captured"].add(event["event_id"])
+    return bool(kept) or dropped
 
 
 def persist_queue_snapshot(reason: str = "") -> Optional[bool]:
@@ -323,6 +454,17 @@ def note_lane_waits() -> Dict[str, Dict[str, Any]]:
     return waits
 
 
+def _saved_ticket(task: Dict[str, Any], ticket: Any) -> Dict[str, Any]:
+    """A park ticket as a snapshot keeps it: the source string every reader knows and, beside it, the grant its
+    Activity event names, which recovery keeps as that event's identity (an older reader ignores the field)."""
+    if isinstance(ticket, dict):
+        source, grant = ticket.get("source"), ticket.get("grant_id")
+    else:
+        source, grant = ticket, task.get("_park_confirmation_grant")
+    return {"_park_confirmation": source,
+            **({"_park_confirmation_grant": grant} if source and isinstance(grant, str) else {})}
+
+
 def _frozen(value: Any) -> Any:
     """A copy of the containers; strings, numbers and None are shared (immutable)."""
     if isinstance(value, dict):
@@ -393,7 +535,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     acceptance_fences = [_frozen(row) for row in _queue().ACCEPTANCE_FENCES.values()]
     budget_root_fences = [_frozen(row) for row in _queue().BUDGET_ROOT_FENCES.values()]
     if _keeps_saved_queue(_queue().QUEUE_SNAPSHOT_PATH, pending_items, running_items,
-                          acceptance_fences, budget_root_fences):
+                          acceptance_fences, budget_root_fences, receipts=True):
         log.info("Queue snapshot kept (reason=%s): this process has not taken the saved queue into custody", reason)
         _STATE["kept"] = _custody_key()
         return None
@@ -401,13 +543,19 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
 
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
     _STATE["waits"] = waits
-    pending_rows = []
+    pending_rows, park_confirmations = [], []
     for t in pending_items:
+        ticket = t.get("_park_confirmation")
+        if isinstance(ticket, (str, dict)) and ticket and isinstance(t.get("_budget_pause"), dict):
+            park_confirmations.append((t, t["_budget_pause"], ticket))
         pending_rows.append({
             "id": t.get("id"), "type": t.get("type"), "priority": t.get("priority"),
             "attempt": t.get("_attempt"), "queued_at": t.get("queued_at"),
             "queue_seq": t.get("_queue_seq"),
-            "task": _frozen({**{key: t.get(key) for key in _PENDING_FIELDS}, **subagent_intent_fields(t), **carried_basis(t),
+            "task": _frozen({**{key: t.get(key) for key in _PENDING_FIELDS},
+                             # In-process receipt metadata never changes the saved queue format.
+                             **_saved_ticket(t, ticket),
+                             **subagent_intent_fields(t), **carried_basis(t),
                              **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return',
                                                         # #939: the execution budget and its carried clock offset travel with the row.
                                                         'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
@@ -422,11 +570,19 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                              **_frozen(_row_facts(meta)), "task": _frozen(task)})
     from ouroboros.server_restart import _AGENT_RESTART_REPLY, agent_restart_snapshot
 
+    _STATE["park_activity_captured"].update(_STATE["park_activity"])
+    if reason in _EXPORT_REASONS:
+        from ouroboros.server_process import _restart_requested, _supervisor_stop
+
+        if _supervisor_stop.is_set() or _restart_requested.is_set():  # the process is ending, its writer open or not
+            _STATE["process_export"] = True
     return {
         "revision": _STATE["revision"], "seq": _STATE["capture_seq"], "census": census,
-        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS,
+        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or (
+            reason == _LOCATED_REASON and _STATE["process_export"]),
         "forced": reason in _FORCED_REASONS,
-        "pending": pending_rows, "running": running_rows,
+        "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
+        "park_activity": list(_STATE["park_activity"].values()),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
@@ -494,6 +650,7 @@ def _documents(capture: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict
         "acceptance_fences": capture["acceptance_fences"],
         "budget_root_fences": capture["budget_root_fences"],
         "pending": capture["pending"], "running": capture["running"],
+        **({"park_activity": capture["park_activity"]} if capture.get("park_activity") else {}),
         "restart_intent": capture["restart_intent"], "restart_reply": capture["restart_reply"],
     }
     fenced = {str(row.get("root_task_id") or "") for row in capture["budget_root_fences"]}
@@ -695,6 +852,10 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
                 write(_DISPATCH_NAME, dispatch, encoded[_DISPATCH_NAME])
             if changed:
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
+            _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
+            for _task, _marker, ticket in capture["park_confirmations"]:
+                if hasattr(ticket, "certified"):
+                    ticket.certified = True  # its moved turn may be answered even after the ticket leaves
             _STATE["published"] = max(_STATE["published"], capture["revision"])
             _STATE["published_seq"] = max(_STATE["published_seq"], capture["seq"])
             _STATE["census"] = capture["census"]  # written, so the tick's next census compares against it

@@ -18,10 +18,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ouroboros.git_observation import unhide_live_entries
+from ouroboros.test_environment import EVIDENCE_POINTER
 from ouroboros.utils import write_bytes_atomic
 
 EVIDENCE_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT"
-EVIDENCE_POINTER = "OUROBOROS_TEST_EVIDENCE.txt"
 # The owner's persisted durations table (tests/ci_verdicts.py spells the same key, stdlib-only): every session
 # an owner starts reads it for its weights and folds its files' seconds into it at its end.
 TEST_DURATIONS_ENV = "OUROBOROS_TEST_DURATIONS"
@@ -47,7 +47,7 @@ def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     create, import or alter records; an absent, incomplete or unreadable owner leaves the
     caller's ordinary checkout-parent destination in place.
     """
-    data_root = data_root or os.environ.get("OUROBOROS_DATA_DIR")
+    data_root = data_root or os.environ.get("OUROBOROS_DATA_DIR") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT")
     if not data_root:
         return None
     try:

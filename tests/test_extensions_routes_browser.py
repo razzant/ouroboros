@@ -24,6 +24,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._room_browser_shared import _nav
 from tests.settings_browser_helpers import HOME, open_settings, search_settings, settings_page, top_path
 from tests.settings_section_helpers import header_back, lead_name
+from tests.ui_way_out import assert_shared_close
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -176,7 +177,7 @@ def test_publish_one_returns_to_the_pressed_sources_door(subscription_ui, width,
     page.goto(subscription_ui["url"] + "/#skills")
     sources = page.locator(f'{EXTENSIONS} [data-extensions-open="sources"]')
     sources.click()
-    door = page.get_by_role("button", name="Publish one to share it ›", exact=True)
+    door = page.get_by_role("button", name="Publish one to share it", exact=True)
     original = door.element_handle()
     door.click()  # WebKit does not necessarily focus a pointer-pressed button.
     expect(page.locator('#skills-installed-filters [data-installed-filter="made"]')).to_have_attribute("aria-pressed", "true")
@@ -418,6 +419,7 @@ def test_leaving_extensions_for_settings_closes_the_server_import(subscription_u
     servers.locator("[data-settings-fold] > summary").click()
     servers.locator('[data-tools-action="tools:import"]').click()
     dialog = page.get_by_role("dialog", name="Import mcp.json")
+    assert_shared_close(dialog, ".ui-modal-head [data-mcp-import-cancel]", "Close")  # its head's way out (#4373 item 7)
     dialog.locator("textarea").fill('{"mcpServers": {}}')
     open_settings(page, "models")
     dialog.wait_for(state="detached")

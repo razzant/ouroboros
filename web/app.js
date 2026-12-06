@@ -103,8 +103,9 @@ const navState = {
     mobileDrawerOpen: false,
 };
 // The one stack of layers over the room (layers.js): the drawer and the Project panel register here, so Escape,
-// the scrim, ×, the system Back and Telegram's Back all close exactly one layer, the top one.
-const layers = createLayerStack();
+// the scrim, ×, the system Back and Telegram's Back all close exactly one layer, the top one. It is the shell's: a
+// place's sheet, opened from any page, joins it too (`shellLayers()`).
+const layers = createLayerStack({ shell: true });
 // Loopback-only debug hook, like __ouroWs: browser tests read the stack through it.
 window.__ouroLayers = layers;
 // Every moving mark on the page rides one wave (status_mark.js), for the page's life.
@@ -1448,7 +1449,7 @@ evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-pa
 initUpdates({ ...ctx, mount: document.getElementById('dashboard-panel-updates') });
 initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity') });
 initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness') });
-const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs') });
+const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls });
 const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage') });
 skillsControls = initSkills({ ...ctx, layers });
 initWidgets(ctx);

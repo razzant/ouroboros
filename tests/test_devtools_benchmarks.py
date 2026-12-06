@@ -3362,7 +3362,7 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
     assert hostile not in runner_command.splitlines()[-1]  # never shell-interpolated onto the runner command line
     runner_cfg = json.loads((tmp_path / "runner-config.json").read_text(encoding="utf-8"))
     assert runner_cfg["workspace_dir"] == hostile
-    assert 790 <= runner_cfg["task_timeout"] <= 795  # 900 - _DEADLINE_SAFETY_SEC (105)
+    assert 880 <= runner_cfg["task_timeout"] <= 885  # 900 - _DEADLINE_SAFETY_SEC (15)
     runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
     assert '"service_teardown": "keep"' in runner_src
     assert 'task_body["timeout_sec"] = task_timeout' in runner_src
@@ -4286,7 +4286,8 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert set(_WEB_TOOLS) <= set(allowing._disabled_tools())
     allowing.disable_agent_web = False
     assert allowing._disabled_tools() == ["claude_code_edit"]
-    assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 105
+    assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 15
+    assert OuroborosTerminalBenchAgent._FINALIZATION_GRACE_SEC == 15
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"
     gaia = _json.loads((bench_root / "gaia" / "settings_base.json").read_text(encoding="utf-8"))

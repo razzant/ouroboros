@@ -50,7 +50,7 @@ class OnboardingSubagentsPreviewResponse(TypedDict):
     """Read-only canonical actor draft returned to Settings/onboarding."""
 
     ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
     available_subagents: Dict[str, Any]
     computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
     processing_preference: NotRequired[str]  # the roster's inherited preference
@@ -167,6 +167,7 @@ class SetupInitialState(TypedDict):
     localPreset: str
     localSource: str
     localFilename: str
+    localPort: int
     localContextLength: int
     localGpuLayers: int
     localChatFormat: str
@@ -176,6 +177,7 @@ class SetupInitialState(TypedDict):
     processingPreference: str
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
+    localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
 
 
 class SetupConsciousnessOffer(TypedDict):
@@ -803,6 +805,20 @@ class ProjectFromTaskRequest(TypedDict):
     objective_hint: NotRequired[str]  # legacy input; ignored for naming
 
 
+class _ProjectTaskSourceInput(TypedDict, total=False):
+    """This binding's retained card-answer facts, not its display text. Old records can omit facts."""
+
+    source: str
+    content: str
+    source_task_id: str
+    quiz_id: str
+    card_id: str
+    pressed: str
+    submitted_values: Dict[str, Any]
+    entered_fields: List[str]
+    form: Optional[bool]  # true: form; false: button; null or absent: kind not established
+
+
 class ProjectTaskBinding(TypedDict, total=False):
     """The task's immutable binding to its project."""
 
@@ -817,7 +833,7 @@ class ProjectTaskBinding(TypedDict, total=False):
     source_attachments: List[Dict[str, Any]]
     source_channel: str
     source_text_placeholder: bool
-    source_input: Dict[str, str | Dict[str, Any]]  # bound card kind, asker, label and exact submitted content/fields
+    source_input: _ProjectTaskSourceInput
 
 
 class ProjectFromTaskResponse(TypedDict):
@@ -957,10 +973,11 @@ class ScheduleActionRequest(TypedDict):
     """``POST /api/schedules/{schedule_id}/action``: a lifecycle action governs future runs and
     never stops a run already admitted."""
 
-    action: Literal["disable", "delete", "restore"]
+    action: Literal["disable", "delete", "restore", "make_owner"]
     reason: str
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
+    expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;
@@ -968,7 +985,9 @@ class ScheduleActionRequest(TypedDict):
 # `expected_panic_hold_id` comes from `panic_recovery[].panic_hold_id`; a changed or used stop answers 409
 # `panic_selection_changed`.
 class TaskResumeRequest(TypedDict, total=False):
-    """Resume one saved task. A Panic group selection sends only the observed hold ID."""
+    """Resume one saved task. A Panic group selection sends only the observed hold ID.
+    Every field must have its declared type; a malformed body (e.g. a non-string ``reason``) answers 400
+    naming the field before any attempt."""
 
     accept_unknown: List[str]
     reason: str
@@ -980,7 +999,9 @@ class TaskResumeResponse(TypedDict, total=False):
     resume path ran (``same_generation``, ``owner_pause_released``, ``never_started``, ``warm``,
     ``grant_id``, ``held_siblings``, ``snapshot_persisted``, ``exact_continuation``,
     ``grant_generation``, ``paused_duration_sec``, ``eligible_descendants``, ``late_phase``).
-    Not idempotent: a repeat is refused (409 or 404); read the task to learn what happened."""
+    Not idempotent; read the task after an unclear answer. Refusals use ``ErrorResponse``:
+    proven exhaustion is 409, while ``root_accounting_unavailable`` is 503 marked
+    ``resume_refused: true``. An unmarked 503 is unconfirmed."""
 
     ok: Required[bool]
     task_id: Required[str]
@@ -1006,6 +1027,9 @@ class TaskResumeResponse(TypedDict, total=False):
     # The still-closed Pause's census settled without these unreadable rows nothing ties to the task:
     # {"rows": [{"task_id", "reason"}] (at most 20), "count"}; ``message`` words them.
     membership_gaps: Dict[str, Any]
+    # The Project hold it left or that keeps it queued (``project_hold_fact``) with ``explanation``, its whole
+    # sentence; ``message`` says it (``work_stop.resume_outcome``).
+    project_admission_hold: Dict[str, Any]
     message: str
 
 

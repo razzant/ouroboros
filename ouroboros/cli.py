@@ -570,6 +570,22 @@ def _settings_set_command(args: argparse.Namespace) -> int:
         value = json.loads(args.value)
     except Exception:
         pass
+    if args.confirm and args.key != "GITHUB_REPO":
+        raise CLIError("--confirm belongs to settings set GITHUB_REPO")
+    if args.key == "GITHUB_REPO":
+        if value is None or isinstance(value, str) and not value.strip():
+            _print_json(_client(args).request("POST", "/api/settings/github-origin", {"action": "local_only"}))
+            return 0
+        if not isinstance(value, str):
+            raise CLIError("GITHUB_REPO must be a repository name or empty.")
+        body = {"action": "connect", "target": value.strip(), "confirmation": args.confirm}
+        answer = _client(args).request("POST", "/api/settings/github-origin", body)
+        _print_json(answer)
+        if answer.get("status") != "preview":
+            return 0
+        print("Not connected yet. Check the account, repository and visibility above, then repeat this command with "
+              f"--confirm {answer.get('confirmation')}", file=sys.stderr)
+        return 1
     _print_json(_client(args).request("POST", "/api/settings", {args.key: value}))
     return 0
 
@@ -828,6 +844,7 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
     setp = sub.add_parser("set")
     setp.add_argument("key")
     setp.add_argument("value")
+    setp.add_argument("--confirm", default="", help="GITHUB_REPO only: the confirmation its preview returned")
     setp.set_defaults(func=_settings_set_command)
     mode = sub.add_parser("runtime-mode")
     mode.add_argument("mode", choices=["light", "advanced", "pro", "cyber_pro"])
@@ -981,7 +998,10 @@ def _default_base_url() -> str:
     try:
         from ouroboros.config import resolve_port_file
 
-        port_text = resolve_port_file().read_text(encoding="utf-8").strip()
+        explicit = any(os.environ.get(k, "").strip() for k in ("OUROBOROS_PORT_FILE", "OUROBOROS_DATA_DIR", "OUROBOROS_APP_ROOT"))
+        client_port = "" if explicit else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
+        port_path = pathlib.Path(client_port) if client_port else resolve_port_file()
+        port_text = port_path.read_text(encoding="utf-8").strip()
         if port_text:
             port = int(port_text)
     except Exception:

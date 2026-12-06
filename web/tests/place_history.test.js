@@ -10,6 +10,7 @@ import { openPlaceSheet } from '../modules/place_sheet.js';
 import { mountConnectorPlaces } from '../modules/connector_places.js';
 import { previewEntryKey, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { memoryStorage, PREVIEW_SCOPE } from './chat_dom_fixture.js';
+import { doorIn, drawnDoor } from './helpers/door_sign.js';
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const unsafeText = '<img src="x" onerror="bad()"> & "hello"';
@@ -461,7 +462,8 @@ test('connector section counts its own places without listing them, and aborts o
         let signal;
         const dispose=mountConnectorPlaces(host,'telegram-user-session',{read:async (request)=>{signal=request.signal;return {places:[...supplied,normalizePlace({...rawPlace('foreign'),connector:'elsewhere'})]}}});
         await tick();
-        assert.match(host.textContent, new RegExp(`${words} · Circles ›`), 'another connector\'s place is not counted');
+        assert.match(host.textContent, new RegExp(`${words} · Circles$`), 'another connector\'s place is not counted');
+        assert.deepEqual(doorIn(host.innerHTML, 'data-circles-open'), drawnDoor('Circles', true), 'Circles is another section: ↗ drawn after its word');
         assert.equal(host.querySelectorAll('[data-place-open]').length,0,'the places are listed once, on Circles');
         assert.equal(host.querySelector('[data-place-connect]'),null);
         dispose(); assert.equal(signal.aborted,true); host.remove();

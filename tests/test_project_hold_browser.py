@@ -25,7 +25,7 @@ WAIT = "Waiting for Project verification"
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
         direct_server_with_data, monkeypatch, tmp_path, engine):  # noqa: F811
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     from ouroboros import projects_registry as registry
     from ouroboros.project_dialogue import build_owner_message_ref
@@ -100,10 +100,33 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 # independent: after that Resume it still holds the task until it heals.
                 held = page.request.get(url + f"/api/tasks/{TASK}").json()
                 assert held["status"] == "scheduled" and held["reason_code"] == "saved_work_hold", held
-                resumed = page.request.post(url + f"/api/tasks/{TASK}/resume")
-                assert resumed.ok and resumed.json().get("ok"), resumed.text()
-                record("resumed", resumed.json())
                 page.goto(url, wait_until="domcontentloaded")
+                page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+                # The owner's own press: the held row's control offers Resume, and its answer says the whole
+                # Project hold it leaves (``work_stop.resume_outcome``), promising no start and offering no action.
+                page.locator('[data-nav-page="dashboard"]').click()
+                page.locator('[data-dashboard-tab="activity"]').click()
+                trigger = page.locator(f'[data-act="task-control"][data-id="{TASK}"]')
+                expect(trigger).to_have_attribute("data-resume", "1", timeout=30_000)
+                # Before the press, the same row's line: the hold's label said once beside the stop the Resume lifts,
+                # framed beside the answer after it (resumed.png) for one look at both.
+                before = page.locator(".activity-row").filter(has=trigger).inner_text()
+                assert before.count(WAIT) == 1, before
+                record("before_resume", before)
+                page.screenshot(path=str(evidence / "before-resume.png"), animations="disabled")
+                trigger.click()
+                menu = page.locator("body > .task-control-menu")
+                expect(menu).to_be_visible()
+                menu.locator('[data-task-control="resume"]').click()
+                toast = page.locator(".toast").filter(has_text="Resume accepted")
+                expect(toast).to_have_count(1, timeout=15_000)
+                said = toast.locator(".toast-words").inner_text()
+                assert said == f"Resume accepted. {WAIT}. Ouroboros checks it again by itself.", said
+                assert toast.locator(".toast-action").count() == 0 and "start" not in said
+                assert page.request.get(url + f"/api/tasks/{TASK}").json().get("reason_code") != "saved_work_hold"
+                record("resumed", said)
+                page.screenshot(path=str(evidence / "resumed.png"), animations="disabled")
+                page.locator('[data-nav-page="chat"]').click()
                 for label in ("waiting", "reload", "reconnect"):
                     if label == "reload":
                         page.reload(wait_until="domcontentloaded")
@@ -142,7 +165,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 held_row = page.locator(".activity-row").filter(has=page.locator(".activity-name", has_text=name))
                 held_row.wait_for(state="visible")
                 assert held_row.locator(".activity-name").inner_text() == name
-                assert WAIT in held_row.inner_text()
+                assert held_row.inner_text().count(WAIT) == 1  # the queue and census describe the same wait
                 assert held_row.locator('[data-act="task-control"]').is_visible()
                 record("activity", held_row.inner_text())
                 page.screenshot(path=str(evidence / "activity.png"))

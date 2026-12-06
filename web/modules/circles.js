@@ -269,6 +269,9 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     document.getElementById('content').appendChild(page);
     const disposeBar = bindPageHeader(page.querySelector('.app-page-header'));
     const body = page.querySelector('[data-circles-body]');
+    // While a circle is being made its form is the one place to finish or cancel: New circle gives up its place in the
+    // band (every paint says so) and Cancel gives it back, with the focus.
+    const newCircle = page.querySelector('[data-circles-act="new"]');
     // The owner's own Ouroboroses: a block of their own above the circles (own_ouroboroses.js); their places are its.
     // Its conversation opens where every place's does, in the place sheet, at its room when it has one: the one its
     // arrivals list, else the one the host names as where this side wrote first (`peerRoom`; a message sent is no arrival).
@@ -340,6 +343,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         const key = body.contains(active) ? focusKeyOf(active) : '';
         const selection = active?.selectionStart == null ? null : [active.selectionStart, active.selectionEnd, active.selectionDirection];
         disposeChoosers();
+        newCircle.hidden = ui.creating;
         body.innerHTML = html();
         wordsSizes?.disconnect();
         body.querySelectorAll('[data-circle-words]').forEach((words) => wordsSizes?.observe(words));
@@ -513,7 +517,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             body.querySelector('[data-circles-draft="new:name"]')?.focus();
             return;
         }
-        if (act === 'cancel-new') { ui.creating = false; ['name', 'text', 'model'].forEach((field) => delete ui.drafts[`new:${field}`]); ui.status = {}; paint(); return; }
+        if (act === 'cancel-new') { ui.creating = false; ['name', 'text', 'model'].forEach((field) => delete ui.drafts[`new:${field}`]); ui.status = {}; paint(); newCircle.focus(); return; }
         if (act === 'create') {
             const name = String(ui.drafts['new:name'] || '').trim();
             if (!name) { ui.status = { new: { text: tr('circles.name.first', 'Name the circle first.'), tone: 'muted' } }; paint(); body.querySelector('[data-circles-draft="new:name"]')?.focus(); return; }

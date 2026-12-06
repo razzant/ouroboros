@@ -998,8 +998,8 @@ const clearNotices = () => { state.removeError = ''; state.removeNotice = ''; st
 // The provider's own name, as this page's store reads it.
 const providerName = (harness) => familyLabel(harness, state.store.snapshot || {}, { catalogKnown: state.store.catalogKnown });
 
-// The disclosure's quiet chevron (it turns when open).
-const DISCLOSURE_CARET = '<svg class="settings-disclosure-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
+// The disclosure's quiet caret: the shared part, turned by the button's aria-expanded (ui.css .ui-caret).
+const DISCLOSURE_CARET = '<span class="ui-caret settings-disclosure-caret" aria-hidden="true"></span>';
 
 /** The tab's ONE service banner; rendered above every section. Its verdict sentence
  *  leads; the engine version is a quiet fact beside it; the engine's measurements

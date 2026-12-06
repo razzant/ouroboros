@@ -12,13 +12,18 @@ no model, resumes no Pause or Stop, replays no handler and rewrites no finished 
 timeout stays the recorded fact of that call.
 
 Identity. One tool invocation has one ``invocation_id`` (``tool_call_log``) and one address
-per record: ``tool_timeout_<tool>_<id>`` for the wait end and ``tool_<tool>_<id>`` for the
-result (``observability.new_call_id``), both carrying the invocation id and attempt. A pair
-counts only when both manifests of the SAME task name the same invocation, tool, provider
-call id and attempt, so a provider id reused by a later call is never joined to it and a
-manifest merely present under a guessed name is never admitted (``late_call_ref``). A result
-that was never retained, and a manifest written before invocation ids were recorded, stay
-unknown: nothing is announced and the reader refuses.
+per record: ``tool_timeout_<id>`` for the wait end and ``tool_call_<id>`` for the result
+(``record_call_id``), both carrying the invocation id and attempt. The tool name a model sent
+stays inside the records, never in an address or the locators a task result publishes; a
+pair written while addresses still named the tool (``tool_timeout_<tool>_<id>`` /
+``tool_<tool>_<id>``) is read at those addresses after the current ones (``_record_pairs``), and
+the invocation's own result address reaches it too, so a note never spells a name that is no
+bare token through such an address.
+A pair counts only when both manifests of the SAME task name the same invocation, tool,
+provider call id and attempt, so a provider id reused by a later call is never joined to it
+and a manifest merely present under a guessed name is never admitted (``late_call_ref``). A
+result that was never retained, and a manifest written before invocation ids were recorded,
+stay unknown: nothing is announced and the reader refuses.
 
 Watching. A trace entry whose wait ended keeps ``late_watch`` (``late_watch_fields``; a
 handler's own TOOL_TIMEOUT settled inside the wait and is not watched), so a continuation
@@ -30,8 +35,8 @@ Admission of a Continue holds while a predecessor's timed-out call still runs (i
 ``launch_handoffs`` claim, released after the result manifest is written), so an ancestor's
 late result landed before the successor existed or never will: it is probed once. The
 task's own calls and a retry-linked owner's are probed every round until they settle; a
-call whose worker died keeps that one existence check per root for the context's life.
-Probes read only the outstanding invocations' two known addresses, never a log; every
+call whose worker died keeps that check of each result address per root for the context's
+life. Probes read only the outstanding invocations' known addresses, never a log; every
 settlement is announced in the round about to be sent, once per context (``DELIVERED_KEY``,
 saved with the trace), and a later successor is a new context and is told again. A read
 that fails now is no absence: that ancestor or address is read again before the next
@@ -41,14 +46,16 @@ request, and the reader names the failure rather than refusing the call's identi
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
 import pathlib
 import re
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.observability import call_manifest_path, new_call_id
+from ouroboros.tool_policy import bare_tool_name, call_label
 
 log = logging.getLogger(__name__)
 
@@ -59,22 +66,38 @@ _MANIFEST_BYTES = 1024 * 1024
 _INVOCATION = re.compile(r"[0-9a-f]{32}")
 
 
-def record_call_id(prefix: str, invocation_id: str) -> str:
-    """The manifest id of one invocation's ``prefix`` record (``tool_<tool>`` result, ``tool_timeout_<tool>``
-    wait end), derived from the invocation so its readers can address it; random only where that id would
-    replace the invocation's own ``tool_dispatch_<id>`` source (a call to a tool named ``dispatch``)."""
-    call_id = new_call_id(prefix, invocation_id)
-    return new_call_id(prefix) if call_id == f"tool_dispatch_{invocation_id}" else call_id
+def record_call_id(kind: str, invocation_id: str) -> str:
+    """The manifest id of one invocation's ``kind`` record: ``tool_call_<id>`` for its result,
+    ``tool_timeout_<id>`` for its wait end. Derived from the invocation alone, so its readers can
+    address it and no tool name a model sent becomes part of an address."""
+    if kind not in ("tool_call", "tool_timeout"):
+        raise ValueError(f"unknown tool record kind: {kind!r}")
+    return new_call_id(kind, invocation_id)
+
+
+def _record_pairs(tool: str, invocation_id: str) -> List[Tuple[str, str]]:
+    """``(result, wait end)`` addresses of one invocation, as written now and then as written while
+    addresses named the tool. One body writes both records of an invocation, so a pair never mixes
+    the forms (a tool named ``call`` shares the current result id and is tried with both wait ends).
+    The earlier pair is read only where it can exist: its file name within 255 bytes, its result
+    not the invocation's own ``tool_dispatch_<id>`` source (a tool named ``dispatch`` had a random
+    result address)."""
+    pairs = [(record_call_id("tool_call", invocation_id), record_call_id("tool_timeout", invocation_id))]
+    result, timeout = new_call_id(f"tool_{tool}", invocation_id), new_call_id(f"tool_timeout_{tool}", invocation_id)
+    if result != f"tool_dispatch_{invocation_id}" and len(f"{timeout}.json") <= 255:
+        pairs.append((result, timeout))
+    return pairs
 
 
 def late_watch_fields(exec_result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """``{"late_watch": ...}`` for a trace entry whose OUTER wait ended, its wait-end manifest
     persisted (``_make_timeout_result``), else ``{}``: TOOL_TIMEOUT alone is also a handler's
-    own timely report, which has no wait end to pair and nothing left to settle."""
+    own timely report, which has no wait end to pair and nothing left to settle. It reads the
+    record this body just wrote; a trace saved earlier keeps the watch it was given then."""
     invocation_id = str(exec_result.get("invocation_id") or "")
     wait_end = (exec_result.get("trace_ref") or {}).get("manifest_ref") or {}
-    if not (_INVOCATION.fullmatch(invocation_id) and wait_end.get("call_id")
-            == record_call_id(f"tool_timeout_{exec_result.get('fn_name')}", invocation_id)):
+    if not (_INVOCATION.fullmatch(invocation_id)
+            and wait_end.get("call_id") == record_call_id("tool_timeout", invocation_id)):
         return {}
     return {"late_watch": {"task_id": str(getattr(ctx, "task_id", "") or ""), "invocation_id": invocation_id,
                            "task_attempt": exec_result.get("task_attempt")}}
@@ -138,31 +161,37 @@ def late_settlement(roots: Iterable[pathlib.Path], task_id: str, tool: str, invo
     roots = list(dict.fromkeys(pathlib.Path(root) for root in roots if root))
     if not (task_id and tool and _INVOCATION.fullmatch(str(invocation_id or ""))):
         return None
-    # The result address first: while the worker still runs, a round costs one existence check per root.
-    result = _manifest_at(roots, task_id, record_call_id(f"tool_{tool}", invocation_id))
-    timeout = _manifest_at(roots, task_id, record_call_id(f"tool_timeout_{tool}", invocation_id)) if result else None
-    if timeout is None or not _pair(timeout[0], result[0], task_id, tool, invocation_id):
-        return None
-    manifest, ref = result
-    return {"task_id": task_id, "tool": tool, "invocation_id": invocation_id,
-            "tool_call_id": manifest.get("tool_call_id"), "task_attempt": manifest.get("task_attempt"),
-            "timeout_sec": timeout[0].get("timeout_sec"), "settled_at": manifest.get("created_at"),
-            "status": manifest.get("status"), "tool_code": manifest.get("tool_code"),
-            "call_id": ref["call_id"], "manifest_sha256": ref["sha256"], "path": ref["path"]}
+    # Each result address first: while the worker still runs, a round costs one existence check per root and address.
+    for result_id, timeout_id in _record_pairs(tool, invocation_id):
+        result = _manifest_at(roots, task_id, result_id)
+        timeout = _manifest_at(roots, task_id, timeout_id) if result else None
+        if timeout is None or not _pair(timeout[0], result[0], task_id, tool, invocation_id):
+            continue
+        manifest, ref = result
+        return {"task_id": task_id, "tool": tool, "invocation_id": invocation_id,
+                "tool_call_id": manifest.get("tool_call_id"), "task_attempt": manifest.get("task_attempt"),
+                "timeout_sec": timeout[0].get("timeout_sec"), "settled_at": manifest.get("created_at"),
+                "status": manifest.get("status"), "tool_code": manifest.get("tool_code"),
+                "call_id": ref["call_id"], "manifest_sha256": ref["sha256"], "path": ref["path"]}
+    return None
 
 
 def late_call_ref(root: pathlib.Path, task_id: str, call_id: str, digest: str,
                   *, admit: Optional[Callable[[pathlib.Path], None]] = None) -> dict:
     """The manifest ref of ``call_id`` at exactly ``digest`` when it is the later settlement of one
     of ``task_id``'s timed-out invocations; ``OSError`` while neither record can be read now and
-    ``PermissionError`` for anything else."""
+    ``PermissionError`` for anything else. An invocation's own result address that names no record (one that
+    cannot be read now is unknown, never replaced, unless the exact version retained for ``digest`` names another
+    ``call_id``) also reaches that invocation's earlier pair (``_earlier_result_ids``); the ref is that record's."""
     from ouroboros.observability import read_call_manifest_ref
     from ouroboros.source_retention import retained_task_roots
 
     root = pathlib.Path(root)
-    roots, unreadable = [root, *retained_task_roots(root, task_id)], None
-    for candidate in roots:
-        ref = {"call_id": call_id, "sha256": digest, "path": str(call_manifest_path(candidate, task_id, call_id))}
+    roots, unreadable = [root, *retained_task_roots(root, task_id)], []
+    # Read lazily: an earlier pair is looked for only after every root was asked for the address itself.
+    addresses = itertools.chain([call_id], _earlier_result_ids(roots, task_id, call_id, admit, unreadable))
+    for address, candidate in ((address, candidate) for address in addresses for candidate in roots):
+        ref = {"call_id": address, "sha256": digest, "path": str(call_manifest_path(candidate, task_id, address))}
         try:  # a loose original, its retained child placement or its exact retained version
             manifest = read_call_manifest_ref(root, ref, task_id=task_id, admit=admit,
                                               max_bytes=_MANIFEST_BYTES, call_types=("tool_call",))
@@ -171,20 +200,50 @@ def late_call_ref(root: pathlib.Path, task_id: str, call_id: str, digest: str,
         except (FileNotFoundError, ValueError):
             continue
         except OSError as exc:
-            unreadable = exc
+            unreadable.append(exc)
             continue
         tool, invocation_id = str(manifest.get("tool") or ""), str(manifest.get("invocation_id") or "")
-        timeout = (_manifest_at(roots, task_id, record_call_id(f"tool_timeout_{tool}", invocation_id), admit)
-                   if _INVOCATION.fullmatch(invocation_id) and call_id == record_call_id(f"tool_{tool}", invocation_id)
-                   else None)
-        if timeout is not None and _pair(timeout[0], manifest, task_id, tool, invocation_id):
-            return ref
-        unreadable = None  # a record that was read and does not pair is refused
+        for result_id, timeout_id in _record_pairs(tool, invocation_id) if _INVOCATION.fullmatch(invocation_id) else ():
+            timeout = _manifest_at(roots, task_id, timeout_id, admit) if address == result_id else None
+            if timeout is not None and _pair(timeout[0], manifest, task_id, tool, invocation_id):
+                return ref
+        unreadable.clear()  # a record that was read and does not pair is refused
         break
-    if unreadable is not None:
-        raise OSError(f"call manifest {call_id} is unreadable now: {type(unreadable).__name__}") from unreadable
+    if unreadable:
+        raise OSError(f"call manifest {call_id} is unreadable now: {type(unreadable[0]).__name__}") from unreadable[0]
     raise PermissionError("call identity is neither published by this task result "
                           "nor the later settlement of one of its timed-out calls")
+
+
+def _earlier_result_ids(roots: List[pathlib.Path], task_id: str, call_id: str,
+                        admit: Optional[Callable[[pathlib.Path], None]], unreadable: List[OSError]) -> Iterator[str]:
+    """For an invocation's own result address (``tool_call_<id>``), the result address of that invocation's pair
+    written while addresses named the tool, derived (``_record_pairs``) from its wait end's ``tool``: the record that
+    must be loose to pair, so a listing finds it, read only after ``admit``. ``late_call_ref`` verifies the rest.
+    Nothing while a record at the address itself could not be read, loose or retained (``unreadable``: unknown, never
+    replaced). A folder or wait end that cannot be read now joins ``unreadable`` and the next root is still read: a
+    listing is not admitted, so even its refusal is the file system's, while ``admit``'s own refusal propagates."""
+    match = re.fullmatch(r"tool_call_([0-9a-f]{32})", call_id)
+    for root in roots if match and not unreadable else ():
+        try:
+            names = sorted(entry.name for entry in os.scandir(call_manifest_path(root, task_id, call_id).parent))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            unreadable.append(exc)
+            continue
+        for timeout_id in (name[:-5] for name in names if name.startswith("tool_timeout_")
+                           and name.endswith(f"_{match[1]}.json")):
+            try:
+                found = _manifest_at([root], task_id, timeout_id, admit)
+            except PermissionError:  # only ``admit``'s: ``_manifest_at`` names its own file failures OSError
+                raise
+            except OSError as exc:
+                unreadable.append(exc)
+                continue
+            pairs = _record_pairs(str(found[0].get("tool") or ""), match[1]) if found else []
+            if len(pairs) > 1 and pairs[1][1] == timeout_id:
+                yield pairs[1][0]
 
 
 def _watches(llm_trace: Dict[str, Any]) -> List[dict]:
@@ -238,7 +297,7 @@ def _own_timeouts(roots: Iterable[pathlib.Path], task_id: str) -> List[dict]:
             tool, invocation_id = str(manifest.get("tool") or ""), str(manifest.get("invocation_id") or "")
             if (manifest.get("call_type") == "tool_timeout" and manifest.get("task_id") == task_id
                     and _INVOCATION.fullmatch(invocation_id)
-                    and name[:-5] == record_call_id(f"tool_timeout_{tool}", invocation_id)):
+                    and name[:-5] in {timeout for _, timeout in _record_pairs(tool, invocation_id)}):
                 found.setdefault(invocation_id, {"task_id": task_id, "invocation_id": invocation_id, "tool": tool,
                                                  "timeout_ref": {"path": str(directory / name), "call_id": name[:-5]}})
     return list(found.values())
@@ -301,10 +360,15 @@ def _note(rows: List[dict]) -> str:
              "again, and the call's own complete result is retained at its get_task_result source address:"]
     for row in rows:
         outcome = "/".join(str(row[key]) for key in ("status", "tool_code") if row.get(key))
+        tool, invocation = str(row["tool"]), str(row.get("invocation_id") or "")
+        # Values pasted into a name are not repeated, nor through an earlier address that spelled them: such a call
+        # is given its invocation's own result address, which ``late_call_ref`` resolves to that exact pair.
+        call_id = row["call_id"] if bare_tool_name(tool) or not _INVOCATION.fullmatch(invocation) else (
+            record_call_id("tool_call", invocation))
         lines.append(
-            f"- {row['tool']} (provider call {row.get('tool_call_id')}, attempt {row.get('task_attempt')}, "
+            f"- {call_label(tool)} (provider call {row.get('tool_call_id')}, attempt {row.get('task_attempt')}, "
             f"wait ended after {row.get('timeout_sec')}s; result recorded {row.get('settled_at') or 'at an unrecorded time'}"
-            f"{', ' + outcome if outcome else ''}): task_id={row['task_id']!r}, call_id={row['call_id']!r}, "
+            f"{', ' + outcome if outcome else ''}): task_id={row['task_id']!r}, call_id={call_id!r}, "
             f"manifest_sha256={row['manifest_sha256']!r}")
     return "\n".join(lines)
 

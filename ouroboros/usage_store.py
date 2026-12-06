@@ -79,6 +79,7 @@ _PERIOD_WHERE = f"rowid>=? AND rowid<? AND {ATTEMPT_ROW} AND julianday(ts_reserv
 # One root's money rows of a recent window by range, never the root's whole life (the consciousness
 # allowance, ``consciousness_allowance``); a store an older body created gains it at the lifespan boot.
 ROOT_TIME_INDEX = "CREATE INDEX IF NOT EXISTS attempts_root_time ON attempts(root_task_id, ts_last_epoch)"
+ROUTE_TIME_INDEX = "CREATE INDEX IF NOT EXISTS attempts_provider_model_time ON attempts(provider, model, julianday(ts_reserved), attempt_id)"
 DIRTY_REVISION_INDEX = "CREATE INDEX IF NOT EXISTS dirty_owners_revision ON dirty_owners(revision)"
 
 _SCHEMA = f"""
@@ -105,6 +106,7 @@ CREATE INDEX attempts_task ON attempts(task_id);
 CREATE INDEX attempts_open ON attempts(state) WHERE {_OPEN_PREDICATE};
 CREATE INDEX attempts_category_time ON attempts(category, ts_last_epoch);
 {ROOT_TIME_INDEX};
+{ROUTE_TIME_INDEX};
 CREATE INDEX attempts_review ON attempts(review_skill, review_wave_id);
 CREATE INDEX attempts_route ON attempts(subscription_route);
 CREATE TABLE summaries (
@@ -555,10 +557,11 @@ class Txn:
             "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
             "json_extract(extra, '$.processing.observed')='standard' AND json_array_length(extra, '$.processing.observedNative')=1 "
             "AND json_extract(extra, '$.processing.observedNative[0]')='default' END AS base_router_processing, "
-            "CASE WHEN cache_write_tokens>0 THEN json_extract(extra, '$.physical_context.prefix') END AS prefix, "
+            "json_extract(extra, '$.physical_context.prefix') AS prefix, "
+            "json_extract(extra, '$.response_provider') AS response_provider, "
             "CASE WHEN cache_write_tokens IS NOT NULL THEN "
             "NULLIF(json_quote(json_extract(extra, '$.cache_write_tokens_by_ttl')), 'null') END AS write_split "
-            f"FROM attempts WHERE {_PERIOD_WHERE} AND state='settled' AND (cache_write_tokens>0 OR cost_usd IS NOT NULL)",
+            f"FROM attempts WHERE {_PERIOD_WHERE} AND state='settled' AND (cache_write_tokens>0 OR cost_usd IS NOT NULL OR prompt_tokens IS NOT NULL)",
             (int(first), int(end), str(since_iso)))]
 
     def daily_cost_bounds(self) -> Tuple[int, List[Optional[str]]]:
@@ -1103,6 +1106,7 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
                     if initialize_journal:
                         report["journal_selected"] = _select_journal(root, path, tier)
                         report["window_index"] = _ensure_read_index(root, path, tier, "attempts_root_time", ROOT_TIME_INDEX)
+                        report["route_index"] = _ensure_read_index(root, path, tier, "attempts_provider_model_time", ROUTE_TIME_INDEX)
                         report["dirty_owner_index"] = _ensure_read_index(root, path, tier, "dirty_owners_revision", DIRTY_REVISION_INDEX)
                     report.update(_reconcile_exported_work_caps(root, status))
                     report.update(_backfill_root_caps(root, status))

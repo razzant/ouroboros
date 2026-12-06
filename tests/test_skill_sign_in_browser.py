@@ -76,7 +76,7 @@ def test_add_account_waits_at_the_provider_then_shows_the_row_on_return_and_by_p
         meta, group = _open_sheet(page)
         expect(meta).to_have_text("Not signed in to Google")
         expect(page.locator('.skills-card[data-skill="calendar"][data-needs-you]')).to_have_count(1)
-        expect(page.locator('[data-installed-filter="needs"] .skills-category-count')).to_have_text("1")
+        expect(page.locator('[data-installed-filter="needs"] .filter-count')).to_have_text("1")
         expect(group).to_contain_text("Sign-ins · Google")
         group.get_by_role("button", name="Add account").click()
         editor = group.locator('[data-sign-in-editor="sign_in"]')

@@ -139,7 +139,7 @@ def test_non_assistant_matching_reasoning_fields_stay_exact(role):
     ("openai::gpt-5.6-terra", set()),
     ("zai::glm-5", set()),
     ("cloudru::zai-org/GLM-4.7", set()),
-    ("openai-compatible::local-model", set()),
+    ("openai-compatible::local-model", {"reasoning_content"}),
 ])
 def test_direct_provider_carriers_keep_their_existing_projection(model, retained):
     carriers = {"reasoning": "exact", "reasoning_content": "direct echo",

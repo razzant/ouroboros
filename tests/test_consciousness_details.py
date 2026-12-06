@@ -4,11 +4,12 @@ import asyncio
 import datetime as dt
 import json
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from starlette.requests import Request
 
-from ouroboros import consciousness_view as view
+from ouroboros import consciousness_view as view, remote_engines
 from ouroboros.consciousness import BackgroundConsciousness
 from ouroboros.gateway.state import api_consciousness
 
@@ -34,6 +35,7 @@ def test_primary_endpoint_and_state_fallback_share_status(monkeypatch, tmp_path,
     clock._drive_root = tmp_path
     monkeypatch.setattr(clock, "status_snapshot", lambda: dict(snapshot))
     monkeypatch.setattr(server, "_consciousness", clock)
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
     def wakes(root, places, *, live_wake_task_id, ids):
         assert live_wake_task_id == snapshot.get("live_wake_task_id", "")
@@ -74,7 +76,7 @@ def test_due_headline_requires_a_past_attempt_without_a_live_wake(monkeypatch, w
             assert result["detail"] == "Wake-up wake is running."
     elif due:
         assert result["status"] == "due"
-        assert result["detail"] == f"Due{' since 11:30' if appointment else ''}; the wake-up has not started yet."
+        assert result["detail"] == f"Due{' since 11:30 (UTC+00:00)' if appointment else ''}; the wake-up has not started yet."
     else:
         assert result["status"] == "sleeping"
     assert {key: result[key] for key in facts} == facts
@@ -102,35 +104,39 @@ def test_explained_outcomes_label_future_and_overdue_attempts(monkeypatch, outco
     monkeypatch.setattr(view, "_DISPLAY_ZONE", dt.timezone.utc)
     result = view.describe_consciousness_state({"last_wake_outcome": outcome,
         "next_wake_at": f"2027-01-15T{hour}:00:00Z", "appointment_at": "2027-01-15T10:00:00Z"}, True)
-    assert words in result["detail"] and "10:00" not in result["detail"]
+    assert f"{words} (UTC+00:00)" in result["detail"] and "10:00" not in result["detail"]
     assert result["status"] not in {"due", "sleeping"}
 
 
-@pytest.mark.parametrize("constructed", [False, True])
-@pytest.mark.parametrize("enabled,status,failed", [(None, "unknown", None), (False, "disabled", None),
-                                                   (True, "starting", None), (True, "stopped", "Supervisor init failed: boom")])
-def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_path, constructed, enabled, status, failed):
+@pytest.mark.parametrize("phase", ["missing", "constructed", "ready", "failed"])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_path, phase, enabled):
     import server
     from supervisor import state
 
+    ready = phase == "ready"
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
-    monkeypatch.setattr(clock, "status_snapshot", lambda: {"enabled": not enabled})
-    monkeypatch.setattr(view, "place_views", lambda root: [])
-    monkeypatch.setattr(view, "recent_wakes", lambda root, places, **kw: [])
-    monkeypatch.setattr(server, "_consciousness", clock if constructed else None)
-    monkeypatch.setattr(server, "_supervisor_error", failed)
+    observations, history_reads = [], []
+    monkeypatch.setattr(clock, "status_snapshot", lambda: observations.append(1) or {"enabled": enabled is True})
+    monkeypatch.setattr(view, "wake_ids", lambda *args: history_reads.append(1) or [])
+    monkeypatch.setattr(view, "recent_wakes", lambda *args, **kw: [])
+    monkeypatch.setattr(server, "_consciousness", None if phase == "missing" else clock)
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: ready))
+    monkeypatch.setattr(server, "_supervisor_error", "init failed" if phase == "failed" else None)
     monkeypatch.setattr(state, "load_state", lambda: {} if enabled is None else {"bg_consciousness_enabled": enabled})
-    response = asyncio.run(api_consciousness(Request({"type": "http", "query_string": b"", "app": server.app.app})))
-    panel = json.loads(response.body)
-    fallback = server.app.app.state.describe_bg_consciousness_state(enabled)
-    assert panel["status"] == ("sleeping" if constructed and enabled else status)
-    assert panel["enabled"] is enabled
-    assert {key: panel[key] for key in fallback} == fallback
-    # Without a clock the owner reads why: Ouroboros is still starting, or its start failed and only a restart helps.
-    if not constructed and enabled is True:
-        assert panel["detail"] == ("Cannot wake: Ouroboros did not finish starting. Restart Ouroboros." if failed
-                                   else "Waits for Ouroboros to finish starting.")
+    request = Request({"type": "http", "query_string": b"", "app": server.app.app})
+    panel = json.loads(asyncio.run(api_consciousness(request)).body)
+    compact = server.app.app.state.describe_bg_consciousness_state(enabled)
+    on_status = {"missing": "starting", "constructed": "starting", "ready": "sleeping", "failed": "stopped"}
+    assert panel["status"] == ("unknown" if enabled is None else on_status[phase] if enabled else "disabled")
+    assert panel["enabled"] is (None if not ready and enabled is True else enabled)
+    assert {key: panel[key] for key in compact} == compact
+    assert observations == ([1, 1] if ready else []) and history_reads == ([1] if ready else [])
+    if not ready and enabled is True:
+        assert panel["saved_enabled"] is True and panel["position"] == view.SAVED_ON
+        assert panel["detail"] == ("Cannot wake: Ouroboros did not finish starting. Restart Ouroboros."
+                                   if phase == "failed" else "Waits for Ouroboros to finish starting.")
     assert "alarm clock" not in panel["detail"] and "supervisor" not in panel["detail"].lower()
 
 
@@ -179,30 +185,58 @@ def test_headlines_date_instants_outside_the_server_local_day(monkeypatch, offse
     monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: NOW))
     monkeypatch.setattr(view, "_DISPLAY_ZONE", zone)
     instant = dt.datetime(2027, 1, day, 10, tzinfo=zone).isoformat()
-    assert view._clock_of(instant) == words
+    marked = f"{words} (UTC+0{offset}:00)"
+    assert view._clock_of(instant) == marked
     facts = {"next_wake_at": instant, "appointment_at": instant}
     shown = view.describe_consciousness_state(facts, True)
-    assert shown["detail"] == (f"Sleeping until {words} (UTC+00:00)." if day == 16
-                               else f"Due since {words}; the wake-up has not started yet.")
+    assert shown["detail"] == (f"Sleeping until {marked}." if day == 16
+                               else f"Due since {marked}; the wake-up has not started yet.")
     exhausted = view.describe_consciousness_state({**facts, "allowance_resets_at": instant,
                                                   "last_wake_outcome": "skipped:allowance_exhausted"}, True)
-    assert f"next check {'at' if day == 16 else 'due since'} {words}." in exhausted["detail"]
+    assert f"next check {'at' if day == 16 else 'due since'} {marked}." in exhausted["detail"]
 
 
 def test_the_sleeping_sentence_names_the_server_zone_it_prints_in(monkeypatch):
     """A UTC server's 06:30 is not the owner's morning: the sentence names the zone of the time it prints."""
     monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: NOW))
-    for hours, minutes, label in ((5, 30, "UTC+05:30"), (-4, 0, "UTC-04:00"), (0, 0, "UTC+00:00")):
+    for hours, minutes, expected in ((5, 30, "18:30 (UTC+05:30)"), (-4, 0, "09:00 (UTC-04:00)"),
+                                     (0, 0, "13:00 (UTC+00:00)")):
         zone = dt.timezone(dt.timedelta(hours=hours, minutes=minutes if hours >= 0 else -minutes))
         monkeypatch.setattr(view, "_DISPLAY_ZONE", zone)
         instant = (dt.datetime.fromtimestamp(NOW, zone) + dt.timedelta(hours=1)).isoformat()
         shown = view.describe_consciousness_state({"next_wake_at": instant, "appointment_at": instant}, True)
-        assert shown["detail"] == f"Sleeping until {view._clock_of(instant)} ({label})."
+        assert shown["detail"] == f"Sleeping until {expected}."
 
 
 def test_host_date_follows_local_midnight_not_the_utc_day(monkeypatch):
     monkeypatch.setattr(view, "_DISPLAY_ZONE", dt.timezone(dt.timedelta(hours=3)))
     monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: dt.datetime(2027, 1, 15, 22, tzinfo=dt.timezone.utc).timestamp()))
-    assert view._clock_of("2027-01-15T21:30:00Z") == "00:30"
-    assert view._clock_of("2027-01-15T20:30:00Z") == "Jan 15 23:30"
+    assert view._clock_of("2027-01-15T21:30:00Z") == "00:30 (UTC+03:00)"
+    assert view._clock_of("2027-01-15T20:30:00Z") == "Jan 15 23:30 (UTC+03:00)"
     assert view._clock_of("") == "?"
+
+
+def _epoch(text: str) -> float:
+    return dt.datetime.fromisoformat(text).timestamp()
+
+
+@pytest.mark.parametrize(("instant", "zone", "expected"), [
+    ("2026-07-15T06:30:00+00:00", "Europe/Berlin", "08:30 (UTC+02:00)"),        # summer time
+    ("2026-01-15T06:30:00+00:00", "Europe/Berlin", "07:30 (UTC+01:00)"),        # winter time
+    ("2026-01-15T06:30:00+00:00", "Australia/Adelaide", "17:00 (UTC+10:30)"),  # a half-hour zone
+    ("2026-07-15T06:30:00+00:00", "Australia/Adelaide", "16:00 (UTC+09:30)"),
+])
+def test_the_clock_names_the_zone_of_that_instant(monkeypatch, instant, zone, expected):
+    monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo(zone))
+    assert view.clock_at(_epoch(instant)) == remote_engines._clock(_epoch(instant)) == expected
+    # the same instant through the status formatter carries it once
+    assert expected in view._clock_of(instant)
+
+
+def test_the_start_sentence_carries_the_zoned_clock(monkeypatch):
+    monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo("Europe/Berlin"))
+    at = view.clock_at(_epoch("2026-07-15T06:30:00+00:00"))
+    said = view.on_sentence(at, [], "act")
+    assert "next wake at 08:30 (UTC+02:00)." in said
+    # the reader is not left with a bare wall-clock time
+    assert "next wake at 08:30." not in said

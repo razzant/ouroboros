@@ -311,7 +311,7 @@ _SCHEMAS = {
             "with no query lists its most downloaded skills). Returns catalog ids "
             "for skill_install with source, trust, digest, keys, permissions, type and installed state; "
             "local_digest names an installed copy's current bytes. skill_install, skill_update and skill_sources "
-            "load with enable_tools."
+            "are callable via call_tool."
         ),
         "properties": {
             "query": {"type": "string", "description": "Words to match in titles, names and descriptions; empty lists the local catalogs."},

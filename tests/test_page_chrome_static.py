@@ -68,7 +68,6 @@ def test_server_navigation_and_chat_static_contracts():
 
     assert "def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:" in server_source
     assert '"evolution_state": evolution_state,' in state_source
-    assert '"bg_consciousness_state": snap.get("bg_state") or {},' in _read("ouroboros/gateway/state_publication.py")
     assert 'request.query_params.get("force")' in control_source
     # The page-shown payload on forward navigation and Back is exercised in test_extensions_routes_browser.py.
     # Evolution names Consciousness once, as a pointer to its own tab (its detail is that tab's).

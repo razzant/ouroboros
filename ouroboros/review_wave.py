@@ -1,13 +1,26 @@
-"""One wave's author detach latch and physical-worker capacity.
+"""One wave's author detach latch, physical-worker capacity and the collection of its seats.
 
 Logical drains and free rejoins never own permits. The first observed detach is
-shared even after the author consumes the mailbox event that caused it.
+shared even after the author consumes the mailbox event that caused it. A seat whose
+answer arrived but could not be saved returns a pending row to its observers at once;
+the answer stays held in this process under its operation id and only its save is
+retried (#3139). A synchronous caller observes a wave without ever joining it.
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextvars
+import copy
+import logging
+import queue
 import threading
+import time
 from contextlib import contextmanager
+
+log = logging.getLogger(__name__)
+# A held answer's own ended worker retries its save, doubling the wait up to the cap.
+SAVE_RETRY_FIRST_SEC, SAVE_RETRY_MAX_SEC = 1.0, 60.0
 
 _CURRENT = contextvars.ContextVar("review_wave", default=None)
 
@@ -66,11 +79,80 @@ class ReviewWave:
             yield admitted
         finally:
             with self.condition:
-                # A failed durable write cannot publish ready or free its custody.
-                if admitted and entry.event.is_set():
+                # The physical worker has ended once its answer is saved or held for a save-only
+                # retry; a held answer keeps its custody, never this wave's capacity.
+                if admitted and (entry.event.is_set() or entry.returned.is_set()):
                     self.running -= 1
                 self.condition.notify_all()
 
+    def collect(self, request, slot_entries, slot_deadlines, immediate, result_queue, *, clock, operation, detaches):
+        """Wait for the wave's started seats until each returns, its window ends, the caller's
+        drain deadline passes or the author detaches; return ``(actors, detached)``."""
+        from ouroboros import review_pause
+        from ouroboros.deadline_utils import seconds_until
+        from ouroboros.model_wait import current_model_wait
+
+        actors = list(immediate.values())
+        pending = set(slot_entries) - immediate.keys()
+        drain_deadline = getattr(request, "drain_deadline", None)
+        while pending and (drain_deadline is None or time.monotonic() < drain_deadline):
+            calendar_remaining = seconds_until(getattr(request, "deadline_at", ""))
+            wait_context = current_model_wait()
+            waiting_slots = wait_context.waiting_slots() if wait_context is not None else set()
+            for slot_id in pending:
+                entry = slot_entries[slot_id]
+                if not entry.waiting_for_capacity and entry.logical_deadline is not None:
+                    slot_deadlines[slot_id] = entry.logical_deadline
+            expired = {slot_id for slot_id in pending if not slot_entries[slot_id].waiting_for_capacity
+                       and slot_deadlines[slot_id] <= clock(slot_id)}
+            if calendar_remaining == 0.0:
+                expired.update(pending & waiting_slots)
+            pending.difference_update(expired)
+            if not pending:
+                break
+            if operation is not None and self.observe_detach(operation, detaches):
+                return actors, True  # launched episodes finish; unsent preparation stays owned and cannot launch
+            remaining = min(review_pause.DETACH_POLL_SEC if slot_entries[slot_id].waiting_for_capacity
+                            else slot_deadlines[slot_id] - clock(slot_id) for slot_id in pending)
+            if calendar_remaining is not None and pending & waiting_slots:
+                remaining = min(remaining, calendar_remaining)
+            if drain_deadline is not None:
+                remaining = min(remaining, drain_deadline - time.monotonic())
+            remaining = review_pause.drain_slice(operation, remaining)  # the author's fence is re-read each slice
+            try:
+                # A slot can expire between the expiry check and the clock reread.
+                actor = result_queue.get(timeout=max(0.0, remaining))
+            except queue.Empty:
+                continue
+            if actor.slot_id in pending:
+                actors.append(actor)
+                pending.remove(actor.slot_id)
+        return actors, False
+
+
+    @staticmethod
+    def release_roster(request, slots, slot_entries, returned_ids, slot_deadlines, clock):
+        """Register the WHOLE released roster under ONE lock hold before any released row is
+        minted: a slot settling at once then finds the complete roster and cannot split the
+        wave into two frames. A settled slot or one past its own window is not released."""
+        from ouroboros.review_custody import _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key
+
+        released_ids = set()
+        with _ACTIVE_LOCK:
+            for slot in slots:
+                slot_id = str(getattr(slot, "slot_id", "") or "")
+                entry = slot_entries.get(slot_id)
+                if (slot_id in returned_ids or entry is None or entry.event.is_set()
+                        or slot_deadlines.get(slot_id, 0.0) <= clock(slot_id)):
+                    continue
+                entry.released_early = True
+                released_ids.add(slot_id)
+            if released_ids:
+                # A collection re-releases the wave: merging keeps the recorded outcomes.
+                roster = _RELEASED_WAVES.setdefault(_wave_key(request), {"slots": {}, "total": len(slots)})
+                for slot_id in released_ids:
+                    roster["slots"].setdefault(slot_id, "")
+        return released_ids
 
 @contextmanager
 def review_wave_scope(capacity=None):
@@ -88,3 +170,249 @@ def review_wave_scope(capacity=None):
 
 def current_review_wave():
     return _CURRENT.get()
+
+
+def pending_without_prompt(root, *, task_id, surface, row, retry_key, root_task_id, review_contract, nudge):
+    """Before a prompt is durable, only the exact registered owner can attest pending custody."""
+    from pathlib import Path
+    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _frozen_actor
+    from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding
+
+    binding = row.get("recovery_binding")
+    if not isinstance(binding, dict) or not binding.get("request_key"):
+        return None
+    root = Path(root).absolute()
+    with _ACTIVE_LOCK:
+        live = _ACTIVE.get(str(binding["request_key"]))
+        if live is None or live.operation_id != row.get("operation_id") or not live.assignment or live.event.is_set():
+            return None
+        if live.storage_root != root:
+            return None
+        request, slot = live.assignment
+        actor = live.actor
+        actor_tokens = recorded_invocation_tokens({"usage": actor.usage, "recovery_binding": actor.recovery_binding}) if actor else set()
+        expected = review_operation_binding(request, slot, live.operation_id)
+        if (not all(expected.get(key) for key in ("subject_hash", "review_contract", "roster_hash", "root_task_id"))
+                or live.recovery_binding != expected or recorded_binding_conflicts(binding, expected)
+                or (request.task_id, request.surface, request.retry_key) != (task_id, surface, retry_key)
+                or slot.slot_id != str(row.get("slot_id") or row.get("slot") or "")
+                or actor is not None and recorded_invocation_tokens(row) not in (set(), actor_tokens)
+                or (root_task_id and expected["root_task_id"] != root_task_id)
+                or (review_contract and expected["review_contract"] != review_contract)):
+            return None
+        if nudge and live.save_requested is not None:
+            live.save_requested.set()
+        return _frozen_actor(row, slot)  # no text exposed until the durable assignment is verified
+
+
+def hold_unsaved_answer(entry, slot, actor, exc, *, save, publish, result_queue):
+    """The worker returned but its answer's durable write failed: keep the answer under its
+    operation id (the registry still names it, so no caller sends it again), never ready, and
+    give the waiting observer a pending row now. Only the physical worker keeps the save closure."""
+    from ouroboros.review_custody import _ACTIVE_LOCK
+
+    requested = threading.Event()
+
+    def retry():
+        try:
+            save()
+        except Exception as again:
+            entry.save_error = f"{type(again).__name__}: {again}"
+            log.warning("Review %s answer still unsaved: %s", entry.operation_id, entry.save_error)
+            return False
+        publish(late=True)  # its observers already left with a pending row
+        return True
+
+    with _ACTIVE_LOCK:
+        entry.actor, entry.save_requested = actor, requested
+        entry.save_error = f"{type(exc).__name__}: {exc}"
+    log.warning("Review %s answered but its outcome was not saved (%s); the answer is held for a save-only retry",
+                entry.operation_id, entry.save_error)
+    result_queue.put(relay_answer(entry, slot))
+    entry.returned.set()
+    return retry
+
+
+def relay_answer(entry, slot, *, request_save=False):
+    """Read a returned seat without filesystem I/O, including when its save is still in progress."""
+    from ouroboros.review_operation import stamp_review_controller
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.review_custody import _ACTIVE_LOCK
+
+    with _ACTIVE_LOCK:
+        actor = entry.actor
+        ready = entry.event.is_set()
+        if request_save and entry.save_requested is not None:
+            entry.save_requested.set()
+    if ready:
+        return copy.deepcopy(actor)
+    actor = ReviewActorRecord(slot.slot_id, slot.model, "error", operation_id=entry.operation_id,
+                              operation_state="in_flight", awaiting_since=entry.started_at, late_result_pending=True,
+                              recovery_binding=dict(actor.recovery_binding or entry.recovery_binding),
+                              prompt_ref=dict(actor.prompt_ref),
+                              usage={key: actor.usage[key] for key in ("pending_invocation_id", "delegated_run_id")
+                                     if actor.usage.get(key)},
+                              error="The reviewer answered, but saving its answer failed. "
+                                    "The answer stays in this process for a save-only retry. Collect the same review.")
+    stamp_review_controller(actor, entry)
+    return actor
+
+
+def retry_unsaved_answer(entry, retry):
+    """In the ended worker's own thread, retry a held save until it lands or this process ends:
+    one thread per held answer, never one per observer's poll."""
+    requested = entry.save_requested
+    delay = SAVE_RETRY_FIRST_SEC
+    # One early explicit nudge per interval; calls during an outstanding write
+    # coalesce. After a failed early write the remaining interval still applies.
+    while True:
+        retry_at = time.monotonic() + delay
+        requested.wait(delay)
+        try:
+            if retry():
+                return
+        finally:
+            requested.clear()
+        entry.event.wait(max(0.0, retry_at - time.monotonic()))
+        delay = min(SAVE_RETRY_MAX_SEC, delay * 2)
+
+
+class ReviewThreadUnstarted(RuntimeError):
+    """The callable was prevented from running, even if its thread was scheduled."""
+
+
+def worker_unstarted(entry, slot, retry_state, pending_attempts, usage_ctx, result_queue):
+    """No local reader ran. A known external invocation retains its original address and unknown cost."""
+    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
+    from ouroboros.review_operation import release_review_operation, stamp_review_controller
+    from ouroboros.review_records import ReviewActorRecord
+
+    actor = ReviewActorRecord(
+        slot.slot_id, slot.model, "error" if retry_state else "not_dispatched", operation_id=entry.operation_id,
+        operation_state="in_flight" if retry_state else "not_dispatched", late_result_pending=bool(retry_state),
+        error=("Could not start the local reader; the original external review remains pending." if retry_state
+               else "Could not start the local review worker."), recovery_binding=dict(entry.recovery_binding),
+        usage={key: retry_state[key] for key in ("pending_invocation_id", "delegated_run_id") if retry_state.get(key)},
+    )
+    if retry_state:
+        actor.recovery_binding["pending_invocation_id"] = retry_state["pending_invocation_id"]
+    stamp_review_controller(actor, entry)
+    with _ACTIVE_LOCK:
+        if _ACTIVE.get(entry.key) is entry:
+            if retry_state:
+                pending_attempts[entry.key] = retry_state
+                usage_ctx._review_pending_invocations = pending_attempts
+            _ACTIVE.pop(entry.key)
+        entry.actor = actor
+        entry.event.set()
+        entry.returned.set()
+    result_queue.put(actor)
+    release_review_operation(entry)
+
+
+def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncaught: bool = False):
+    """Start ``fn(*args)`` in its own daemon thread under a copy of this context; return its future
+    (``done``, when the caller already holds it to handle a start that raises).
+
+    A caller waiting on the future never joins the thread: interrupted, it leaves at once while
+    the producer goes on to settle into custody, and process exit does not wait for it either."""
+    done = concurrent.futures.Future() if done is None else done
+
+    def run():
+        if not done.set_running_or_notify_cancel():
+            return  # the submitter proved this callable cannot take custody
+        try:
+            result = fn(*args)
+        except BaseException as exc:
+            done.set_exception(exc)
+            if report_uncaught:
+                raise  # a detached worker has no Future reader; keep threading.excepthook's diagnostic
+        else:
+            done.set_result(result)
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
+                              name=name or f"ouroboros-review-observed-{getattr(fn, '__name__', 'call')}")
+    try:
+        thread.start()
+    except BaseException as exc:
+        if done.cancel():
+            if unstarted is not None:
+                unstarted()
+            if isinstance(exc, RuntimeError):
+                raise ReviewThreadUnstarted(str(exc)) from exc
+        elif isinstance(exc, RuntimeError):
+            return done  # the target already claimed custody; drain its actual result
+        raise  # e.g. owner interruption, even if its callable already took custody
+    return done
+
+
+def run_review_coroutine(coro, leave=None):
+    """Run a review coroutine from synchronous code: its loop always runs in its own thread, and
+    a failure of the started run is its result, never a reason to run it again. A caller leaving
+    while the run still goes, from its start or its wait, calls ``leave(run)`` before its own
+    unwinding and never joins; a run it can still cancel has sent nothing and never will."""
+    run = concurrent.futures.Future()
+    try:
+        return start_observed(asyncio.run, coro, unstarted=coro.close, done=run).result()
+    finally:
+        if run.cancel():
+            coro.close()
+        elif leave is not None and not run.done():
+            leave(run)
+
+
+_DETACHED, _DETACHED_LOCK = {}, threading.Lock()
+
+
+class ReviewCallView:
+    """The caller's live ctx while it waits on its started review run (normal path: every read
+    and write is the caller's own), then a shallow copy of that call once the caller has left."""
+
+    def __init__(self, ctx):
+        object.__setattr__(self, "_target", ctx)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_target"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_target"), name, value)
+
+    def __copy__(self):  # a collector's copy isolates itself from this call as ``copy.copy(ctx)`` does
+        return copy.copy(object.__getattribute__(self, "_target"))
+
+
+def detach_review_call(view, task_id, checkout, run):
+    """The caller left a started run: keep its call (stamp, reserved roster, results) as it was
+    at leaving, apart from the next call on the same ctx, and keep its checkout read until it ends."""
+    call = copy.copy(object.__getattribute__(view, "_target"))
+    object.__setattr__(view, "_target", call)
+    if not checkout:
+        return
+    reserved = getattr(call, "_review_reserved_operations", None) or {}
+    names = sorted(str(op) for ops in reserved.values() if isinstance(ops, dict) for op in ops.values())
+    key = object()
+    with _DETACHED_LOCK:
+        _DETACHED[key] = (task_id, checkout, names or ["detached_review_run"])
+
+    def ended(_run):
+        with _DETACHED_LOCK:
+            _DETACHED.pop(key, None)
+    run.add_done_callback(ended)
+
+
+def producers_reading(task_id, checkout):
+    """The exact checkout's registered seats, and its left callers' started runs, that may still read it."""
+    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
+
+    if not checkout:
+        return {}
+    # A left run registers its seats before it ends and unregisters itself: read it first, so a
+    # run gone from here shows its still-active seats below.
+    with _DETACHED_LOCK:
+        seats = {name for owner, root, names in _DETACHED.values() if (owner, root) == (task_id, checkout)
+                 for name in names}
+    with _ACTIVE_LOCK:
+        seats.update(entry.operation_id for entry in _ACTIVE.values()
+                     if not entry.returned.is_set() and not entry.event.is_set() and entry.assignment
+                     and (entry.assignment[0].task_id, entry.assignment[0].session_root) == (task_id, checkout))
+    return {"producers_reading": sorted(seats)} if seats else {}

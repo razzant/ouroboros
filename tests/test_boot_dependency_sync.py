@@ -1,23 +1,60 @@
 """Requirements changes, targets and failed installs determine dependency sync."""
 import pathlib
+import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from supervisor import git_ops, git_ops_reset
 from ouroboros import startup_migrations as m
-from ouroboros.tools import shell_process  # noqa: F401 — load Popen subclasses before replacing Popen below
+from ouroboros.tools import shell_process
 
 
-def test_success_fingerprint_skips_only_unchanged_install(tmp_path, monkeypatch):
+@pytest.fixture
+def pip_children(monkeypatch):
+    """A pip double owns no OS process; keep the real publish/wait/retire path."""
+    calls, children, exit_code = [], set(), [0]
+
+    class PipChild:
+        returncode = None
+
+        def wait(self, *, timeout):
+            self.returncode = exit_code[0]
+            # This synthetic child has no descendants. An exited real root alone
+            # cannot provide that fact; leave the production rule untouched.
+            self._ouroboros_tree_settled = True
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    def start(cmd, **kwargs):
+        calls.append(cmd)
+        child = PipChild()
+        children.add(child)
+        return child
+
+    # Replace only this module's process boundary, not the shared stdlib Popen.
+    monkeypatch.setattr(git_ops_reset, "subprocess", SimpleNamespace(
+        Popen=start, TimeoutExpired=subprocess.TimeoutExpired, CalledProcessError=subprocess.CalledProcessError))
+    # This unit never measures other process trees. Retirement of our child is real.
+    monkeypatch.setattr(shell_process, "maintain_tracked_children", lambda: None)
+    yield calls, exit_code
+    leaked = children & shell_process._active_subprocesses
+    # A failed assertion must not leave our in-memory handles for the next test.
+    shell_process._active_subprocesses.difference_update(leaked)
+    assert not leaked, f"dependency sync left {len(leaked)} of its synthetic pip children registered"
+
+
+def test_success_fingerprint_skips_only_unchanged_install(tmp_path, monkeypatch, pip_children):
     req = tmp_path / "requirements-runtime.lock"
     req.write_text("example==1\n", encoding="utf-8")
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE")
     monkeypatch.setattr("ouroboros.platform_layer.pip_install_target_args", lambda _exe: ["--target", str(tmp_path / "env")])
-    calls, code = [], [0]
-    monkeypatch.setattr(git_ops_reset.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd) or Mock(wait=lambda **kw: code[0]))
+    calls, code = pip_children
     synced = git_ops_reset.sync_runtime_dependencies("test")
     assert synced[0], synced
     assert git_ops_reset.sync_runtime_dependencies("test")[1].startswith("unchanged:")
@@ -94,7 +131,7 @@ def test_a_failed_import_test_forgets_the_fingerprint_so_the_next_sync_runs_pip(
     assert m.watermarks(tmp_path / "data")["dependencies"] is None
 
 
-def test_torn_watermarks_never_fail_a_checkout_or_a_sync(tmp_path, monkeypatch):
+def test_torn_watermarks_never_fail_a_checkout_or_a_sync(tmp_path, monkeypatch, pip_children):
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     (tmp_path / "data" / "state").mkdir(parents=True)
     (tmp_path / "data" / "state" / "migrations.json").write_bytes(b"")  # torn
@@ -105,8 +142,7 @@ def test_torn_watermarks_never_fail_a_checkout_or_a_sync(tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE")
     monkeypatch.setattr("ouroboros.platform_layer.pip_install_target_args", lambda _exe: ["--target", str(tmp_path / "env")])
-    calls = []
-    monkeypatch.setattr(git_ops_reset.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd) or Mock(wait=lambda **kw: 0))
+    calls, _ = pip_children
     assert git_ops_reset.sync_runtime_dependencies("test")[0] and len(calls) == 1  # not known synced: pip runs
 
 

@@ -91,12 +91,13 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     };
 
     /* ---- a note: the relay bubble dressed as a card ------------------------------------------------------------- */
-    function noteOf(row, quoted, bubble) {
+    function noteOf(row, quoted, hasPanel, bubble) {
         const relay = row?.relay && typeof row.relay === 'object' ? row.relay : {};
         const sender = relay.sender && typeof relay.sender === 'object' ? relay.sender : null;
         const target = relay.target && typeof relay.target === 'object' ? relay.target : null;
-        // A note saved before its room was recorded: Main when it came from Main, never an invented room.
-        const fromMain = sender ? Number(sender.chat_id) === MAIN_CHAT : !quoted && Number(relay.source?.chat_id) === MAIN_CHAT;
+        // On a note carrying an input, source names that input's room, even if it is a selection with no words.
+        const hasInput = hasPanel || (Array.isArray(relay.quotes) ? relay.quotes.length > 0 : Boolean(relay.source?.address));
+        const fromMain = sender ? Number(sender.chat_id) === MAIN_CHAT : !hasInput && Number(relay.source?.chat_id) === MAIN_CHAT;
         const saved = String(sender?.name || '').trim();
         // A Main work writing where the reader is also in Main: the board's phrase, never `Main → Main`.
         const name = fromMain ? (inMain ? tr('chat.relay.another_main_work', 'Another Main work') : 'Main')
@@ -262,7 +263,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             more.textContent = raw ? tr('chat.relay.less', 'less') : tr('chat.relay.more', 'more');
             more.setAttribute('aria-expanded', String(raw));
             more.setAttribute('aria-label', raw ? fmt('Collapse note from {name}', { name: note.name })
-                : fmt('Read full note and quoted words from {name}', { name: note.name }));
+                : fmt(note.quoted ? 'Read full note and quoted words from {name}' : 'Read full note from {name}', { name: note.name }));
         });
         // A focused control that left its card (an older note became the column's first card) follows the deck's one
         // control, so the keyboard reader is not dropped on the page.
@@ -459,12 +460,11 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     watcher?.observe(feed, { childList: true });
 
     return {
-        /** A relay row's bubble once its quote is decorated: `row` is the history row or live frame, `quoted` whether it
-         * passes the owner's words. The bubble is dressed as a card at once (it lands already drawn) and joins its deck
-         * once it stands in the feed. */
-        adopt(bubble, row, quoted) {
+        /** `row` is the history row or live frame. `quoted` counts owner words for the blue mark; `hasPanel` can
+         * also name a submitted form with no owner words. The bubble lands already dressed and then joins its deck. */
+        adopt(bubble, row, quoted, hasPanel = Boolean(quoted)) {
             if (!bubble || !row || bubble.__relayNote) return;
-            const note = noteOf(row, Boolean(quoted), bubble);
+            const note = noteOf(row, Boolean(quoted), hasPanel, bubble);
             bubble.__relayNote = { note };
             dress(bubble, note);
             fresh.add(bubble);

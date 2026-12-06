@@ -55,7 +55,7 @@ export function composerMarkup() {
                 <div class="chat-field">
                     <div class="chat-text-row">
                         <button class="chat-plus-btn ui-hit-area" id="chat-plus" type="button" data-composer-plus aria-label="More actions" aria-haspopup="menu" aria-expanded="false" title="More actions">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                            ${fluentIcon('add', 18, 'regular')}
                         </button>
                         <input type="file" id="chat-file-input" class="chat-file-input-hidden" accept="*/*" multiple>
                         <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>

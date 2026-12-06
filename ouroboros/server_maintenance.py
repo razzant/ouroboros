@@ -1149,7 +1149,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
             raise
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
             from ouroboros.maintenance import child
-            child.request(retry=True)  # both lanes owe a look; trash retries unchanged entries atomically
+            child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:

@@ -13,7 +13,6 @@ candidate-attached facts rather than provider prose.
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import hashlib
 import inspect
@@ -22,7 +21,7 @@ import math
 import re
 import threading
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import is_replayed_native_content
 from ouroboros._usage_response import (
@@ -42,9 +41,11 @@ from ouroboros.transport_custody import (  # noqa: F401 -- consumers import thes
     is_processing_refusal, physical_attempt_tracker, single_physical_send,
     single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     AttemptRequest,
+    PhysicalAttemptCapture,
     PhysicalAttemptPreconditionFailed,
     PhysicalAttemptPreparationFailed,
     adopt_physical_attempt_capture,
@@ -95,21 +96,20 @@ def physical_attempt_headroom() -> Optional[int]:
     return None if state is None else max(0, state.maximum - state.used)
 
 
-_HOST_REPAIR = contextvars.ContextVar("ouroboros_host_repair_send", default=None)  # the bound it already widened
-
-
 def grant_host_repair_send() -> None:
     """One more claimable send in this actor's bound, once per bound: repairing the form the host itself chose (a local
-    server's ``none`` with its template switch, ``request_wire_recovery``) is the host's send, never one of the
-    caller's, so a one-send rail (verdict extraction, a conversion's name) still reaches the server's supported form."""
+    server's ``none`` with its template switch, ``request_wire_recovery``; a strict template's turn order,
+    ``local_role_order``) is the host's send, never one of the caller's, so a one-send rail (verdict extraction, a
+    conversion's name) still reaches the server's supported form. The grant is the bound's own, kept on its shared
+    state under its lock: the coroutines that share one bound widen it once between them, not once each."""
     from ouroboros.usage_accounting import _PHYSICAL_LIMIT
 
     state = _PHYSICAL_LIMIT.get()
-    if state is None or _HOST_REPAIR.get() is state:
+    if state is None:
         return
-    _HOST_REPAIR.set(state)
     with state.lock:
-        state.maximum += 1
+        if not getattr(state, "host_repair_granted", False):
+            state.host_repair_granted, state.maximum = True, state.maximum + 1
 
 
 def require_physical_dispatch_window() -> Optional[float]:
@@ -236,15 +236,24 @@ def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
     answer = provider_answer({"error": error})
     size = size_refusal(answer, answer.status)
     transient = transient and not size
+    cited_param = cited_size_refusal(answer)
     facts = answer.facts(size[2:] if size else ("", ""), basis=size[0] if size else "",
-                         untyped=not size and not transient and not cited_size_refusal(answer)
+                         untyped=not size and not transient and not cited_param
                                  and answer.status in SIZE_REFUSAL_STATUSES)
     from ouroboros.size_refusal import answer_fact
     numbers = answer_fact(answer, answer.status)  # an excluded quotation keeps a numberless fact, as ``stamp``
     if numbers is not None:
         facts["size"] = numbers.to_json()
+    from ouroboros.size_refusal import request_parameter_refusal
+    from ouroboros.request_wire_recovery import output_limit_evidence
+
+    code, field = request_parameter_refusal(error) if not size and not transient else ("", "")
+    if cited_param and not size and not transient and not code:
+        code = "invalid_parameter"
     sentence = facts.get("sentence", "")
     return {"code": error.get("code"), "type": error.get("type"), "message": sentence[:300],
+            **({"request_parameter_code": code} if code else {}),
+            **({"refused_output_limit": output_limit_evidence(field, last_physical_attempt_capture())} if field else {}),
             # A cut sentence says so: the owner's quote must not read this prefix as whole.
             **({"message_truncated": True} if len(sentence) > 300 else {}),
             "kind": ("rate_limit" if transient and str(error.get("code")) == "429"
@@ -329,6 +338,19 @@ def _route_normalizes_cache_breakpoints(target: Dict[str, Any]) -> bool:
     )
 
 
+def _with_gone_tool_marks(payload: Dict[str, Any], breakpoints: List[Dict[str, Any]], gone: Any) -> List[Dict[str, Any]]:
+    """``breakpoints`` with the marks a local server's tool results no longer carry (#4691; ``[n, mark]``, after ``n``
+    message marks) back in their own slots, as holders of their own that change no byte: the schema's mark, the cap
+    and the hour then read the sequence the results' list form gave."""
+    if not gone:
+        return breakpoints
+    front = len(_PayloadCachePolicyMixin._payload_cache_breakpoints({key: payload.get(key) for key in ("tools", "system")}))
+    merged = list(breakpoints)
+    for count, (rendered, mark) in enumerate(gone):
+        merged.insert(min(len(merged), front + int(rendered) + count), {"cache_control": dict(mark)})
+    return merged
+
+
 def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
     """Strongest cache TTL carried by THIS exact candidate payload.
 
@@ -349,6 +371,37 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
     if "5m" in ttls:
         return "5m"
     return "default" if breakpoints else None
+
+
+# What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
+# local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
+# hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone.
+_SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
+
+
+def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
+    """How a send cached by explicit breakpoints laid out its beginning, for whoever reads its bill.
+
+    ``marks``: where each breakpoint stands, in wire order. ``system``: for each sent system block a digest of the
+    request up to its end, the tool list first. Two requests of one model repeat each other exactly as far as these
+    agree, whichever works sent them, and the first unequal one is where the later departs. ``parts``: the sent blocks
+    holding each canonical one, where the transport cut or moved some (``wire_layout["system_parts"]``).
+    ``{}`` for a send without breakpoints."""
+    try:
+        marks = [place for place, _holder in _PayloadCachePolicyMixin._payload_cache_places(payload)]
+        if not marks:
+            return {}
+        system, rows = payload.get("system"), payload.get("messages") or []
+        if system is None and rows and rows[0].get("role") == "system":
+            system = rows[0].get("content")
+        seen, ends = hashlib.sha256(sent_tools(payload.get("tools"))), []
+        for block in system if isinstance(system, list) else ():
+            text = str(block.get("text") or "")
+            seen.update(f"\n{len(text)}\n{text}".encode("utf-8", "surrogatepass"))
+            ends.append(seen.hexdigest()[:12])
+        return {"marks": marks, "system": ends, **({"parts": copy.deepcopy(parts)} if parts else {})}
+    except Exception:  # a record of the send, never a condition of it
+        return {}
 
 
 def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None) -> None:
@@ -452,7 +505,7 @@ def effort_request_facts(target: Dict[str, Any], payload: Dict[str, Any]) -> Dic
         fields["output_config.effort"] = copy.deepcopy(output["effort"])
     extra = payload.get("extra_body")
     extra = extra if isinstance(extra, dict) else {}
-    for key in ("reasoning", "thinking", "chat_template_kwargs"):  # the last: a local template's switch for none
+    for key in ("reasoning", "thinking", "chat_template_kwargs"):  # the last: a local template's switch (none's off)
         if key in extra:
             fields[f"extra_body.{key}"] = copy.deepcopy(extra[key])
     options = payload.get("options")
@@ -480,12 +533,30 @@ def _exact_local_measurement(target: Dict[str, Any], payload: Dict[str, Any]) ->
 
 
 def refused_candidate_facts(request: AttemptRequest, **measurement: Any) -> Dict[str, Any]:
-    """The same immutable comparison facts for local counts and Main predictions."""
+    """The same immutable comparison facts for local counts and Main predictions. An exact count keeps the instance
+    that made it (``counting_instance``: ``llm_local``'s ``local-instance:<pid>``, set only where that pid is the one
+    its window was confirmed on), a dispatch witness the physical context's record leaves out (``retry_smaller``).
+    Such a count of a text request of a Main view on the built-in lane also keeps that request's estimate
+    (``counted_input_estimate_tokens``), the pair the current recovery pass measures at
+    (``context_anchor.refused_request_density``)."""
+    from ouroboros.vision_routing import candidate_images
+
+    instance = getattr(request.physical_context, "dispatch_account", "") if "input_tokens" in measurement else ""
+    counted_estimate = (
+        request.prompt_tokens_bounded_estimate
+        if (instance.startswith("local-instance:")
+            and request.provider == "local"
+            and getattr(request.physical_context, "view_kind", "") in ("owner_turn", "focus", "child", "nanny")
+            and candidate_images(request) == frozenset())
+        else 0
+    )
     return {
         **{key: getattr(request, key) for key in (
             "model", "provider", "max_completion_tokens", "candidate_measurement_kind", "candidate_raw_sha256",
             "candidate_raw_size_bytes", "candidate_context_sha256", "candidate_context_size_bytes")},
         "physical_context": asdict(request.physical_context) if request.physical_context else None,
+        **({"counting_instance": instance} if instance else {}),
+        **({"counted_input_estimate_tokens": counted_estimate} if counted_estimate else {}),
         **measurement,
     }
 
@@ -507,8 +578,10 @@ def main_context_response_reserve(request: AttemptRequest) -> int:
     return reserve
 
 
-def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]]:
-    """Final-candidate W/R/P for Main admission; exact local input outranks density."""
+def main_context_fit_refusal(request: AttemptRequest, *, start_room: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Final-candidate W/R/P for Main admission; exact local input outranks density. ``start_room``: the work's room a
+    start keeps (a Max I asked back, ``loop_routes.max_unfit``), beside the whole reply reserve instead of the line a
+    running request goes out at."""
     from ouroboros.context_fit import reclaim_low_water_margin
 
     physical = request.physical_context
@@ -524,8 +597,8 @@ def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]
     if not exact and physical.view_kind == "helper":
         size = max(size, request.prompt_tokens_bounded_estimate)  # same raw floor as the reply policy
     record = getattr(physical, "window_record", None) if not request.context_window_tokens_exact else None
-    room = record.input_room(reserve, under_way=True) if record is not None else None
-    free = (window - reserve if room is None else room) - size
+    room = record.input_room(reserve, under_way=start_room is None) if record is not None else None
+    free = (window - reserve if room is None else room) - size - int(start_room or 0)
     if free >= 0:
         return None  # only physical W gates; the owner target never vetoes a send
     boundary = getattr(physical, "window_boundary_tokens", None) or window
@@ -560,6 +633,24 @@ def _provider_receipt_binding(target: Dict[str, Any]) -> dict | None:
             "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
 
 
+def recipient_scope(target: Dict[str, Any]) -> str:
+    """The opaque binding of the physical target a request resolved (``context_window.bound_target_scope``, as its
+    window observations are scoped), "" where nothing binds it: no credential and no keyless route. The local runtime
+    is keyless, as its route is, and bound by the endpoint it dispatches to (``local_dispatch_base_url``) and the server
+    instance its window evidence already confirmed, if any: read, never asked over the network. A recipient a Max I ask
+    back compares (``compact_context.bound_for``)."""
+    from ouroboros.context_window import bound_target_scope
+
+    try:
+        local = {"keyless": True, "base_url": target.get("local_dispatch_base_url") or target.get("base_url", "")
+                 } if target["provider"] == "local" else {}
+        instance = str(target.get("window_instance_id") or "") if local and target.get("context_window_confirmed") else ""
+        model = target.get("requested_model") or target.get("resolved_model") or target.get("usage_model") or ""
+        return bound_target_scope({**target, **local}, f"{model}@{instance}" if instance else str(model))
+    except Exception:  # an unreadable target binds nothing; the send itself is unchanged
+        return ""
+
+
 def _attempt_request(
     target: Dict[str, Any],
     payload: Dict[str, Any],
@@ -582,7 +673,7 @@ def _attempt_request(
         prompt_chars = len(str(prompt_payload or ""))
     from ouroboros.context_fit import bounded_prompt_tokens_for_payload
     from ouroboros.context_window import signed_first_contact
-    from ouroboros.physical_attempt_context import with_dispatch_account
+    from ouroboros.physical_attempt_context import with_dispatch_account, with_sent_start
 
     bounded_tokens = bounded_prompt_tokens_for_payload(image_context or prompt_payload, prompt_chars)
     request_source = source
@@ -597,13 +688,15 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_form, alternating_layout, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
-    # the candidate across two samples (the forced-final admission predicate).
-    clock_note, clock_free = split_clock_note(payload)
-    raw_sha256 = hashlib.sha256(raw).hexdigest()
+    # the candidate across two samples (the forced-final admission predicate),
+    # exactly, beside the other turn order a local server may be sent (``local_role_order``).
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
+    alternate = alternating_form(clock_free, target) if image_context is None else clock_free
+    raw_sha256, layout = hashlib.sha256(raw).hexdigest(), target.get("wire_layout") or {}
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
@@ -616,7 +709,8 @@ def _attempt_request(
         max_completion_tokens=reply_cap,
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
-        local_notice=copy.deepcopy((target.get("wire_layout") or {}).get("notice")),
+        sealed_layout={**{name: copy.deepcopy(layout[key]) for key, name in _SEALED_LAYOUT.items() if layout.get(key)},
+                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {})},
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -624,9 +718,11 @@ def _attempt_request(
         candidate_context_sha256=hashlib.sha256(context).hexdigest(),
         candidate_context_size_bytes=len(context),
         candidate_measurement_kind="canonical_json_v1",
-        physical_context=with_dispatch_account(
+        physical_context=with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
-            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or "")),
+            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
+            recipient_scope(target)),
+            _sent_start(payload, layout.get("system_parts"))),
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         prompt_tokens_bounded_estimate=bounded_tokens,
         prompt_tokens_exact=measured.get("input_tokens"),
@@ -639,10 +735,23 @@ def _attempt_request(
         provider_receipt_binding=_provider_receipt_binding(target),
         opencode_go=is_go_chat_route(target.get("provider"), target.get("base_url")),
         candidate_clock_free_sha256=(
-            hashlib.sha256(_canonical_candidate_bytes(clock_free)).hexdigest()
-            if clock_note is not None else None
-        ),
+            hashlib.sha256(_canonical_candidate_bytes(clock_free)).hexdigest() if clock_note is not None else None),
+        alternate_clock_free_sha256=(
+            hashlib.sha256(_canonical_candidate_bytes(alternate)).hexdigest() if alternate is not clock_free else None),
     )
+
+
+def _joined_turns(target: Dict[str, Any], payload: Dict[str, Any], clock_free: Any) -> Optional[list]:
+    """The rows of this copy no transcript row stands in whole, where a strict template's copy joined turns or put a
+    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn: the
+    sealed manifest locates no row there (``context_assembly_trace.verified_contributions``)."""
+    fact = (target.get("wire_layout") or {}).get("alternating_turns")
+    rows, free = payload.get("messages"), (clock_free or {}).get("messages") if isinstance(clock_free, dict) else None
+    if not isinstance(fact, dict) or not isinstance(rows, list):
+        return None
+    stamped = [] if not isinstance(free, list) else [
+        index for index in range(len(rows)) if index >= len(free) or rows[index] != free[index]]
+    return sorted({*fact.get("joined", ()), *fact.get("bridges", ()), *stamped})
 
 
 def _physical_candidate(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -678,12 +787,13 @@ def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.request_wire_recovery import refresh_wire_clock
+    from ouroboros.send_clock import alternating_layout
 
     # Bind the caller's exact logical input before removing host/socket metadata
     # or sampling a fresh clock; recovery must not guess those transformations.
     physical = _physical_candidate({key: value for key, value in payload.items() if key != "timeout"})
     if fresh_clock:
-        physical = refresh_wire_clock(physical, api_surface=api_surface)
+        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target))
     physical = bound_reply_allowance(target, physical)
     return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
@@ -739,8 +849,19 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     return priced_for(candidate, context) if helper else candidate
 
 
-def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None):
-    """Close over one final candidate without putting it in accounting rows."""
+def released_local_max_refusal(error: BaseException, prior_id: str | None, observed_ids: set[str]) -> bool:
+    """The final Max predicate refused locally, and no other physical attempt in this call is unaccounted for."""
+    if not (type(error) is PhysicalAttemptPreconditionFailed and getattr(error, "local_max_predicate_refused", False)
+            and (attempt_id := error.attempt_id) and attempt_id != prior_id and observed_ids == {attempt_id}):
+        return False
+    capture = getattr(error, "physical_attempt_capture", None)  # never borrow the last capture
+    return (isinstance(capture, PhysicalAttemptCapture) and capture.attempt_id == attempt_id
+            and capture.state == "released" and not getattr(error, "route_caution_used", None)
+            and set(getattr(error, "ledger_attempt_ids", ()) or ()).issubset(observed_ids))
+
+
+def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None, exposure=None):
+    """Close over the final candidate; adapter exposure facts describe it only in the seal."""
     predicate = current_physical_attempt_predicate()
 
     def _persist(reservation):
@@ -776,12 +897,13 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "candidate_context_sha256": request.candidate_context_sha256,
                 "candidate_context_size_bytes": request.candidate_context_size_bytes,
                 "candidate_measurement_kind": request.candidate_measurement_kind,
+                "exposure_facts": exposure(candidate) if exposure is not None else None,
                 "physical_context": asdict(request.physical_context) if request.physical_context is not None else None,
                 "file_witness": getattr(request.physical_context, "base_prompt_source", None),  # the seal's check only
                 "bible_witness": getattr(request.physical_context, "bible_source", None),
                 "assembly_witnesses": getattr(request.physical_context, "assembly_witnesses", ()),
                 "contribution_input": getattr(request.physical_context, "contribution_input", None),
-                **({"local_notice": request.local_notice} if request.local_notice else {}),
+                **(request.sealed_layout or {}),
             },
         )
         host_step("physical_candidate")
@@ -803,6 +925,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                     "physical candidate precondition rejected dispatch",
                     attempt_id=reservation.attempt_id,
                 )
+                failure.local_max_predicate_refused = getattr(request.physical_context, "rendered_mode", None) == "max"
                 failure.candidate_manifest_ref = persisted["manifest_ref"]
                 raise failure
         from ouroboros.physical_attempt_context import check_wire_admission
@@ -873,9 +996,12 @@ class _PayloadCachePolicyMixin:
     _MAX_CACHE_BREAKPOINTS = 4
 
     @staticmethod
-    def _payload_cache_breakpoints(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Blocks carrying a ``cache_control`` marker, in the real wire prefix order
-        ``tools -> system -> messages`` — NOT the order arguments happen to arrive in.
+    def _payload_cache_places(payload: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+        """Each block carrying a ``cache_control`` marker with the element it closes, in the real wire prefix
+        order ``tools -> system -> messages`` — NOT the order arguments happen to arrive in. The element is named
+        by its place: ``tools.<i>``, ``system.<block>`` (a leading system message's blocks too), ``messages.<i>`` for a
+        mark on a message itself, ``messages.<i>.<block>`` on one of its blocks and ``messages.<i>.<block>.<k>``
+        inside a result block (parallel results answer in one turn).
 
         Descends one level INTO a block's own ``content`` list: a direct-Anthropic
         ``tool_result`` block nests its blocks (``_anthropic_messages`` builds it from a
@@ -884,31 +1010,31 @@ class _PayloadCachePolicyMixin:
         Missing it undercounts the cap and leaves that anchor out of TTL ordering exactly
         on the lane whose provider enforces both. ``tool_result`` is the only nested-content
         shape, and the descent is route-independent because no other payload nests."""
-        holders: List[Dict[str, Any]] = []
+        found: List[Tuple[str, Dict[str, Any]]] = []
         for key in ("tools", "system", "messages"):
             part = payload.get(key)
-            for item in (part if isinstance(part, list) else [part]):
+            for at, item in enumerate(part if isinstance(part, list) else [part]):
                 if not isinstance(item, dict):
                     continue
+                place, content = f"{key}.{at}", item.get("content")
+                leading = key == "messages" and at == 0 and item.get("role") == "system"
                 if isinstance(item.get("cache_control"), dict):
-                    holders.append(item)
-                content = item.get("content")
-                if isinstance(content, list):
-                    if is_replayed_native_content(content):
+                    found.append((place, item))
+                if not isinstance(content, list) or is_replayed_native_content(content):
+                    continue
+                for index, block in enumerate(content):
+                    if not isinstance(block, dict):
                         continue
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if isinstance(block.get("cache_control"), dict):
-                            holders.append(block)
-                        nested = block.get("content")
-                        if isinstance(nested, list):
-                            holders.extend(
-                                inner for inner in nested
-                                if isinstance(inner, dict)
-                                and isinstance(inner.get("cache_control"), dict)
-                            )
-        return holders
+                    nested, named = block.get("content"), f"system.{index}" if leading else f"{place}.{index}"
+                    found.extend((name, holder) for name, holder in ((named, block), *(
+                        (f"{named}.{k}", item) for k, item in enumerate(nested if isinstance(nested, list) else ())))
+                        if isinstance(holder, dict) and isinstance(holder.get("cache_control"), dict))
+        return found
+
+    @staticmethod
+    def _payload_cache_breakpoints(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The marked blocks alone, in the same order (``_payload_cache_places``)."""
+        return [holder for _place, holder in _PayloadCachePolicyMixin._payload_cache_places(payload)]
 
     def _normalize_payload_cache_ttl(
         self,
@@ -924,7 +1050,13 @@ class _PayloadCachePolicyMixin:
         must precede a shorter one — 5m tools before 1h system is a hard 400) and never
         creates a marker on an earlier segment; a bare marker is the provider default and
         ranks as 5m; the ONLY marker it ever adds is on the last tool schema, and only when
-        the tools segment carries none and fewer than four markers are already declared.
+        the tools segment carries none and fewer than four markers are already declared (a
+        system message the person's own server is sent as one string declares the marks its
+        blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
+        their slots between the tool schemas and the messages, the first that asked for an hour,
+        ``system_cache_first_1h``, promoting the kept marks as it would from its slot; the marks of the tool
+        results that server is sent as strings, ``tool_cache_marks``, stand in their own slots with their own
+        hours, ``_with_gone_tool_marks``).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -959,7 +1091,10 @@ class _PayloadCachePolicyMixin:
         note: Optional[Dict[str, Any]] = None
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-            if len(breakpoints) < self._MAX_CACHE_BREAKPOINTS and not any(
+            joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
+            gone = (target.get("wire_layout") or {}).get("tool_cache_marks") or []  # local tool rows' marks (#4691)
+            breakpoints = _with_gone_tool_marks(payload, breakpoints, gone)
+            if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
                 for tool in reversed(tools):
@@ -969,13 +1104,16 @@ class _PayloadCachePolicyMixin:
                         or tool.get("input_schema") is not None
                     ):
                         tool["cache_control"] = {"type": "ephemeral"}
-                        breakpoints = self._payload_cache_breakpoints(payload)
+                        breakpoints = _with_gone_tool_marks(payload, self._payload_cache_breakpoints(payload), gone)
                         break
             declared = len(breakpoints)
-            if declared > self._MAX_CACHE_BREAKPOINTS:
-                for holder in breakpoints[self._MAX_CACHE_BREAKPOINTS:]:
+            tool_marks = len(self._payload_cache_breakpoints({"tools": tools}))  # first; the joined marks next
+            kept_joined = min(joined, max(0, self._MAX_CACHE_BREAKPOINTS - tool_marks))
+            cap = self._MAX_CACHE_BREAKPOINTS - kept_joined
+            if declared > cap:
+                for holder in breakpoints[cap:]:
                     holder.pop("cache_control", None)
-                breakpoints = breakpoints[:self._MAX_CACHE_BREAKPOINTS]
+                breakpoints = breakpoints[:cap]
                 note = {"declared": declared, "kept": len(breakpoints),
                         "dropped": declared - len(breakpoints)}
             from ouroboros.config import resolve_prompt_cache_ttl
@@ -984,7 +1122,9 @@ class _PayloadCachePolicyMixin:
             if global_ttl in _VALID_CACHE_TTLS:
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = global_ttl
-            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
+            hour = (target.get("wire_layout") or {}).get("system_cache_first_1h")  # a kept joined mark's own tier
+            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints) or (
+                    global_ttl not in _VALID_CACHE_TTLS and type(hour) is int and 0 <= hour < kept_joined):
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = "1h"
         if not hasattr(self, "_cache_breakpoint_tls"):
@@ -992,12 +1132,9 @@ class _PayloadCachePolicyMixin:
         self._cache_breakpoint_tls.pending = note
         # Report the strongest APPLIED TTL — the value that flows into usage metadata
         # (llm_usage/llm_round events) and prices the write tier. Readers consume this
-        # recorded fact; nothing re-derives an "effective TTL" from the route.
-        if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
-            return "1h"
-        if any(str(b["cache_control"].get("ttl") or "") == "5m" for b in breakpoints):
-            return "5m"
-        return "default" if breakpoints else None
+        # recorded fact; nothing re-derives an "effective TTL" from the route. Read from
+        # the marks the wire carries, never a gone tool result's stand-in (``_with_gone_tool_marks``).
+        return _applied_payload_cache_ttl(payload)
 
     def _stage_reasoning_pin_disclosure(self, candidate: Dict[str, Any]) -> None:
         """Stage the pin fact on send SUCCESS so it describes the TERMINAL sent

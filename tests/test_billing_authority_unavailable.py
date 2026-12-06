@@ -449,6 +449,85 @@ def test_a_broken_store_ends_the_authority_rail_truthfully_instead_of_holding(tm
     assert getattr(registry._ctx, "_budget_pausing", False) is False and "not a budget limit" in text
 
 
+@pytest.mark.parametrize("failure", ("source_write", "state_preparation", "pause_publication", "sqlite_seed"))
+def test_failed_technical_pause_records_only_known_save_facts(tmp_path, monkeypatch, failure):
+    import errno
+    import sqlite3
+
+    from ouroboros import budget_pause, owner_wait, store
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    task_id = "save-failure"
+    write_task_result(tmp_path, task_id, "running", billing_group={"billing_group_id": task_id})
+
+    def fail(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "/fixture-private/unpublishable")
+
+    prepared_before_pause = []
+    if failure == "sqlite_seed":
+        def fail_seed(*_args, **_kwargs):
+            cause = sqlite3.OperationalError("/fixture-private/unpublishable")
+            cause.sqlite_errorcode = 13  # SQLITE_FULL; this attribute is optional on older Python
+            error = store.StoreError("fixture could not save the row")
+            error.rollback_confirmed = True
+            raise error from cause
+
+        monkeypatch.setattr(budget_pause, "set_budget_pause", fail_seed)
+    elif failure == "pause_publication":
+        save_pause = budget_pause.set_budget_pause
+
+        def fail_publication(root, tid, row, **kwargs):
+            if row.get("state") == budget_pause.STATE_PAUSING and row.get("source_ref"):
+                fail()
+            return save_pause(root, tid, row, **kwargs)
+
+        monkeypatch.setattr(budget_pause, "set_budget_pause", fail_publication)
+    elif failure == "state_preparation":
+        real = owner_wait.continuation_state
+
+        def refuse_pause_only(ctx, *args, **kwargs):
+            if getattr(ctx, "_budget_pausing", False):
+                fail()
+            state = real(ctx, *args, **kwargs)
+            prepared_before_pause.append(True)
+            return state
+
+        monkeypatch.setattr(owner_wait, "continuation_state", refuse_pause_only)
+    else:
+        monkeypatch.setattr(owner_wait, "store_continuation_source", fail)
+    loop_mod, registry, _sends = _loop_driver(tmp_path, monkeypatch, task_id)
+    with ua.usage_scope(_task_scope(tmp_path, task_id, task_id)):
+        text, usage, trace = _run(loop_mod, registry, tmp_path, task_id)
+    if failure == "state_preparation":
+        assert prepared_before_pause, "the ordinary checkpoint must prepare successfully before pause"
+    assert usage["reason_code"] == "billing_authority_unreadable" and not budget_pause.dispatch_fenced(task_id)
+    assert "not a budget limit" in text and "promised back" in text
+    assert "unpublishable" not in text and "unpublishable" not in str(usage["host_notice_row"])
+    row = load_task_result(tmp_path, task_id).get("budget_pause")
+    fact = trace["billing_authority"]["pause_save_failure"]
+    assert fact == usage["billing_authority"]["pause_save_failure"]
+    assert fact["operation"] == "save_exact_pause"
+    notice = usage["host_notice_row"]
+    details = notice["notice"]["details"]
+    assert "stage:" not in notice["text"] and "errno:" not in notice["text"]
+    if failure == "sqlite_seed":
+        assert not row  # no saved pause claimed: the first write failed
+        assert "stage: pause_row_write; SQLite code: 13; rollback confirmed: True" in details
+        assert fact == {"operation": "save_exact_pause", "stage": "pause_row_write", "error_type": "StoreError",
+                        "sqlite_errorcode": 13, "rollback_confirmed": True}
+        return
+    assert f"errno: {errno.ENOSPC}" in details
+    if failure == "state_preparation":
+        assert "stage:" not in details
+    assert row["state"] == budget_pause.STATE_ABANDONED and "paused_at" not in row
+    assert fact == row["abandon_save_failure"]
+    assert fact["error_type"] == "OSError" and fact["errno"] == errno.ENOSPC
+    assert fact.get("stage") == {"source_write": "continuation_source_store",
+                                 "pause_publication": "pause_row_publication"}.get(failure)
+    assert bool(row.get("source_ref")) == (failure == "pause_publication")
+    assert "rollback_confirmed" not in fact
+
+
 def test_resume_of_an_authority_pause_waits_for_its_runs_without_suggesting_cancellation(tmp_path, monkeypatch):
     from ouroboros import artifacts
     from supervisor.budget_resume import _resume_custody_refusal

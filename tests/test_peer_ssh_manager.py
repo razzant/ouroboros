@@ -40,6 +40,7 @@ from ouroboros.peer_ssh_exec import (
 from ouroboros.platform_layer import pid_is_alive
 from tests._peer_letters_shared import init_control_state
 from tests.test_peer_door import _serve_door_in_thread
+from tests.test_peer_ssh import _accept_until_stopped, _stoppable_accept_loop
 
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="SSH Unix-socket channel tests are POSIX-only")
 
@@ -782,17 +783,13 @@ def test_halfopen_letter_send_and_end_per_request_session_bump(two_node_stand: D
         held_socks = []
 
         def _serve(cur_mode: str = mode, s: socket.socket = srv, ev: threading.Event = stop_ev, held=held_socks) -> None:
-            while not ev.is_set():
-                try:
-                    conn, _ = s.accept()
-                except OSError:
-                    break
+            while (conn := _accept_until_stopped(s, ev)) is not None:
                 if cur_mode == "close":
                     conn.close()
                 else:
                     held.append(conn)
 
-        threading.Thread(target=_serve, daemon=True).start()
+        stop_door = _stoppable_accept_loop(srv, stop_ev, _serve)
         try:
             with acting_as(mac_root):
                 uncertain = peer_replies.send_peer_message(
@@ -801,8 +798,7 @@ def test_halfopen_letter_send_and_end_per_request_session_bump(two_node_stand: D
                 )
             assert uncertain["state"] == "uncertain", (mode, uncertain)
         finally:
-            stop_ev.set()
-            srv.close()
+            stop_door()
             for hs in held_socks:
                 hs.close()
 

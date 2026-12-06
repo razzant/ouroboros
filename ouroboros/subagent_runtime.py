@@ -336,7 +336,7 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
     from ouroboros import reviewer_slot_config as rs
     from ouroboros.config import get_runtime_mode, resolve_data_dir, task_settings_scope
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
-    from ouroboros.provider_models import model_has_credentials_in_settings, provider_for_model, review_model_uses_local
+    from ouroboros.provider_models import model_has_credentials_in_settings, provider_for_model
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_price import PLAN_USAGE_CATEGORY, review_price_reader
     from ouroboros.subagent_metrics import seat_facts
@@ -372,23 +372,20 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
                     "model": slot.model, "effort": slot.effort,
                     "delivery": "session" if session else ("native" if slot.native_retrieval else "packet"),
                 })
-                if session or provider_for_model(slot.model) == "claudexor":
-                    non_api_hint = SESSION_SEAT_COST_HINT
-                elif review_model_uses_local(slot.model):
-                    non_api_hint = LOCAL_ROUTE_COST_HINT
-                else:
-                    non_api_hint = None
+                provider = provider_for_model(slot.model, use_local=slot.use_local)
+                non_api_hint = (SESSION_SEAT_COST_HINT if session or provider == "claudexor"
+                                else LOCAL_ROUTE_COST_HINT if provider == "local" else None)
                 activity.append({
                     "seat_id": slot.slot_id, "cost_hint": non_api_hint or _api_review_cost_hint(slot, price_of),
                     # A seat paid in money also prices a plan ask; owner 21.10 F6 A: how often it answers, how long.
                     **({"plan_cost_hint": _api_review_cost_hint(slot, price_of, PLAN_USAGE_CATEGORY, "plan ask")}
                        if non_api_hint is None else {}),
-                    **rs.review_cost_facts(last.get("cost_usd"), route=str(slot.route.value), model=slot.model),
+                    **rs.review_cost_facts(last.get("cost_usd"), route=str(slot.route.value), provider=provider),
                     "last_review": {key: last[key] for key in ("ts", "status", "failure_code", "cost_kind", "cost_usd") if key in last}
                                    if last else "unknown",
                 })
                 # A session seat logs in itself; an api seat answers only with its provider's key.
-                if not session and not model_has_credentials_in_settings(slot.model, dict(settings)):
+                if not session and not model_has_credentials_in_settings(slot.model, dict(settings), use_local=slot.use_local):
                     without_credentials.append(pool[-1]["subagent_id"])
             seats_measured = seat_facts(resolve_data_dir(), [(s.subagent_id or s.slot_id, s.session_target or s.model) for s in slots])
             for seat, measured in zip(activity, seats_measured["seats"]):
@@ -467,7 +464,7 @@ def review_records_block(*, drive_root: Any, task_id: str) -> str:
 
 
 def cognitive_route_billing_basis(
-    route_model: str, *, use_local: bool = False, ctx: Any = None, cost: Any = None,
+    route_model: str, *, use_local: Optional[bool] = None, ctx: Any = None, cost: Any = None,
 ) -> tuple[str, str]:
     """Return ``(route_label, billing_basis)`` with ``billing_basis`` in
     ``subscription | measured | unknown`` (``reviewer_slot_config.review_cost_facts`` style,
@@ -483,24 +480,25 @@ def cognitive_route_billing_basis(
     record the call's id: a later unusable reply moves it and accepts nothing, a raised
     send changes neither.
     """
+    from ouroboros.model_slots import local_lane_label
     from ouroboros.primary_route_observation import accepted_call
+    from ouroboros.provider_models import parse_model_route, provider_for_model
     from ouroboros.review_records import reported_review_cost
     from ouroboros.reviewer_slot_config import review_cost_facts
 
-    def route(model: Any, local: Any) -> tuple[str, bool]:  # a display " (local)" suffix is locality, not id
-        raw = str(model or "").strip()
-        suffixed = raw.endswith(" (local)")
-        return (raw[: -len(" (local)")].strip() if suffixed else raw), bool(local or suffixed)
+    def route(model: Any, local: Any) -> tuple[str, bool]:  # a display suffix is locality where no lane is stated
+        parts = parse_model_route(model, use_local=local)
+        return (parts.model if parts.local else str(model or "").strip()), parts.local
 
     base, local = route(route_model, use_local)
-    route_label = (f"{base} (local)" if local and base else base) or "unknown"
+    route_label = local_lane_label(base, local) or "unknown"
     observed, usage = cost, getattr(ctx, "_accumulated_usage", None)
     if observed is None and isinstance(usage, Mapping):
         meta = usage.get("_last_llm_call_meta")
         call = accepted_call(usage, (usage.get("_last_round_cache_usage") or {}).get("round"))
         if call.get("llm_call_id") and base and route(meta.get("model"), meta.get("use_local")) == (base, local):
             observed = reported_review_cost(call)
-    return route_label, str(review_cost_facts(observed, model=route_label)["cost_kind"])
+    return route_label, str(review_cost_facts(observed, provider=provider_for_model(base, use_local=local))["cost_kind"])
 
 
 def current_cognitive_route_and_billing(

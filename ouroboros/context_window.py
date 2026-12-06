@@ -5,8 +5,7 @@ refusal or a measured refusal outside the text Chat start-hint scope may cap its
 kind of limit (``record_refusal``). Comparable numberless Chat refusals instead
 inform first-send composition, independently of window authority, so other foci
 of that route take no cap from them and meet their own refusal (a residual whose
-cost is not measured). Both share the capability JSON store; old stores need no
-migration.
+cost is not measured). Both share the capability JSON store without migration.
 """
 from __future__ import annotations
 
@@ -54,6 +53,7 @@ class WindowRecord:
     # The native Ollama load this record's scope is asked for (0: Auto); None for every other scope. A record made
     # for another scope never inherits it, so only this scope's plan is read under its runner's current statement.
     load: Optional[int] = None
+    account_window: Optional[tuple[str, int, str, str]] = None  # catalog proof as read, never re-keyed with the frame
 
     @property
     def usable(self) -> Optional[int]:
@@ -78,17 +78,23 @@ class WindowRecord:
         return self.floor if self.total and self.total.source not in _REPLY_INSIDE else None
 
     def input_room(self, reply: int = 0, *, under_way: bool = False) -> Optional[int]:
-        """Compare the input limit whole, and charge any extra wire reserve only to a total.
+        """Input available for this request under its binding limit."""
+        return self.input_bound(reply, under_way=under_way)[0]
+
+    def input_bound(self, reply: int = 0, *, under_way: bool = False) -> tuple[Optional[int], Optional[WindowLimit], int]:
+        """Return the input available, the limit that decided it, and the reply charged to that limit.
 
         A total with unknown reply semantics keeps its existing under-way floor: a larger
         actual reply costs only what the admitting frame didn't already reserve.
         """
-        limits = [self.input.tokens] if self.input else []
         if self.total:
             floor = (min(self.reserve, self.admitted_floor) if under_way and self.admitted_floor is not None
                      else self.reserve)
-            limits.append(max(0, self.total.tokens - floor) - max(0, reply - self.reserve))
-        return min(limits) if limits else None
+            extra = max(0, reply - self.reserve)
+            room = max(0, self.total.tokens - floor) - extra
+            if self.input is None or room < self.input.tokens:
+                return room, self.total, floor + extra
+        return (self.input.tokens, self.input, 0) if self.input else (None, None, 0)
 
     @property
     def boundary(self) -> Optional[int]:
@@ -231,16 +237,18 @@ def route_observation_scope(route, settings, *, target=None) -> str:
 
 
 def bound_target_scope(target, model) -> str:
-    """Account, resolved route and routing headers of the dispatch whose server answered."""
+    """Account, resolved route and routing headers of the dispatch whose server answered; digested, never in clear."""
     import hashlib
     import json
+    from ouroboros.credential_refusal import gigachat_effective_access_token
 
-    credentials = {key: target.get(key, "") for key in ("api_key", "user", "password", "scope")}
+    token = gigachat_effective_access_token(target) if target.get("provider") == "gigachat" else ""  # as its client is built
+    credentials = {key: target.get(key, "") for key in ("api_key", "user", "password", "scope")} | ({"access_token": token} if token else {})
     if not any(credentials.values()) and not target.get("keyless"):
         return ""
     identity = target.get("capability_route") or {}
-    payload = {"provider": identity.get("provider", target["provider"]), "model": identity.get("model", model),
-               "base_url": identity.get("dispatch_base_url", target.get("base_url", "")), "credentials": credentials}
+    payload = {"provider": identity.get("provider", target["provider"]), "credentials": credentials | (target.get("sdk_account") or {}),
+               "model": identity.get("model", model), "base_url": identity.get("dispatch_base_url", target.get("base_url", ""))}
     if target.get("default_headers") and target["provider"] == "openai-compatible":
         from ouroboros.capability_evidence import _canonical_headers
         from ouroboros.server_window import private_host
@@ -763,7 +771,6 @@ def statement_key(limit):
     return limit.tokens, limit.kind, limit.source, limit.instance_id
 
 
-
 def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, observation_fp=None,
                    accepted_input_tokens: int = 0, publish: bool = True, load: Optional[int] = None) -> WindowRecord:
     """``load``: the native Ollama load the route of a new Main plan requests (0: Auto), kept on its record
@@ -777,6 +784,7 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
     captured = getattr(evidence, "window_record", None)
     if captured is not None:
         load = captured.load if captured.route_fp == fp else None
+    account = getattr(captured if captured is not None else evidence, "account_window", None)
     limits = ({limit.kind: limit for limit in captured.declared}
               if captured is not None and ce.is_known(evidence, require_fresh=True) else {})
     if captured is None and ce.is_known(evidence, require_fresh=True):
@@ -863,7 +871,7 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
                         else captured.output if captured else None,
                         floor=None if inside else min(int(reserve), max(NANO_MIN_HEADROOM_TOKENS, int(working))),
                         reserve=reserve, accepted=accepted, declared=declared, accepted_at=accepted_at,
-                        contradicted_by=contradiction, load=load,
+                        contradicted_by=contradiction, load=load, account_window=account,
                         retired_ack=getattr(evidence, "retired_ack", {}) or (captured.retired_ack if captured else {}))
 
 
@@ -883,9 +891,10 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     A refusal recognised only by HTTP 413 or by a cited number equal to a declared limit (``UNTAUGHT_BASES``)
     writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
     limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
-    records nothing at any size either. Below an accepted input, a token limit teaches only a single-server route
+    records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
+    (#3334). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
-    serving endpoint; its smaller statement sizes only this round (``loop_model_call._refusal_window``).
+    serving endpoint; its smaller statement sizes only this round (``context_anchor._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
     from ouroboros import capability_evidence as ce
     from ouroboros.context_anchor import sent_reply_tokens
@@ -903,9 +912,12 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
         return False
     scope = observation_scope(plan)
     # A native Ollama refusal teaches only the load statement it was dispatched under, on its own scope.
-    if refusal.ollama_scope and (refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
+    if (refusal.nominal_window is not None or refusal.ollama_scope) and (
+            not scope or refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
         return False
     limit = refusal.token_window
+    if limit and refusal.store_kind == "unknown":
+        return False
     if not limit and refusal.retry_only:
         return False
     if not limit:

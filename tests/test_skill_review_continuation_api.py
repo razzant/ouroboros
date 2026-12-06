@@ -24,7 +24,7 @@ URL = "/api/skills/weather/review"
 OFFER_LEAD = "Continuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats=[{seat_id, operation_id}])): "
 
 
-def _engine(tmp_path, monkeypatch, *, successor_answer='{"findings": []}'):
+def _engine(tmp_path, monkeypatch, *, successor_answer='{"findings": []}', stopped_runs=("run-1",), witnessed=False):
     from ouroboros import delegate_custody as custody
     from tests._review_session_route_shared import FakeGateway, _terminal_detail
 
@@ -38,12 +38,19 @@ def _engine(tmp_path, monkeypatch, *, successor_answer='{"findings": []}'):
 
         def get_run(self, run_id, **_kw):
             self.run_gets.append(run_id)
-            if run_id != "run-1":
-                return _terminal_detail(successor_answer, conformance="passed")
-            stopped = _terminal_detail("PARTIAL: two of five files read", state="failed")
-            stopped["summary"].update(failure={"code": "credential_pool_exhausted", "safeMessage": "Account limit reached"},
-                                      resumable={"cause": "pool_exhausted", "carriers": ["native"]})
-            return stopped
+            if run_id not in stopped_runs:
+                detail = _terminal_detail(successor_answer, conformance="passed")
+            else:
+                detail = _terminal_detail("PARTIAL: two of five files read", state="failed")
+                detail["summary"].update(failure={"code": "credential_pool_exhausted", "safeMessage": "Account limit reached"},
+                                         resumable={"cause": "pool_exhausted", "carriers": ["native"]})
+            if witnessed:  # the engine's telemetry names the harness each run's attempt ran on
+                (final := FakeGateway.run_dir / "final").mkdir(parents=True, exist_ok=True)
+                (final / "telemetry.yaml").write_text(json.dumps({"run_id": run_id, "final_attempt_id": "a01", "attempts": [{
+                    "attempt_id": "a01", "harness_id": "fake-review", "observed_model": "fake-small", "profile_id": None}]}),
+                    encoding="utf-8")
+                detail["summary"]["runDir"] = str(FakeGateway.run_dir)
+            return detail
 
     FakeGateway.reset()
     monkeypatch.setattr(FakeGateway, "run_dir", tmp_path / "review-run")
@@ -62,6 +69,90 @@ def _card_row(door, record_id):
 
 def _set_actor(door, record_id, task_id):
     review_ledger.revise_record(door.drive, record_id, lambda record: {**record, "task_id": task_id})
+
+
+def test_cached_skill_history_drops_the_offer_when_its_ledger_record_disappears(skill_door, monkeypatch, tmp_path):
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    posts = _engine(tmp_path, monkeypatch)
+    record_id = door.client.post(URL, json={}).json()["record_id"]
+    row = _card_row(door, record_id)  # warm the projection cache with a real offer
+    [offer] = row["continuable_seats"]
+    index = review_ledger.index_path(door.drive)
+    original_index = index.read_bytes(), index.stat().st_mtime_ns
+    path = review_ledger.record_path(door.drive, record_id)
+    original = path.read_bytes()
+    for content in (b"{broken", None):
+        if content is None:
+            path.unlink()
+        else:
+            path.write_bytes(content)
+        response = door.client.get("/api/extensions")
+        assert response.status_code == 200
+        current = _card_row(door, record_id)
+        assert "continuable_seats" not in current and current["status"] == row["status"]
+        [gap] = current["continuation_unavailable"]
+        assert gap["reason"] == "ledger_unavailable"
+        assert all(gap[k] == offer[k] for k in ("seat_id", "operation_id", "run_id"))
+        assert (path.read_bytes() if path.exists() else None) == content
+        assert (index.read_bytes(), index.stat().st_mtime_ns) == original_index and len(posts) == 1
+    path.write_bytes(original)
+    assert _card_row(door, record_id)["continuable_seats"] == [offer]
+
+
+def test_skill_catalog_reads_attempts_once_and_rechecks_each_seat_after_a_busy_timing_read(skill_door, monkeypatch, tmp_path):
+    from ouroboros import delegate_custody, review_state, store
+    from tests.test_skill_exec import _build_skill
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    _build_skill(door.drive / "skills" / "external", "calendar_fixture")
+    posts = _engine(tmp_path, monkeypatch, stopped_runs=("run-1", "run-2"))
+    names = {"weather": URL, "calendar_fixture": "/api/skills/calendar_fixture/review"}
+    load_state, run_timing = review_state.load_state, delegate_custody.run_timing
+    reads, timing_reads = [], []
+
+    def state(root):
+        reads.append(root)
+        return load_state(root)
+
+    def timing(root, run_id, *, window=False):
+        timing_reads.append(run_id)
+        if run_id == "run-1":
+            raise store.StoreBusy("/private/store/fixture")
+        return run_timing(root, run_id, window=window)
+
+    def listing():
+        response = door.client.get("/api/extensions")
+        assert response.status_code == 200, response.text
+        return {skill["name"]: skill["skill_review"].get("history", [])
+                for skill in response.json()["skills"] if skill["name"] in names}
+
+    monkeypatch.setattr(review_state, "load_state", state)
+    assert listing() == {name: [] for name in names} and not reads
+    first = {name: door.client.post(url, json={}).json() for name, url in names.items()}
+    assert len(posts) == 2 and first["weather"]["record_id"] != first["calendar_fixture"]["record_id"]
+    reads.clear()
+    with monkeypatch.context() as busy:
+        busy.setattr(delegate_custody, "run_timing", timing)
+        shown = listing()
+        assert reads == [door.drive] and sorted(timing_reads) == ["run-1", "run-2"]
+        [weather] = shown["weather"]
+        [other] = shown["calendar_fixture"]
+        [gap] = weather["continuation_unavailable"]
+        assert gap["reason"] == "window_unreadable" and gap["run_id"] == "run-1"
+        assert "continuable_seats" not in weather and "/private/store/fixture" not in json.dumps(shown)
+        assert other["continuable_seats"][0]["run_id"] == "run-2"
+        body = first["weather"]
+        refused = door.client.post(URL, json={
+            "review_reference": {key: body[key] for key in ("content_hash", "record_id")},
+            "continue_seats": [{key: gap[key] for key in ("seat_id", "operation_id")}],
+        }).json()
+        assert refused["status"] == "pending" and refused["continuation_unavailable"] == [gap], refused
+        assert not refused.get("continuable_seats") and len(posts) == 2
+    reads.clear()
+    shown = listing()
+    assert reads == [door.drive] and shown["weather"][0]["continuable_seats"][0]["run_id"] == "run-1"
 
 
 def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_and_nothing_else(
@@ -123,7 +214,7 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     [charge] = [row for row in ledger_rows(door.drive) if row["attempt_id"] in extraction.attempts]
     assert (charge["review_skill"], charge["review_wave_id"], charge["review_slot_id"]) == (
         "weather", record["review_wave_id"], "review-s")
-    assert float(charge["cost_usd"]) == continued["cost_usd"] == record["cost"]["usd"] == 0.02
+    assert float(charge["cost_usd"]) == continued["total_usd"] == record["cost"]["usd"] == 0.02
     (original, _key0), (successor, key) = posts
     assert successor["continueFrom"] == "run-1" and {k for k in set(original) | set(successor)
                                                       if original.get(k) != successor.get(k)} <= {"prompt", "maxSeconds", "continueFrom"}
@@ -263,6 +354,128 @@ def test_a_skill_continuation_waiting_on_its_reviewer_lends_the_lifecycle_lane(s
             continuing.join(60)
         _reset_queue()
     assert "Review reference" in out.get("text", "") and load_review_state(door.drive, "weather").status == "clean", out
+
+
+@pytest.mark.parametrize("consumer", ["page", "tool"])
+def test_a_repeated_continuation_of_earlier_files_joins_under_the_reviewed_bytes(skill_door, monkeypatch, tmp_path, consumer):
+    """Review A leaves record R with a stopped seat, the installed files become B, and R continues on A's bytes. While
+    that reviewer works, the same valid request joins it under the readable (R, hash_A) reference, and an ordinary
+    review of B is told the skill is busy instead of joining A (the Skills page and the tool alike). The installed
+    hash stays the job's own fact: A's verdict still never lands on B."""
+    import threading
+    import time
+
+    import server as srv
+
+    from ouroboros.gateways import claudexor as gateway_module
+    from ouroboros.skill_loader import find_skill
+    from ouroboros.tools import skill_exec
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_skill_review_runner import _reset_queue
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    posts = _engine(tmp_path, monkeypatch)
+    release, engine = threading.Event(), gateway_module.ClaudexorGateway
+
+    class Held(engine):
+        def get_run(self, run_id, **kw):
+            if run_id != "run-1" and not release.is_set():  # the continued reviewer is still working
+                return {"summary": {"state": "running"}, "lastSeq": 1}
+            return super().get_run(run_id, **kw)
+    monkeypatch.setattr("ouroboros.gateways.claudexor.ClaudexorGateway", Held)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: Held())
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: Held())
+    system = srv.app.app.state.repo_dir
+
+    def reference_in(text):
+        return json.loads(text.split("Review reference: ", 1)[1].split("\n", 1)[0]) if "Review reference: " in text else {}
+
+    def ask(**choice):  # one call of this consumer: (busy?, the reference it was given, the answer)
+        if consumer == "page":
+            answer = door.client.post(URL, json=choice)
+            body = answer.json()
+            return answer.status_code == 409, {k: body[k] for k in ("record_id", "content_hash") if k in body}, body
+        text = skill_exec._handle_review_skill(ToolContext(repo_dir=system, system_repo_dir=system, drive_root=door.drive,
+                                                           task_id="skill-author-task"), skill="weather", **choice)
+        return "Review these files after the current review ends." in text, reference_in(text), text
+
+    _reset_queue()
+    continuing = None
+    try:
+        _busy, reference, first = ask()
+        offers = _card_row(door, reference["record_id"])["continuable_seats"] if consumer == "page" else json.loads(
+            first.split(OFFER_LEAD, 1)[1].split("\n", 1)[0])
+        record_id, hash_a = reference["record_id"], reference["content_hash"]
+        choice = {"review_reference": {"record_id": record_id, "content_hash": hash_a},
+                  "continue_seats": [{key: offers[0][key] for key in ("seat_id", "operation_id")}]}
+        (find_skill(door.drive, "weather", repo_path="").skill_dir / "new.txt").write_text("release B", encoding="utf-8")
+        hash_b = find_skill(door.drive, "weather", repo_path="").content_hash
+        assert hash_b and hash_b != hash_a
+        continuing = threading.Thread(target=lambda: ask(**choice), daemon=True)
+        continuing.start()
+        deadline = time.monotonic() + 30
+        while len(posts) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(posts) == 2, "the continued reviewer never started"
+        busy, joined, answer = ask(**choice)
+        assert not busy and joined == {"record_id": record_id, "content_hash": hash_a}, answer
+        assert review_ledger.load_record(door.drive, record_id)["subject"]["tree_sha"] == joined["content_hash"]
+        if consumer == "tool":  # the printed reference reads the record at $0
+            assert ask(review_reference=joined)[2].startswith("Recorded skill review read at $0"), answer
+        busy, ordinary, answer = ask()  # a new review of B
+        assert busy and "record_id" not in ordinary, answer
+        if consumer == "page":
+            assert (answer["busy_content_hash"], answer["content_hash"]) == (hash_a, hash_b), answer
+        assert len(posts) == 2
+    finally:
+        release.set()
+        if continuing is not None:
+            continuing.join(60)
+        _reset_queue()
+    assert continuing is not None and not continuing.is_alive()
+    assert load_review_state(door.drive, "weather").content_hash != hash_b  # the verdict of A never lands on B
+
+
+@pytest.mark.parametrize("ending", ["synchronous", "late"])
+def test_a_continuation_job_names_only_its_own_executor_while_the_record_keeps_every_answer(
+        skill_door, monkeypatch, tmp_path, ending):
+    """J1's two API seats answer and its session seat stops; J2 continues that seat from the page. J2's job (its
+    checkpoint, its answer and the card's current row) names only the executor it ran, also when its verdict lands
+    after the call returned (``project_settled_skill_review``); the record's history keeps every answer."""
+    import time
+
+    from ouroboros.skill_review_runner import read_review_job
+    from ouroboros.tools import review_collection
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"))
+    posts = _engine(tmp_path, monkeypatch, witnessed=True)
+    first = door.client.post(URL, json={}).json()
+    record_id, content_hash = first["record_id"], first["content_hash"]
+    j1 = read_review_job(door.drive, "weather")
+    # Its two API seats answered (neither reported a model: one identity); its session run stopped on a witnessed harness.
+    assert {e["kind"] for e in first["executions"]} == {"api", "harness"} and len(posts) == 1, first
+    [offer] = _card_row(door, record_id)["continuable_seats"]
+    if ending == "late":  # the call returns while its seat still answers; the job lands the settled record later
+        collect = review_collection.collect_change
+        monkeypatch.setattr(review_collection, "collect_change", lambda *a, **kw: {**collect(*a, **kw), "state": "pending"})
+    continued = door.client.post(URL, json={"review_reference": {"record_id": record_id, "content_hash": content_hash},
+                                            "continue_seats": [{k: offer[k] for k in ("seat_id", "operation_id")}]}).json()
+    deadline = time.monotonic() + 30
+    while not (j2 := read_review_job(door.drive, "weather")).get("finished_at") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert j2["job_id"] not in {"", j1["job_id"]} and j2["record_id"] == record_id and len(posts) == 2, (j2, continued)
+    assert [e["kind"] for e in j2["executions"]] == ["harness"], j2["executions"]
+    if ending == "synchronous":
+        assert continued["status"] == "clean" and continued["executions"] == j2["executions"], continued
+    current = next(skill for skill in door.client.get("/api/extensions").json()["skills"]
+                   if skill["name"] == "weather")["skill_review"]["current"]
+    assert current["job_id"] == j2["job_id"] and current["executions"] == j2["executions"], current
+    record = review_ledger.load_record(door.drive, record_id)
+    assert {row["seat_id"]: row["status"] for row in record["rows"]} == {
+        "review-1": "responded", "review-2": "responded", "review-s": "responded"}, record["rows"]
+    assert {e["kind"] for e in _card_row(door, record_id)["executions"]} == {"api", "harness"}
 
 
 def test_skills_post_joins_a_live_worker_and_reports_changed_files(skill_door):

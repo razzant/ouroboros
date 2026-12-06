@@ -250,6 +250,12 @@ def _refusal_note(latch: Dict[str, Any], account: str) -> str:
             "repeating any of it.")
 
 
+def _refused_step_meta(result: ToolResult, latch: Dict[str, Any]) -> Dict[str, Any]:
+    """Refusing the next step proves no settlement for a call already dispatched."""
+    return {**result.meta, "control_reason": latch["reason"], "refused_step": True,
+            **({"operation_outcome": "unknown"} if result.meta.get("physical_dispatch") is True else {})}
+
+
 def _refused_failure(ctx: Any, handoff: Optional[Dict[str, Any]], result: ToolResult) -> ToolResult:
     """Keep a failure's type and provenance; a refusal of further work is a separate host fact.
     No returned report means no producer receipt, including when a timed-out handler has yet to unwind."""
@@ -260,7 +266,7 @@ def _refused_failure(ctx: Any, handoff: Optional[Dict[str, Any]], result: ToolRe
         return result
     note = _refusal_note(latch, "no extension report was returned to establish what ran")
     return ToolResult(status=result.status, code=result.code, text=f"{result.text}\n\n{note}",
-                      meta={**result.meta, "control_reason": latch["reason"], "refused_step": True},
+                      meta=_refused_step_meta(result, latch),
                       producer_text=result.producer_text, host_annotations=(*result.host_annotations, note))
 
 
@@ -310,7 +316,7 @@ def _extension_completion(result: str, safety_msg: str, *, handoff: Optional[Dic
     note = _refusal_note(latch, "the report above is the extension's own account of what ran")
     return ToolResult(status=base.status if reported_failure else "blocked",
                       code=base.code if reported_failure else "OWNER_OPERATION_REFUSED", text=f"{base.text}\n\n{note}",
-                      meta={**base.meta, "control_reason": latch["reason"], "refused_step": True},
+                      meta=_refused_step_meta(base, latch),
                       producer_text=base.text if base.producer_text is None else base.producer_text,
                       host_annotations=(*base.host_annotations, note))
 
@@ -508,6 +514,31 @@ def _dispatch_extension_tool_untagged(
 
     bind_owner_dm_call(ctx, name, ext_tool, call_args, capability_root)
 
+    from ouroboros.deployment_extensions import failure_words
+
+    # In-process call-boundary argument validation runs before Safety so malformed kwargs
+    # never spend a Safety call and return typed TOOL_ARG_ERROR for schema self-healing.
+    _wants = None
+    if not ext_tool.get("out_of_process"):
+        handler = ext_tool["handler"]
+        try:
+            from ouroboros.extension_process_runner import _handler_wants_ctx, _unwrap_host_runtime_wrapper
+
+            raw_handler = _unwrap_host_runtime_wrapper(handler)
+            _wants = ext_tool.get("wants_ctx")
+            if _wants is None:
+                _wants = _handler_wants_ctx(raw_handler)
+        except Exception as exc:
+            text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
+            return _extension_result("error", "EXTENSION_ERROR", text)
+        try:
+            inspect.signature(raw_handler, follow_wrapped=False).bind(*((ctx,) if _wants else ()), **call_args)
+        except TypeError as exc:
+            text = f"⚠️ TOOL_ARG_ERROR ({name}): invalid arguments: {failure_words(skill_name, exc)}"
+            return _extension_result("error", "TOOL_ARG_ERROR", text)
+        except ValueError:
+            pass
+
     from ouroboros.safety import check_safety as _ext_check_safety
     _ext_safe, _ext_safety_msg = _ext_check_safety(
         name,
@@ -525,11 +556,11 @@ def _dispatch_extension_tool_untagged(
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.usage_accounting import UsageAccountingError
     controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError)
-    from ouroboros.deployment_extensions import failure_words
 
     if ext_tool.get("out_of_process"):
         try:
             from ouroboros.extension_process_runner import (
+                ARG_ERROR,
                 PAYLOAD_REPLACED,
                 ExtensionProcessError,
                 dispatch_extension_tool_subprocess,
@@ -545,8 +576,12 @@ def _dispatch_extension_tool_untagged(
         except controls:
             raise
         except Exception as exc:
-            text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             kind = exc.failure_kind if isinstance(exc, ExtensionProcessError) else "error"
+            if kind == ARG_ERROR:
+                text = f"⚠️ TOOL_ARG_ERROR ({name}): {failure_words(skill_name, exc)}"
+                return _refused_failure(ctx, handoff, _extension_result(
+                    "error", "TOOL_ARG_ERROR", text, dispatched=extension_child_was_spawned(exc)))
+            text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             timed_out = kind == "timeout"
             # The child refused a payload other than the bound one before any handler ran (typed, retryable).
             status, code = {"timeout": ("timeout", "EXTENSION_TIMEOUT"),
@@ -576,21 +611,6 @@ def _dispatch_extension_tool_untagged(
         )
     except Exception as exc:
         text = f"⚠️ TOOL_ERROR ({name}): model-cost disclosure failed: {failure_words(skill_name, exc)}"
-        return _extension_result("error", "EXTENSION_ERROR", text)
-    try:
-        # ctx calling-convention from the descriptor (decided on the RAW handler
-        # at register time); the runtime wrapper is (*args, **kwargs) so inspecting
-        # it here would always force a ctx-first call. Fall back to inspecting the
-        # unwrapped handler for any tool registered before this flag existed.
-        # A failure HERE is pre-handler: same code/text, but never stamped as a
-        # physical dispatch (the handler was not reached).
-        from ouroboros.extension_process_runner import _handler_wants_ctx
-
-        _wants = ext_tool.get("wants_ctx")
-        if _wants is None:
-            _wants = _handler_wants_ctx(inspect.unwrap(handler))
-    except Exception as exc:
-        text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
         return _extension_result("error", "EXTENSION_ERROR", text)
     try:
         from ouroboros.extension_late_result import eligible

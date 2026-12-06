@@ -204,7 +204,7 @@ def test_a_direct_turn_without_a_recorded_basis_keeps_its_project_hold(tmp_path,
     row = _held_row_without_basis(tmp_path, monkeypatch, queue)
 
     hold = row.get("_project_admission_restore_hold") or {}
-    assert hold.get("reason") == "project_routing_fence_lookup_failed"
+    assert hold.get("reason") == "project_assignment_unproven", "a permanent gap, never a read retried"
     assert "missing or invalid" in hold.get("detail", "")
     assert "_project_admission" not in row, "no basis is recaptured from today's registry"
 

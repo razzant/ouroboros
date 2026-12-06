@@ -3,12 +3,21 @@
 The setup wizard's card (DESIGN «Phone via Telegram», ``ouroboros/onboarding_connections.py``) shows a QR of
 ``https://t.me/<bot>?start=<code>`` and, once the owner finishes setup, gives the code to this skill's
 ``settings/save`` route, which keeps only its SHA-256 (``TELEGRAM_PAIRING_DIGEST``). Until that post lands the core's
-starter record still holds it (``awaited_code_digest``), so the bridge knows a link waits from its first poll.
+starter record still holds it (``awaited_code_digest``), so the bridge knows a link waits from its first poll. A record
+that exists but cannot be read or verified names ``UNVERIFIED_LINK``. A nonempty link field in this skill's settings
+must be a lowercase SHA-256 digest; a malformed value defers new bindings just like an unreadable record
+(``link_unknown``). A chat already bound stays bound.
 (``scripts/telegram_settings.py`` keeps the digest; it repeats the code's form because the companion imports it alone.)
 
 While a link waits, only a private ``/start <that code>`` makes its chat the owner chat (``TELEGRAM_CHAT_ID``); any other
-private message is answered and binds nobody. Where no link was ever shown (a server, Docker or an older install), the
-owner's rule of 2026-09-02 holds: the first private writer is the owner. Binding is the skill's own settings write;
+private message is answered and binds nobody. A binding spends the link: the same write clears the posted digest and
+keeps the digest of the wizard's link it found waiting, or of the posted one where the wizard's record confirms none
+(``TELEGRAM_PAIRING_SPENT``; the core's record of a card may keep that digest, and this mark is what ends it). The
+owner's own local Save of an owner chat spends it too, decided on the settings inside their lock, so a link shown once
+never waits again beside a later choice. Where no link waits (none was ever shown, as
+on a server, Docker or an older install, or the one shown was spent), the owner's rule of 2026-09-02 holds: the first
+private writer is the owner. Binding is the skill's own settings write, decided inside the settings lock on the
+settings as they stand there (``binding_patch``): an owner chat bound meanwhile is never replaced;
 the core's emergency door needs no step of its own (``ouroboros.server_control.PanicIngress`` admits a positive
 private sender while its owner slot is free), so the first /panic from the bound chat stops in every command mode.
 
@@ -26,7 +35,10 @@ import urllib.request
 from typing import Any, Optional
 
 DIGEST_KEY = "TELEGRAM_PAIRING_DIGEST"
+SPENT_KEY = "TELEGRAM_PAIRING_SPENT"  # the wizard's link a binding consumed: never awaited again
+_LINK = re.compile(r"[0-9a-f]{64}")  # a code's SHA-256 as the wizard's record names it
 CODE_FIELD = "TELEGRAM_PAIRING_CODE"  # what the wizard's post names; never stored as such
+OWNER_KEY = "TELEGRAM_CHAT_ID"
 CLOUD_API_BASE = "https://api.telegram.org"
 _CODE = re.compile(r"[A-Za-z0-9_-]{22,64}")  # what the wizard mints, within what a start parameter carries
 _TOKEN = re.compile(r"\d{1,20}:[A-Za-z0-9_-]{1,128}")
@@ -83,6 +95,41 @@ def _awaited_by_setup(data_dir: Any) -> Optional[str]:
     return awaited_code_digest(data_dir, "telegram")
 
 
+def awaited_setup_link(api) -> Optional[str]:
+    """The digest of the wizard's link still held for this skill, read from the core's record, or None."""
+    from .telegram_state import _data_dir
+
+    return _awaited_by_setup(_data_dir(api))
+
+
+def link_unknown(setup: Optional[str], settings: dict) -> bool:
+    """A present link must be verifiable. None from the wizard, and a missing or empty-string skill field, denote
+    absence. Any other value must be a lowercase SHA-256 hex digest."""
+    if setup is not None and not (isinstance(setup, str) and _LINK.fullmatch(setup)):
+        return True
+    for key in (DIGEST_KEY, SPENT_KEY):
+        value = settings.get(key, "")
+        if not isinstance(value, str) or (value != "" and not _LINK.fullmatch(value)):
+            return True
+    return False
+
+
+def waiting_links(setup: Optional[str], settings: dict) -> set:
+    """The digests a private ``/start`` may bind with: the wizard's link and the code its post armed in the skill's
+    settings, except the one a binding already spent (a post landing after a later unbind brings that same code)."""
+    spent = str(settings.get(SPENT_KEY) or "").strip()
+    return {value for value in (setup, str(settings.get(DIGEST_KEY) or "").strip()) if value and value != spent}
+
+
+def spent_by_binding(setup: Optional[str], current: Optional[dict] = None) -> dict:
+    """What a binding writes beside the owner chat: the posted code is gone and the link found waiting is spent: the
+    wizard's, else the one ``current`` (the settings inside their lock) holds armed. An unverified record or a malformed
+    field names no link, and the spent mark that stands is then kept."""
+    spent = next((value for value in (setup, (current or {}).get(DIGEST_KEY))
+                  if isinstance(value, str) and _LINK.fullmatch(value)), None)
+    return {DIGEST_KEY: "", **({SPENT_KEY: spent} if spent else {})}
+
+
 def unbound_private(text: Any, waiting: set) -> str:
     """For a private message while no owner chat is bound: ``"bind"`` when this chat becomes the owner (the waiting
     link's own code, or the first writer where no link waits: ``waiting`` empty), else ``"wait"``."""
@@ -105,28 +152,46 @@ def saved_api_base(state_dir: Any) -> Optional[str]:
     return base.rstrip("/") if base.isascii() and re.fullmatch(r"https?://[^/\s?#@]+/?", base) else None
 
 
+def binding_patch(current: dict, text: Any, setup: Optional[str], chat_id: int) -> Optional[dict]:
+    """The settings write that makes ``chat_id`` the owner chat, decided on the settings as they stand inside their
+    lock (``merge_settings_if``), or None to write nothing: an owner chat already bound there (a local Save, or another
+    binding, that landed after the caller's read) is never replaced, and a link still waiting there binds only with its
+    own code. One write binds and spends: the link found waiting never becomes a second way in after a later unbind.
+    While a link is unknown (``link_unknown``) nothing binds, not even a posted code."""
+    if str(current.get(OWNER_KEY) or "").strip() or link_unknown(setup, current):
+        return None
+    if unbound_private(text, waiting_links(setup, current)) != "bind":
+        return None
+    return {OWNER_KEY: str(chat_id), **spent_by_binding(setup, current)}
+
+
 async def bind_unbound(api, client, update: dict, chat_id: int, lang: str) -> bool:
-    """The bridge's owner rule for a private update while no owner chat is bound (the caller checked private and
-    positive): bind ``chat_id`` when ``unbound_private`` says so, else tell a writer that the bot waits for its owner's
-    link and bind nobody. Bridge-side only: its imports stay inside so the card's ``bot_identity`` loads by path."""
-    from ..scripts.telegram_settings import load_settings, merge_settings
+    """The bridge's owner rule for a private update while its batch read no owner chat (the caller checked private and
+    positive): bind ``chat_id`` when ``binding_patch`` says so inside the settings lock; True too when the chat bound
+    meanwhile is this one. A chat another write bound first stays the owner and this writer is not told to pair; else
+    a writer learns that the bot waits for its owner's link and nobody is bound. Bridge-side only: its imports stay
+    inside so the card's ``bot_identity`` loads by path."""
+    from ..scripts.telegram_settings import merge_settings_if
     from .telegram_api import _LOCALIZED_TEXTS
     from .telegram_state import _data_dir
 
     state_dir = pathlib.Path(api.get_state_dir())
     callback = bool(update.get("callback_query"))
     text = None if callback else (update.get("message") or {}).get("text")
-    # The wizard's record first, then the skill's settings: its post writes the settings before it leaves the record,
-    # so this order cannot miss a code moving between them.
+    # The wizard's record first, then the skill's settings (read again inside the lock): its post writes the settings
+    # before it leaves the record, so this order cannot miss a code moving between them.
     setup = _awaited_by_setup(_data_dir(api))
-    waiting = {value for value in (setup, str(load_settings(state_dir).get(DIGEST_KEY) or "").strip()) if value}
-    if unbound_private(text, waiting) == "bind":
-        merge_settings(state_dir, {"TELEGRAM_CHAT_ID": str(chat_id), DIGEST_KEY: ""})
+    applied, current = merge_settings_if(state_dir, lambda settings: binding_patch(settings, text, setup, chat_id), api)
+    if applied is not None:
         return True
+    owner = str(current.get(OWNER_KEY) or "").strip()
+    if owner:
+        return owner == str(chat_id)
     if not callback:
         await client.send_message(chat_id, _LOCALIZED_TEXTS[lang].format("pairing_waits", chat_id=chat_id))
     return False
 
 
-__all__ = ["CODE_FIELD", "DIGEST_KEY", "bind_unbound", "bot_identity", "digest", "saved_api_base", "start_payload",
-           "unbound_private"]
+__all__ = ["CODE_FIELD", "DIGEST_KEY", "OWNER_KEY", "SPENT_KEY", "awaited_setup_link", "bind_unbound", "binding_patch",
+           "bot_identity", "digest", "link_unknown", "saved_api_base", "spent_by_binding", "start_payload",
+           "unbound_private", "waiting_links"]

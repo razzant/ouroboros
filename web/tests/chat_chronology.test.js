@@ -69,14 +69,33 @@ test('equal timestamps preserve arrival order', () => {
     assert.deepEqual(ids(timeline), ['first', 'second', 'typing']);
 });
 
-test('an existing t3 card whose anchor becomes t1 moves before t2', () => {
+test('moving a mounted card to an earlier anchor keeps its open Record facts scroll', () => {
     const typing = makeNode('typing');
     const t2 = makeNode('t2', 2);
     const card = makeNode('card', 3);
     const timeline = makeTimeline([t2, card, typing]);
+    const facts = { scrollTop: 60 };
+    Object.assign(card, {
+        isConnected: true,
+        nextElementSibling: typing,
+        classList: { contains: (name) => name === 'chat-live-card' },
+        querySelectorAll: (selector) => selector === '[data-review-facts][open] > [data-review-attempt-detail]' ? [facts] : [],
+    });
+    const insertBefore = timeline.insertBefore.bind(timeline);
+    let resetOnMove = false;
+    timeline.insertBefore = (node, before) => {
+        insertBefore(node, before);
+        if (node === card) {
+            facts.scrollTop = 0; // Model the browser's reset on reinsertion.
+            resetOnMove = true;
+        }
+    };
     card.dataset.ts = '1';
     insertTimelineNode(timeline, card, typing);
     assert.deepEqual(ids(timeline), ['card', 't2', 'typing']);
+    assert.equal(timeline.children[0], card);
+    assert.equal(resetOnMove, true);
+    assert.equal(facts.scrollTop, 60);
 });
 
 test('typing remains last and timestamp-free nodes keep append behavior', () => {

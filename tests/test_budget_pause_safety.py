@@ -275,7 +275,7 @@ def test_empty_resume_identity_cannot_match_or_overwrite(tmp_path, monkeypatch, 
 
 def test_resume_tool_selects_root_grandchild_and_parent_child_but_no_other_tree(tmp_path, monkeypatch):
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
@@ -288,7 +288,7 @@ def test_resume_tool_selects_root_grandchild_and_parent_child_but_no_other_tree(
         write_task_result(tmp_path, tid, STATUS_SCHEDULED, parent_task_id=parent,
                           root_task_id=root, delegation_role="subagent")
     events = []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     ctx = SimpleNamespace(task_id="root", drive_root=tmp_path, task_metadata={})
     assert "Resume requested" in join_ledger._resume_child_task(ctx, "grand")
@@ -545,3 +545,381 @@ def test_consumed_resume_crash_retries_current_working_source_without_old_grant(
     assert any(row.get("content") == "done a" for row in seen)
     unknown = next(row for row in seen if row.get("tool_call_id") == "call_b")
     assert "UNKNOWN" in unknown["content"] and "NOT re-executed" in unknown["content"]
+
+
+@pytest.mark.parametrize("path", ["warm", "released", "healthy", "cold", "technical",
+                                  "technical_launch", "technical_launch_permission", "technical_search"])
+def test_safety_pause_does_not_end_the_loop_or_replay_a_tool(tmp_path, monkeypatch, path):
+    from ouroboros import budget_pause, owner_pause, owner_quiz, owner_wait, review_pause, safety, working_checkpoint
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.post_task_synthesis import task_tool_metrics
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tool_result_record import read_tool_result_record
+    from ouroboros.tools.tool_result import ToolResult
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests.test_working_checkpoint import _registry
+
+    loop, registry = _bare_loop(tmp_path, monkeypatch)
+    task_id = registry._ctx.task_id = "safety-pause"
+    registry._ctx.task_attempt = 1
+    registry._ctx.owner_wait_callback = lambda *_: None
+    technical = path.startswith("technical")
+    search_blocked = path == "technical_search"
+    cold = technical or path == "cold"
+    reason = {
+        "technical": "owner_pause_authority_unreadable",
+        "technical_launch": "owner_launch_authority_unavailable",
+        "technical_launch_permission": "owner_launch_authority_unavailable:permission",
+        "technical_search": "dispatch_fence_unreadable",
+    }.get(path, "owner_pause")
+    if cold:
+        registry = _registry(tmp_path, monkeypatch, task_id, 1)
+        queue, state, workers = _install_queue(tmp_path, monkeypatch)
+        monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+        task = {"id": task_id, "type": "task", "root_task_id": task_id, "chat_id": 1, "_attempt": 1}
+        workers.RUNNING[task_id] = {"task": task, "attempt": 1}
+    write_task_result(tmp_path, task_id, "running")
+    owner_quiz.record_asked(tmp_path, task_id, quiz_id="q1", question="Which path?", options=[],
+                            wait_for_answer=False, chat_id=1)
+    called = []
+    acted = []
+    parks = []
+    reads = []
+    names = (("read_file", "list_files", "web_search", "peek_task") if search_blocked else
+             ("read_file", "list_files", "write_file", "search_code"))
+    calls = [{"id": str(i), "type": "function", "function": {
+        "name": name, "arguments": json.dumps({"query": "synthetic"} if name == "web_search" else {})}}
+        for i, name in enumerate(names)]
+    search_admissions = []
+    if search_blocked:
+        from ouroboros import llm, queue_observation
+        from ouroboros.tools import search
+        from ouroboros.usage_accounting import ControlAuthorityUnavailable
+
+        # A real paid search leg, but no transport, credential resolution, or fallback search.
+        monkeypatch.setattr(search, "resolve_web_search_route", lambda **_: {
+            "source": "auto", "unavailable": [], "legs": [
+                {"source": "openrouter", "backend": "openrouter_server_tool", "model": "test/search"},
+                {"source": "ddgs", "backend": "ddgs", "model": ""},
+            ],
+        })
+        monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+        monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("paid refusal entered fallback"))
+        monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
+            "generation": "repaired", "budget_root_fences": [], "members": {}})
+
+        def unreadable_admission(**kwargs):
+            search_admissions.append(kwargs["query"])
+            raise ControlAuthorityUnavailable("synthetic dispatch-fence read fault", cause=reason)
+
+        monkeypatch.setattr(llm, "openrouter_web_search_server_tool", unreadable_admission)
+
+    def judge_chat(**_):
+        if path == "healthy":
+            return {"content": "synthetic assessment"}, {}
+        if path in {"warm", "cold"}:
+            owner_pause.install_fence(tmp_path, task_id, request_id="bench-pause")
+        error = ModelWaitInterrupted(reason, role="safety")
+        if not technical:
+            error.receiver_abandoned = True
+            error.ledger_attempt_ids = ["synthetic-safety-attempt"]
+        raise error
+
+    def tool(name, args):
+        called.append(name)
+        if name == "web_search":
+            search._web_search(registry._ctx, **args)
+            pytest.fail("an unreadable authority returned an ordinary search result")
+        if name == "write_file":
+            # Exercise the ordinary Safety caller, with no actual provider or side effect.
+            msg, _ = safety._safety_model_call(
+                client=SimpleNamespace(chat=judge_chat), ctx=registry._ctx, tool_name=name,
+                light_model="test-model", use_local=False, call_type="safety_assessment",
+                user_prompt="Can I write a test note?", on_usage=lambda _usage: None,
+                account="", processing="standard", attempts_limit=1, latch=False)
+            assert msg["content"] == "synthetic assessment"
+            acted.append(name)
+        return ToolResult(status="ok", code="OK", text=f"{name} finished exactly once",
+                          meta={"operation_outcome": "completed_no_effect"} if name == "write_file" else {})
+
+    def park(limit, _ctx, *, fence, **_):
+        parks.append(fence["fence_id"])
+        # Read the fallback a fresh worker can find if this warm wait loses its process
+        # before its own wait source is published. The Python stack is not evidence here.
+        _, saved = working_checkpoint.read_working(tmp_path, task_id, _ctx.task_attempt)
+        assert saved["working"]["boundary"] == "post_batch"
+        assert not saved["working"]["pending_tool_call_ids"]
+        recorded = {row["tool_call_id"]: row["content"] for row in saved["messages"] if row["role"] == "tool"}
+        assert list(recorded) == ["0", "1", "2", "3"]
+        assert "read_file finished exactly once" in recorded["0"]
+        assert "list_files finished exactly once" in recorded["1"]
+        assert "effect may have happened" in recorded["2"] and "NOT STARTED" in recorded["3"]
+        assert owner_quiz.quiz_states(tmp_path, task_id)["q1"]["state"] == "open"
+        assert not any(r["role"] == "assistant" and r.get("content") == "finished" for r in limit.messages)
+        owner_pause.release_fence(tmp_path, task_id, reason="owner_resume")
+        return "control:owner_resume"
+
+    def main(call):
+        assert len(reads) < 2
+        if cold and reads:
+            assert call.tools._ctx is not registry._ctx
+            assert owner_quiz.quiz_states(tmp_path, task_id)["q1"]["state"] == "open"
+        reads.append(list(call.messages))
+        msg = ({"role": "assistant", "content": None, "tool_calls": calls} if len(reads) == 1
+               else {"role": "assistant", "content": "finished"})
+        return msg, 0.0, call.active_context_mode
+
+    monkeypatch.setattr(loop, "_call_round_model", main)
+    monkeypatch.setattr(registry, "execute_result", tool)
+    if cold:
+        # This is a new loop and registry, not a resumed Python stack. The
+        # supervisor issues the grant from the paused row and assigns that row.
+        monkeypatch.setattr(review_pause, "live_detached_operations", lambda _: [])
+        try:
+            with pytest.raises(budget_pause.BudgetPauseRequested) as paused:
+                _run(loop, registry, tmp_path, task_id)
+        finally:
+            budget_pause.end_dispatch_fence(task_id)
+        assert len(reads) == 1 and not acted
+        assert paused.value.pause["resume_point"]["unanswered_tool_call_ids"] == []
+        if technical:
+            assert paused.value.pause["rail"] == budget_pause.RAIL_CONTROL_AUTHORITY
+            assert paused.value.pause["cause"] == reason
+            assert paused.value.pause["resume_policy"] == "authority_readable"
+        assert owner_quiz.quiz_states(tmp_path, task_id)["q1"]["state"] == "open"
+        fixture = _supervisor_ctx(tmp_path, workers, queue, [], [])
+        install_exact_budget_pause(fixture, task_id, budget_pause.exact_pause_marker(paused.value.pause)["checkpoint"])
+        assert not workers.RUNNING
+        parked_state = budget_pause.budget_pause_row(tmp_path, task_id)["state"]
+        if technical:
+            # The injected read failure ended with the interrupted call. At confirmation the supervisor
+            # rechecks the now-readable source and grants the saved attempt without an owner press.
+            assert parked_state == "resume_granted"
+        else:
+            assert parked_state == "paused"
+            assert queue.resume_budget_paused_task(task_id)["ok"]
+        sent = []
+        _idle_worker(workers, sent)
+        workers.assign_tasks()
+        [resumed] = sent
+        assert resumed["id"] == task_id
+        restored = _registry(tmp_path, monkeypatch, task_id, resumed["_attempt"])
+        restored._ctx.budget_pause_resume = resumed["_budget_pause_resume"]
+        monkeypatch.setattr(restored, "execute_result", lambda *_: pytest.fail("tool replayed after cold Resume"))
+        result, usage, _trace = _run(loop, restored, tmp_path, task_id)
+        assert budget_pause.budget_pause_row(tmp_path, task_id)["state"] == "resumed"
+    else:
+        monkeypatch.setattr(review_pause, "live_detached_operations", lambda _: ["synthetic-review"])
+        monkeypatch.setattr(owner_wait, "park_owner_pause_warm", park)
+        monkeypatch.setattr(owner_wait, "consume_warm_resume", lambda _ctx: True)
+        result, usage, _trace = _run(loop, registry, tmp_path, task_id)
+    assert len(parks) == (1 if path == "warm" else 0)
+    assert result == "finished"
+    records = [read_tool_result_record(row) for row in reads[1] if row["role"] == "tool"]
+    assert [record["state"] for record in records] == ["recorded"] * 3 + [
+        "recorded" if path == "healthy" else "not_started"]
+    if path != "healthy":
+        interrupted, unreached = records[2:]
+        assert interrupted["invocation"]["tool_call_id"] == "2"
+        assert interrupted["facts"]["status"] == ("host_error" if technical else "interrupted")
+        assert interrupted["facts"].get("invocation_not_started") is not True
+        assert unreached["tool_call_id"] == "3"
+        assert "invocation" not in unreached and "trace_ref" not in unreached
+        assert unreached["facts"].get("control_reason") == (None if technical else reason)
+        assert unreached["facts"]["is_error"] is False
+    expected = names if path == "healthy" else names[:3]
+    assert [r.get("tool") for r in records] == [*expected, *([None] if path != "healthy" else [])]
+    assert [row["tool_call_id"] for row in _trace["tool_calls"]] == [str(i) for i in range(len(expected))]
+    activity = usage["_pacing_tool_activity"]
+    metrics = task_tool_metrics(_trace)
+    assert {k: row["calls"] for k, row in activity.items()} == metrics["tool_call_counts"] == dict.fromkeys(expected, 1)
+    assert sum(row["error_calls"] for row in activity.values()) == metrics["tool_errors"] == int(technical)
+    latest = project_wire_messages(reads[1])
+    start = next(i for i, r in enumerate(latest) if r.get("tool_calls")) + 1
+    assert [row.get("tool_call_id") for row in latest[start:start + 4]] == ["0", "1", "2", "3"]
+    assert "read_file finished exactly once" in latest[start]["content"]
+    assert "list_files finished exactly once" in latest[start + 1]["content"]
+    assert sorted(called) == sorted(names if path == "healthy" else names[:3])
+    assert acted == (["write_file"] if path == "healthy" else [])
+    assert search_admissions == (["synthetic"] if search_blocked else [])
+    if path != "healthy":
+        assert len(reads) == 2
+        assert "effect may have happened" in latest[start + 2]["content"]
+        left = "ControlAuthorityUnavailable" if search_blocked else reason
+        assert f"NOT STARTED: {left}" in latest[start + 3]["content"]
+        if not technical:
+            assert usage["ledger_attempt_ids"] == ["synthetic-safety-attempt"]
+
+
+@pytest.mark.parametrize("producer", ["launch", "billing"])
+def test_a_raw_authority_refusal_after_a_written_file_parks_the_whole_batch_and_resumes_once(
+        tmp_path, monkeypatch, producer):
+    """Real producers refuse a paid search leg with a RAW exception after an
+    earlier call of the same batch wrote a file: ``owner_pause.submit_model`` turns a launch lock refused for a
+    physical reason into ``_PhysicalSendNotStarted(owner_launch_authority_unavailable)``, and
+    ``usage_admission.task_billing_fields`` turns a strict result-store read fault into
+    ``BillingAuthorityUnavailable(kind="unreadable")``. The exact technical pause keeps the written result, the
+    refused call says its effect may have happened and the call it never reached says NOT STARTED; the automatic
+    Resume shows all three to the model, and nothing is sent or written again."""
+    from ouroboros import (
+        budget_pause,
+        llm,
+        owner_pause,
+        platform_layer,
+        queue_observation,
+        review_pause,
+        task_results,
+        usage_admission,
+    )
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.tools import search
+    from ouroboros.tools.tool_result import ToolResult
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests.test_working_checkpoint import _registry
+
+    loop, _ = _bare_loop(tmp_path, monkeypatch)
+    task_id = "raw-authority"
+    registry = _registry(tmp_path, monkeypatch, task_id, 1)
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    workers.RUNNING[task_id] = {"task": {"id": task_id, "type": "task", "root_task_id": task_id, "chat_id": 1,
+                                         "_attempt": 1}, "attempt": 1}
+    task_results.write_task_result(tmp_path, task_id, "running")
+    written, called, sends, reads = tmp_path / "note.txt", [], [], []
+    monkeypatch.setattr(search, "resolve_web_search_route", lambda **_: {"source": "auto", "unavailable": [], "legs": [
+        {"source": "openrouter", "backend": "openrouter_server_tool", "model": "test/search"},
+        {"source": "ddgs", "backend": "ddgs", "model": ""}]})
+    monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+    monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("a refused paid leg entered the fallback"))
+    monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
+        "generation": "repaired", "budget_root_fences": [], "members": {}})
+
+    def refused_send(**kwargs):
+        sends.append(kwargs["query"])
+        with monkeypatch.context() as fault:  # the local fault lasts for this one send only
+            if producer == "launch":
+                def refused_lock(_path, *, outcome, **_):
+                    outcome["reason"] = "permission"  # no lock and no contention: a physical refusal
+
+                fault.setattr(platform_layer, "acquire_exclusive_file_lock", refused_lock)
+                owner_pause.submit_model(SimpleNamespace(scope=registry._ctx, attempt_id="synthetic-attempt"),
+                                         lambda *_: pytest.fail("a refused launch was submitted"), lambda: None)
+            else:
+                def unreadable(*_a, **_k):
+                    raise OSError("synthetic result-store read fault")
+
+                fault.setattr(task_results, "load_task_result", unreadable)
+                usage_admission.task_billing_fields({"id": task_id}, task_id, None, tmp_path)
+        pytest.fail("the injected fault did not refuse the send")
+
+    monkeypatch.setattr(llm, "openrouter_web_search_server_tool", refused_send)
+
+    def tool(name, args):
+        called.append(name)
+        if name == "write_file":
+            written.write_text((written.read_text() if written.exists() else "") + "line\n")
+            return ToolResult(status="ok", code="OK", text="write_file wrote note.txt exactly once")
+        search._web_search(registry._ctx, **args)
+        pytest.fail(f"{name} returned an ordinary result after a refused send")
+
+    calls = [{"id": str(i), "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+             for i, (name, args) in enumerate((("write_file", {}), ("web_search", {"query": "synthetic"}),
+                                               ("peek_task", {})))]
+
+    def main(call):
+        reads.append(list(call.messages))
+        return ({"role": "assistant", "content": None, "tool_calls": calls} if len(reads) == 1
+                else {"role": "assistant", "content": "finished"}), 0.0, call.active_context_mode
+
+    monkeypatch.setattr(loop, "_call_round_model", main)
+    monkeypatch.setattr(registry, "execute_result", tool)
+    monkeypatch.setattr(review_pause, "live_detached_operations", lambda _: [])
+    try:
+        with pytest.raises(budget_pause.BudgetPauseRequested) as paused:
+            _run(loop, registry, tmp_path, task_id)
+    finally:
+        budget_pause.end_dispatch_fence(task_id)
+    pause = paused.value.pause
+    assert (pause["rail"], pause["cause"], pause["resume_policy"]) == (
+        (budget_pause.RAIL_CONTROL_AUTHORITY, "owner_launch_authority_unavailable", "authority_readable")
+        if producer == "launch" else (budget_pause.RAIL_BILLING_AUTHORITY, "read_failed:OSError", "authority_readable"))
+    assert pause["resume_point"]["unanswered_tool_call_ids"] == []  # every call of the batch has its answer
+    assert (called, sends, written.read_text(), len(reads)) == (["write_file", "web_search"], ["synthetic"], "line\n", 1)
+    install_exact_budget_pause(_supervisor_ctx(tmp_path, workers, queue, [], []), task_id,
+                               budget_pause.exact_pause_marker(pause)["checkpoint"])
+    assert budget_pause.budget_pause_row(tmp_path, task_id)["state"] == "resume_granted"  # the fault ended
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    [resumed] = sent
+    restored = _registry(tmp_path, monkeypatch, task_id, resumed["_attempt"])
+    restored._ctx.budget_pause_resume = resumed["_budget_pause_resume"]
+    monkeypatch.setattr(restored, "execute_result", lambda *_: pytest.fail("a tool replayed after Resume"))
+    result, _usage, _trace = _run(loop, restored, tmp_path, task_id)
+    assert result == "finished" and budget_pause.budget_pause_row(tmp_path, task_id)["state"] == "resumed"
+    latest = project_wire_messages(reads[1])
+    start = next(i for i, row in enumerate(latest) if row.get("tool_calls")) + 1
+    answers = latest[start:start + 3]
+    assert [row.get("tool_call_id") for row in answers] == ["0", "1", "2"]
+    assert "write_file wrote note.txt exactly once" in answers[0]["content"]
+    assert "effect may have happened" in answers[1]["content"] and "NOT STARTED" in answers[2]["content"]
+    # The resumed turns (an ordinary pre-delivery reminder about the written file may add one) start nothing again.
+    assert (called, sends, written.read_text()) == (["write_file", "web_search"], ["synthetic"], "line\n")
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "panic"])
+def test_ending_control_does_not_enter_the_tool_batch_pause_rail(monkeypatch, reason):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    from ouroboros import loop, loop_tool_execution
+
+    error = ModelWaitInterrupted(reason)
+
+    monkeypatch.setattr(loop_tool_execution, "execute_tool_batch", lambda *_a: ([{}], error))
+    monkeypatch.setattr(loop_tool_execution, "process_tool_results",
+                        lambda *_a, **_kw: pytest.fail("Stop/Panic must not wait on result projection"))
+    monkeypatch.setattr(loop, "_handle_model_wait_control",
+                        lambda *_a, **_kw: pytest.fail("Stop/Panic must not wait on the tool-batch park"))
+    limit = SimpleNamespace(drive_logs=None, task_id="test", messages=[], llm_trace={}, emit_progress=None,
+                            tool_schemas=[], accumulated_usage={}, round_idx=1)
+    with pytest.raises(ModelWaitInterrupted) as interrupted_batch:
+        loop._dispatch_tool_batch(limit, SimpleNamespace(_ctx=object()), [], None, None)
+    assert interrupted_batch.value is error
+
+
+@pytest.mark.parametrize("raw_stop", [False, True], ids=["typed-stop", "raw-stop"])
+@pytest.mark.parametrize("park", ["control", "launch", "billing"])
+def test_observed_stop_in_a_sibling_wins_over_the_batch_authority_park(tmp_path, monkeypatch, park, raw_stop):
+    """A park the batch would keep, typed or as its raw producer raised it, never outranks a Stop a sibling already
+    raised, typed or raw: the Stop leaves at once, before any result is projected."""
+    from threading import Barrier
+
+    from ouroboros import loop_tool_execution
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.usage_accounting import BillingAuthorityUnavailable, ControlAuthorityUnavailable
+
+    loop, registry = _bare_loop(tmp_path, monkeypatch)
+    ready = Barrier(2, timeout=3)
+    stopped = _PhysicalSendNotStarted("cancelled") if raw_stop else ModelWaitInterrupted("cancelled")
+    parked = {"control": ControlAuthorityUnavailable("synthetic authority fault", cause="dispatch_fence_unreadable"),
+              "launch": _PhysicalSendNotStarted("owner_launch_authority_unavailable"),
+              "billing": BillingAuthorityUnavailable("synthetic billing read fault", kind="unreadable",
+                                                     cause="read_failed:OSError")}[park]
+    calls = [{"id": name, "type": "function", "function": {"name": name, "arguments": "{}"}}
+             for name in ("read_file", "knowledge_read")]
+
+    def execute(_tools, tc, *_args):
+        ready.wait()  # actual same segment; both outcomes exist before collection ends
+        raise parked if tc["id"] == "read_file" else stopped
+
+    monkeypatch.setattr(loop_tool_execution, "_execute_with_timeout", execute)
+    monkeypatch.setattr(loop_tool_execution, "process_tool_results",
+                        lambda *_a, **_kw: pytest.fail("the Stop joined the technical pause projection"))
+    limit = SimpleNamespace(drive_logs=tmp_path, task_id="synthetic", messages=[], llm_trace={}, emit_progress=None,
+                            tool_schemas=[], accumulated_usage={}, round_idx=1)
+    with pytest.raises(ModelWaitInterrupted) as result:
+        loop._dispatch_tool_batch(limit, registry, calls, None, None)
+    assert result.value.control_reason == "cancelled"
+    assert result.value is stopped or result.value.previous_error is stopped

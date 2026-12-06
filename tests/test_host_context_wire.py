@@ -103,7 +103,21 @@ def test_private_host_key_never_erases_real_names_or_nested_native_fields(monkey
 
 def _row_provenance(producer):
     """Rows as their producers write row-only provenance: a selected Reply's source binding (``_append_reply_context``),
-    or my human's rendered words stamped with their full source row and standing (the drain's ``stamp_input``)."""
+    my human's rendered words stamped with their full source row and standing (the drain's ``stamp_input``), or a timely
+    return's row bound to the start it completes (``start_lease.return_changes``)."""
+    if producer == "return_start":
+        from types import SimpleNamespace
+
+        from ouroboros.context_sections import runtime_host_section
+        from ouroboros.start_lease import return_changes
+
+        key = context_budget.START_BOUND_KEY
+        start = {"role": "system", "content": "## Runtime context\n\n" + json.dumps({"context_captured_at": "10:00"})}
+        core = SimpleNamespace(semi_stable_sections=(), dynamic_head_sections=(), dynamic_sections=(
+            runtime_host_section({"context_captured_at": "10:05", "note": f'Literal "{key}" stays text.'}),))
+        rows = [start, *return_changes(start, core, (), {})]
+        assert len(rows) == 2 and key in rows[1]
+        return key, rows
     if producer == "reply_source":
         from ouroboros.loop_round_limits import _append_reply_context
 
@@ -128,7 +142,7 @@ def _row_provenance(producer):
     return key, rows
 
 
-@pytest.mark.parametrize("producer", ["reply_source", "owner_input"])
+@pytest.mark.parametrize("producer", ["reply_source", "owner_input", "return_start"])
 @pytest.mark.parametrize("projection", ["physical", "wire", "wire-delivery", "claudexor", "estimate", "compact"])
 def test_row_only_host_provenance_stays_canonical_and_never_enters_send_copies(monkeypatch, projection, producer):
     """Row-only provenance leaves every send copy, estimate and compact view of its outer row, and only there."""

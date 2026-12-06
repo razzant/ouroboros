@@ -50,6 +50,7 @@ class _ExtensionRegistrations:
     host_sources: Dict[str, bytes] = field(default_factory=dict)
     content_hash: Optional[str] = None
     skill_dir: Optional[str] = None
+    installation: str = ""  # the installation token of the folder this publication loaded from
     import_root: Optional[str] = None
     runtime_identity: str = ""
     catalog_identity: Optional[str] = None
@@ -255,6 +256,30 @@ def extension_generation_digest(skill_name: str) -> str:
     with _lock:
         bundle = _extensions.get(str(skill_name or ""))
         return str(bundle.generation_digest or "") if bundle is not None else ""
+
+
+# A host-internal request names the publication it was checked against; the dispatcher calls a route only of that
+# publication (``publication_matches``) and answers any other 409, as a route not serving yet.
+EXPECTED_GENERATION_HEADER = "X-Ouroboros-Extension-Generation"
+
+
+def live_publication(skill_name: str) -> Optional[Dict[str, str]]:
+    """The skill's live publication in ONE read: its generation, the content hash, the folder it loaded from and that
+    folder's installation token (``skill_grant_follow.installation_token`` at load); None while none is live (or it is
+    unloading)."""
+    name = str(skill_name or "")
+    with _lock:
+        bundle = _extensions.get(name)
+        if bundle is None or name in _unloading or not bundle.generation_digest:
+            return None
+        return {"generation": str(bundle.generation_digest), "content_hash": str(bundle.content_hash or ""),
+                "skill_dir": str(bundle.skill_dir or ""), "installation": str(bundle.installation or "")}
+
+
+def publication_matches(spec: Dict[str, Any], expected: Optional[str]) -> bool:
+    """Whether a route ``spec`` may serve a request naming ``expected`` (``EXPECTED_GENERATION_HEADER``): always
+    when the request names none, else only the route its publication stamped with exactly that generation."""
+    return expected is None or (bool(expected) and str(spec.get("extension_generation") or "") == expected)
 
 
 def live_extension_fingerprint() -> str:

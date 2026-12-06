@@ -33,7 +33,8 @@ PRINTED = {"error": {"message": "Bad request", "type": "invalid_request_error"}}
 FIELD = {"error": {"code": "string_above_max_length", "type": "invalid_request_error", "message": (
     "Invalid 'messages[0].content': string too long. Expected a string with maximum length 10485760.")}}
 NUMBERED = {"error": {"code": "context_length_exceeded", "type": "invalid_request_error", "message": (
-    "This model's maximum context length is 500000 tokens. However, your messages resulted in 548000 tokens.")}}
+    "This model's maximum context length is 500000 tokens. However, you requested 613536 tokens "
+    "(548000 in the messages, 65536 in the completion).")}}
 
 
 def stamped(body=TYPED, status=400, printed=""):
@@ -245,6 +246,61 @@ def test_early_rebind_requires_the_same_whole_request_evidence(seam, current):
 
 def replace_plan(plan, route_fp):
     return SimpleNamespace(**{**vars(plan), "route_fp": route_fp})
+
+
+OVER_ALONE = ("This model's maximum context length is 272000 tokens. However, your messages resulted in {}. "
+              "Please reduce the length of the messages.")
+
+
+@pytest.mark.parametrize("provider", ["openai-compatible", "openai"])
+@pytest.mark.parametrize("words,kind,requested,reply", [
+    # #3334: GPT-5 caps the input alone, an older model shares the number with its reply, in this one sentence.
+    (OVER_ALONE.format("275000 tokens"), "unknown", 275_000, CAP),
+    (OVER_ALONE.format("275000 tokens (250000 in the messages, 25000 in the functions)"), "unknown", 275_000, CAP),
+    # Neither a message count alone nor a sum that fits proves that the limit includes the reply.
+    (OVER_ALONE.format("250000 tokens"), "unknown", 250_000, CAP),
+    ("This model's maximum context length is 272000 tokens. However, you requested 258000 tokens "
+     "(250000 in the messages, 8000 in the completion).", "unknown", 250_000, 8_000),
+    # The same total bare: a total the number holds proves no shared window whether or not it lists its parts.
+    ("This model's maximum context length is 272000 tokens. However, you requested 258000 tokens.", "unknown",
+     258_000 - CAP, CAP),
+    ("Prompt is too long: 275000 tokens > 272000 maximum.", "input", 275_000, 0),
+    ("This model's maximum context length is 272000 tokens. However, you requested 340536 tokens "
+     "(275000 in the messages, 65536 in the completion).", "total", 275_000, CAP),
+])
+def test_a_number_of_unknown_kind_sizes_this_retry_and_teaches_no_window(seam, provider, words, kind, requested, reply):
+    from ouroboros.size_refusal import for_usage, refusal_measure
+    from ouroboros.window_learning import learn_window_from_refusal
+
+    capture = replace(seam.capture(1, 275_000, 400, first_contact_plan=None), provider=provider)
+    usage = seam.failed(capture, **stamped({"error": {**TYPED["error"], "message": words}}))
+    plan = SimpleNamespace(**{**vars(seam.plan), "provider": provider})
+    assert for_usage(usage).store_kind == kind
+    assert refusal_measure(usage, CAP) == (272_000, reply, requested)  # the current attempt
+    recorded = seam.cw.record_refusal(usage, plan, refused_input=275_000, candidate=capture, round_id=ROUND)
+    assert recorded is (kind != "unknown")
+    rows = seam.windows().get(plan.route_fp, {}).get("observations", [])
+    assert [(row["refused"], row["kind"]) for row in rows] == ([(272_000, kind)] if recorded else [])
+    if kind != "unknown":  # the next attempt reads the named kind
+        assert seam.cw.resolve_window(plan, CAP, root=seam.root).usable == 272_000 - (CAP if kind == "total" else 0)
+        return
+    ctx = SimpleNamespace(accumulated_usage=usage, context_fit_plan=plan, active_use_local=False)
+    assert not learn_window_from_refusal(ctx, object(), capture, ROUND)  # nor an early rebind on it
+
+
+def test_a_native_load_receipt_states_the_total_its_numberless_refusal_records():
+    """Review r1: #3334's unknown kind belongs to a number the refusal's own sentence leaves open. Ollama's numberless
+    native refusal states none; the dispatch-bound /api/ps statement it went out under names that load's total, which
+    is what it records (``test_llm_ollama_load_contract``, numberless). Beside a receipt, a sentence's own smaller
+    number that binds still leaves its kind open."""
+    from ouroboros.size_refusal import SizeRefusal
+
+    native = SizeRefusal(meaning="unknown", source="text:ollama/prompt-longer", nominal_window=80_000,
+                         ollama_scope="scope", ollama_read_sequence=1)
+    assert (native.token_window, native.store_kind) == (80_000, "total")
+    assert SizeRefusal(window=272_000, meaning="unknown", source="text:shared-vocabulary").store_kind == "unknown"
+    assert SizeRefusal(window=60_000, meaning="unknown", nominal_window=80_000).store_kind == "unknown"
+    assert SizeRefusal(meaning="unknown", nominal_window=0).store_kind == "unknown"  # the unpadded window unknown
 
 
 @pytest.mark.parametrize("fixture,status,kind", [
@@ -994,7 +1050,7 @@ def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(s
     with the Body Map at its parts and addresses; the remembered refusal can only choose extra memory folds there.
     Stimulus: a Body Map larger than the window beside its short parts form and a reader for its full text (the
     resident books' successor of "the window takes the whole books")."""
-    from ouroboros import context_fit, context_view_facts as facts, memory_floor
+    from ouroboros import context_fit, context_view_facts as facts, memory_counterfactual
     from ouroboros.context_measurement import mode_cause
     from ouroboros.memory_view import snapshot_from_json
 
@@ -1017,20 +1073,20 @@ def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(s
     snapshot = snapshot_from_json(core.memory_view_json)
     arms = {"now": snapshot, "proposed": replace(snapshot, story=snapshot.story[:-1])}
     ordinary = plan.ordinary_first_contact()
-    before = memory_floor.counterfactual_starts(ordinary, arms)
+    before = memory_counterfactual.counterfactual_starts(ordinary, arms)
     assert before["frame"]["maps"] and all(arm["mode"] == "low" for arm in before["arms"].values())
 
     # The hint was spent and the current selection moved: neither can stand in for the captured Low start.
     shown = replace(plan.first_contact_spent(), initial_mode="nano")
-    comparison = memory_floor.counterfactual_starts(shown, arms)
+    comparison = memory_counterfactual.counterfactual_starts(shown, arms)
     assert comparison["frame"]["started"] == "low" and comparison["frame"]["maps"]
-    lines = "\n".join(memory_floor.counterfactual_lines(comparison))
+    lines = "\n".join(memory_counterfactual.counterfactual_lines(comparison))
     assert "This task started in Low, temporarily, for the window" in lines
     for name in arms:
         assert f"- {name}: not measured (its start took a first send's preference this fit does not repeat)" in lines
 
     # A newly captured Low projection cannot describe a lost original start.
-    unknown = memory_floor.counterfactual_starts(context_fit.restored_start(shown, None), arms)
+    unknown = memory_counterfactual.counterfactual_starts(context_fit.restored_start(shown, None), arms)
     assert unknown["frame"]["started"] == "unknown"
     assert all(arm == {"unmeasured": "the original start did not survive its continuation"}
                for arm in unknown["arms"].values())
@@ -1192,10 +1248,11 @@ def test_only_this_calls_own_hinted_dispatch_spends_the_ordinary_form(seam, tmp_
         dispatched(capture("dispatched", "hinted"))
         assert ctx.context_fit_plan.first_contact_normal is None
         assert ctx.tools._ctx.context_fit_plan is ctx.context_fit_plan
-        assert hint(lambda _request: True)(moved) is True and not hint.rebound  # shown: it stays
+        assert hint(lambda _request: True)(moved) is True and not hint.refused  # shown: it stays
         dispatched(capture("released", "hinted"))  # that send was proven never to have left
         assert ctx.context_fit_plan.first_contact_normal is start.plan.first_contact_normal
-        assert hint(lambda _request: True)(moved) is False and hint.rebound
+        # The check's verdict; only this call's own refusal reaching the guard names a rebound for its resend.
+        assert hint(lambda _request: True)(moved) is False and hint.refused and not hint.rebound
         sender = contextvars.copy_context()  # a sender thread's context, copied while the call was live
     armed = ctx.context_fit_plan
     sender.run(dispatched, capture("settled", "late"))  # heard after the call returned: no later plan changes
@@ -1271,7 +1328,7 @@ def test_a_hinted_start_names_its_own_folds_and_no_comparison_repeats_it(seam, t
     selection redraws the view, and the pairwise start fit of the redrawn plan names the start as it was (Max, or the
     Low with the Body Map at its parts a recorded refusal chose) while leaving each arm unmeasured: the hint's sizes
     are not this plan's to repeat, and an authored redraw carries the start's own fact, never measuring it again."""
-    from ouroboros import memory_floor
+    from ouroboros import memory_counterfactual, memory_floor
     from ouroboros.memory_view import snapshot_from_json
 
     start = _hinted_start(seam, tmp_path, monkeypatch, maps_rung=maps_rung).plan
@@ -1282,10 +1339,10 @@ def test_a_hinted_start_names_its_own_folds_and_no_comparison_repeats_it(seam, t
     redrawn = plan.projection(plan.initial_mode)
     assert "first send's smaller view" in redrawn.system_content_json and "cuts for the window" not in redrawn.system_content_json
     assert redrawn.memory_facts.get("first_contact_preference") == view.memory_facts["first_contact_preference"]
-    fit = memory_floor.counterfactual_starts(plan, {"now": snapshot_from_json(plan.core.memory_view_json)})
+    fit = memory_counterfactual.counterfactual_starts(plan, {"now": snapshot_from_json(plan.core.memory_view_json)})
     assert fit["frame"]["maps"] is maps_rung and fit["frame"]["started"] == ("low" if maps_rung else "max")
     assert "unmeasured" in fit["arms"]["now"]
-    lines = "\n".join(memory_floor.counterfactual_lines(fit))
+    lines = "\n".join(memory_counterfactual.counterfactual_lines(fit))
     assert "chapter maps" not in lines and "not measured" in lines
     assert ("This task started in Low, temporarily, for the window" if maps_rung else "This task started in max") in lines
 
@@ -1294,7 +1351,7 @@ def test_a_hinted_start_names_its_own_folds_and_no_comparison_repeats_it(seam, t
 @pytest.mark.parametrize("phase,boundary", [("ready", "resumed"), ("candidate", "candidate")])
 def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
         seam, tmp_path, monkeypatch, maps_rung, phase, boundary):
-    from ouroboros import context_fit, memory_floor, owner_wait, working_checkpoint
+    from ouroboros import context_fit, memory_counterfactual, owner_wait, working_checkpoint
     from ouroboros.context_measurement import mode_cause
     from ouroboros.memory_view import snapshot_from_json
 
@@ -1310,7 +1367,7 @@ def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
     lost = save(hinted)  # no physical dispatch
     assert lost["context_start"] == list(context_fit.UNKNOWN_START)
     unknown = context_fit.restored_start(ordinary, lost["context_start"])
-    assert "unmeasured" in memory_floor.counterfactual_starts(unknown, {"now": snapshot})["arms"]["now"]
+    assert "unmeasured" in memory_counterfactual.counterfactual_starts(unknown, {"now": snapshot})["arms"]["now"]
     assert save(hinted.ordinary_first_contact())["context_start"] == list(ordinary.start)
 
     def resume_write(source):
@@ -1331,9 +1388,9 @@ def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
     assert read["context_model_role"] == saved["context_model_role"]
     restored = context_fit.restored_start(ordinary, read["context_start"])
     assert not restored.projection("max").memory_facts.get("first_contact_preference")  # new capture, old start
-    after = memory_floor.counterfactual_starts(restored, {"now": snapshot})
+    after = memory_counterfactual.counterfactual_starts(restored, {"now": snapshot})
     assert after["frame"]["maps"] is maps_rung and "first send's preference" in after["arms"]["now"]["unmeasured"]
-    lines = "\n".join(memory_floor.counterfactual_lines(after))
+    lines = "\n".join(memory_counterfactual.counterfactual_lines(after))
     assert "chapter maps" not in lines and ("Low, temporarily, for the window" in lines) is maps_rung
     # A start a recorded refusal lowered is Max that did not fit (``window``); a fold alone is no physical cause.
     assert mode_cause(restored, saved["context_start"][0]) == ("window" if maps_rung else "")

@@ -54,7 +54,7 @@ def test_the_recorded_bytes_are_projected_and_a_wrong_reference_gains_nothing(tm
     wrong = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id, "content_hash": "other"},
                                   continue_seats=seats)
     assert wrong.status == "pending" and wrong.dispatch_refusal_code == "TOOL_ARG_ERROR" and not calls
-    assert (wrong.total_tokens, wrong.cost_usd) == (0, 0.0)
+    assert (wrong.total_tokens, wrong.total_usd) == (0, 0.0)
     continued = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id,
                                                                "content_hash": outcome.content_hash}, continue_seats=seats)
     assert calls == [({"record_id": outcome.record_id, "task_id": "skill-author", "surface": "skill"}, seats)]

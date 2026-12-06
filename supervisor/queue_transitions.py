@@ -29,7 +29,7 @@ import copy
 import logging
 import pathlib
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
 from ouroboros.utils import utc_now_iso
@@ -416,11 +416,9 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
     if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
-    member_id = str(member.get("id") or "")
     cost_fields = q.reconstruct_task_cost(
-        member_id, fields=True,
-        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT),
-    )
+        str(member.get("id") or ""), fields=True,
+        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))
     if cost_fields.get("cost_accounting_status") != "available":
         return False, "accounting_unavailable", ""
     retry_lineage = bool(
@@ -434,20 +432,27 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
     ), "replay_unsafe", ""
 
 
-def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "") -> Dict[str, Any]:
+def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
+                              request_id: str = "", record_child_answer: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
     from ouroboros.owner_pause import paused_gap
     from ouroboros.delegate_resume import with_resume_decisions
     from ouroboros.pause_notices import gap_fact
     from ouroboros.work_stop import resume_asked, resume_outcome
+    from supervisor.task_admission import remaining_project_hold
 
     gap = paused_gap(_queue_module().DRIVE_ROOT, task_id)  # read before this Resume ends that Pause
-    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by)  # and the control it answers about
+    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by, request_id=request_id)
     seen: List[Dict[str, str]] = []  # what this Resume's own census found; the Pause's record keeps its own
     outcome = with_resume_decisions(task_id, lambda: _resume_budget_paused_task(
         task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id),
         child=bool(selected_by), panic_selection=bool(expected_panic_hold_id))
     gap = {"membership_gaps": gap_fact(seen, gap.get("membership_gaps"))} if seen else gap
-    return answered(resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome))
+    if outcome.get("ok") or outcome.get("error") == "task_not_budget_paused":
+        outcome = {**outcome, **remaining_project_hold(task_id)}
+    outcome = resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome)
+    if record_child_answer is not None:
+        record_child_answer(outcome)  # before the target's latest answer becomes a readable fallback
+    return answered(outcome)
 
 
 def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
@@ -461,10 +466,12 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     census ties to no tree.
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
+    from ouroboros.delegate_resume import names_start
     from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
+    from supervisor.park_confirmation import confirmed_during_resume_observation
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -497,11 +504,9 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         tree = resume_terminal_tree(task_id, gaps=gaps)
         if tree is not None:
             return tree
-    if located is None and not selected_by:
         # An answered root's Pause: its deferred late review resumes, or nothing is left.
         from supervisor.budget_resume import resume_late_phase
 
-        from ouroboros.delegate_resume import names_start
         if names_start():
             return {"ok": False, "error": "selection_authority_changed"}
         late = resume_late_phase(task_id, gaps=gaps)
@@ -568,7 +573,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return refusal
         pause = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else None
         if pause and pause.get("exact_continuation"):
-            if task is not located or task != located_state:
+            if task is not located or (task != located_state and not confirmed_during_resume_observation(
+                    result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
             return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
                                              panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
@@ -597,7 +603,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if (not selected_by and (task_id == candidate_root or "owner_pause_blockers" in (observation or {}))
                 and isinstance(candidate_fence, dict) and candidate_fence.get("cause") == "owner_pause"):
             return _resume_unstarted_owner_paused_root(q, task, candidate_fence, observation)
-        from ouroboros.delegate_resume import names_start
         hold = selection_record(task)
         if names_start() and not hold:
             return {"ok": False, "error": "selection_authority_changed"}

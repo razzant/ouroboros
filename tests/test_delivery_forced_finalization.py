@@ -746,7 +746,7 @@ def test_provider_unavailable_without_model_answer_stamps_host_notice(
 
     text, usage, _returned_trace = loop._handle_provider_unavailable(limit_ctx)
 
-    assert "provider returned no usable response" in text
+    assert "The model request ended without a usable response." in text
     assert usage["terminal_origin"] == "host_notice"
     assert text == usage["terminal_provider_notice"]
 
@@ -1153,6 +1153,31 @@ def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch):
     ).hexdigest()
     assert len(registry._ctx._owner_directives) == 1
     assert returned_trace["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
+
+
+def test_forced_owner_refresh_keeps_words_without_resending_rejected_tools(tmp_path, monkeypatch):
+    incoming = queue.Queue()
+    loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)
+    calls = []
+
+    def rejected(_llm, messages, *_args, **_kwargs):
+        calls.append(str(messages))
+        assert len(calls) == 1, "the same tool schema must not be sent for a refresh"
+        ctx.accumulated_usage["_last_llm_failure"] = {
+            "model": ctx.active_model, "use_local": ctx.active_use_local, "status_code": 400,
+            "failure_code": "bad_request", "request_parameter_code": "unsupported_parameter",
+            "attempt_custody_state": "settled", "attempt_end_known": True,
+        }
+        incoming.put("also include the new calibration result")
+        return None, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", rejected)
+    text, _usage, trace = loop._forced_final_answer(
+        ctx, prompt="finalize", fallback_text="fallback", reason_code="finalization_grace")
+    assert len(calls) == 1 and trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    assert "Your directive is saved" in text
+    assert len(registry._ctx._owner_directives) == 1
+    assert any("new calibration result" in str(row) for row in ctx.messages)
 
 
 def test_a_forced_replacement_never_keeps_an_earlier_answers_result_review_current(tmp_path, monkeypatch):
@@ -2485,3 +2510,46 @@ def test_forced_refused_or_stopped_completion_never_dispatches_work_reply(tmp_pa
         assert next_out_trace["forced_finalization"]["source"] == "model"
         assert [row["status"] for row in next_out_trace["forced_work_replies"]] == ["ok"]
         assert not registry._ctx._open_relays
+
+
+@pytest.mark.parametrize('source', ['fresh', 'old', 'missing'])
+@pytest.mark.parametrize('collision', [False, True])
+def test_forced_finish_can_choose_a_held_literal_only_with_the_fresh_source(tmp_path, monkeypatch, source, collision):
+    from ouroboros.loop_delivery import consume_completion_request
+    from tests.test_completion_selection import _new_input, _read_new_input, _stage
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path)
+    draft = 'Предложенный текст.\nExact spacing  \nEnd.'
+    if collision:
+        loop._replace_delivery_candidate(registry, ctx, trace, draft, control='candidate')
+    assert 'completion_requested' in _stage(registry, trace, answer=draft)
+    old = registry._ctx._acceptance_observation['owner_source_sha256']
+    words = _new_input(registry, tmp_path, 'owner')
+    _read_new_input(registry, ctx)
+    assert consume_completion_request(registry, ctx, trace) is False
+    retained = getattr(registry._ctx, '_delivery_candidate', None)
+    assert (retained is not None) == collision
+    sha = registry._ctx._completion_offered['answer_sha256']
+    if collision:
+        assert retained.content_sha256 == sha
+    sends = []
+
+    def decide(_llm, messages, *_a, **_kw):
+        sends.append(json.dumps(messages, ensure_ascii=False))
+        fresh = registry._ctx._acceptance_observation['owner_source_sha256']
+        assert fresh != old and all(x in sends[-1] for x in (words, fresh, sha))
+        request = {'action': 'finish', 'answer_sha256': sha}
+        if source != 'missing':
+            request['acceptance_subject'] = {'owner_source_sha256': fresh if source == 'fresh' else old}
+        return {'role': 'assistant', 'content': json.dumps(request)}, 0.0
+
+    monkeypatch.setattr(loop, 'call_llm_with_retry', decide)
+    text, _usage, returned = loop._forced_final_answer(
+        ctx, prompt='[ROUND_LIMIT]', fallback_text='Host fallback.', reason_code='round_limit')
+    assert len(sends) == 1
+    if not collision or source == 'fresh':
+        assert text == (draft if source == 'fresh' else 'Host fallback.')
+    evidence = returned['forced_completion_request']
+    assert evidence['status'] == ('selected' if source == 'fresh' else 'refused')
+    if source == 'old':
+        assert returned['forced_acceptance_subject']['applied'] is False

@@ -177,18 +177,14 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     """docs/DESIGN.md §3 "Controls and editable choices" + "List editors": in setup the per-row owner switch is
     the shared `.ui-checkbox`, a draft its Finish writes; in Settings it is the shared `.ui-switch` and writes at
     once, but only as one entry of the roster through the row helper (`writeEntry`) and the checker's adapter:
-    the module itself posts no settings. A switched-off card is never dimmed."""
+    the module itself posts no settings. A switched-off card is never dimmed (its computed opacity is read in
+    tests/test_subagent_card_quiet_browser.py; where the switch is drawn, tests/test_design_system_css_static.py)."""
     editor = _read(MODULES / "subagents_settings.js")
     # The Node consumers cover the markup and the written bodies (subagents_settings.test.js, agents_settings.test.js).
-    # Keep the separate one-writer and stylesheet boundaries here.
+    # Keep the separate one-writer boundary here.
     assert "saveSettings" not in editor and "fetch(" not in editor and "/api/settings" not in editor
     assert "await writeEntry(KEY, id, change," in editor
     assert "checker: (input) => saveAgentSettings(input, edit, dependencies)" in editor
     adapter = _read(MODULES / "agent_computer_field.js")
     assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"
-    for shell in ("settings.css", "onboarding.css"):
-        sheet = _read(ROOT / "web" / shell)
-        assert ".available-subagent-enable {" in sheet, shell
-        assert "opacity" not in sheet[sheet.index(".available-subagent-enable {"):
-                                      sheet.index(".available-subagent-enable {") + 240], shell

@@ -37,6 +37,22 @@ def quote_in(quote: str, source: QuoteSource) -> bool:
     return bool(plain.strip()) and plain in _EMPHASIS.sub("", source)
 
 
+def separate_quote_spans(first: str, second: str, source: str) -> bool:
+    """Whether each excerpt identifies a single span and those spans do not overlap."""
+    if not all(isinstance(value, str) for value in (first, second, source)):
+        return False
+    body = _EMPHASIS.sub("", source)
+    spans = []
+    for quote in (first, second):
+        plain = _EMPHASIS.sub("", quote)
+        start = body.find(plain)
+        if not plain.strip() or start < 0 or body.find(plain, start + 1) >= 0:
+            return False
+        spans.append((start, start + len(plain)))
+    left, right = sorted(spans)
+    return left[1] <= right[0]
+
+
 def quote_refusal(quotes: Any, resolver: Optional[QuoteResolver]) -> Optional[Tuple[str, str]]:
     """``(reason, detail)`` for the first quote that is not the words of the row at its address
     (``quote_in``) spoken by the named class, or None when every quote is.

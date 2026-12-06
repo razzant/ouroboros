@@ -392,8 +392,21 @@ def fetch_provider_endpoints(
     return endpoints_probe_ok, ep_names, probe_names, limits
 
 
+def state_export_has_cleanup_failure(state_export: Any) -> bool:
+    """True when a manager ``state_export`` receipt reports an unconfirmed stop or clone residue."""
+    return (
+        isinstance(state_export, Mapping)
+        and state_export.get("ok") is False
+        and (
+            str(state_export.get("status") or "") in {"stop_unconfirmed", "clone_cleanup_errors"}
+            or bool(state_export.get("clone_cleanup_failures"))
+            or int(state_export.get("still_active") or 0) > 0
+        )
+    )
+
+
 def prune_workspace_src_vul(workspace_dir: Any) -> bool:
-    """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
+    """Best-effort pruning of reproducible ``src-vul/`` (automatic on zero-send exits, opt-in after terminal reap)."""
     import pathlib
     import shutil
     import stat

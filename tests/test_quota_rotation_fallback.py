@@ -226,15 +226,59 @@ def test_after_the_fallback_fails_the_owner_wait_opens_from_the_retained_refusal
     assert len(gateway.accepted_operations) == 2
 
 
-def test_a_fallback_answer_leaves_no_owner_question_and_no_refusal(main_call, one_fallback, monkeypatch):
+@pytest.mark.parametrize("include_switch", [pytest.param(True, id="with-switch"), pytest.param(False, id="without-switch")])
+def test_a_fallback_answer_leaves_no_owner_question_and_no_refusal(main_call, one_fallback, monkeypatch, include_switch):
+    from ouroboros import loop_model_call
+    from ouroboros.primary_route_observation import _payment_basis
+
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
     gateway.results, gateway.dispatch = [_pool_quota()], ["not_started"]
     api_calls = _api_fallback(ctx, monkeypatch, answer=True)
+    ceiling, measure, answering = loop_model_call._fit_route_tool_ceiling, loop._measure_round_main_fit, ctx.llm._chat_remote
+    inputs, measurements = [], []
+
+    def choose_schemas(call):
+        changed = ceiling(call)
+        if call.fallback_is_primary is False and not include_switch:
+            call.tool_schemas = [s for s in call.tool_schemas if s["function"]["name"] != "switch_model"]
+        return changed
+
+    def snapshot(rows, schemas):
+        return ([str(row.get("content")) for row in rows], {s["function"]["name"] for s in schemas or ()})
+
+    def measured(call, **options):
+        result = measure(call, **options)
+        if call.fallback_is_primary is False:
+            measurements.append(snapshot(call.messages, call.tool_schemas))
+        return result
+
+    def observe(target, messages, schemas, *args, **kwargs):
+        if target["provider"] != "claudexor":
+            inputs.append(snapshot(messages, schemas))
+        return answering(target, messages, schemas, *args, **kwargs)
+
+    monkeypatch.setattr(loop_model_call, "_fit_route_tool_ceiling", choose_schemas)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", measured)
+    monkeypatch.setattr(ctx.llm, "_chat_remote", observe)
     monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", lambda *_a, **_kw: pytest.fail("no owner question"))
     text, usage, _trace = _run(ctx, tools, events)
     assert text == "Finished by the fallback" and api_calls == ["openai"]
     assert not _waits(events) and RESOURCE_REFUSAL_KEY not in usage and len(gateway.accepted_operations) == 1
+    # After a quota refusal too, the alternate's one request names its role, the primary and each binding's payment
+    # basis (#3169); no route facts of an acceptance precede its answer.
+    [(sent, names)] = inputs
+    [trial] = [row for row in sent if "[Fallback route]" in row]
+    measured_rows, measured_names = measurements[-1]
+    assert [row for row in measured_rows if "[Fallback route]" in row] == [trial] and measured_names == names
+    assert ("switch_model" in names) is include_switch
+    for request in ('switch_model(primary="return")', 'switch_model(primary="wait")', "whether it accepted the request"):
+        assert (request in trial) is include_switch
+    assert "the host selected" in trial.lower() and "you are" not in trial.lower()
+    assert f"{FALLBACK} as the fallback (role fallback:0)" in trial and f"primary then was {MODEL}" in trial
+    assert (f"The primary's payment: {_payment_basis(MODEL, False)}. "
+            f"The selected route's payment: {_payment_basis(FALLBACK, False)}.") in trial
+    assert not any("[ROUTE FACTS]" in row for row in sent)
 
 
 def test_an_eligible_unknown_fallback_outcome_still_opens_the_primary_refusal_wait(main_call, one_fallback, monkeypatch):
@@ -431,6 +475,57 @@ def test_ordinary_task_keeps_intermediate_fallback_quota_for_owner_wait(main_cal
     assert tools._ctx.active_model == "openai::one"
     assert rebounds[-1] == "account-b"
     assert RESOURCE_REFUSAL_KEY not in usage
+
+
+@pytest.mark.parametrize("acting_rejected_field", [True, False], ids=["primary-field", "fallback-field"])
+def test_received_field_refusal_stays_with_its_attempt_after_failed_deferred_trial(
+        main_call, monkeypatch, acting_rejected_field):
+    """All failures come from the ordinary Claudexor adapter and attempt ledger, not synthetic host failure rows."""
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _loop_tools(ctx, owner)
+    spare = "spare-model"
+    alternate = "claudexor::codex=" + spare
+    tail = "claudexor::codex=unused-model"
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{alternate},{tail}")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    # The next candidate cools down after the engine's pool verdict. The first spare therefore defers
+    # its wait during the walk and is tried once more only after the deferred decision below.
+    monkeypatch.setattr(fallback_cooldown, "is_cooling_down",
+                        lambda model, *_: model == tail and len(gateway.accepted_operations) >= 2)
+    monkeypatch.setattr(owner, "wait", lambda *_a, **_kw: pytest.fail("unexpected inline resource wait"))
+    asked = []
+    monkeypatch.setattr(model_wait.ResourceDeferral, "ask_owner",
+                        lambda refusal, _waiter: asked.append((refusal.role, refusal.fact["model"],
+                                                              refusal.fact["reason"], len(gateway.accepted_operations))) or {})
+    sentinel = "Finished on the acting route"
+
+    def refused(route, named):
+        return result(outcome="failed", route=route, problem={"code": "invalid_request", "retryable": False,
+            "message": "The request option was rejected.", "context": {"httpStatus": 400,
+                **({"vendorCode": "invalid_value", "parameter": "max_output_tokens"} if named else {})}})
+
+    gateway.results = [refused(ROUTE, acting_rejected_field), _pool_quota(),
+                       refused({**ROUTE, "model": spare}, not acting_rejected_field), _final(sentinel)]
+    gateway.dispatch = ["response_received", "not_started", "response_received", "response_received"]
+    text, usage, trace = _run(ctx, tools, events)
+    assert asked == [("fallback:0", alternate, "quota", 2)]
+    assert [p["model"] for p, _key in gateway.uploads] == [ROUTE["model"], spare, spare] + (
+        [] if acting_rejected_field else [ROUTE["model"]])
+    # The first trip to the spare was a pool verdict, not a generation. The wait
+    # was followed by a real second operation with its own received refusal.
+    acting, trial = [row for row in usage["llm_call_refs"] if row.get("failure_code") == "bad_request"]
+    assert (acting["model"], trial["model"]) == (MODEL, alternate)
+    assert all(row["attempt_end_known"] is True for row in (acting, trial))
+    assert acting["physical_attempt_id"] != trial["physical_attempt_id"]
+    assert all("refused_output_limit" not in row for row in (acting, trial))  # absent from the native wire
+    assert (acting if acting_rejected_field else trial)["request_parameter_code"] == "invalid_value"
+    assert "request_parameter_code" not in (trial if acting_rejected_field else acting)
+    if acting_rejected_field:
+        assert usage["_acting_route_failure"]["physical_attempt_id"] == acting["physical_attempt_id"]
+        assert usage["_last_llm_failure"]["physical_attempt_id"] == trial["physical_attempt_id"]
+        assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    else:
+        assert text == sentinel and trace["forced_finalization"]["source"] == "model"
 
 
 def _two_route_walk(ctx, owner, monkeypatch, overrides=None):

@@ -9,7 +9,7 @@ import contextvars
 import datetime
 import logging
 from dataclasses import InitVar, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Literal, Optional, Tuple, TypedDict
 
 if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
@@ -46,7 +46,11 @@ class PhysicalAttemptContext:
     no_memory_tokens: Optional[int] = None
     # What this request did to its route's cached start, read from the host's own earlier sends on that route
     # (``transcript_prefix.attempt_prefix_fact``): never the provider's verdict, which is the row's measured counts.
-    # None on rows written before it existed and on sends without a Main candidate.
+    # Its ``sent`` is how a send with cache breakpoints laid that start out (``llm_attempt._sent_start``), on each send
+    # with a context: a task loop's, a helper task's too, and a call outside a loop on a route whose window is known,
+    # whose helper context (``view_kind`` "helper") then holds ``sent`` alone. None on rows written before it existed,
+    # on a send without a context (a native subscription lane, a Settings test, an unknown window) and on one with
+    # neither a fact nor a mark.
     prefix: Optional[dict] = field(default=None, compare=False)
     # The capture's prompt-file witness (``ContextCore.base_prompt_source``), unverified until the send seam matches
     # it against the leading system content (``model_send_seal``). Carried beside the record, never in it: it is no
@@ -67,13 +71,18 @@ class PhysicalAttemptContext:
     bible_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
     assembly_witnesses: InitVar[tuple] = ()
     contribution_input: InitVar[Optional[tuple]] = None
+    planned_api_surface: InitVar[str] = ""  # the direct OpenAI fit, not a transport override or ledger field
+    # The opaque binding of the physical target this request resolved (``context_window.bound_target_scope``; on
+    # Claudexor the answer's row it rests on, ``llm_substitution.sought_continuation``), set where the request is built:
+    # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
+    recipient: InitVar[str] = ""
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple]) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -95,10 +104,22 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "assembly_witnesses", assembly_witnesses)
         if contribution_input is not None:
             object.__setattr__(self, "contribution_input", contribution_input)
+        if planned_api_surface:
+            object.__setattr__(self, "planned_api_surface", planned_api_surface)
+        if recipient:
+            object.__setattr__(self, "recipient", recipient)
 
 
-def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:
-    return replace(context, dispatch_account=account) if context is not None and account else context
+def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,
+                          recipient: str = "") -> Optional[PhysicalAttemptContext]:
+    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved."""
+    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {})}
+    return replace(context, **named) if context is not None and named else context
+
+
+def with_sent_start(context: Optional[PhysicalAttemptContext], sent: dict) -> Optional[PhysicalAttemptContext]:
+    """``context`` whose ``prefix`` also says how this send's beginning went out; as it is without a breakpoint."""
+    return replace(context, prefix={**(context.prefix or {}), "sent": sent}) if context is not None and sent else context
 
 
 _WIRE_ADMISSION = contextvars.ContextVar("physical_wire_admission", default=None)
@@ -137,6 +158,13 @@ def shown_mode(rendered_mode: str) -> Tuple[str, str]:
     on every new send; whether the window took the Map to its parts is the view's own receipt
     (``host_sections_addressed``). Rows written before that say ``whole`` or ``maps`` and stay readable."""
     return rendered_mode, "body_map"
+
+
+def shown_fields(rendered_mode: str) -> Dict[str, str]:
+    """``shown_mode`` as a context-fit checkpoint's ``effective_mode`` and ``books`` fields (``loop_model_call``,
+    ``loop_round_limits``)."""
+    effective, books = shown_mode(str(rendered_mode))
+    return {"effective_mode": effective, "books": books}
 
 
 class ContextAttemptObservation(TypedDict, total=False):

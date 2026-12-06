@@ -266,7 +266,8 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     assert level.locator(f'[data-setting-row="{KEY}"] [data-setting-control]').is_checked()
     assert level.locator("[data-entry-id]").count() == len(LOOK)
     assert level.locator(".agents-card-title").nth(0).inner_text().strip() == f"{len(LOOK)} agents"
-    assert [chip.inner_text().strip() for chip in level.locator("[data-agents-filter]").all()][:3] == [
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert [" ".join(chip.inner_text().split()) for chip in level.locator("[data-agents-filter]").all()][:3] == [
         f"All {len(LOOK)}", "Reviewers 5", "Off 2"]
     head = level.locator('[data-entry-id="a02"]')
     assert head.locator(".ui-row-title").inner_text().split() == ["gpt-test/xhigh", "Reviewer"]

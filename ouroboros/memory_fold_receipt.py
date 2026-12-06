@@ -69,18 +69,18 @@ def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[
     return "; ".join(parts)
 
 
-def _row_words(row: Mapping[str, Any]) -> Optional[int]:
+def _row_words(row: Mapping[str, Any], *, root: Any = None) -> Optional[int]:
     """A read row's own words in tokens as its reader shows them (``dialogue_provenance.render_row_text``, the one
     home of a row's text: a program's note is its body); a row that holds no body at all: its recorded size, else None."""
     from ouroboros.dialogue_provenance import render_row_text
 
-    text = render_row_text(row)
+    text = render_row_text(row, root=root)
     if text or "text" in row:  # a row read whole that has no words is zero tokens, not an unread size
         return floor.view_tokens(text)
     return floor.tokens_of(int(row["text_chars"])) if isinstance(row.get("text_chars"), int) else None
 
 
-def page_lines(record: Mapping[str, Any], rows: Iterable[Any]) -> List[str]:
+def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> List[str]:
     """A page: the rows and notes its committed covers hold, by room; the distinct works among the rows read (by
     ``root_task_id or task_id``); its own size beside its rows' own words, from the ``(address, row, position)`` the
     write read (no read of its own; a notes-only page has none)."""
@@ -89,7 +89,7 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any]) -> List[str]:
     shas = [str(sha) for sha in covers["rows"] if not str(sha).startswith("note:")]
     works = {str(row.get("root_task_id") or row.get("task_id")) for _a, row, _p in rows
              if row.get("root_task_id") or row.get("task_id")}
-    read = {str(a["row_sha256"]): (None, _row_words(row)) for a, row, _p in rows} if shas else None
+    read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
             _own_size(record, "row", read)]

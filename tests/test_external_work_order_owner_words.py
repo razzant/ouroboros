@@ -12,6 +12,7 @@ Every rule is checked in both directions.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 
@@ -291,9 +292,13 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
     file = {"upload": "u1", "name": "quota.png", "mime": "image/png", "kind": "image", "size": 1234, "sha256": "ab" * 32}
     ds.append(tmp_path, "chat", {"chat_id": room, "direction": "in", "ts": "2026-10-04T05:50:00+00:00",
                                  "text": "See the file", "client_message_id": "msg-f", "attachments": [file]})
-    body = launched  # a compiled start: the canonical order is the prompt; no live assignment block rides with it
+    from ouroboros.subagent_work_order import work_order_versions
+
+    evidence = {}
+    assert next(work_order_versions(record, start_rows=evidence))[1] == launched
+    other_start = copy.deepcopy(evidence)  # a start's own copy: its tail adds what it prints
     plain = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path))
-    with_tail = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_body=body)
+    with_tail = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=evidence)
     tail = with_tail[len(plain):]
     assert with_tail.startswith(plain) and tail.startswith("\n\n" + SESSION_HEADING) and tail.endswith(START_TAIL_FACT)
     assert "A later room row" in tail and "See the file" in tail and "quota.png (image/png, 1234 bytes)" in tail
@@ -301,15 +306,16 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
     assert sibling not in tail and ASKED not in tail and LATER not in tail  # the body holds these: never twice
     with monkeypatch.context() as room_down:  # an unreadable room: the rows that could be read ride, the gap is named
         room_down.setattr(chat_chain, "room_rows", lambda *_a, **_k: (_ for _ in ()).throw(OSError("store down")))
-        gapped = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_body=body)
+        gapped = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=other_start)
     assert gapped.endswith(f"[Host fact: my human's rows of room {room} could not be read here (OSError); "
                            f"chat_history reads that room.]\n\n{START_TAIL_FACT}") and f"\n{LATEST}\n" in gapped
     assert "A later room row" not in gapped and "could not be read" not in with_tail
-    assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_body=None) == plain
+    assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=None) == plain
     assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path),
-                                   start_body=body + tail) == plain  # every row held: no tail
-    direct = body + "\n" + assignment_instructions(nanny)  # a direct start's instructions render the live set
-    assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_body=direct) == plain
+                                   start_owner_rows=evidence) == plain  # every row held: no tail
+    direct = {}
+    assignment_instructions(nanny, start_rows=direct)  # a direct start's instructions render the live set
+    assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=direct) == plain
 
 
 def test_a_session_start_carries_the_marks_in_force_and_the_outline_outside_the_work_order(tmp_path, monkeypatch):
@@ -670,6 +676,35 @@ def named_session(tmp_path, monkeypatch):
     return engine, revisions, scheduled, dispatch
 
 
+@pytest.mark.parametrize("delivery", ["direct", "full", "partial"])
+def test_fresh_start_uses_only_the_versions_in_host_composed_blocks(tmp_path, monkeypatch, named_session, delivery):
+    from ouroboros import owner_words as ow
+    from ouroboros.subagent_bootstrap import _prepare_actor_first_bootstrap
+    from ouroboros.subagent_runtime import delegate_start_entry, exact_start
+
+    engine, _revisions, scheduled, dispatch = named_session
+    words = "Count the lanterns.\n\nEXPECTED OUTPUT\nKeep the third line."
+    row = ow._row(words, source="origin_message", carrier="origin", ts="2026-11-21T10:00:00Z", ref="chat 1 / lamp")
+    monkeypatch.setattr(ow, "work_words", lambda _ctx: ([row], "", []))
+    session = scheduled()
+    session["metadata"][ow.FIELD] = [row]
+    nanny = _child(tmp_path, session)
+    _prepare_actor_first_bootstrap(nanny, session, dispatch)
+    brief = f"Plan the report.\n\n{ow.words_stamp(row)}\nCount the lanterns.\n\nEXPECTED OUTPUT\nSummary."
+    if delivery == "direct":
+        result = delegate_start_entry(nanny, brief, subagent_id="session-builder", access="readonly")
+    elif delivery == "full":
+        result = delegate_start_entry(nanny, brief)
+    else:
+        frozen = nanny._configured_actor_bootstrap
+        result = exact_start(nanny, brief, {"snapshot": frozen["snapshot"], "compiled_work_order": True,
+                                           "work_order_fingerprint": frozen["work_order_fingerprint"],
+                                           "work_order_source_request": {"coverage": "partial"}})
+    assert json.loads(result.text)["status"] == "started", result.text
+    [request] = engine.requests
+    assert (request["prompt"] + "\n" + request["instructions"]).count(words) == 1
+
+
 def test_initial_session_carries_named_notes_whole_and_losing_a_note_leaves_a_gap(tmp_path, monkeypatch, named_session):
     """Exercise the automatic scheduled leaf, not only the references renderer."""
     from ouroboros import delegate_custody as custody, held_notes, memory_view_events
@@ -804,6 +839,104 @@ def test_scheduled_notes_reach_the_first_physical_start_after_unrun_refusal(
     assert first.get("named_notes") == {"sent": sent}
     assert invocation["named_notes"] == first["named_notes"]
 
+
+@pytest.mark.parametrize("state, expected_reason", [
+    ("manual", ""), ("unissued", ""), ("identical", ""), ("mismatch", "source_digest_mismatch"),
+    ("unreadable", "source_identity_unverifiable"), ("ambiguous", "source_identity_unverifiable"),
+    ("incomplete", "source_identity_unverifiable"),
+])
+def test_a_manual_start_serves_the_brief_its_saved_fingerprint_proves(tmp_path, monkeypatch, state, expected_reason):
+    """Read an archived tea form and custody facts; no submission or session is executed."""
+    from ouroboros.delegate_custody import RunCustody
+
+    actor = {"selected_subagent_id": "tea-reader", "config_fingerprint": "tea-config"}
+    record = {**SNAPSHOT_TASK, "configured_subagent": {**actor, "route": {"kind": "agent_session"}},
+              ow.FIELD: [{"source": "owner_mailbox", "text": "Green tea",
+                          "answer_input": {"submitted_values": {"tea": "Green tea"}}}]}
+    old_section = (f"{LAUNCHED_HEADING}\n{LAUNCHED_FRAME}\n"
+                   "[owner · owner_mailbox]\nGreen tea\n"
+                   '[Host record: submitted fields (JSON): {"tea": "Green tea"}]')
+    historical = SNAPSHOT_TEXT.replace("\n\nEXPECTED OUTPUT", f"\n\n{old_section}\n\nEXPECTED OUTPUT", 1)
+    if state == "identical":
+        # Keep this a pre-change scheduling record; without form rows both renderers produce the same bytes.
+        del record[ow.FIELD]
+        historical = SNAPSHOT_TEXT
+    current = compile_external_work_order(record)
+    if state == "identical":
+        from ouroboros.subagent_work_order import work_order_versions
+
+        assert list(work_order_versions(record)) == [(SNAPSHOT_SHA, SNAPSHOT_TEXT)] * 2
+        assert current == historical
+    else:
+        assert current != historical and "independently entered fields: not recorded" in current
+    saved, newer = (hashlib.sha256(text.encode("utf-8")).hexdigest() for text in (historical, current))
+    independent = hashlib.sha256(b"List the herbal teas on the menu.").hexdigest()
+
+    def snapshot(_root, task_id):
+        assert task_id == record["id"]
+        if state == "unreadable":
+            raise OSError("custody unavailable")
+        candidates = {"manual": (independent, saved, saved), "unissued": (), "identical": (independent,),
+                      "mismatch": (independent,), "ambiguous": (saved, newer), "incomplete": ("",)}[state]
+        runs = {str(index): RunCustody(run_id=str(index), task_id=task_id,
+                                      work_order_fingerprint=digest, **actor)
+                for index, digest in enumerate(candidates)}
+        pending = [{**actor, "continuation_of": "earlier-tea-run", "work_order_fingerprint": newer}]
+        return {"runs": runs, "pending": pending}
+
+    monkeypatch.setattr("ouroboros.delegate_custody_current.task_snapshot", snapshot)
+    projected, reason = work_order_source_projection(record, 0, max(len(historical), len(current)),
+                                                    identity_drive=tmp_path)
+    assert reason == expected_reason
+    if state in ("manual", "unissued", "identical"):
+        assert projected["text"] == (historical if state == "manual" else current)
+        assert projected["complete_sha256"] == (saved if state == "manual" else newer)
+    else:
+        assert projected is None
+
+
+def test_markerless_initial_receipt_accepts_the_distinct_legacy_form_fingerprint(tmp_path, monkeypatch):
+    """Observe historical invocation metadata without starting or replaying a session."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_bootstrap_identity as identity
+    from ouroboros import delegate_custody_current, delegate_invocation
+    from ouroboros.subagent_work_order import work_order_versions
+
+    actor = {"selected_subagent_id": "tea-reader", "config_fingerprint": "tea-config"}
+    record = {**SNAPSHOT_TASK, "configured_subagent": {**actor, "route": {"kind": "agent_session"}},
+              ow.FIELD: [{"source": "owner_mailbox", "text": "Green tea",
+                          "answer_input": {"submitted_values": {"tea": "Green tea"}}}]}
+    (current, _), (historical, _) = work_order_versions(record)
+    assert current != historical
+    bootstrap = {**actor, "work_order_fingerprint": current, "legacy_work_order_fingerprint": historical,
+                 "exact_start_pending": True}
+    task_id = record["id"]
+    ctx = SimpleNamespace(task_id=task_id, drive_root=tmp_path, budget_drive_root=str(tmp_path))
+    invocation_id = "archived-tea-invocation"
+    pending = {**actor, "invocation_id": invocation_id, "work_order_fingerprint": historical}
+    assert identity.read_identity(tmp_path, task_id) == {}
+    monkeypatch.setattr(identity.custody, "actor_decision_lock", lambda *_a: nullcontext())
+    monkeypatch.setattr(identity.custody, "custody_log_unreadable", lambda _drive: False)
+
+    def task_snapshot(drive, selected_task):
+        assert (drive, selected_task) == (tmp_path, task_id)
+        return {"runs": {}, "pending": [pending]}
+
+    def invocation_snapshot(drive, ids):
+        assert (drive, ids) == (tmp_path, [invocation_id])
+        return {invocation_id: ({"state": "pending"}, {})}
+
+    monkeypatch.setattr(delegate_custody_current, "task_snapshot", task_snapshot)
+    monkeypatch.setattr(delegate_invocation, "snapshot", invocation_snapshot)
+    assert identity.initial_receipt(ctx, bootstrap) == {
+        "status": "initial_invocation_recorded", "invocation_id": invocation_id,
+        "invocation_state": "pending", "run_id": "", "physical_start": "not_repeated",
+        "retry_of": invocation_id,
+    }
+    assert bootstrap["initial_invocation_id"] == invocation_id and not bootstrap["exact_start_pending"]
+    assert identity.read_identity(tmp_path, task_id) == {}
 
 @pytest.mark.parametrize("restored", [False, True], ids=["live", "restored"])
 @pytest.mark.parametrize("continuation", ["no-continuation", "continued", "pending-continuation"])
@@ -1379,3 +1512,29 @@ def test_a_work_order_frozen_before_typed_stamps_keeps_its_hash_and_new_ones_kee
     assert f"[{UNKINDED_STAMP} · owner_mailbox of task root · msg mail-unk]\nUnkinded follow-up" in rendered
     assert f"[{CLOSED_STAMP} · owner_mailbox of task root · msg mail-closed]\nQuestion closed by the owner without an answer." in rendered
     assert f"[owner · owner_mailbox of task root · msg mail-1]\n{LATER}" in rendered
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_readers_own_rendering_facts_never_reach_another_tasks_frozen_order(tmp_path, nested):
+    """An order recorded before copies shared a body holds each whole, the message my human replied to included: a reader
+    scheduled with today's facts reads those bytes back, and its digest still names them."""
+    from types import SimpleNamespace
+
+    from ouroboros.subagent_work_order import FORM_AUTHORSHIP_FACT, WORK_ORDER_PROJECTION
+    from ouroboros.task_results import write_task_result
+
+    said = {"text": ASKED, "source": "initial_user", "carrier": "origin", "task_id": "root", "ts": "2026-10-04T05:00:00+00:00",
+            "ref": "chat 1 / opening", "row_sha256": "a" * 64}
+    fields = {ow.FIELD: [said, {"text": ASKED, "source": ow.REPLY_TARGET, "carrier": "origin", "task_id": "root", "ts": "",
+                                "ref": f"row:1@{said['ts']}#{'a' * 12}", "author": "User"}], ow.ROOM_FIELD: []}
+    today = {TYPED_STAMPS_FACT: True, FORM_AUTHORSHIP_FACT: True, WORK_ORDER_PROJECTION: True}
+    frozen = compile_external_work_order({**SNAPSHOT_TASK, "metadata": fields})
+    assert frozen.count(ASKED) == 2 and compile_external_work_order({**SNAPSHOT_TASK, "metadata": {**fields, **today}}).count(ASKED) == 1
+    write_task_result(tmp_path, "kid1", "running", parent_task_id="root", root_task_id="root", **fields, **{
+        key: SNAPSHOT_TASK[key] for key in ("objective", "context", "expected_output", "constraints", "task_contract")})
+    request = {"complete_sha256": hashlib.sha256(frozen.encode("utf-8")).hexdigest(), "complete_chars": len(frozen),
+               "source": {"kind": "task_result", "task_id": "kid1", "tool": "get_task_result", "projection": "canonical_work_order",
+                          "arguments": {"task_id": "kid1", "include_authority": True, "include_work_order_source": True}}}
+    reader = SimpleNamespace(task_id="parent-new", task_metadata={"metadata": today} if nested else today, task_contract={},
+                             drive_root=tmp_path, budget_drive_root=tmp_path)
+    assert canonical_work_order_source(reader, request) == (frozen, "")

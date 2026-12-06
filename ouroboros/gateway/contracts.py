@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -57,9 +57,12 @@ from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-expo
     UpdateDescriptionLatestResponse, UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan,
     UpdatePreflightRequest, UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
 )
+from ouroboros.gateway.local_model_contracts import (  # noqa: F401 -- public re-exports
+    LocalModelInstallRequest, LocalModelRuntimeMissingResponse, LocalModelStartRequest, LocalModelStartResponse,
+    LocalModelStatusResponse, LocalModelTestResponse,
+)
 from ouroboros.gateway.management_contracts import (  # noqa: F401 -- public re-exports
-    ClaudexorLoginJobProblem,
-    ExtensionsIndexResponse, LocalModelStatusResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
+    ClaudexorLoginJobProblem, ExtensionsIndexResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
     McpStatusResponse, ModelCatalogResponse, OpenAICompatibleModelsResponse, SkillLifecycleQueueResponse,
 )
 from ouroboros.gateway.schedule_contracts import (  # noqa: F401 -- public re-exports
@@ -124,7 +127,7 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -335,7 +338,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     terminal_time: NotRequired[Dict[str, Any]]  # host-owned occurrence, separate from publication ts
     completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
     completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
-    wake_summary: NotRequired[str]  # a Project root's own closing sentence, for its Main portal
     completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
@@ -625,7 +627,7 @@ class ProjectEntry(TypedDict, total=False):
     no_folder: Dict[str, str]  # {at, by}: the recorded choice to keep no folder, until one is chosen
     pinned: bool  # absent on legacy rows means unpinned; no routing/activity effect
     cognition: ProjectCognition
-    model_choice: ChatModelChoice  # the room's own model for new owner work; a new room copies the Main chat's
+    model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
     provenance: str
     clone_url: str
@@ -656,23 +658,27 @@ class ProjectDeleteResponse(TypedDict):
     folder_untouched: bool
 
 
-class TaskNamedOutbound(TypedDict):
-    """Outbound notice that a project name was coined for a task's card (inline naming of
-    a turn-into-project conversion; direct turns are not named in the background). The
-    client sets the live card's title to ``suggested_name``. Not chat-scoped — carries
-    only ``task_id`` and is a no-op unless a thread already holds that card."""
+class TaskNamedOutbound(WorkTitleField):
+    """Name a card by task ID, even before it mounts. ``title`` carries a Continue's
+    adoption; ``model_coined`` confirms a namer saved this name independently of the closing sentence."""
 
     type: Literal["task_named"]
     task_id: str
     suggested_name: str
+    model_coined: NotRequired[Literal[True]]
 
 
 class ErrorResponse(TypedDict):
-    """A refusal: ``error`` is a sentence; ``code`` or ``reason_code`` types it when present."""
+    """A refusal: ``error`` is a code or sentence; ``code`` or ``reason_code`` types it when present.
+    A Resume ``503`` marked ``resume_refused: true`` is the supervisor's own refusal of that attempt
+    (including ``root_accounting_unavailable``; ``message`` says why; a record may already be written).
+    An unmarked Resume ``503`` is unknown."""
 
     error: str
     code: NotRequired[str]
     reason_code: NotRequired[str]
+    message: NotRequired[str]
+    resume_refused: NotRequired[Literal[True]]
 
 
 class StatusResponse(TypedDict):
@@ -1162,7 +1168,7 @@ class QuestionRoom(TypedDict, total=False):
     also_project_ids: List[str]  # a private Main question: the Project that shows the same row
 
 
-class TaskDetailResponse(TypedDict, total=False):
+class TaskDetailResponse(CompletionLineFields, total=False):
     """Open ``GET /api/tasks/{task_id}`` result: stored keys pass through beside typed projections."""
 
     artifacts: List[Dict[str, Any]]  # Open result rows; a nested file carries additive ``relpath``. measured: false identifies a stat-only listing, not a verified capture; size is bytes.
@@ -1392,17 +1398,18 @@ class LogTailResponse(TypedDict, total=False):
 
 
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Open setup-settings payload plus subscription declarations, actor draft and starter choices. None is
-    authority: subscriptionsConnected requests a live account read; the server re-proves fresh install."""
+    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
 
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]
     allow_empty_review_pool: bool  # confirms saving agents that leave no review row
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
+    starter_sources: Dict[str, str]  # {ticked id: its item's source_view as shown}; changed: 409, nothing saved
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
     assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
+    propose_models: List[str]  # roles still the wizard's proposal: preview offers only these (omitted: any, []: none, null: invalid); Start leaves such a Light/Fallbacks equal to the access's proposal unsaved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
     recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 
@@ -1547,7 +1554,7 @@ __all__ = [
     "SkillLifecycleQueueResponse",
     "MarketplaceSearchResponse",
     "MarketplaceInstalledResponse",
-    "LocalModelStatusResponse",
+    "LocalModelInstallRequest", "LocalModelStatusResponse",
     "McpStatusResponse",
     "ModelCatalogResponse", "OpenAICompatibleModelsResponse",
     "ProviderTestRequest", "ProviderTestResponse",

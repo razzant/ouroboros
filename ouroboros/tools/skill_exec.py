@@ -737,6 +737,7 @@ def _author_finish_existing_skill_review(
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, build_author_disposition
     from ouroboros.skill_loader import load_review_state, save_review_state
     from ouroboros.skill_review import _run_deterministic_preflight
+    from ouroboros.skill_review_output import saved_skill_review_display
     from ouroboros.tools.review_helpers import cyber_review_authority
 
     cyber = cyber_review_authority()
@@ -793,7 +794,7 @@ def _author_finish_existing_skill_review(
     extension = setup() if extension is None else extension
     if (load_bound_skill(binding) or loaded).enabled:  # on now, and accepted by its author without a passed review: named on the work's card
         note_skill_over_review(ctx, skill_name, review_state.gate_for(current_hash), "author_finish")
-    return {
+    return saved_skill_review_display(drive_root, {
         "skill_name": skill_name,
         "status": review_state.status,
         "content_hash": current_hash,
@@ -809,7 +810,7 @@ def _author_finish_existing_skill_review(
         "review_stale": review_state.is_stale_for(current_hash),
         "review_gate": review_state.gate_for(current_hash),
         **({"author_preflight": preflight_facts} if preflight_facts is not None else {}),
-    }
+    })
 
 
 def _review_attempt_index(drive_root: pathlib.Path, skill_name: str, content_hash: str) -> int:
@@ -903,7 +904,7 @@ def _handle_review_skill(
             skill_name,
             source="tool", reviewers=reviewers, reason=reason or "",
             review_impl=_review_with_optional_rebuttal,
-            requested_record_id=str(requested_record.get("record_id") or "") if continue_seats is not None else None,
+            requested_reference=requested_record if continue_seats is not None else None,
             _resolved_binding=binding,
         )
     drive_root = binding.state_drive_root
@@ -933,17 +934,17 @@ def _handle_review_skill(
     if payload.get("awaiting_checkpoint"):
         return markdown + "\n\nCheck again after the review starts for its reference."
     if payload.get("job_id") and payload.get("content_hash"):
-        reference = {"content_hash": payload["content_hash"]}
-        if payload.get("record_id"):
-            reference["record_id"] = payload["record_id"]
         # A continuation job collects the original author's record. Its new job ID
         # identifies this lifecycle invocation, while the exact record remains readable.
-        if continue_seats is None or not payload.get("record_id"):
-            reference["job_id"] = payload["job_id"]
+        keys = ("content_hash", "record_id") if continue_seats is not None and payload.get("record_id") else (
+            "job_id", "content_hash", "record_id")
+        reference = {key: payload[key] for key in keys if payload.get(key)}
         markdown += "\n\nReview reference: " + json.dumps(reference, sort_keys=True)
         if payload.get("record_id") and payload.get("continuable_seats"):  # a stopped seat continues only by this choice
             markdown += ("\n\nContinuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats="
                          "[{seat_id, operation_id}])): " + json.dumps(payload["continuable_seats"], sort_keys=True))
+    if gaps := payload.get("continuation_unavailable"):
+        markdown += "\n\nUnavailable stopped seats: " + json.dumps(gaps, sort_keys=True)
     if refusal_code := payload.get("dispatch_refusal_code"):
         return _skill_review_refusal(ctx, refusal_code, markdown)
     return markdown

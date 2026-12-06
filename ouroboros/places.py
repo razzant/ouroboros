@@ -555,9 +555,11 @@ def own_account_event(place: Place, event: Any, accounts: Iterable[OwnerAccount]
             and not writes_as_owner(place, identity, event.account_id, accounts))
 
 
-def wake_matches(place: Place, facts: Iterable[str]) -> tuple[WakeItem, ...]:
+def wake_matches(place: Place, facts: Iterable[str], *, require_bot_opt_in: bool = False) -> tuple[WakeItem, ...]:
+    """A checked kind matches its fact (``any_message`` matches any message) for either author kind.
+    ``from_bot`` is additive for ordinary attention; the opening of a call keeps its explicit bot opt-in."""
     present = set(facts)
-    if FACT_FROM_BOT in present and not any(item.fact == FACT_FROM_BOT for item in place.wakes):
+    if require_bot_opt_in and FACT_FROM_BOT in present and not any(item.fact == FACT_FROM_BOT for item in place.wakes):
         return ()
     return tuple(item for item in place.wakes if item.fact in present or item.fact == FACT_ANY_MESSAGE)
 

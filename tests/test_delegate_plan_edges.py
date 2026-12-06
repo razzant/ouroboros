@@ -121,6 +121,59 @@ def test_readonly_plan_heads_advance_without_patch_duties(plan_setup):
     assert p.start("Stale clarification", continue_from=prior.run_id)["reason"] == REFUSAL_SUPERSEDED
 
 
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled_helper", "direct"])
+def test_a_plan_thread_turn_sends_its_own_clarification_never_the_canonical_order(plan_setup, monkeypatch, compiled):
+    """A configured session's plan turn carries the caller's new note (``_coordination_context``), its own clarification,
+    as its prompt; an implementation with no note sends this turn's access, never the canonical work order again. A
+    direct start's turn sends its own text."""
+    import ouroboros.tools.delegate as delegate
+
+    p = plan_setup
+    prior = ready_plan(p)
+    if compiled:
+        bound = delegate.prepare_delegate_start_actor
+
+        def actor(ctx, drive, **kwargs):
+            found, refusal = bound(ctx, drive, **kwargs)
+            return ({**found, "compiled_work_order": True} if found else found), refusal
+        monkeypatch.setattr(delegate, "prepare_delegate_start_actor", actor)
+    clarification = ("THE CANONICAL WORK ORDER", {"_coordination_context": "Use the second file"}) if compiled else (
+        "Use the second file", {})
+    turn = p.start(clarification[0], continue_from=prior.run_id, mode="plan", **clarification[1])
+    assert turn["status"] == "started", turn
+    path, body, _key = p.engine.calls[-1]
+    assert path.startswith("/v2/threads/") and "Use the second file" in body["prompt"] and "CANONICAL" not in body["prompt"]
+    implemented, _payload = p.finish(turn["run_id"])
+    result = p.start("THE CANONICAL WORK ORDER" if compiled else "Implement it", continue_from=implemented.run_id,
+                     mode="agent", **({"_coordination_context": ""} if compiled else {}))
+    assert result["status"] == "started", result
+    _path, body, _key = p.engine.calls[-1]
+    assert "CANONICAL" not in body["prompt"] and ("Implement it" in body["prompt"]) is not compiled
+
+
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled_helper", "direct"])
+def test_an_empty_plan_clarification_sends_its_own_empty_text_never_the_canonical_order(plan_setup, monkeypatch, compiled):
+    """A plan turn owing nothing new (no note, no rows of my human, no inputs or named notes) sends the caller's own empty
+    text in a configured session as a direct start does; the canonical work order, which the plan thread already holds,
+    is never sent again in its place. The engine judges the empty turn; the host adds no input of its own."""
+    import ouroboros.tools.delegate as delegate
+
+    p = plan_setup
+    prior = ready_plan(p)
+    if compiled:
+        bound = delegate.prepare_delegate_start_actor
+
+        def actor(ctx, drive, **kwargs):
+            found, refusal = bound(ctx, drive, **kwargs)
+            return ({**found, "compiled_work_order": True} if found else found), refusal
+        monkeypatch.setattr(delegate, "prepare_delegate_start_actor", actor)
+    turn = p.start("THE CANONICAL WORK ORDER" if compiled else "", continue_from=prior.run_id, mode="plan",
+                   **({"_coordination_context": ""} if compiled else {}))
+    assert turn["status"] == "started", turn
+    path, body, _key = p.engine.calls[-1]
+    assert path.startswith("/v2/threads/") and path.endswith("/turns") and body["prompt"] == "", body
+
+
 def test_authorization_card_names_the_starter_act_after_durable_record(plan_setup):
     p, frames = plan_setup, []
     p.ctx.emit_progress_fn = lambda text, **meta: frames.append((text, meta))

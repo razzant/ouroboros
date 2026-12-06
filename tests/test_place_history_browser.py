@@ -64,7 +64,7 @@ def test_skills_place_reader_drafts_facts_and_teardown(skills_browser, tmp_path,
         pointer = details.locator('[data-circles-open]')
         pointer.wait_for()
         # The connector's places live in Circles: its sheet counts them and points there, with no list of its own.
-        assert ' '.join(pointer.locator('xpath=..').inner_text().split()) == '2 places · Circles ›'
+        assert ' '.join(pointer.locator('xpath=..').inner_text().split()) == '2 places · Circles'
         assert details.locator('[data-place-open]').count() == 0
         assert details.locator('[data-sheet-action="open_place"]').count() == 0
         # The sections the sheet draws: a slot it keeps hidden until it has something to say (sign-ins) has no box.

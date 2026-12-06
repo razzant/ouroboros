@@ -225,7 +225,9 @@ def test_the_mind_is_told_how_its_own_settings_write_declares_itself(tmp_path, m
     its change read as Ouroboros's, with its task (CLIENT_CONTRACT "Declared settings origin"); the file is kept."""
     from ouroboros import config as cfg
     from ouroboros.tools.registry import ToolRegistry
+    from tests._safety_fixtures import disable_safety
 
+    disable_safety(monkeypatch)
     drive, repo = tmp_path / "drive", tmp_path / "repo"
     drive.mkdir()
     repo.mkdir()

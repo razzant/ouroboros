@@ -21,16 +21,12 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp_client, "_manager", None)
 
 
-def _manager(monkeypatch, *servers):
+def _manager(*servers):
     value = {"MCP_ENABLED": True, "MCP_SERVERS": [
         {"id": server, "enabled": enabled, "url": f"https://{server}.example.test/mcp"} for server, enabled in servers]}
     config.SETTINGS_PATH.write_text(json.dumps(value), encoding="utf-8")
-    from ouroboros.tools import skill_exec
-
-    monkeypatch.setattr(config, "load_settings", lambda: value)
-    monkeypatch.setattr(skill_exec, "load_settings", config.load_settings)
     manager = mcp_client.get_manager()
-    manager.reconfigure(value, settings_mtime_ns=config.SETTINGS_PATH.stat().st_mtime_ns)
+    manager.reconfigure(config.load_settings(strict=True), settings_mtime_ns=config.SETTINGS_PATH.stat().st_mtime_ns)
 
     async def list_tools(cfg, timeout):
         return [{"name": "ping", "input_schema": {"type": "object"}}]
@@ -57,7 +53,7 @@ def _work(tmp_path):
 def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_when_all_is_well(monkeypatch, tmp_path):
     from ouroboros.tools.registry import ToolRegistry
 
-    manager = _manager(monkeypatch, ("demo", True), ("calm", True))
+    manager = _manager(("demo", True), ("calm", True))
     assert breakage.start_notice_rows(_work(tmp_path), []) == []  # all is well: nothing to say
     _call(manager, "demo", TimeoutError("slow"))
     since = json.loads((tmp_path / "state" / "mcp" / "calls" / "server-demo.json").read_text(
@@ -72,6 +68,10 @@ def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_wh
     manager.refresh_server("demo")  # the listing fails too: its provenance row carries both, still one line
     monkeypatch.setattr(mcp_client, "_manager", manager)
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == "demo"
     registry.schemas()
     lines = format_capability_omissions(breakage.start_notice_rows(_work(tmp_path), registry.capability_omissions()))
     demo = [line for line in lines if "demo" in line]
@@ -80,7 +80,7 @@ def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_wh
 
 
 def test_mcp_configuration_facts_join_the_notice(monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True), ("idle", False))
+    manager = _manager(("demo", True), ("idle", False))
     assert breakage.start_notice_rows(_work(tmp_path), []) == [
         {"surface": "mcp", "reason": "configuration", "error": "disabled in Extensions → MCP servers: idle"}]
     manager.reconfigure({"MCP_ENABLED": False, "MCP_SERVERS": [{"id": "demo", "enabled": True,
@@ -124,7 +124,7 @@ def test_a_skill_not_live_or_missing_a_permission_is_dated_and_a_live_one_is_not
 
 def test_a_break_and_a_recovery_reach_a_running_work_as_one_tail_row_each_and_an_unchanged_round_adds_none(
         monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     work = _work(tmp_path)
     assert breakage.start_notice_rows(work, []) == []
     ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=work))
@@ -148,7 +148,7 @@ def test_the_start_notice_row_stays_byte_identical_when_a_fold_rebuilds_the_tool
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_discovery import update_resident_notice
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     schemas = initial_tool_schemas(registry)
@@ -199,7 +199,7 @@ def _relist(manager, error=None):
 
 
 def test_a_failing_listing_does_not_hide_answered_calls_and_each_server_keeps_one_line(monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
     _relist(manager, "the listing timed out")
     work = _work(tmp_path)
@@ -259,7 +259,7 @@ def test_a_lost_skill_binding_and_an_invalid_settings_row_reach_a_running_work_a
         monkeypatch, tmp_path):
     import dataclasses
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     work = _work(tmp_path)
     assert breakage.start_notice_rows(work, []) == []
     monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", lambda **_kw: None)  # keep the edited state
@@ -279,7 +279,7 @@ def test_a_lost_skill_binding_and_an_invalid_settings_row_reach_a_running_work_a
 
 
 def test_an_invalid_settings_row_under_mcp_off_is_off_or_disabled_never_removed(monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", lambda **_kw: None)  # keep the edited state
     work = _work(tmp_path)
     breakage.start_notice_rows(work, [])
@@ -295,7 +295,7 @@ def test_an_invalid_settings_row_under_mcp_off_is_off_or_disabled_never_removed(
 def test_an_unavailable_write_scope_stays_broken_through_an_answered_read_until_the_grant_widens(monkeypatch, tmp_path):
     from ouroboros import mcp_oauth
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     cfg = manager.server_config("demo")
     grant = {"tokens": {"access_token": "a", "scope": "files:read"},
              "sign_in": {"state": "signed_in", "since": "2026-11-22T08:00:00+00:00"}}
@@ -316,7 +316,7 @@ def test_an_unavailable_write_scope_stays_broken_through_an_answered_read_until_
 
 
 def test_a_listing_failure_says_its_reason_and_only_a_changed_reason_reaches_a_running_work(monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     work = _work(tmp_path)
     assert breakage.start_notice_rows(work, []) == []
     _relist(manager, "[Errno 8] nodename nor servname provided")
@@ -353,7 +353,7 @@ def test_an_unreadable_source_is_unknown_not_repaired_and_a_switched_off_or_remo
     assert "- skill desk: no longer reported broken (switched off)" in change
     assert "- skill gone: no longer reported broken (uninstalled)" in change
     assert "- skill tool: no longer reported broken (no longer an extension)" in change
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
     mcp_work = _work(tmp_path)
     breakage.start_notice_rows(mcp_work, [])
@@ -366,7 +366,7 @@ def test_a_resumed_work_hears_what_broke_or_recovered_while_it_was_parked(monkey
     from ouroboros.owner_wait import continuation_state, restore_continuation_state
     from ouroboros.tools.registry import ToolRegistry
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     if change == "recovered":
         _call(manager, "demo", TimeoutError("slow"))
 
@@ -397,7 +397,7 @@ def test_a_resumed_work_hears_what_broke_or_recovered_while_it_was_parked(monkey
 
 def test_main_hears_at_its_next_turn_that_what_it_was_told_broke_recovered_and_another_work_does_not(
         monkeypatch, tmp_path):
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
 
     def turn(task, chat_id=1, depth=0, omissions=()):
@@ -420,11 +420,151 @@ def test_main_hears_at_its_next_turn_that_what_it_was_told_broke_recovered_and_a
     assert _round(second) is None and _round(turn("main-3")[0]) is None
 
 
+_LEDGER = {  # what the ledger publishes after the retry's admission (``usage_accounting.execute_physical_attempt``)
+    "dispatched": [("dispatched", "retry-1", "retry", None)],
+    "admitted_only": [],  # the call ended at its admission: nothing was dispatched
+    "refused_after_admission": [("released", "retry-1", "retry", None)],  # wire, claim, money, Pause or a limit
+    "proven_unsent": [("dispatched", "retry-1", "retry", None), ("released", "retry-1", "retry", None)],
+    "a_helper_dispatched": [("dispatched", "caption-1", "caption", SimpleNamespace(round_id=""))],
+}
+
+
+@pytest.mark.parametrize("case", list(_LEDGER))
+def test_main_keeps_a_held_recovery_row_until_the_ledger_dispatches_a_request_carrying_it(monkeypatch, tmp_path, case):
+    """A size refusal's recovery row (``held``) stays Main's next turn's to hear until the ledger dispatches one of
+    the call's own requests and no release proves it unsent: admission alone, a refusal after it, a proven-unsent
+    send or a helper's send tell Main nothing; once dispatched, the next turn hears nothing twice."""
+    from ouroboros.loop_model_call import _presend_context_fit
+    from ouroboros.physical_attempt_context import dispatched
+
+    manager = _manager(("demo", True))
+    _call(manager, "demo", TimeoutError("slow"))
+    path = tmp_path / "state" / "capability_breakage_main.json"
+
+    def turn(task):
+        work = SimpleNamespace(drive_root=tmp_path, task_metadata={}, current_chat_id=1, task_id=task,
+                               is_direct_chat=True, task_depth=0)
+        return work, breakage.start_notice_rows(work, [])
+
+    first, notice = turn("main-1")
+    assert "calls not answered since" in notice[0]["error"]
+    _call(manager, "demo", ToolResult(status="ok", code="OK", text="pong"))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=first), accumulated_usage={})
+    assert breakage.append_change_row(ctx, held=True) is True  # priced into the refused line, not yet sent
+    assert "no longer reported broken" in ctx.messages[-1]["content"]
+    assert "mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]  # Main's copy: not told yet
+    with _presend_context_fit(ctx, {}) as admit:  # the reduced retry passes its admission...
+        assert admit(SimpleNamespace(physical_context=None, candidate_raw_sha256="retry", prompt_tokens_bounded_estimate=0))
+        assert "mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]  # ...which tells Main nothing
+        for state, attempt, digest, context in _LEDGER[case]:  # ...then the ledger publishes what became of its send
+            dispatched(SimpleNamespace(state=state, attempt_id=attempt, candidate_raw_sha256=digest, physical_context=context))
+    carried = case == "dispatched"
+    assert ("mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]) == (not carried)
+    assert breakage.append_change_row(ctx, held=True) is False and len(ctx.messages) == 1  # one row, one price
+    second, _notice = turn("main-2")
+    told = _round(second)
+    if carried:
+        assert told is None  # carried once: never told twice
+    else:
+        assert "- MCP server demo: no longer reported broken (a call answered at" in told
+    assert _round(turn("main-3")[0]) is None
+
+
+@pytest.mark.parametrize("ending", ["answered", "provider_error", "paused_then_proven_unsent"])
+def test_a_wait_the_owners_pause_abandoned_leaves_main_its_held_row_even_after_dispatch(monkeypatch, tmp_path, ending):
+    """The round's and the forced final's shared seam under the real ledger and a real owner Pause: dispatch, then
+    Pause ends the receiver's wait, then its sender proves the send never started. Main's copy stays as it was (its
+    next turn hears the recovery; a repeat had it been read); a wait that ended without Pause keeps the send
+    carried, answered or of unknown outcome, as before."""
+    import threading
+
+    from ouroboros import model_wait, owner_pause
+    from ouroboros import usage_accounting as ua
+    from ouroboros._usage_wait import receiver_abandonable
+    from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import ProviderNotDispatched
+    from tests._usage_store_testing import attempt_rows_in_start_order
+    from tests.test_pause_model_receiver import _extract, _low_context, _until
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))  # the ledger and fence of test_pause_model_receiver.scope
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
+    monkeypatch.setattr("ouroboros._usage_wait.ABANDON_POLL_SEC", 0.05)
+    write_task_result(tmp_path, "root", "running", root_task_id="root")
+    scope = ua.UsageScope(drive_root=tmp_path, task_id="root", root_task_id="root")
+    manager = _manager(("demo", True))
+    _call(manager, "demo", TimeoutError("slow"))
+    path = tmp_path / "state" / "capability_breakage_main.json"
+
+    def turn(task):
+        work = SimpleNamespace(drive_root=tmp_path, task_metadata={}, current_chat_id=1, task_id=task,
+                               is_direct_chat=True, task_depth=0)
+        breakage.start_notice_rows(work, [])
+        return work
+
+    def kept():  # Main's copy advanced past the break: the held row counts as told
+        return "mcp:demo" not in json.loads(path.read_text(encoding="utf-8"))["facts"]
+
+    first = turn("main-1")
+    _call(manager, "demo", ToolResult(status="ok", code="OK", text="pong"))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=first),
+                          accumulated_usage={"execution_id": "exec"}, round_idx=1)  # _low_context's exec:round:1
+    assert breakage.append_change_row(ctx, held=True) is True and not kept()
+    paused = ending.startswith("paused")
+    sent, release, outcome = threading.Event(), threading.Event(), {}
+    if not paused:
+        release.set()
+
+    def send():
+        sent.set()
+        assert release.wait(10)
+        if ending == "provider_error":
+            raise RuntimeError("provider reset")  # the receiver's own unknown outcome
+        if paused:
+            raise ProviderNotDispatched("the transport proves generation never started")
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    owner = model_wait.TaskModelWait(task={"id": "root", "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                                     worker_slot_held=True)
+    request = ua.AttemptRequest(model="m", provider="test", reservation_usd=.2, physical_context=_low_context())
+
+    def run():
+        try:
+            with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable(), \
+                    breakage.carried_once_dispatched(ctx, messages=ctx.messages):
+                outcome["result"] = ua.execute_physical_attempt(request, send, extractor=_extract)
+        except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
+            outcome["error"] = exc
+        finally:
+            outcome["kept_at_exit"] = kept()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert sent.wait(10)
+        if paused:
+            owner_pause.install_fence(tmp_path, "root", request_id="pause")
+        assert _until(lambda: "kept_at_exit" in outcome, 10)
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert bool(getattr(outcome.get("error"), "receiver_abandoned", False)) is paused
+    if paused:  # the sender's late proof that the paused send never started
+        with pytest.raises(ProviderNotDispatched):
+            outcome["error"].model_sender_future.result(timeout=10)
+        assert attempt_rows_in_start_order(tmp_path)[0]["state"] == "released"
+    assert outcome["kept_at_exit"] is (not paused) and kept() is (not paused)
+    told = _round(turn("main-2"))
+    assert (told is None) is (not paused)
+    if paused:
+        assert "- MCP server demo: no longer reported broken (a call answered at" in told
+
+
 def test_the_owners_primary_chat_is_main_too_and_a_chat_that_is_neither_keeps_no_map(monkeypatch, tmp_path):
     from supervisor import schedule_notes
 
     monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 7)  # the owner's first chat was, say, Telegram
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
 
     def wake(task, chat_id):
@@ -445,7 +585,7 @@ def test_selecting_a_works_tools_again_never_adds_a_second_typed_notice(monkeypa
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     _call(manager, "demo", TimeoutError("slow"))
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     messages = [{"role": "user", "content": "the task"}]
@@ -497,7 +637,7 @@ def test_a_live_calls_record_holds_what_its_adopted_connection_told_beside_its_o
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-test-fixture")
     host.tools.schemas()
     breakage.write_start_notice(host.tools, host.messages)  # the call holds the registry its credential leaves
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     told = getattr(host.ctx, breakage._TOLD)
     starts = [dict(row) for row in host.messages if row.get("_host_context_kind") == breakage.START_KIND]
 
@@ -577,7 +717,7 @@ def test_the_round_appends_the_change_row_before_its_facts(monkeypatch, tmp_path
     from ouroboros import loop_messages
     from ouroboros.loop_model_call import _dispatch_round_model
 
-    manager = _manager(monkeypatch, ("demo", True))
+    manager = _manager(("demo", True))
     work = _work(tmp_path)
     breakage.start_notice_rows(work, [])
     _call(manager, "demo", TimeoutError("slow"))
@@ -602,7 +742,7 @@ def test_a_live_call_hears_what_broke_with_its_next_tool_round_once_in_history_a
     import asyncio
 
     host = host_world.host
-    manager = _manager(monkeypatch, ("demo", True))  # configured and answering after the call was told its start
+    manager = _manager(("demo", True))  # configured and answering after the call was told its start
 
     def round_of(call_id):
         return host.tool_batch([{"id": call_id, "type": "function",

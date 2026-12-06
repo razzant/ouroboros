@@ -196,6 +196,7 @@ def _run_single(tmp_path, execute, tool="run_command"):
         execute_result=lambda name, args: LegacyTextResultAdapter.from_text(
             name, str(execute(name, args))
         ),
+        get_schema_by_name=lambda _name: None,
     )
     return _execute_single_tool(
         tools,

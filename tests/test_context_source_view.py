@@ -141,6 +141,32 @@ def test_reused_call_id_and_identical_text_keep_both_visible_outcomes(tmp_path):
     _assert_exact_restore(tmp_path, messages, request, receipt)
 
 
+@pytest.mark.parametrize("sent", ["sidecar_omitted", "result_shortened"])
+def test_the_bodies_rung_reads_a_shown_unit_by_its_source_never_its_sidecar(tmp_path, sent):
+    """A recorded synthetic result whose turn carried a flat reasoning field (synthetic label M): a send without the
+    field still shows the unit to the bodies rung, which may fold it; a send with a shortened body never does."""
+    from ouroboros.context_source_view import _exposed_units
+    from ouroboros.model_send_seal import replay_field_exposure
+
+    pair = _tool(invocation="recorded-occurrence", facts={"status": "ok", "is_error": False, "exit_code": 0})
+    pair[0]["reasoning_content"] = "Synthetic label M."
+    messages = [*_prefix(), *pair]
+    wire = [{key: value for key, value in row.items() if key not in ("reasoning_content", TOOL_RESULT_RECORD_KEY)}
+            for row in messages]
+    if sent == "result_shortened":
+        wire[-1]["content"] = wire[-1]["content"][:-len("CONSEQUENTIAL-TAIL\r\n")]
+    refs = list(replay_field_exposure(messages, cc._source_atoms(wire)))
+    [unit] = cc.context_units(messages, scope="dialogue")
+    shown = sent == "sidecar_omitted"
+    assert refs == ([{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256, "replay_field": "omitted"}] if shown else [])
+    observation = {"messages": deepcopy(messages), "exposed_units": refs}
+    assert _exposed_units(messages, [unit], observation) == ({unit.unit_id} if shown else set())
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 100_000), rung="bodies",
+                                              observation=observation, drive_root=tmp_path, task_id="source-view")
+    assert receipt.status == ("applied" if shown else "no_eligible")
+    assert any(row.get("role") == "tool" for row in rebuilt) is not shown
+
+
 @pytest.mark.parametrize("change,reason", [("legacy", "record_missing"), ("content", "content_mismatch"),
                                           ("call", "tool_result_mismatch")])
 def test_unbound_outcome_does_not_borrow_a_global_call_id_trace(tmp_path, change, reason):
@@ -595,6 +621,26 @@ def test_body_prefix_stops_at_final_measured_goal_and_checkpoints_once(tmp_path,
     assert receipt.reclaimed_tokens == final_measure(messages) - final_measure(rebuilt)
     assert len(writes) == 1
     _assert_exact_restore(tmp_path, messages, request, receipt)
+
+
+@pytest.mark.parametrize("priced,facts,status,units,reclaimed", [
+    (False, 450, "applied", 4, 1_150), (True, 450, "applied", 3, 1_200), (False, 2_000, "no_measurable_shrink", 0, 0)],
+    ids=["facts-unpriced", "facts-priced", "facts-exceed-the-bodies"])
+def test_a_facts_row_every_candidate_carries_is_paid_once_by_adjacent_bodies_together(
+        tmp_path, priced, facts, status, units, reclaimed):
+    """#4207: fresh facts unpriced in the view before and added to every candidate are paid once by adjacent shown
+    bodies together, never refused body by body (illustrative: 20,000 before, goal 1,000, facts 450, bodies of 400)."""
+    messages = _prefix()
+    for n in range(4):
+        messages += _tool(f"call-{n}", invocation=f"occurrence-{n}", facts={"status": "ok"})
+
+    def final_measure(rows):
+        return 20_000 - 400 * (4 - sum(row.get("role") == "tool" for row in rows)) + (facts if priced or rows is not messages else 0)
+
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1_000), rung="bodies",
+        observation=_observation(messages), measure_candidate=final_measure, drive_root=tmp_path, task_id="source-view")
+    assert receipt.status == status and len(receipt.selected_unit_ids) == units  # none named when nothing applied
+    assert receipt.reclaimed_tokens == reclaimed == final_measure(messages) - final_measure(rebuilt)
 
 
 def test_failed_checkpoint_does_not_publish_any_emergency_view(tmp_path, monkeypatch):

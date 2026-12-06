@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
 
@@ -79,13 +79,10 @@ def _start_echo_door(door_path: pathlib.Path, prefix: bytes) -> Callable[[], Non
     srv.bind(str(door_path))
     os.chmod(door_path, 0o600)
     srv.listen(16)
+    stop_ev = threading.Event()
 
     def _serve() -> None:
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                break
+        while (conn := _accept_until_stopped(srv, stop_ev)) is not None:
             try:
                 conn.sendall(prefix + conn.recv(1024))
             except OSError:
@@ -93,8 +90,34 @@ def _start_echo_door(door_path: pathlib.Path, prefix: bytes) -> Callable[[], Non
             finally:
                 conn.close()
 
-    threading.Thread(target=_serve, daemon=True).start()
-    return srv.close
+    return _stoppable_accept_loop(srv, stop_ev, _serve)
+
+
+def _accept_until_stopped(srv: socket.socket, stop_ev: threading.Event) -> Optional[socket.socket]:
+    """The next connection, or None once stopped: the accept waits in short slices, because closing a listening
+    socket does not wake an ``accept`` blocked in another thread on Linux (the loop would outlive its test)."""
+    srv.settimeout(0.05)
+    while not stop_ev.is_set():
+        try:
+            return srv.accept()[0]
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def _stoppable_accept_loop(srv: socket.socket, stop_ev: threading.Event, serve: Callable[[], None]) -> Callable[[], None]:
+    """Start ``serve`` and return its stop: set, join the accept loop, then close the listener."""
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def _stop() -> None:
+        stop_ev.set()
+        thread.join(timeout=2.0)
+        srv.close()
+
+    return _stop
 
 
 def _exchange_over_uds(sock_path: pathlib.Path, message: bytes, timeout: float = 1.0) -> bytes:
@@ -662,15 +685,10 @@ def _start_custom_door(door_path: pathlib.Path, handler: Callable[[socket.socket
     stop_ev = threading.Event()
 
     def _serve() -> None:
-        while not stop_ev.is_set():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                break
+        while (conn := _accept_until_stopped(srv, stop_ev)) is not None:
             threading.Thread(target=handler, args=(conn,), daemon=True).start()
 
-    threading.Thread(target=_serve, daemon=True).start()
-    return lambda: (stop_ev.set(), srv.close())
+    return _stoppable_accept_loop(srv, stop_ev, _serve)
 
 
 @_POSIX_ONLY
@@ -982,17 +1000,37 @@ def test_ssh_keeps_apostrophe_in_the_remote_socket_path():
         validate_remote_door_dir("/srv/Team:archive/state/peer")
 
 
-def test_ssh_retry_is_bounded_after_many_failures(ssh_stand: Dict[str, Any]) -> None:
-    holder = ssh_stand["make_holder"]()
+@pytest.fixture
+def unstarted_ssh_holder(tmp_path: pathlib.Path) -> PeerSshHolder:
+    """Construct only the holder state; no SSH worker or socket fixture."""
+    return PeerSshHolder(
+        link_id="unit", alias="box", local_dir=tmp_path / "local",
+        remote_door_dir="/srv/letters", next_session=lambda: "000000000001",
+        drive_root=tmp_path, initial_backoff_sec=1.0, max_backoff_sec=3.0,
+    )
+
+
+def test_ssh_retry_is_bounded_after_many_failures(
+    unstarted_ssh_holder: PeerSshHolder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holder = unstarted_ssh_holder
+    retry_at = "2030-01-01T00:00:03+00:00"
+
+    def capped_retry_at(delay: float) -> str:
+        assert delay == 3.0
+        return retry_at
+
+    monkeypatch.setattr(peer_ssh, "_utc_iso_after", capped_retry_at)
     holder.request_stop()
     holder._consecutive_failures = 2000
     holder._wait_after_failure(PeerSshFailure(REASON_SESSION_CLOSED), immediate=False)
-    assert holder.status().consecutive_failures == 2001
-    assert holder.status().next_retry_at is not None
+    snap = holder.status()
+    assert snap.consecutive_failures == 2001
+    assert snap.next_retry_at == retry_at
 
 
-def test_stopped_ssh_kick_returns_without_reentering_status_lock(ssh_stand: Dict[str, Any]) -> None:
-    holder = ssh_stand["make_holder"]()
+def test_stopped_ssh_kick_returns_without_reentering_status_lock(unstarted_ssh_holder: PeerSshHolder) -> None:
+    holder = unstarted_ssh_holder
     holder.request_stop()
     status = holder.status
 

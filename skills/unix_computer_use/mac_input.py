@@ -35,6 +35,9 @@ KEY_CODES = {
     **{f"num-{n}": code for n, code in enumerate((82, 83, 84, 85, 86, 87, 88, 89, 91, 92))},
     **{f"f{n}": code for n, code in enumerate(_FKEYS, 1)},
 }
+# The keypad keys of KEY_CODES, plus the JIS keypad comma (95) no name covers: input_events.js classifies the same
+# set, and paste_chord.js is told it so an ordinary key wins over a keypad key in a named Command chord.
+KEYPAD_CODES = tuple(code for name, code in KEY_CODES.items() if name.startswith("num-")) + (95,)
 # System keys: NX key types of the NSSystemDefined events (subtype 8) a keyboard's media keys send, the names the
 # former helper (cliclick) took for them.
 SYSTEM_KEYS = {"volume-up": 0, "volume-down": 1, "brightness-up": 2, "brightness-down": 3, "mute": 7, "play-pause": 16,
@@ -43,7 +46,7 @@ SYSTEM_KEYS = {"volume-up": 0, "volume-down": 1, "brightness-up": 2, "brightness
 # The one place the refusal's field names live (a later contract may rename them).
 _REFUSAL_FIELD = "refusal"
 _GRANT_PANES = {"accessibility": "Accessibility", "post_events": "Accessibility",
-                "screen_recording": "Screen & System Audio Recording"}
+                "screen_recording": "Screen & System Audio Recording", "automation_system_events": "Automation"}
 # The reasons the native helpers already give a missing grant (macos_native, macos_capture, macos_stream).
 _GRANT_REASONS = {"accessibility_untrusted": "accessibility", "screen_recording_denied": "screen_recording"}
 
@@ -120,11 +123,13 @@ def fit_shell(command: str, timeout: int) -> tuple[str, int]:
 
 
 def permission_refusal(grant: str) -> dict[str, Any]:
-    """The one structured field of a refusal for a missing macOS grant, in the shape the host's other capabilities
-    use: the capability is unavailable, which permission it lacks, that only the owner can repair it and where
-    (System Settings; nothing here asks the system to prompt). ``reason`` beside it stays the string code."""
-    return {_REFUSAL_FIELD: {"capability_unavailable": True, "permission": grant, "repair": "owner",
-                             "where": f"System Settings > Privacy & Security > {_GRANT_PANES[grant]}"}}
+    """Report who can repair a refusal and where. Building this receipt does not prompt. The host keeps at most 200
+    characters of ``where``."""
+    where = f"System Settings > Privacy & Security > {_GRANT_PANES[grant]}"
+    if grant == "automation_system_events":  # the declaration belongs to the signed app, not to the core
+        where += ("; if this app lacks the Automation declaration, only a new signed app build can add it; "
+                  "an ordinary core Update cannot.")
+    return {_REFUSAL_FIELD: {"capability_unavailable": True, "permission": grant, "repair": "owner", "where": where}}
 
 
 def proved(payload: dict[str, Any], permission: str) -> dict[str, Any]:

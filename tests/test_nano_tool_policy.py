@@ -104,11 +104,11 @@ def test_unavailable_unknown_and_missing_meta_are_facts_without_a_grant():
 
 
 def test_catalog_has_every_permitted_name_and_only_purpose_is_bounded():
-    canonical = [_schema("tool_with_a_long_name_" + "x" * 150, "purpose " * 100), _schema("other")]
+    canonical = [_schema("tool_with_a_long_name_" + "x" * 150, "First sentence. " + "More " * 50), _schema("other")]
     before = copy.deepcopy(canonical)
     rows = compact_tool_catalog(canonical, schema_names=["other"])
     assert [row["name"] for row in rows] == list(_names(canonical))
-    assert rows[0]["description_truncated"] is True
+    assert rows[0]["description"] == "First sentence." and rows[0]["description_truncated"] is False
     assert rows[0]["residency"] == "not_loaded"
     assert rows[1]["residency"] == "loaded"
     assert canonical == before
@@ -148,10 +148,18 @@ def test_actual_registry_dynamic_tools_keep_canonical_order_and_permissions(tmp_
     selected = initial_tool_schemas(registry, "nano", ["mcp_example__lookup", name])
     assert _names(selected) == tuple(n for n in _names(full)
                                      if n in NANO_RESIDENT_SCHEMA_NAMES or n in (name, "mcp_example__lookup"))
-    # An unpinned MCP server starts on demand in every mode; a pinned one keeps its schemas (#2332).
-    assert initial_tool_schemas(registry, "max") == [s for s in full if s["function"]["name"] != "mcp_example__lookup"]
+    # Unpinned MCP servers and live extension skills both default to on-demand in Low/Max (#4736).
+    from ouroboros.tool_policy import STANDARD_STANDING_SET
+    assert set(_names(initial_tool_schemas(registry, "max"))) == (STANDARD_STANDING_SET & set(_names(full)))
+    assert name not in _names(initial_tool_schemas(registry, "max"))
+    assert "mcp_example__lookup" not in _names(initial_tool_schemas(registry, "max"))
+    # Pinning MCP via schemas_at_start and pinning the skill via OUROBOROS_STANDING_TOOLS loads both in Low/Max.
     mcp_rows[0]["schemas_at_start"] = True
-    assert initial_tool_schemas(registry, "max") == full
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "weather")
+    pinned_max = _names(initial_tool_schemas(registry, "max"))
+    assert "mcp_example__lookup" in pinned_max and name in pinned_max
+    assert name not in _names(initial_tool_schemas(registry, "nano"))  # Nano keeps its compact seed
+    monkeypatch.delenv("OUROBOROS_STANDING_TOOLS", raising=False)
     mcp_rows[0]["schemas_at_start"] = False
     assert [r["name"] for r in compact_tool_catalog(full, schema_names=_names(selected))] == list(_names(full))
     mcp_rows.append({"name": "mcp_example__later", "description": "Added after startup.", "schema": {"type": "object", "properties": {}}})
@@ -181,18 +189,19 @@ def test_nano_standing_set_is_resident_where_permitted_and_within_its_budget(tmp
 
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     root = initial_tool_schemas(registry, "nano")
-    assert set(_names(root)) == NANO_RESIDENT_SCHEMA_NAMES - {"presence_finish"} and len(root) == 12  # no frozen door
+    assert set(_names(root)) == NANO_RESIDENT_SCHEMA_NAMES - {"presence_finish"} and len(root) == 13  # includes call_tool
     assert tool_schema_tokens(root) <= NANO_RESIDENT_SCHEMA_TOKENS
     assert "memory_read" in _names(root)  # a Nano view is mostly memory_read addresses: its reader is loaded
+    assert "call_tool" in _names(root)
     from ouroboros.memory_floor import memory_read_path
     assert memory_read_path(_names(root)) == ""  # so the floor note names no loader path for it
-    assert not {"send_user_message", "update_scratchpad"} & set(_names(root))  # on demand (enable_tools)
+    assert not {"send_user_message", "update_scratchpad"} & set(_names(root))  # on demand (via call_tool / enable_tools)
     for index, mode in enumerate((LOCAL_READONLY_SUBAGENT_MODE, ACTING_SUBAGENT_MODE)):
         child = ToolRegistry(repo_dir=tmp_path / f"repo{index}", drive_root=tmp_path / f"data{index}")
         child._ctx.task_constraint = TaskConstraint(mode=mode)
         names = set(_names(initial_tool_schemas(child, "nano")))
         permitted = set(_names(child.schemas()))
         assert names == NANO_RESIDENT_SCHEMA_NAMES & permitted and "finish_task" in names
-    # Low and Max are unchanged: the whole permitted envelope.
+    # Low and Max share the exact same 46-tool standing seed.
     assert _names(initial_tool_schemas(registry, "max")) == _names(initial_tool_schemas(registry, "low"))
-    assert len(initial_tool_schemas(registry, "max")) > 3 * len(root)
+    assert len(initial_tool_schemas(registry, "max")) == 46

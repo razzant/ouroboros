@@ -194,6 +194,19 @@ async def api_projects_list(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+async def _new_room_settings() -> dict | JSONResponse:
+    """A new room's one settings read, before anything is made or paid for it (a clone, its naming), or the refusal."""
+    from ouroboros import config
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
+
+    try:
+        return await run_in_threadpool(config.load_settings, strict=True)
+    except SettingsDocumentUnknown:
+        return JSONResponse({"error": "Settings exist but could not be read, so this project was not created and nothing "
+                                      "else was changed. Repair the settings file, then try again.",
+                             "error_code": "settings_unreadable"}, status_code=409)
+
+
 async def api_projects_create(request: Request) -> JSONResponse:
     """POST /api/projects — create a project from one of FOUR sources (v6.59.0):
 
@@ -293,6 +306,9 @@ async def api_projects_create(request: Request) -> JSONResponse:
         _existing = await run_in_threadpool(get_project, drive_root, sanitize_project_id(raw_id), strict=True)
         if _existing and (attach_path or git_url or with_workspace or no_folder):
             return _project_exists()
+        settings = None if _existing else await _new_room_settings()
+        if isinstance(settings, JSONResponse):
+            return settings
 
         working_dir, provenance, clone_url = "", "none", ""
         init_git_skipped: list = []
@@ -334,7 +350,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
         def register() -> JSONResponse:
             """Registration through its broadcast in one worker: a cancelled request leaves no half-recorded room."""
             entry = create_project(drive_root, sanitize_project_id(raw_id), name=name, working_dir=working_dir,
-                                   origin="owner_ui")
+                                   origin="owner_ui", settings=settings)
             if (attach_path or git_url or with_workspace or no_folder) and not entry.get("created"):
                 return _project_exists()  # registered since the check above: an existing row is never re-sourced here
             if not entry["created"]:
@@ -604,6 +620,9 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         project_id, default = conversion_destination(task_id, sanitize_project_id(raw_id), named=bool(supplied_name))
         origin, basis, project_name, reason, owner_text = await run_in_threadpool(
             _prepare_conversion, drive_root, task_id, project_id, supplied_name, default)
+        settings = None if basis.get("project") else await _new_room_settings()
+        if isinstance(settings, JSONResponse):
+            return settings
         refusal = "" if project_name else (reason or "project_name_source_unavailable")
         if owner_text:
             from ouroboros.project_naming import llm_project_name_async
@@ -621,7 +640,7 @@ async def api_project_from_task(request: Request) -> JSONResponse:
             move_task_to_project, drive_root, task_id, project_id, name=project_name, origin=origin, basis=basis,
             running=workers.RUNNING, pending=workers.PENDING, initiated_by="owner",
             automatic_name=not supplied_name, naming_refusal=refusal,
-            adopt_work_room=not supplied_name and default,
+            adopt_work_room=not supplied_name and default, settings=settings,
         )
         if outcome["project"].get("created"):
             await run_in_threadpool(_emit_naming_reason, drive_root, task_id, project_name, reason)

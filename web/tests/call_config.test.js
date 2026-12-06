@@ -14,8 +14,8 @@ async function fixture() {
         fetchJson() { const request = deferred(); requests.push(request); return request.promise; },
         mountCall: () => ({ state: value => states.push(value), destroy: () => destroyed++ }),
         mountCallSettings(form) {
-            const held = { form, released: 0 }; settings.push(held);
-            return { dispose: () => held.released++ };
+            const held = { form, released: 0, catalogs: [] }; settings.push(held);
+            return { dispose: () => held.released++, refreshAvailability: value => held.catalogs.push(value) };
         },
     };
     const source = readFileSync(new URL('../../skills/live_conversation/ui/index.js', import.meta.url), 'utf8')
@@ -74,6 +74,12 @@ test('another skill mounting preserves a retained Calls form; only its actual re
         f.win.dispatchEvent(new Event('ouro:extension-settings-mounted'));
         signal('unmounted', other);
         assert.equal(f.settings[0].released, 0, 'autosave and device bindings stay with the retained form');
+        const stale = f.requests.at(-1);
+        f.win.dispatchEvent(new Event('ouro:settings-updated'));
+        const catalogs = [{ id: 'test-engine', credential_issue: null }];
+        f.requests.at(-1).resolve({catalogs}); await settled();
+        stale.resolve({catalogs:[{id:'stale'}]}); await settled();
+        assert.deepEqual(f.settings[0].catalogs, [catalogs], 'a retained form sees only the latest saved source facts');
         // Rendering that same host anew replaces only its own binding; actual closure releases it once.
         signal('mounted', root);
         assert.equal(f.settings[0].released, 1);

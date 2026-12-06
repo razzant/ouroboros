@@ -7,7 +7,7 @@ finish before the reviewers answered read Done with warnings and say the author'
 acceptance of an earlier approved version and a clean PASS read Done; the earlier one also says which version
 was approved. Done with warnings keeps the green mark and says the warning in words, with no recolour. The
 check runs at the owner's 1100x750 desktop size in both engines: live in the light theme, then after a reload in
-light and in dark; Settings › Behavior says the same rules in both themes. Screenshots go to
+light and in dark; Settings › Permissions explains review in both themes. Screenshots go to
 ``OUROBOROS_BROWSER_EVIDENCE_OUT``.
 """
 import re
@@ -718,13 +718,23 @@ def test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards(dire
          "painted": {" / ".join(key): value for key, value in painted.items() if not value}, "changes": changes})
 
 
-# Settings › Behavior says the same rules: the answer a task requires checked, Advisory's re-review choice after a
-# review, Blocking's hold, and result review counted per root task (``review_cycles``), plans outside the cap.
+# Owner-facing promises of the two More paragraphs, independent of their renderer.
 SETTINGS = {
-    "OUROBOROS_TASK_REVIEW_MODE": ["an answer its task requires checked",
-                           "With Advisory, Ouroboros decides after a review whether a revised result needs another",
-                           "with Blocking, a result that did not pass is held until a review passes it"],
-    "OUROBOROS_REVIEW_MAX_CYCLES": ["result review and commit review per task"],
+    "OUROBOROS_TASK_REVIEW_MODE": (
+        "Required also reviews an answer its task requires checked",
+        "Ouroboros decides whether a revised result needs another",
+        "A review already running can still answer after Off",
+    ),
+    "OUROBOROS_REVIEW_MAX_CYCLES": (
+        "Counts paid review waves",
+        "a failed one included",
+        "result review per task",
+        "code review per task with its subtasks, across every copy and repository it reviews",
+        "a change review and a commit review spend the same count",
+        "Continue carries it on",
+        "skill review per task or snapshot",
+        "Collecting and replaying a review is free",
+    ),
 }
 
 
@@ -749,9 +759,12 @@ def test_settings_say_the_result_review_rules_in_both_themes(direct_server_with_
                 for row_id, says in SETTINGS.items():
                     open_settings(page, "permissions", row=row_id)
                     section = setting_row(page, row_id)
-                    section.locator('.settings-row-more > summary').click()
+                    more = section.locator('.settings-row-more')
+                    more.locator('summary').click()
+                    paragraph = more.locator('p')
+                    expect(paragraph).to_be_visible()
                     for words in says:
-                        expect(section).to_contain_text(words)
+                        expect(paragraph).to_contain_text(words)
                     section.evaluate("el => el.scrollIntoView({block: 'center'})")
                     assert page.evaluate("() => { const s = document.querySelector('[data-settings-page=permissions]');"
                                          " return s.scrollWidth - s.clientWidth; }") <= 1

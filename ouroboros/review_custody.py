@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import logging
 import math
 import queue
 import threading
-import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
@@ -26,8 +27,9 @@ from ouroboros.delegate_custody import custody_root, invocation_record, run_timi
 from ouroboros.observability import new_call_id
 from ouroboros import review_pause, usage_accounting
 from ouroboros.review_pause import author_detaches
+from ouroboros.review_session_preparation import review_first_start_window
 from ouroboros.model_wait import (
-    calendar_scope, copy_wait_context, current_model_wait, execution_deadline_scope, monotonic_now,
+    calendar_scope, copy_wait_context, execution_deadline_scope, monotonic_now,
 )
 from ouroboros.review_dispatch import slot_id_for_row
 from ouroboros.review_operation import (
@@ -69,8 +71,13 @@ class ActiveReviewAttempt:
     logical_deadline: Optional[float] = None  # in this operation's slot clock
     waiting_for_capacity: bool = False
     assignment: tuple = ()  # original inputs, including preparation before prompt persistence
+    storage_root: Optional[Path] = None
     # The operation-owned wait/lifetime this worker belongs to (None: no owner).
     operation: Any = field(default_factory=current_review_operation)
+    # The answer is in hand: settled (``event``) or held for a save-only retry (#3139).
+    returned: threading.Event = field(default_factory=threading.Event)
+    save_requested: Optional[threading.Event] = None
+    save_error: str = ""
 
 
 _ACTIVE_LOCK = threading.Lock()
@@ -786,11 +793,6 @@ def _logical_timeout(slot: Any, request: Any, usage_meta: Dict[str, Any]) -> Opt
     )
 
 
-def _slot_deadline(slot_id: str, window: Optional[float]) -> float:
-    """A window's end on the slot clock; ``inf`` = no window, compared but never waited on."""
-    return math.inf if window is None else monotonic_now(slot_id) + window
-
-
 def _rejoin_window(root: Any, token: str, frozen_row: Any, logical_window: Optional[float]) -> Optional[float]:
     """Remaining ORIGINAL window of the paid operation a rejoin attaches to (#1547):
     saved facts only (durable STARTED/START_REQUESTED start + ``max_seconds``, else the
@@ -911,7 +913,7 @@ def _late_or_timeout_actor(
     if entry is not None:
         if released_early:
             actor.late_result_pending = True
-        elif entry.retry_state:
+        if entry.retry_state:  # a released wait may already own an exact run ID
             usage = dict(getattr(actor, "usage", None) or {})
             usage.update({
                 key: str(entry.retry_state.get(key) or "")
@@ -1006,8 +1008,11 @@ def _settle_review_attempt(
     task_id: str,
     result_queue: "queue.Queue[Any]",
     settle_actor: Any = None,
-) -> None:
-    """Publish one physical review settlement to process-local custody."""
+) -> Optional[Callable[[], bool]]:
+    """Save one physical review settlement, then publish it to process-local custody.
+
+    A failed save keeps the answer under its operation id, never ready and never re-sent,
+    and returns a pending row to every observer (``review_wave.hold_unsaved_answer``)."""
     late = bool(entry.timed_out or entry.detached)
     if (entry.pause_before_launch and str(getattr(actor, "operation_state", "")) != "custody_lost"
             and not (getattr(actor, "usage", None) or {}).get("pending_invocation_id")):
@@ -1016,19 +1021,32 @@ def _settle_review_attempt(
         # The physical-capture guard below still wins if an adapter reports
         # independent positive/unknown custody; no money fact is erased.
         actor.operation_state = "not_dispatched"
-    (failure_custody, physical_attempt_state, terminal_provider_status,
-     pending_invocation, custody_lost) = finalize_review_actor(
-        actor, operation_id=entry.operation_id, late=late)
+    facts = finalize_review_actor(actor, operation_id=entry.operation_id, late=late)
+    publish = functools.partial(_publish_settlement, entry, slot, actor, facts, usage_ctx=usage_ctx,
+                                request=request, task_id=task_id, result_queue=result_queue)
     if settle_actor is not None:
         try:
+            if getattr(actor, "_producer_payload", None) is not None and not actor.response_ref:
+                # The route already tried to save these bytes. Leave before trying again.
+                raise OSError("the returned review outcome is not durable")
             settle_actor(slot, actor)
-        except Exception:
-            with _ACTIVE_LOCK:
-                entry.actor = actor  # Keep the source in custody without advertising durable readiness.
-            raise
+        except Exception as exc:
+            from ouroboros.review_wave import hold_unsaved_answer
+
+            return hold_unsaved_answer(entry, slot, actor, exc, save=functools.partial(settle_actor, slot, actor),
+                                       publish=publish, result_queue=result_queue)
+    publish(late=late)
+    return None
+
+
+def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts: tuple, *, late: bool,
+                        usage_ctx: Any, request: Any, task_id: str, result_queue: "queue.Queue[Any]") -> None:
+    """Make one durably saved settlement ready, collectable and released from the registry."""
+    failure_custody, physical_attempt_state, terminal_provider_status, pending_invocation, custody_lost = facts
     with _ACTIVE_LOCK:
-        entry.actor = actor
+        entry.actor, entry.save_requested = actor, None
         entry.event.set()
+        entry.returned.set()
         if _ACTIVE.get(entry.key) is entry:
             if custody_lost:
                 _NO_RESEND.setdefault(entry.key, entry.operation_id)
@@ -1169,31 +1187,6 @@ def _wave_key(request: Any) -> str:
     return "|".join(str(getattr(request, key, "") or "") for key in ("surface", "task_id", "retry_key"))
 
 
-def _register_released_roster(
-    request: Any, slots: List[Any], slot_entries: Dict[str, Any], returned_ids: set,
-    slot_deadlines: Dict[str, float], monotonic_now: Callable[[str], float],
-) -> set:
-    """Register the WHOLE released roster under ONE lock hold before any released row is
-    minted: a slot settling at once then finds the complete roster and cannot split the
-    wave into two frames. A settled slot or one past its own window is not released."""
-    released_ids: set = set()
-    with _ACTIVE_LOCK:
-        for slot in slots:
-            slot_id = str(getattr(slot, "slot_id", "") or "")
-            entry = slot_entries.get(slot_id)
-            if (slot_id in returned_ids or entry is None or entry.event.is_set()
-                    or slot_deadlines.get(slot_id, 0.0) <= monotonic_now(slot_id)):
-                continue
-            entry.released_early = True
-            released_ids.add(slot_id)
-        if released_ids:
-            # A collection re-releases the wave: merging keeps the recorded outcomes.
-            roster = _RELEASED_WAVES.setdefault(_wave_key(request), {"slots": {}, "total": len(slots)})
-            for slot_id in released_ids:
-                roster["slots"].setdefault(slot_id, "")
-    return released_ids
-
-
 def _pending_checkpoint(usage_ctx: Any, request: Any, slot_id: str, operation_id: str) -> Any:
     """Bind the surface's existing write-ahead callback to one exact operation."""
     checkpoint = getattr(usage_ctx, "_review_pending_invocation_checkpoint", None)
@@ -1266,9 +1259,7 @@ def run_custodied_review_slots(*, request: Any, slots: List[Any], usage_ctx: Any
 
 def _execute_review_attempt(*, admitted, request, slot, entry, usage_ctx, task_id,
                             review_usage_scope, run_slot, error_actor, settle_actor,
-                            result_queue, logical_deadline):
-    from ouroboros.usage_accounting import usage_scope
-
+                            result_queue, logical_deadline, first_window, opened_at):
     _emit_operation(
         usage_ctx, task_id=task_id, request=request, entry=entry, slot=slot,
         phase="started",
@@ -1280,11 +1271,12 @@ def _execute_review_attempt(*, admitted, request, slot, entry, usage_ctx, task_i
             actor = error_actor(slot, "Owner paused before review dispatch", entry.operation_id, "not_dispatched")
             actor.usage["owner_pause_preparing"] = True
         else:
-            with (usage_scope(review_usage_scope),
+            with (usage_accounting.usage_scope(review_usage_scope),
                   calendar_scope(str(getattr(request, "deadline_at", "") or "")),
                   execution_deadline_scope(logical_deadline, review_slot_id=str(slot.slot_id)) if bounded
                   else contextlib.nullcontext(),
-                  review_pause.slot_episode(entry, review_usage_scope)):
+                  review_pause.slot_episode(entry, review_usage_scope),
+                  review_first_start_window(first_window, opened_at, lambda: monotonic_now(str(slot.slot_id)))):
                 actor = run_slot(
                     slot, entry.operation_id, entry.retry_state,
                     logical_deadline if bounded else None,
@@ -1299,7 +1291,7 @@ def _execute_review_attempt(*, admitted, request, slot, entry, usage_ctx, task_i
             operation_state,
         )
         _attach_worker_exception_facts(actor, exc, entry.retry_state)
-    _settle_review_attempt(
+    return _settle_review_attempt(
         entry, slot, actor, usage_ctx=usage_ctx, request=request,
         task_id=task_id, result_queue=result_queue, settle_actor=settle_actor,
     )
@@ -1318,15 +1310,22 @@ def _run_custodied_review_slots(
     settle_actor: Any = None,
 ) -> List[Any]:
     """Run slots with independent logical windows and late-result custody."""
-    from ouroboros.review_wave import current_review_wave
+    from ouroboros.review_wave import (ReviewThreadUnstarted, current_review_wave, relay_answer,
+                                       retry_unsaved_answer, start_observed, worker_unstarted)
 
     wave = current_review_wave()
     result_queue: "queue.Queue[Any]" = queue.Queue()
     slot_entries: Dict[str, ActiveReviewAttempt] = {}
     slot_deadlines: Dict[str, float] = {}
-    slot_windows: Dict[str, float] = {}
+    slot_windows: Dict[str, Optional[float]] = {}
     immediate_actors: Dict[str, Any] = {}
     paid_stamped = False
+
+    def set_slot_window(slot_id: str, window: Optional[float], opened_at: float) -> float:
+        """Record duration and end together; infinity is compared, never waited on."""
+        deadline = math.inf if window is None else opened_at + window
+        slot_windows[slot_id], slot_deadlines[slot_id] = window, deadline
+        return deadline
 
     def start(slot: Any) -> None:
         nonlocal paid_stamped
@@ -1344,8 +1343,8 @@ def _run_custodied_review_slots(
             reserved_surface, dict
         ) else ""
         window = _logical_timeout(slot, request, usage_meta)
-        slot_windows[slot_id] = window
-        slot_deadlines[slot_id] = _slot_deadline(slot_id, window)
+        opened_at = monotonic_now(slot_id)
+        set_slot_window(slot_id, window, opened_at)
         custody_lost = False
         frozen_surfaces = getattr(usage_ctx, "_review_frozen_rows", None)
         frozen_surface = (
@@ -1359,9 +1358,8 @@ def _run_custodied_review_slots(
             recovered = recover_review_producer(root, request, slot, frozen_row)
         with _ACTIVE_LOCK:
             pending_attempts = getattr(usage_ctx, "_review_pending_invocations", None)
-            retry_state = dict(
-                pending_attempts.get(key, {}) if isinstance(pending_attempts, dict) else {}
-            )
+            pending_attempts = pending_attempts if isinstance(pending_attempts, dict) else {}
+            retry_state = dict(pending_attempts.get(key, {}))
             settled = getattr(usage_ctx, "_review_settled_attempts", None)
             cached_actor = settled.get(key) if isinstance(settled, dict) else None
             if bool(getattr(request, "reconcile_only", False)) and isinstance(frozen_row, dict):
@@ -1428,8 +1426,7 @@ def _run_custodied_review_slots(
                 if exact_recovery:
                     # Rejoin the same paid operation for what remains of ITS window (#1547).
                     window = _rejoin_window(root, retry_token, frozen_row, window)
-                    slot_windows[slot_id] = window
-                    slot_deadlines[slot_id] = _slot_deadline(slot_id, window)
+                    set_slot_window(slot_id, window, opened_at if window is None else monotonic_now(slot_id))
                 if window is None or window > 0:
                     entry = ActiveReviewAttempt(
                         key=key,
@@ -1442,14 +1439,14 @@ def _run_custodied_review_slots(
                         logical_deadline=slot_deadlines[slot_id],
                         waiting_for_capacity=wave.capacity is not None and not exact_recovery,
                         assignment=copy.deepcopy((request, slot)),
+                        storage_root=root,
                     )
                     entry.recovery_binding = review_operation_binding(request, slot, entry.operation_id)
                     entry.wave_key = _wave_key(request)
                     entry.pending_invocation_checkpoint = _pending_checkpoint(usage_ctx, request, slot_id, entry.operation_id)
                     _ACTIVE[key] = entry
                     owner = True
-                    if isinstance(pending_attempts, dict):
-                        pending_attempts.pop(key, None)
+                    pending_attempts.pop(key, None)
         if no_resend_operation_id or custody_lost:
             if usage_ctx is not None:
                 setattr(usage_ctx, "_review_custody_lost", True)
@@ -1482,6 +1479,9 @@ def _run_custodied_review_slots(
             window = (None if math.isinf(slot_deadlines[slot_id])
                       else max(0.0, slot_deadlines[slot_id] - monotonic_now(slot_id)))
             slot_windows[slot_id] = window
+        if not owner and entry.returned.is_set() and cached_actor is None:
+            immediate_actors[slot_id] = relay_answer(entry, slot, request_save=True)
+            return
         if window is not None and window <= 0 and cached_actor is None:
             immediate_actors[slot_id] = _late_or_timeout_actor(
                 slot, entry, window, error_actor,
@@ -1503,98 +1503,56 @@ def _run_custodied_review_slots(
             if entry.operation is not None:
                 entry.operation.note_dispatch()
             def worker() -> None:
-                if exact_recovery:
-                    permit = contextlib.nullcontext(True)  # Observing a paid run buys no worker permit.
-                else:
-                    permit = wave.worker(entry)
+                first_window, first_opened_at = (None if exact_recovery else window), opened_at
+                # Observing an existing paid run needs no new worker permit.
+                permit = contextlib.nullcontext(True) if exact_recovery else wave.worker(entry)
                 with permit as admitted:
                     if entry.waiting_for_capacity:
                         # The old fan-out semaphore waited before opening the slot window.
-                        slot_deadlines[slot_id] = _slot_deadline(slot_id, _logical_timeout(slot, request, usage_meta))
-                        entry.logical_deadline = slot_deadlines[slot_id]
+                        first_window = _logical_timeout(slot, request, usage_meta)
+                        first_opened_at = monotonic_now(slot_id)
+                        entry.logical_deadline = set_slot_window(slot_id, first_window, first_opened_at)
                         entry.waiting_for_capacity = False
-                    _execute_review_attempt(
+                    retry = _execute_review_attempt(
                         admitted=admitted, request=request, slot=slot, entry=entry, usage_ctx=usage_ctx,
                         task_id=task_id, review_usage_scope=review_usage_scope, run_slot=run_slot,
                         error_actor=error_actor, settle_actor=settle_actor, result_queue=result_queue,
-                        logical_deadline=slot_deadlines[slot_id])
+                        logical_deadline=slot_deadlines[slot_id], first_window=first_window, opened_at=first_opened_at)
+                if retry is not None:
+                    retry_unsaved_answer(entry, retry)  # only the ended worker writes a held answer
 
-            threading.Thread(
-                target=copy_wait_context().run, args=(worker,),
-                name=f"ouroboros-review-{getattr(request, 'surface', 'review')}-{slot_id}",
-                daemon=True,
-            ).start()
+            try:
+                start_observed(copy_wait_context().run, worker, name=f"ouroboros-review-{request.surface}-{slot_id}",
+                               report_uncaught=True, unstarted=lambda: worker_unstarted(entry, slot, retry_state if exact_recovery else {},
+                                                                 pending_attempts, usage_ctx, result_queue))
+            except ReviewThreadUnstarted:
+                pass  # the rejected job's callback handed the observer its no-reader row
         elif cached_actor is not None:
             result_queue.put(cached_actor)
         else:
             def relay() -> None:
-                entry.event.wait()
-                if entry.actor is not None:
-                    try:
-                        result_queue.put(copy.deepcopy(entry.actor))
-                    except Exception:
-                        result_queue.put(entry.actor)
+                entry.returned.wait()
+                result_queue.put(relay_answer(entry, slot))
 
-            threading.Thread(
-                target=relay,
-                name=f"ouroboros-review-relay-{slot_id}",
-                daemon=True,
-            ).start()
+            threading.Thread(target=relay, name=f"ouroboros-review-relay-{slot_id}", daemon=True).start()
 
     for slot in slots:
         start(slot)
 
-    actors: List[Any] = list(immediate_actors.values())
-    pending = set(slot_entries) - immediate_actors.keys()
+    operation = current_review_operation()
+    actors, detached = wave.collect(request, slot_entries, slot_deadlines, immediate_actors, result_queue,
+                                    clock=monotonic_now, operation=operation, detaches=author_detaches)
     drain_deadline = getattr(request, "drain_deadline", None)
-    operation, detached = current_review_operation(), False
-    while pending and (drain_deadline is None or time.monotonic() < drain_deadline):
-        from ouroboros.deadline_utils import seconds_until
-
-        calendar_remaining = seconds_until(getattr(request, "deadline_at", ""))
-        wait_context = current_model_wait()
-        waiting_slots = wait_context.waiting_slots() if wait_context is not None else set()
-        for slot_id in pending:
-            entry = slot_entries[slot_id]
-            if not entry.waiting_for_capacity and entry.logical_deadline is not None:
-                slot_deadlines[slot_id] = entry.logical_deadline
-        expired = {slot_id for slot_id in pending if not slot_entries[slot_id].waiting_for_capacity
-                   and slot_deadlines[slot_id] <= monotonic_now(slot_id)}
-        if calendar_remaining == 0.0:
-            expired.update(pending & waiting_slots)
-        pending.difference_update(expired)
-        if not pending:
-            break
-        if operation is not None and wave.observe_detach(operation, author_detaches):
-            detached = True  # launched episodes finish; unsent preparation stays owned and cannot launch
-            break
-        remaining = min(review_pause.DETACH_POLL_SEC if slot_entries[slot_id].waiting_for_capacity
-                        else slot_deadlines[slot_id] - monotonic_now(slot_id) for slot_id in pending)
-        if calendar_remaining is not None and pending & waiting_slots:
-            remaining = min(remaining, calendar_remaining)
-        if drain_deadline is not None:
-            remaining = min(remaining, drain_deadline - time.monotonic())
-        remaining = review_pause.drain_slice(operation, remaining)  # the author's fence is re-read each slice
-        try:
-            # A slot can expire between the expiry check and the clock reread.
-            actor = result_queue.get(timeout=max(0.0, remaining))
-        except queue.Empty:
-            continue
-        if actor.slot_id in pending:
-            actors.append(actor)
-            pending.remove(actor.slot_id)
-
     returned_ids = {str(getattr(actor, "slot_id", "") or "") for actor in actors}
-    released_ids = _register_released_roster(
-        request, slots, slot_entries, returned_ids, slot_deadlines, monotonic_now,
-    ) if drain_deadline is not None else set()
+    released_ids = wave.release_roster(request, slots, slot_entries, returned_ids, slot_deadlines,
+                                       monotonic_now) if drain_deadline is not None else set()
     for slot in slots:
         slot_id = str(getattr(slot, "slot_id", "") or "")
         if slot_id in returned_ids:
             continue
         entry = slot_entries.get(slot_id)
-        timeout = slot_windows[slot_id] if slot_id in slot_windows else _logical_timeout(slot, request, usage_meta)
+        # Report the host window selected at opening, capacity admission or rejoin.
         actors.append(review_pause.detached_actor(slot, entry, error_actor, usage_ctx=usage_ctx, request=request,
                                                   operation=operation) if detached and entry is not None else
-                      _late_or_timeout_actor(slot, entry, timeout, error_actor, released_early=slot_id in released_ids))
+                      _late_or_timeout_actor(slot, entry, slot_windows[slot_id], error_actor, released_early=slot_id in released_ids))
     return actors

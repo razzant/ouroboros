@@ -711,6 +711,9 @@ def test_loop_dispatches_typed_result_once_and_reads_the_published_code(
             calls.append((name, args))
             return typed
 
+        def get_schema_by_name(self, _name: str) -> None:
+            return None
+
         def execute(self, _name: str, _args: dict[str, object]) -> str:
             raise AssertionError("the typed consumer must not dispatch twice")
 
@@ -799,6 +802,13 @@ def test_loop_records_native_mcp_error_without_reclassifying_untrusted_body(
         def execute(self, _name, _args):
             raise AssertionError("the typed MCP producer must not dispatch twice")
 
+        # No catalog: like the real registry for a name it holds no schema for (no schema appendix).
+        def get_schema_by_name(self, _name):
+            return None
+
+        def policy_hidden_reason(self, _name):
+            return None
+
     drive_logs = tmp_path / "logs"
     drive_logs.mkdir()
     monkeypatch.setattr(execution, "persist_call", lambda *_args, **_kwargs: {})
@@ -842,6 +852,13 @@ def test_loop_native_argument_error_preserves_legacy_projection(tmp_path, monkey
         def execute(self, _name, _args):
             calls.append("execute")
             raise AssertionError("invalid arguments must not dispatch")
+
+        # No catalog: like the real registry for a name it holds no schema for (no schema appendix).
+        def get_schema_by_name(self, _name):
+            return None
+
+        def policy_hidden_reason(self, _name):
+            return None
 
     raw_arguments = "{"
     try:
@@ -1032,7 +1049,7 @@ def test_loop_parallel_executor_crash_preserves_input_order_and_typed_trace(
         def get_timeout(_name):
             return 1
 
-    def crash(_tools, tc, _drive_logs, _timeout_sec, _task_id, _stateful_executor):
+    def crash(_tools, tc, _drive_logs, _timeout_sec, _task_id, _stateful_executor, _slot=None):
         call_id = tc["id"]
         calls.append(call_id)
         raise RuntimeError(f"boom-{call_id}")

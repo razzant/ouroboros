@@ -2,9 +2,11 @@ import { fmtInto, tr } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { shellLayers } from './layers.js';
 
 let activeDialog = null;
 let activeClose = null;
+let questionsAsked = 0;
 
 /**
  * Render one caller-supplied typed detail disclosure. Values are always text;
@@ -34,8 +36,9 @@ export function openConfirmDialog({
     title,
     body,
     // With `bodyParams`, `body` is a template `fmt` fills (`Delete “{name}”?`): the translation memory is asked for the
-    // template, and the values (a name someone gave) stand in it as written.
+    // template, and the values (a name someone gave) stand in it as written. `titleParams` does the same for the title.
     bodyParams = null,
+    titleParams = null,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
     // container (the caller's own sanitizing renderer) and may return a disposer,
@@ -56,19 +59,32 @@ export function openConfirmDialog({
     confirmLabel = alert ? 'OK' : 'Continue',
     cancelLabel = 'Cancel',
     danger = false,
+    // A question over a sheet: `host` is the sheet's own modal (a native modal paints whatever is outside it under it,
+    // inert), where the question mounts; the rest of the host is inert until it is answered. `signal` ends the question
+    // with its owner, as a cancel. `returnFocus` is where focus goes back (a function is read at close, for a control a
+    // repaint may replace), by default the control that asked; `focusCancel` puts the first focus on the safe answer.
+    // `layers`: the stack a question over a sheet joins as one more layer over its sheet's (layers.js), so Back closes
+    // the question first; a question over the page is no layer, Back finds it as the dialog on top.
+    host = null,
+    layers = host ? shellLayers() : null,
+    signal = null,
+    returnFocus = undefined,
+    focusCancel = false,
 } = {}) {
+    // An owner already gone (its signal aborted before it asks) is answered no at once: nothing mounts, nothing else closes.
+    if (signal?.aborted) return Promise.resolve(input ? { confirmed: false, value: '' } : false);
     if (activeClose) activeClose(false);
     return new Promise((resolve) => {
         const backdrop = document.createElement('div');
         backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
         backdrop.innerHTML = `
-            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : !details && !input ? ' is-simple' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-body">
                 <div class="ui-modal-head">
-                    <h3 id="confirm-dialog-title">${escapeHtml(title || 'Confirm action')}</h3>
+                    <h3 id="confirm-dialog-title">${titleParams ? '' : escapeHtml(title || 'Confirm action')}</h3>
                 </div>
                 <div class="ui-modal-body">
                     ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
-                    <p data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
+                    <p id="confirm-dialog-body" data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
                     ${renderConfirmDialogDetails(details)}
                     ${!input ? '' : Array.isArray(choices)
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="confirm-dialog-title">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
@@ -88,17 +104,43 @@ export function openConfirmDialog({
         const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
         const resay = () => { for (const [element, [key, params]] of filled) fmtInto(element, key, params); };
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
+        if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
         let settled = false;
+        const question = backdrop.querySelector('[role="dialog"]');
+        const layer = `question:${++questionsAsked}`;
+        const under = host ? [...host.children].filter((node) => !node.inert) : [];
         let disposeFocus = null;
         let disposeContent = null;
         let disposeContentFade = null;
+        // A question in a host keeps the host's own ways out to itself while it asks: the host's `cancel` (the system's
+        // Back, a close watcher) and an Escape that reaches the host outside the question end the question, never the
+        // host; a press on the veil, which gives the focus to the host, has it handed back to the question, so a cancel
+        // returns it where Keep it would. Released before the focus returns: then they close the host as before.
+        let held = null;  // the question's control that last had the focus
+        const hostWays = host ? [
+            ['cancel', (event) => { event.preventDefault(); event.stopImmediatePropagation(); cancel(); }],
+            ['keydown', (event) => {
+                if (event.key !== 'Escape' || event.isComposing || question.contains(event.target)) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                cancel();
+            }],
+            ['focusin', (event) => {
+                if (question.contains(event.target)) held = event.target;
+                else (held?.isConnected ? held : question).focus({ preventScroll: true });
+            }],
+        ] : [];
         const finish = (value) => {
             if (settled) return;
             settled = true;
+            hostWays.forEach(([type, listener]) => host.removeEventListener(type, listener, true));
             document.removeEventListener('keydown', onKey);
             globalThis.window?.removeEventListener?.('ouro:language-changed', resay);
             if (activeDialog === backdrop) activeDialog = null;
             if (activeClose === cancel) activeClose = null;
+            signal?.removeEventListener?.('abort', cancel);
+            layers?.remove(layer);
+            under.forEach((node) => { node.inert = false; });  // first: focus returns to no inert control
             disposeFocus?.();
             disposeContentFade?.();
             try { disposeContent?.(); } catch { /* the dialog closes either way */ }
@@ -131,7 +173,8 @@ export function openConfirmDialog({
         };
         document.addEventListener('keydown', onKey);
         globalThis.window?.addEventListener?.('ouro:language-changed', resay);
-        document.body.appendChild(backdrop);
+        (host || document.body).appendChild(backdrop);
+        under.forEach((node) => { node.inert = true; });
         if (content?.mount) {
             const ok = backdrop.querySelector('[data-confirm-ok]');
             const disposer = content.mount(backdrop.querySelector('[data-confirm-content]'), {
@@ -153,11 +196,17 @@ export function openConfirmDialog({
         }
         activeDialog = backdrop;
         activeClose = cancel;
-        disposeFocus = bindDialogFocus(backdrop.querySelector('[role="dialog"]'), {
-            initialFocus: backdrop.querySelector(input ? '[data-confirm-input]' : '[data-confirm-ok]'),
+        hostWays.forEach(([type, listener]) => host.addEventListener(type, listener, true));
+        disposeFocus = bindDialogFocus(question, {
+            initialFocus: backdrop.querySelector(input ? '[data-confirm-input]' : focusCancel && !alert ? '[data-confirm-cancel]' : '[data-confirm-ok]'),
             bodyRegion: !input && !details && !content?.mount ? tr('confirm.body_region', 'Confirmation text') : '',
             onEscape: cancel,
+            returnFocus,
         });
         backdrop.querySelector('[data-confirm-input]')?.select?.();
+        // Its host's native modal holds the page and the focus: the layer is for Back alone (layers.js).
+        if (host) layers?.push({ id: layer, el: question, modal: false, focus: false, opener: null, onClose: cancel });
+        signal?.addEventListener?.('abort', cancel);
+        if (signal?.aborted) cancel();
     });
 }

@@ -47,6 +47,7 @@ def test_checkout_and_reset_retries_an_old_index_lock_without_removing_it(monkey
     os.utime(lock_path, (stale_ts, stale_ts))
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
     monkeypatch.setattr(git_ops, "_has_remote", lambda name=None: False)
     monkeypatch.setattr(git_ops, "load_state", lambda: {})
 
@@ -97,6 +98,7 @@ def test_checkout_and_reset_continues_when_fetch_fails(monkeypatch, tmp_path, fe
     git_dir.mkdir()
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
     monkeypatch.setattr(git_ops, "_has_remote", lambda name=None: name in (None, "origin"))
     monkeypatch.setattr(git_ops, "load_state", lambda: {})
 
@@ -240,6 +242,7 @@ def test_checkout_and_reset_preserves_local_head_on_managed_restart(monkeypatch,
     git_dir.mkdir()
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
     monkeypatch.setattr(git_ops, "_has_remote", lambda name=None: name in (None, "managed"))
     monkeypatch.setattr(
         git_ops,
@@ -568,6 +571,7 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
     git_dir.mkdir()
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
     monkeypatch.setattr(
         git_ops,
         "_read_managed_repo_meta",

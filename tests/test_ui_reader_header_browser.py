@@ -10,6 +10,7 @@ import functools
 import io
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -17,6 +18,9 @@ from threading import Thread
 import pytest
 from PIL import Image, ImageChops
 
+from tests import test_subscription_setup_browser as setup_browser
+
+subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 ROOT = Path(__file__).resolve().parents[1]
 CAPTION = ("A detailed image caption with context and explanation. " * 35).replace(". ", ".\n", 2)
@@ -78,7 +82,7 @@ STATE = """() => {
         caption: document.querySelector('figcaption')?.textContent,
         labelled: dialog.getAttribute('aria-labelledby') === title.id,
         buttons: [...dialog.querySelectorAll('header button')].filter(b => b.getClientRects().length).map(b => {
-            const r = box(b); return {label: b.textContent, ...r,
+            const r = box(b); return {label: b.getAttribute('aria-label') || b.textContent, ...r,
                 hit: b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))};
         }), opened: window.opened, bodyText: body.textContent};
 }"""
@@ -192,7 +196,7 @@ def test_long_reader_title_keeps_controls_and_content_reachable(component_url, t
                         focused = []
                         for _ in state["buttons"]:
                             page.keyboard.press(tab)
-                            focused.append(page.evaluate("() => document.activeElement.textContent"))
+                            focused.append(page.evaluate("() => document.activeElement.getAttribute('aria-label') || document.activeElement.textContent"))
                         assert focused == [button["label"] for button in state["buttons"]], focused
                         page.keyboard.press(tab)
                         assert page.locator(".document-reader-body").evaluate("n => n === document.activeElement")
@@ -291,12 +295,30 @@ GROUPS = """() => {
     const dialog = document.querySelector('dialog.document-reader[open]');
     const box = el => { const r = el.getBoundingClientRect();
         return {top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right)}; };
+    // A control is read by its accessible name (a glyph's is its only one) and a row by its centre line: the strip's
+    // options stand inside its track, a capsule beside it on the same line.
     const group = selector => [...dialog.querySelectorAll(`${selector} button`)].filter(b => b.getClientRects().length)
-        .map(b => { const r = box(b); return {label: b.textContent, ...r,
+        .map(b => { const r = box(b); return {label: b.getAttribute('aria-label') || b.textContent, ...r,
+            middle: Math.round((r.top + r.bottom) / 2), round: Math.abs((r.right - r.left) - (r.bottom - r.top)) <= 1,
+            glyph: Boolean(b.querySelector(':scope > svg[data-glyph="fluent"]')),
             hit: b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))}; });
     const head = dialog.querySelector('.document-reader-head');
+    const close = dialog.querySelector('.document-reader-close'), strip = dialog.querySelector('.document-reader-views');
+    const closeBox = box(close);
     return {width: innerWidth, head: box(head), headOverflow: head.scrollWidth - head.clientWidth,
-        close: box(dialog.querySelector('.document-reader-close')), views: group('.document-reader-views'),
+        close: {...closeBox, middle: Math.round((closeBox.top + closeBox.bottom) / 2), words: close.textContent,
+            name: close.getAttribute('aria-label'), tip: close.title, glyph: Boolean(close.querySelector(':scope > svg[data-glyph="fluent"]')),
+            round: Math.abs((closeBox.right - closeBox.left) - (closeBox.bottom - closeBox.top)) <= 1},
+        strip: strip.hidden ? null : {shared: strip.classList.contains('ui-segment-group'),
+            chosen: [...strip.querySelectorAll('.ui-segment.active')].map(b => b.dataset.readerView),
+            // Nobody bound this strip (segment_fill.js binds at boot): no travelling fill, and its chosen option wears
+            // the chosen tone itself (ui.css), the other none.
+            bound: strip.hasAttribute('data-segment-fill') || Boolean(strip.querySelector('.ui-segment-fill')),
+            filled: (() => { const probe = document.createElement('i');
+                probe.style.background = 'var(--tone-crimson-soft)'; strip.append(probe);
+                const tone = getComputedStyle(probe).backgroundColor; probe.remove();
+                return [...strip.querySelectorAll('.ui-segment')].map(b => getComputedStyle(b).backgroundColor === tone); })()},
+        views: group('.document-reader-views'),
         zoom: group('.document-reader-zoom'), file: group('.document-reader-file'),
         menus: dialog.querySelectorAll('[role="menu"], [aria-haspopup="menu"]').length};
 }"""
@@ -334,36 +356,203 @@ def test_phone_reader_keeps_every_action_in_sight_in_two_groups(component_url, t
                         page.screenshot(path=str(evidence / f"{key}-groups.png"))
                         views, file = state["views"], state["file"]
                         expected = (["Formatted", "Source"], [], ["Download"]) if case == "answer" else (
-                            ([], ["−", "Reset", "+"], ["Copy", "Open", "Download"]))
+                            ([], ["Zoom out", "Reset", "Zoom in"], ["Copy", "Open", "Download"]))
                         assert ([b["label"] for b in views], [b["label"] for b in state["zoom"]],
                                 [b["label"] for b in file]) == expected, state
                         assert state["menus"] == 0 and state["headOverflow"] <= 1, state
                         for button in views + state["zoom"] + file:
                             assert button["hit"] and button["left"] >= 0 and button["right"] <= width + 1, state
+                        # The way out is the shared × alone, round and named; the zoom's − and + the shared glyphs; the
+                        # view is the shared strip, the chosen Formatted filled by itself on a strip nobody bound (#4373
+                        # item 7; the travelling fill of a booted page: test_a_booted_readers_fill_lies_under_its_view).
+                        close = state["close"]
+                        assert (close["words"], close["name"], close["tip"], close["glyph"], close["round"]) == (
+                            "", "Close document", "Close document", True, True), state
+                        assert [(b["glyph"], b["round"]) for b in state["zoom"]] == (
+                            [(True, True), (False, False), (True, True)] if state["zoom"] else []), state
+                        assert state["strip"] == ({"shared": True, "chosen": ["formatted"], "bound": False,
+                                                   "filled": [True, False]} if case == "answer" else None), state
                         # A group is one row; the file's actions never come before the view.
                         groups = [group for group in (views, state["zoom"], file) if group]
-                        assert all(len({b["top"] for b in group}) == 1 for group in groups), state
+                        assert all(len({b["middle"] for b in group}) == 1 for group in groups), state
                         assert file[0]["top"] >= (state["zoom"] or views)[0]["top"], state
                         if width == 390:
                             # Actions are under the name's row (Close), and only as many rows as the groups need.
                             anchor = state["zoom"] or views
                             assert anchor[0]["top"] >= state["close"]["bottom"], state
                             if case == "answer":
-                                assert file[0]["top"] == views[0]["top"], state
-                                assert state["head"]["bottom"] - state["head"]["top"] <= 100, state
+                                assert file[0]["middle"] == views[0]["middle"], state
+                                # The name's row and one row of actions; under a finger that row is the view strip's
+                                # touch minimum (ui.css .ui-segment-group), and a second row would add a capsule's.
+                                assert state["head"]["bottom"] - state["head"]["top"] <= 110, state
                             else:
                                 assert file[0]["top"] >= state["zoom"][0]["bottom"], state
                         else:
                             # The desk keeps its one head row: the actions beside Close.
                             anchor = state["zoom"] or views
-                            assert abs(anchor[0]["top"] - state["close"]["top"]) <= 1, state
-                            assert file[0]["top"] == anchor[0]["top"], state
+                            assert abs(anchor[0]["middle"] - state["close"]["middle"]) <= 1, state
+                            assert file[0]["middle"] == anchor[0]["middle"], state
                         page.keyboard.press("Escape")
                         page.locator("dialog.document-reader").wait_for(state="detached")
             assert not errors, errors
         finally:
             (evidence / f"{engine}-groups.json").write_text(json.dumps(records, indent=2) + "\n")
             browser.close()
+
+
+# The real page boots the strip's fill (app.js binds segment_fill.js to every strip it will hold): a reader opened
+# there has its travelling fill, which lies under the chosen view and follows a press to the other one.
+BOOTED_READER = """async () => {
+    const {createDocumentReader} = await import('/static/modules/document_reader.js');
+    window.bootedReader = createDocumentReader({actions: {open() {}, download() {}}});
+    return window.bootedReader.open({kind: 'markdown', reader: {base64: btoa('# Notes\\n\\nA short document.')},
+        filename: 'notes.md', meta: 'MD', canOpen: true});
+}"""
+FILL = """() => {
+    const strip = document.querySelector('dialog.document-reader[open] .document-reader-views');
+    const fill = strip.querySelector(':scope > .ui-segment-fill'), chosen = strip.querySelector('.ui-segment.active');
+    const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; };
+    // What the reader sees there: the fill painted in the chosen tone (ui.css), shown, not merely laid out.
+    const paint = (node) => { const probe = document.createElement('i'); probe.style.background = 'var(--tone-crimson-soft)';
+        strip.append(probe); const tone = getComputedStyle(probe).backgroundColor; probe.remove();
+        const style = getComputedStyle(node);
+        return {tone: style.backgroundColor === tone, shown: style.visibility === 'visible' && Number(style.opacity) > 0}; };
+    return {bound: strip.dataset.segmentFill || null, chosen: chosen?.dataset.readerView || null,
+        fill: fill && !fill.hidden && fill.getClientRects().length ? box(fill) : null, option: chosen ? box(chosen) : null,
+        paint: fill ? paint(fill) : null};
+}"""
+FILL_AT_REST = """() => { const fill = document.querySelector('dialog.document-reader[open] .document-reader-views > .ui-segment-fill');
+    return !fill || fill.getAnimations().every((animation) => animation.playState !== 'running'); }"""
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def booted_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def test_a_booted_readers_fill_lies_under_its_view(booted_ui):
+    """In the booted page the reader's view strip (#4373 item 7) is bound like every strip: a visible fill with the
+    chosen option's box, under Formatted, then under Source after its press, then back."""
+    page = booted_ui["new_page"](viewport={"width": 900, "height": 700})
+    states = []
+    try:
+        page.goto(booted_ui["url"] + "/")
+        page.wait_for_selector("#chat-input", state="attached")
+        assert page.evaluate(BOOTED_READER)
+        page.wait_for_selector("dialog.document-reader .document-reader-views:not([hidden])")
+        for view in ("formatted", "source", "formatted"):
+            page.locator(f'dialog.document-reader [data-reader-view="{view}"]').click()
+            page.wait_for_function(FILL_AT_REST)
+            state = page.evaluate(FILL)
+            states.append(state)
+            assert state["chosen"] == view and state["bound"] and state["fill"] and state["option"], states
+            assert all(abs(a - b) <= 1 for a, b in zip(state["fill"], state["option"])), states
+            assert state["paint"] == {"tone": True, "shown": True}, states
+    finally:
+        page.close()
+
+
+# A picture that fills the stage under a picture's head: opened once to learn the stage's shape, then again with a
+# picture of exactly that shape in one flat tone, so whatever lies under the head's words is that picture.
+PICTURE = """async ({tone}) => {
+    const {createDocumentReader} = await import('/web/modules/document_reader.js');
+    const reader = window.pictureReader ||= createDocumentReader({actions: {open() {}, download() {}, copy() {}}});
+    const picture = (width, height) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.fillStyle = tone; context.fillRect(0, 0, width, height);
+        return canvas.toDataURL('image/png');
+    };
+    const open = (src) => reader.open({kind: 'image', src, filename: 'quarterly-chart.png', title: 'Quarterly chart',
+        meta: 'PNG · 48 KB', canOpen: true});
+    const loaded = () => new Promise((resolve) => { const wait = () => {
+        const image = document.querySelector('dialog.document-reader[open] .document-reader-image');
+        if (image?.complete && image.naturalWidth) resolve(); else requestAnimationFrame(wait); }; wait(); });
+    open(picture(16, 16));
+    await loaded();
+    const stage = document.querySelector('dialog.document-reader[open] .document-reader-image-stage').getBoundingClientRect();
+    open(picture(Math.round(stage.width * 2), Math.round(stage.height * 2)));
+    await loaded();
+    return true;
+}"""
+
+# The meta line's words (their glyphs' box), its ink and the picture's box; then the words are hidden, so a shot of
+# that box is what they stand on.
+WORDS = """() => {
+    const meta = document.querySelector('dialog.document-reader[open] .document-reader-meta');
+    const range = document.createRange();
+    range.selectNodeContents(meta);
+    const box = range.getBoundingClientRect(), image = document.querySelector('dialog.document-reader[open] .document-reader-image').getBoundingClientRect();
+    return {words: meta.textContent, ink: getComputedStyle(meta).color,
+        box: {x: Math.floor(box.left), y: Math.floor(box.top), width: Math.ceil(box.width), height: Math.ceil(box.height)},
+        under: image.left <= box.left && image.top <= box.top && image.right >= box.right && image.bottom >= box.bottom,
+        head: document.querySelector('dialog.document-reader[open] .document-reader-head').getBoundingClientRect().height};
+}"""
+
+
+def _luminance(rgb):
+    def channel(value):
+        value /= 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+    red, green, blue = (channel(value) for value in rgb)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _lowest_contrast(ink, backing):
+    """The lowest contrast of an ink (its CSS colour, translucent or not) laid over each pixel it stands on."""
+    values = [float(part) for part in re.findall(r"[\d.]+", ink)]
+    colour, alpha = values[:3], values[3] if len(values) > 3 else 1.0
+    lowest = None
+    for pixel in set(backing.getdata()):
+        laid = [alpha * part + (1 - alpha) * under for part, under in zip(colour, pixel)]
+        high, low = sorted((_luminance(laid), _luminance(pixel)), reverse=True)
+        ratio = (high + 0.05) / (low + 0.05)
+        lowest = ratio if lowest is None else min(lowest, ratio)
+    return lowest
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_pictures_head_keeps_its_words_readable_over_any_picture(component_url, tmp_path, engine):
+    """A picture's head stands over the picture (#4373 item 7 made its controls one row, so the head can be short): its
+    backing holds the words at the reading floor (docs/DESIGN.md "Dark-theme contrast": 4.5:1) whatever the head's height,
+    a bright picture under the dark room and a dark one under the light room, on a phone held either way and in the
+    owner's window."""
+    from playwright.sync_api import sync_playwright
+
+    evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "evidence")))
+    evidence.mkdir(parents=True, exist_ok=True)
+    records, low = {}, {}
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch()
+        try:
+            for where, width, height, touch in (("owner", 1538, 1048, False), ("phone-landscape", 844, 390, True),
+                                                ("phone", 390, 844, True)):
+                for theme, tone in (("dark", "#ffffff"), ("light", "#000000")):
+                    key = f"{engine}-{where}-{theme}"
+                    page = browser.new_page(viewport={"width": width, "height": height}, has_touch=touch)
+                    try:
+                        page.goto(component_url)
+                        page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+                        assert page.evaluate(PICTURE, {"tone": tone})
+                        page.wait_for_function("() => document.getAnimations().every((animation) => animation.playState !== 'running')")
+                        state = records[key] = page.evaluate(WORDS)
+                        assert state["words"] == "PNG · 48 KB" and state["under"], ("the picture lies under the words", state)
+                        page.screenshot(path=str(evidence / f"{key}-picture-head.png"))
+                        page.add_style_tag(content=".document-reader-meta { visibility: hidden !important; }")
+                        backing = Image.open(io.BytesIO(page.screenshot(clip=state["box"]))).convert("RGB")
+                        state["lowest"] = round(_lowest_contrast(state["ink"], backing), 2)
+                        if state["lowest"] < 4.5:
+                            low[key] = state
+                    finally:
+                        page.close()
+        finally:
+            (evidence / f"{engine}-picture-head.json").write_text(json.dumps(records, indent=2) + "\n")
+            browser.close()
+    assert not low, low
 
 
 # The reader's body holds the keys inside an unmasked focus frame (ui.css .scroll-fade-focus-frame, style.css),

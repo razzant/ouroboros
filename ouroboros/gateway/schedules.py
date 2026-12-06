@@ -11,7 +11,8 @@ from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY
 from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
-    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, schedule_id_error, timezone_error,
+    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, owner_door_intent, schedule_id_error,
+    timezone_error,
 )
 
 
@@ -100,8 +101,7 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         ignored = sorted(f"task.metadata.{key}" for key in HOST_ATTESTED_TEMPLATE_FIELDS & set(task["metadata"]))
         for key in HOST_ATTESTED_TEMPLATE_FIELDS:
             task["metadata"].pop(key, None)
-        project_id = str(task.get("project_id") or "").strip()
-        new_intent = {"kind": "room_default", "project_id": project_id} if project_id else {"kind": "system_repo"}
+        new_intent = owner_door_intent(task.get("project_id"))
         enabled = _enabled_value(body)
         if isinstance(enabled, str):
             return json_error(enabled, 400)
@@ -131,6 +131,10 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             return json_error(refusal.message, 409 if refusal.status == "audit_unavailable" else 400)
         except ScheduleStoreUnreadable as exc:
             return json_error(str(exc), 409)
+        from ouroboros.consciousness_authority import schedule_author
+        from supervisor.schedule_view import schedule_display_definition
+
+        stored = schedule_display_definition({**stored, "author": schedule_author(stored)})
         return JSONResponse({"ok": stored.get("audit") == "recorded", "schedule": stored,
                              **({"ignored_fields": ignored} if ignored else {})})
     except Exception as exc:
@@ -153,17 +157,20 @@ async def api_schedules_action(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return json_error("request body must be a JSON object", 400)
         from supervisor.queue import SCHEDULE_ACTIONS, mutate_scheduled_task
+        from supervisor.schedule_lifecycle import OWNER_ASSIGN_ACTION
 
         action = str(body.get("action") or "").strip().lower()
-        if action not in SCHEDULE_ACTIONS:
-            return json_error(f"action must be one of {sorted(SCHEDULE_ACTIONS)}", 400)
+        allowed = SCHEDULE_ACTIONS | {OWNER_ASSIGN_ACTION}
+        if action not in allowed:
+            return json_error(f"action must be one of {sorted(allowed)}", 400)
         reason = str(body.get("reason") or "").strip()
         if not reason:
             return json_error("reason is required for a schedule lifecycle action", 400)
         return JSONResponse(mutate_scheduled_task(
             action, schedule_id, reason=reason, actor="owner:gateway", writer_kind="owner",
             drive_root=request_drive_root(request), expected_hold_id=str(body.get("expected_hold_id") or ""),
-            relation=str(body.get("relation") or ""),
+            relation=str(body.get("relation") or ""), owner_door=True,
+            expected_assignment_revision=str(body.get("expected_assignment_revision") or ""),
         ))
     except Exception as exc:
         return json_exception(exc)

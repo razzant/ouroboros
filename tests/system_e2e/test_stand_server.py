@@ -42,8 +42,8 @@ from tests.system_e2e.harness import (
     ScriptedStubModel,
     clone_repo,
     keyless_settings,
-    message_text,
     require_lane,
+    turn_texts,
     wait_durable_result,
     wait_until,
     write_settings_file,
@@ -81,9 +81,10 @@ COGNITION_DOORS = {"handle_task", "build_llm_messages", "_context_facts", "rende
 
 
 def _own_input(body: Dict[str, Any]) -> str:
-    """The first user message of a model call: the input of the turn it serves. The system prompt lists everything else at work,
-    and the host's later user rows name other roots."""
-    users = [message_text(message) for message in body.get("messages") or [] if isinstance(message, dict) and message.get("role") == "user"]
+    """The first user words of a model call: the input of the turn it serves. The system prompt and, on this loopback
+    (local) route, the host context notice opening the first user message list everything else at work; ``turn_texts``
+    cuts that notice off by its own frame and leaves every row whole."""
+    users = turn_texts(body)
     return users[0] if users else ""
 
 

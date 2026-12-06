@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
@@ -129,6 +133,74 @@ def sent_review_output_schema(wire_request: Any) -> Optional[dict]:
     return schema if isinstance(schema, dict) else None
 
 
+# The fresh session's wire window, opened on the same clock that selected it.
+# ``prepare_review_session_request`` projects it onto ``maxSeconds``; replays and
+# reconcile-only sends carry no override of their stored bodies (#3819, #4349).
+_FIRST_START_WINDOW: ContextVar[Optional[tuple[float, float, Callable[[], float]]]] = ContextVar(
+    "review_first_start_window", default=None,
+)
+
+
+@contextmanager
+def review_first_start_window(window: Optional[float], opened_at: float, now: Callable[[], float]):
+    """Bind the selected duration and its origin for a fresh session's wire clock only."""
+    token = _FIRST_START_WINDOW.set(None if window is None else (window, opened_at, now))
+    try:
+        yield
+    finally:
+        _FIRST_START_WINDOW.reset(token)
+
+
+def first_start_seconds() -> Optional[int]:
+    reading = _FIRST_START_WINDOW.get()
+    if reading is None:
+        return None
+    window, opened_at, now = reading
+    # Transform directly into whole seconds: the absolute deadline can round
+    # across a second boundary, and even a relative remainder may round to it.
+    return math.ceil(Fraction(window) - (Fraction(now()) - Fraction(opened_at)))
+
+
+def strict_model_candidate(route: Any) -> bool:
+    """Whether this route names a concrete model the engine could be asked to keep (#784).
+
+    An empty bracket and ``auto`` are the engine's own default routing, not a pin:
+    the G12 wire contract rejects both for ``strictModel``, and so does this gate.
+    """
+    model = str(getattr(route, "model", "") or "").strip()
+    return bool(model) and model.lower() != "auto"
+
+
+def session_strict_model_request(request: Dict[str, Any], *, route: Any,
+                                 capabilities: Any = None,
+                                 capabilities_failed: bool = False) -> Dict[str, Any]:
+    """Named-panel strictness (#784): keep the named reviewer's exact model.
+
+    The request already pins ``harnesses: [H]`` and ``primaryHarness: H``; a route that
+    also names a concrete model adds the G12 wire contract's top-level ``strictModel:
+    true``, which forbids the engine's harness switch and local fallback model on that
+    task route. The field rides only declared support — ``strictModel`` in the
+    agent-capabilities ``runControlKeys`` — so an engine that does not declare it
+    (6.6.0 and older) keeps ordinary routing: the omission is recorded
+    (``engine_capability_missing``), never claimed as a guarantee. Recovery replays the
+    stored request bytes (``review_execution`` reads ``record["request"]``), so a
+    refused strict start replays strict; this fact is disclosure, not a retry gate.
+    """
+    if not strict_model_candidate(route):
+        return {"requested": False, "submitted": None, "reason": "route_model_unpinned"}
+    if capabilities_failed:
+        reason = "capabilities_read_failed"
+    elif not isinstance(capabilities, dict):
+        reason = "capabilities_unavailable"
+    elif (not isinstance(capabilities.get("runControlKeys"), list)
+          or "strictModel" not in capabilities["runControlKeys"]):
+        reason = "engine_capability_missing"
+    else:
+        request["strictModel"] = True
+        reason = None
+    return {"requested": True, "submitted": request.get("strictModel"), "reason": reason}
+
+
 def prepare_review_session_request(invocation: Any, route: Any, *,
                                    prompt: str, root: str, thread_id: str,
                                    schema_asked: bool, ephemeral: bool = False, shape: Any = None,
@@ -158,8 +230,6 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         "harnesses": [route.route_id],
         "primaryHarness": route.route_id,
     }
-    if invocation.timeout_sec is not None:  # no logical window: the engine's run clock stays off
-        run_request["maxSeconds"] = bounded_seconds(invocation.timeout_sec, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
     if execution:
         run_request["execution"] = dict(execution)
     if use_thread:
@@ -175,8 +245,18 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request["outputSchema"] = output_schema
     facts = delivery_facts if delivery_facts is not None else invocation.source_delivery
     facts = facts if facts is not None else {}
+    # #784: a named-panel request reads the agent-capabilities catalog once and shares
+    # it with the TTL negotiation below — the strict gate never buys a second lookup.
+    catalog, capabilities_failed = capabilities, False
+    if strict_model_candidate(route) and catalog is None and gateway is not None:
+        try:
+            catalog = gateway.agent_capabilities()
+        except Exception:
+            catalog, capabilities_failed = {}, True
+    facts["strict_model"] = session_strict_model_request(
+        run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
     facts["prompt_cache_ttl"] = session_prompt_cache_ttl_request(
-        run_request, route_id=route.route_id, gateway=gateway, capabilities=capabilities)
+        run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
     if type(budget) is int and budget >= 0:
@@ -193,7 +273,8 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
             for key in sorted(("prompt", "instructions"), key=lambda k: len(run_request[k]), reverse=True):
                 original = run_request[key]
-                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}")
+                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}",
+                                              private=bool((execution or {}).get("workspaceRoot")))  # a seat's copy
                 if not source.get("path"):
                     raise ReviewRouteUnavailable(
                         f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
@@ -206,6 +287,12 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                 raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
                                              code="input_too_large")
         facts["input_limit"].update(prompt_chars=text_size(), fits=text_size() <= budget)
+    # Charge preparation on the slot's clock before sizing and recording this fresh body.
+    seconds = first_start_seconds()
+    if seconds is None:
+        seconds = invocation.timeout_sec
+    if seconds is not None:  # no logical window: the engine's run clock stays off
+        run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
     serialized = json.dumps(run_request, ensure_ascii=False)
     facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request

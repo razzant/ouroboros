@@ -385,8 +385,11 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
         "SAFETY_RETURNED": _code_spec(
             "blocked", "safety_returned", "warning", "change the call, drop it, or issue it again in a later step",
         ),
-        "SAFETY_UNAVAILABLE": _code_spec(
-            "unavailable", "safety_unavailable", "warning", "issue the identical call again in a later step",
+        "SAFETY_UNAVAILABLE": _code_spec(  # one code, two next steps: its text names which cause held the call
+            "unavailable", "safety_unavailable", "warning",
+            "follow the stated cause: a check that did not answer takes the identical call in a later step; a size "
+            "hold or a route's size refusal takes only the change its text names, none where the host's own evidence "
+            "is what does not fit",
         ),
         "LEGACY_BLOCKED": _code_spec(
             "blocked",
@@ -628,8 +631,9 @@ class ToolResult:
 
     Optional producer fact: ``meta.operation_outcome="completed_no_effect"``
     describes a pre-effect refusal or completed read; ``completed`` describes
-    a foreground process exit, including nonzero. Neither metadata nor business
-    success grants custody settlement: the host observes handler unwind/join,
+    a confirmed operation (a process can exit nonzero); ``unknown`` describes an
+    unconfirmed effect even when the wrapper returned normally. Neither metadata
+    nor business success grants custody settlement: the host observes handler unwind/join,
     while independent process, receipt, model and delegated owners retain their
     own unfinished work. Missing metadata does not keep a joined local call live.
     """

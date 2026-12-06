@@ -58,17 +58,29 @@ facts say no account can serve the model, the owner gets one notice per episode.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import copy
 import datetime
 import hashlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+
+from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+# The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
+from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop and its tests
+    _STATUSLESS_FORMAT_CODE, UNREPAIRABLE_FIELD_CODES, request_parameter_refusal,
+)
 
 from ouroboros import config
 from ouroboros.utils import append_jsonl, utc_now_iso
 
+if TYPE_CHECKING:
+    from ouroboros.context_window import WindowRecord
+
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
+_PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
     "auth_required", "auth_refresh_failed", "credential_unusable", "provider_refused",
     "rate_limited", "subscription_window_exhausted",
@@ -76,6 +88,22 @@ _PER_SUBJECT_REFUSALS = frozenset({
 _NON_PROVIDER_FAILURES = frozenset({
     "model_operation_cancelled", "model_operation_interrupted",
 })
+
+
+def _processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
+    account = payload["account"]
+    return (target.get("connection") or "", payload["source"], payload["model"], role,
+            account["mode"], account.get("profileId"), target.get("processing_preference"))
+
+
+@contextlib.contextmanager
+def replacing_processing_repair(key: tuple | None) -> Iterator[None]:
+    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
+    token = _PROCESSING_REPLACEMENT.set(key)
+    try:
+        yield
+    finally:
+        _PROCESSING_REPLACEMENT.reset(token)
 
 
 def failed_account_preference(target: dict, parameters: dict) -> str:
@@ -102,22 +130,147 @@ def _identity(route: Any) -> dict:
     return {key: str(route[key]) for key in _IDENTITY} if all(route.get(key) for key in _IDENTITY) else {}
 
 
-def plan_account(plan: Any, target: dict, role: str) -> dict:
-    """The account an Auto plan of this route and role rests on: its exact account-bound record of the same source
-    and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned one
-    or a named remote one, names none of this engine's accounts). A pool bound, an unknown window and a profile
-    without its fingerprint qualify nothing (``{}``)."""
+def account_bounded_window(record, scope: str) -> Optional[WindowRecord]:
+    """Trial-only window for a voluntary Max: both the configured frame and this account's fresh catalog limit."""
+    from dataclasses import replace
+    from ouroboros.capability_evidence import SOURCE_OWNER_ACK, SOURCE_PROVIDER_METADATA, SOURCE_USER_SETTING, _CONFIRMED_TTL_SEC
+    from ouroboros.context_window import WindowLimit, _window_age
+
+    proof = getattr(record, "account_window", None)
+    if not proof or not scope or scope != record.route_fp:
+        return None
+    witnessed_scope, tokens, kind, stamp = proof
+    if witnessed_scope != scope or tokens <= 0 or kind not in {"input", "total"} or _window_age(stamp) > _CONFIRMED_TTL_SEC:
+        return None
+    # Ordinary admission may have raised a declared limit after an acceptance. Max still honours the declaration.
+    caps = [cap for cap in record.declared if cap.source in {SOURCE_OWNER_ACK, SOURCE_USER_SETTING}]
+    narrower = {}
+    for cap in (*caps, WindowLimit(tokens, kind, SOURCE_PROVIDER_METADATA, stamp)):
+        current = narrower.get(cap.kind) or getattr(record, cap.kind)
+        if current is None or cap.tokens < current.tokens:
+            narrower[cap.kind] = cap
+    return replace(record, **narrower) if narrower else record
+
+
+def plan_account(plan: Any, target: dict, role: str, *, require_window_proof: bool = True) -> dict:
+    """The account a plan of this route and role rests on, pinned or Auto: its exact account-bound record of the same
+    source and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned
+    one or a named remote one, names none of this engine's accounts). A pool bound, an unknown window, a claim without
+    its account's own fresh record and a profile without its fingerprint qualify nothing (``{}``). Ordinary Auto's
+    soft preference keeps its earlier confirmed-plan rule; it is not a recipient proof."""
     from ouroboros.provider_models import claudexor_engine
 
     route = _identity(getattr(plan, "model_route", None))
-    if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
-            or claudexor_engine(str(getattr(plan, "model", "") or "")) != str(target.get("connection") or "")
+    if (not route or getattr(plan, "provider", "") != "claudexor"
+            or claudexor_engine(str(getattr(plan, "model", "") or ""), use_local=False) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
-            or getattr(plan, "status", "") != "confirmed"
             or (route["source"], route["model"]) != (target["source"], target["resolved_model"])):
         return {}
-    return route
+    status = getattr(plan, "status", "")
+    if not require_window_proof:
+        return route if status == "confirmed" else {}
+    from ouroboros.capability_evidence import route_fingerprint
+
+    scope = route_fingerprint(provider="claudexor", model=plan.model, base_url=getattr(plan, "route_base_url", ""),
+                              options=dict(zip(("source_id", "credential_profile_id", "account_fingerprint"),
+                                               (route[key] for key in _ACCOUNT))))
+    return route if status in {"asserted", "confirmed"} and account_bounded_window(
+        getattr(plan, "window_record", None), scope) is not None else {}
+
+
+# The issuer stays in saved history. Neither the send copy nor its witness includes this host-only field.
+CONTINUATION_ENGINE_KEY = "_host_engine"
+_ACCOUNT = ("source", "credentialProfileId", "accountFingerprint")  # what the engine compares before a dispatch
+# By source, the message continuation whose account the engine compares before any dispatch, refusing another
+# (``invalid_continuation``): its contract at the build this host ships pinned (its docs/MODEL_CAPABILITY_ROUTING.md,
+# ``codex.responses.v1``; ``harness-codex`` ``responses.ts`` ``replay``), known of that build alone
+# (``binds_continuations``). A source without a form here, and a row of another form or of none, name no recipient.
+# Maintenance: advancing ``claudexor_runtime_pin.json`` reads that contract again at the new build
+# (``tests/test_max_return.py`` holds the build it was read at).
+_BOUND_FORMS = {"codex": "codex.responses.v1"}
+_SOUGHT = contextvars.ContextVar("claudexor_sought_continuation", default=None)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:24]
+
+
+def route_account(route: Any) -> str:
+    """A digest of the account ``route`` names as the engine compares it (source, profile and fingerprint, each
+    present), else ""."""
+    named = [str((route if isinstance(route, dict) else {}).get(key) or "") for key in _ACCOUNT]
+    return _digest(named) if all(named) else ""
+
+
+def continuation_witness(message: Any, *, sought: str = "") -> str:
+    """The opaque witness of one assistant row's native continuation as a send copy carries it (``llm_claudexor.
+    _request`` drops only the host's own engine record from its route): ``"<account>:<row>"``, the account its route
+    names (``route_account``) and a digest of the whole continuation, its form, model and payload too. "" where the row
+    carries no continuation (the engine reads a null one as none) or names its account incompletely. Only this module
+    reads its parts: given the witness ``sought``, the row of another account is not read whole ("")."""
+    native = message.get("nativeContinuation") if isinstance(message, dict) and message.get("role") == "assistant" else None
+    if not isinstance(native, dict):
+        return ""
+    route = native.get("route") if isinstance(native.get("route"), dict) else {}
+    account = route_account(route)
+    if not account or (sought and not sought.startswith(f"{account}:")):
+        return ""
+    row = _digest({**native, "route": {key: value for key, value in route.items() if key != CONTINUATION_ENGINE_KEY}})
+    return f"{account}:{row}"
+
+
+def answered_continuation(message: Any, route: Any) -> str:
+    """``continuation_witness`` of an answer whose own continuation binds the next request to the operation that
+    produced it (``route``): the form known bound for its source (``_BOUND_FORMS``: a source without one binds none,
+    whatever form its row names or lacks), its route naming exactly that operation's account and model (all of
+    ``_identity``). "" otherwise: a row of another model or account in my history is never the answering one."""
+    identity = _identity(route)
+    form = _BOUND_FORMS.get(identity.get("source", ""))
+    native = message.get("nativeContinuation") if isinstance(message, dict) else None
+    if (not form or not isinstance(native, dict) or _identity(native.get("route")) != identity
+            or native.get("format") != form):
+        return ""
+    return continuation_witness(message)
+
+
+def binds_continuations(engine: Any) -> bool:
+    """Whether ``engine`` is the one whose contract ``_BOUND_FORMS`` states: the version and build proven now for the
+    gateway a send opened (``claudexor_metadata.remembered_engine``: a normal handshake of its current descriptor
+    generation, never a route's label, a remote's name or the properties a client kept) is the very build this host
+    ships pinned (``claudexor_runtime_pin.json``). No engine declares since or until which version that contract holds,
+    so another build, one unproven, and a pin not published or not readable prove nothing. No request is made."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, load_runtime_pin
+
+    try:
+        pin = load_runtime_pin()
+    except ClaudexorRuntimeError:
+        return False
+    return pin is not None and engine == (pin.version, pin.build_sha)
+
+
+@contextlib.contextmanager
+def seeking_continuation(sought: Callable[[], str]) -> Iterator[None]:
+    """Around one call that may carry a Max asked on an engine's answer (``loop_routes.first_contact_guard``):
+    ``sought()`` names the row that answer left (``continuation_witness``), else "", as each send is prepared."""
+    token = _SOUGHT.set(sought)
+    try:
+        yield
+    finally:
+        _SOUGHT.reset(token)
+
+
+def sought_continuation(messages: Any) -> str:
+    """The row that binds a send copy to the account of an answer (``llm_claudexor._accounted_request``), on Auto and for
+    a pinned profile alike: the one its call seeks (``seeking_continuation``) where its final ``messages`` carry it, else
+    "". The engine of the pinned build (``binds_continuations``, asked of the gateway that send opens) dispatches a
+    request carrying that row only to its account; on another, the one Auto chose or the one a pinned profile is signed
+    in to now, it refuses the request before any dispatch (``invalid_continuation``), as for any other row bound
+    elsewhere. Only that account's rows are read whole, newest first; a send that seeks none reads nothing."""
+    lookup = _SOUGHT.get()
+    sought = lookup() if lookup is not None else ""
+    return sought if sought and any(continuation_witness(message, sought=sought) == sought
+                                    for message in reversed(messages or ())) else ""
 
 
 def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None,
@@ -126,7 +279,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     evidence binds (``{}``: none). The send and every rebind ask this one question.
 
     A pin stays a pin. On Auto the order is the last answer of this model in ``messages`` (the conversation's
-    account), else the account ``plan`` was built on (``plan_account``), else none; it is named as
+    account), else the account an Auto ``plan`` was built on (``plan_account``), else none; it is named as
     ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
@@ -139,8 +292,8 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role = parameters.get("model_role", "")
-    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role,
-                                                                           model=target.get("usage_model"))
+    pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
+        MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
     failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
@@ -149,7 +302,8 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         held = answered if answered is not None else getattr(plan, "model_route", None)
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
     route = {} if parameters.get("_no_account_preference") else (
-        answered if answered is not None else plan_account(plan, target, role))
+        answered if answered is not None else {} if getattr(plan, "account_pin", "")
+        else plan_account(plan, target, role, require_window_proof=False))
     profile = str(route.get("credentialProfileId") or "")
     if not profile or profile == failed:
         return {"mode": "auto"}, {}
@@ -189,11 +343,11 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
         _FAILED_PROFILE.set((*key, route["credentialProfileId"]))
 
 
-def same_route_refusal(accumulated_usage: dict) -> bool:
+def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
 
-    # A smaller, unsent fallback cannot qualify a new recap on the still-acting rejected route.
+    # An unsent fallback's size says nothing about the still-acting route's rejected request.
     walk = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     displaced = walk.get("failure") or {}
     reached = walk.get("reached") or {}
@@ -201,10 +355,82 @@ def same_route_refusal(accumulated_usage: dict) -> bool:
     return (str(accumulated_usage.get("_last_llm_error_kind") or "") == "model_substituted"
             or str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation"
             or (displaced.get("failure_code") == "bad_request" and acting.get("llm_call_id")
-                and displaced.get("llm_call_id") == acting["llm_call_id"])
+                and displaced.get("llm_call_id") == acting["llm_call_id"]
+                and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage))
+            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
+            or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
+
+
+def stamp_parameter_refusal(failure: dict, code: str | None, limit: dict | None) -> None:
+    """Keep one refusal on its own row, with a wire value only from that same physical attempt."""
+    if code and failure.get("failure_code") in {"bad_request", "provider_body_error"}:
+        failure["request_parameter_code"] = code
+        if limit and limit["attempt_id"] == failure.get("physical_attempt_id"):
+            failure["refused_output_limit"] = limit
+
+
+def received_parameter_refusal(failure: dict) -> bool:
+    from ouroboros.loop_transport import ended_provider_failure
+
+    kind, stamped = failure.get("failure_code"), failure.get("request_parameter_code")
+    code = stamped or (failure.get("provider_code") if kind == "bad_request" else None)
+    status = failure.get("status_code")
+    return (kind in {"bad_request", "provider_body_error"} and ended_provider_failure(failure)
+            and not failure.get("provider_not_dispatched") and status in (None, 0, 400, 422)
+            and isinstance(code, str) and (code in UNREPAIRABLE_FIELD_CODES
+                 or (stamped == _STATUSLESS_FORMAT_CODE and status in (None, 0))))
+
+
+def _acting_parameter_failure(usage: dict) -> dict:
+    return (usage.get("_acting_route_failure", usage.get("_last_llm_failure")) or {})
+
+
+def recap_parameter_failure(usage: dict) -> dict:
+    """Snapshot the deciding field refusal before the next logical call clears the last-attempt slots."""
+    failure = _acting_parameter_failure(usage)
+    return failure if received_parameter_refusal(failure) else {}
+
+
+def _comparable_output_limit(failure: dict) -> dict:
+    limit = failure.get("refused_output_limit") or {}
+    return limit if received_parameter_refusal(failure) and limit else {}
+
+
+def unrepairable_field_refused(usage: dict, *, compare_output_limit: bool = False) -> bool:
+    failure = recap_parameter_failure(usage)
+    return bool(failure and not (compare_output_limit and _comparable_output_limit(failure)))
+
+
+class UnrepairedRequestParameter(PhysicalAttemptPreparationFailed):
+    """A recap did not demonstrate a repaired field on the rejecting route."""
+
+    def __init__(self, failure: dict):
+        super().__init__("The final candidate did not repair its route's rejected request field.")
+        self.failure = failure
+
+
+def recap_parameter_predicate(failure: dict, *, model: str, use_local: bool):
+    """Re-use this rail's refusal after a pause; an explicitly changed model/local route has its own evidence.
+
+    Only a positive different value in the final prepared request can repair the same route's output allowance.
+    Changed wording or requested allowances that clamp to the same value prove nothing about that field.
+    """
+    if not failure or (failure.get("model"), bool(failure.get("use_local"))) != (model, use_local):
+        return None
+    limit = _comparable_output_limit(failure)
+    if not limit:
+        raise UnrepairedRequestParameter(failure)
+    from ouroboros.request_wire_recovery import output_limit_evidence
+
+    def admit(request):
+        candidate = output_limit_evidence(limit["field"], request)
+        if not candidate or candidate["binding"] != limit["binding"] or candidate["value"] == limit["value"]:
+            raise UnrepairedRequestParameter(failure)
+        return True
+
+    return admit
 
 
 def capability_refused(accumulated_usage: dict) -> bool:

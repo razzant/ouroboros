@@ -1,14 +1,7 @@
-"""Owner-governed schedule lifecycle: create/edit and disable/delete/restore.
+"""Audited schedule mutations, reached through ``supervisor.queue``.
 
-The leaf beside ``supervisor/queue_schedules.py`` (the store, transaction,
-audit, projections and dispatch): every OWNER-authored mutation of
-an existing or new row lives here, over the store's own transaction and audit
-seams, so the durable file keeps one writer discipline while the module that
-owns dispatch stays readable in one window (DEVELOPMENT "Paying down a size
-cap"). Callers reach these through ``supervisor.queue``; nothing here is a
-second scheduler or a second store.
-
-A consumed one-shot stays history until a fresh firing instant is authored.
+``queue_schedules`` owns the store and transaction; writes use the current row
+under that lock. A consumed one-shot stays history until a new instant is set.
 """
 
 from __future__ import annotations
@@ -17,28 +10,49 @@ import logging
 import copy
 import pathlib
 import uuid
+from collections import Counter, defaultdict
 from typing import Any, Dict, Optional
 
+from ouroboros.schedule_contract import (
+    ADDRESSED_REPLY, CORPUS_TEXT, NOTE_DESTINATION, PLACE_FACTS, PREVIOUS_OBJECTIVE, SCHEDULE_PLACE, SCOPED_EXCERPT_REFS,
+    SHARED_SOURCE, SOURCE_INSTALL, SOURCE_RECIPIENT, _citation_source_matches, _source_aliases, addressed_reply_descriptions,
+    assignment_destination, assignment_excerpt, assignment_history_addresses, assignment_history_refs, assignment_snapshot_key,
+    assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, scoped_excerpt_refs,
+    uncited_sources, without_schedule_facts, words_came_with_text,
+)
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
+from supervisor.schedule_view import lifecycle_receipt_row
 from supervisor.queue_schedules import (
     SCHEDULE_ACTIONS,
     ScheduleLockTimeout,
     ScheduleRefused,
     ScheduleStoreUnreadable,
     _RUNTIME_OWNED_FIELDS,
-    _audit_row,
     _audit_schedule_mutation,
     _is_consumed_once,
     _schedule_next_run,
     _write_scheduled_tasks,
     load_schedule_store,
-    schedule_transaction,
+    schedule_table_transaction,
 )
 
 log = logging.getLogger(__name__)
 
 UNCHANGED_STATUSES: frozenset[str] = frozenset({"consumed_not_rearmed"})
+OWNER_ASSIGN_ACTION = "make_owner"
+_ASSIGNMENT_FIELDS = ("writer_kind", "writer_origin", "assignment_writer_recorded", "prior_owner_corpus", CORPUS_TEXT,
+                      NOTE_DESTINATION)
+def assignment_revision(record: dict) -> str:
+    """The exact definition offered for taking over, not scheduler progress or a receipt."""
+    from ouroboros.consciousness_authority import schedule_author
+    from supervisor.schedule_occurrence import fingerprint
+
+    if (schedule_author(record) == "owner" or _is_consumed_once(record) or record.get("delete_requested_at")
+            or str(record.get("manual_override") or "").strip().lower() == "deleted"):
+        return ""
+    return fingerprint(record, extra_fields=("id", "kind", "notification", "source", "skill",
+                                             "continuation_of", "assignment_writer_recorded"))
 
 
 def adopt_legacy_skill_row(record: Dict[str, Any]) -> bool:
@@ -101,7 +115,7 @@ def _merge_onto_current(existing: Dict[str, Any], incoming: Dict[str, Any]) -> D
     timezone_changed = str(existing.get("timezone") or "") != str(incoming.get("timezone") or "")
     consumed = _is_consumed_once(existing)
     merged = {**existing, **incoming}
-    for key in _RUNTIME_OWNED_FIELDS:
+    for key in (*_RUNTIME_OWNED_FIELDS, *_ASSIGNMENT_FIELDS):
         if key in existing:
             merged[key] = existing[key]
         else:
@@ -161,8 +175,8 @@ def _collapse_description_copies(record):
             template.pop("description", None)
 
 
-# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``), joined
-# to the template's by identity when the assignment itself changes or the write carries a verified cite.
+# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``),
+# considered only when the objective/context actually changes.
 _PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus"})
 # Who supplied each text field of a task template, and when: the host's record, beside the text it describes.
 TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
@@ -201,7 +215,10 @@ def _patch_value(record, key):
                 else (record.get("task") or {}).get("text"))
     if key == "owner_corpus":
         return ((record.get("task") or {}).get("metadata") or {}).get("owner_corpus")
-    if key in {"context", "reasoning_effort"}:
+    if key == "context":
+        value = (record.get("task") or {}).get(key)
+        return "" if value is None else value
+    if key == "reasoning_effort":
         return (record.get("task") or {}).get(key)
     return record.get(key)
 
@@ -254,14 +271,8 @@ def _patched_definition(current, patch):
     _require_template_effort(template)
     if not note:
         incoming["task"] = template
-    cited = any(isinstance(row, dict) and row.get("basis") == "cited" for row in patch.get("owner_corpus") or [])
-    if patch.get("owner_corpus") and (cited or any(_patch_value(current, key) != _patch_value(incoming, key)
-                                                   for key in ("objective", "context"))):
-        from ouroboros.owner_words import merged_corpus  # the words of the run that changed the assignment, or its cite
-
-        metadata = incoming.setdefault("task", {}).setdefault("metadata", {})  # the one home, a note's template too
-        metadata["owner_corpus"] = merged_corpus(metadata.get("owner_corpus"), patch["owner_corpus"])
-    changed = sorted(key for key in patch if _patch_value(current, key) != _patch_value(incoming, key))
+    changed = sorted(key for key in patch if key != "owner_corpus"
+                     and _patch_value(current, key) != _patch_value(incoming, key))
     if "trigger" in changed or "timezone" in changed:
         old = current.get("trigger") or {}
         # A fired one-shot given a new instant or a cron is a live promise again.
@@ -276,14 +287,298 @@ def _patched_definition(current, patch):
     return incoming, changed
 
 
-def _declared_fact(row: dict) -> dict:
-    """``{"declared_own": True}`` for a row declared the mind's own as this locked write leaves it, else nothing."""
-    from ouroboros.consciousness_authority import is_declared_own
-
-    return {"declared_own": True} if is_declared_own(row.get("writer_origin")) else {}
+def _assignment_changed(current, incoming):
+    return any(_patch_value(current, field) != _patch_value(incoming, field)
+               for field, _ in TEXT_AUTHOR_KEYS)
 
 
-def _declaration_refusal(current: dict, incoming: dict, changed_fields: list) -> None:
+def schedule_source_facts(ctx, rows):
+    """Keep positive provenance of a schedule's words, using one index of this work's already-held sources."""
+    from ouroboros.install_identity import recorded_id
+    from ouroboros.owner_held_state import owner_row_identity
+    from ouroboros.owner_words import PLACE_CONFIRMED, SCHEDULE_TEXT, _dated_directives, _mapping, schedule_items
+    from ouroboros.review_evidence_sections import _owner_content_projection
+    from ouroboros.schedule_continuation import keep_admitted_recipient
+    from ouroboros.tool_access import canonical_data_root
+
+    if not (getattr(ctx, "drive_root", None) and any(isinstance(row, dict) for row in rows)):
+        return rows
+    root = canonical_data_root(ctx)
+    if not (install := recorded_id(root)):
+        return rows
+    held = getattr(ctx, "_held_owner_messages", None)
+    physical = {}
+    for row in held.values() if isinstance(held, dict) else ():
+        if isinstance(row, dict):
+            physical.setdefault(owner_row_identity(row)["row_sha256"], []).append(row)
+    # A cite names confirmed place words ``place_owner``. Only the event the host stamped into this turn before it ran
+    # is this installation's own reading; a relayed copy, or one replayed from the run's frozen words (``owner_corpus``:
+    # a fired schedule, a Continue), gives the cite no facts.
+    metadata = _mapping(getattr(ctx, "task_metadata", None))
+    turn = (_mapping(metadata.get("focus")).get("room_chat_id"),
+            _mapping(_mapping(metadata.get("presence")).get("event")).get("source_event_id"))
+    event = "chat {} / {}".format(*turn) if None not in turn and "" not in turn else None
+    frozen = metadata.get("owner_corpus") if isinstance(metadata.get("owner_corpus"), list) else []
+    if any(_mapping(row).get("msg_id") == event for row in frozen):
+        event = None
+    places = [({**item, "source": "place_owner"}, "", "", event is not None and item.get("msg_id") == event)
+              for item in getattr(ctx, "_owner_directives", None) or []
+              if isinstance(item, dict) and item.get("source") == PLACE_CONFIRMED]
+    index = {}
+    for item, _ts, ref, door in (*_dated_directives(ctx), *places):
+        witness = {**item, "content": _owner_content_projection(item.get("content"))}
+        aliases = _source_aliases(witness)
+        if ref and not witness.get("msg_id"):
+            aliases |= _source_aliases({**witness, "msg_id": ref})
+        twins = physical.get(item.get("row_sha256"), [])
+        own = not item.get("relay_source_root") and (
+            all(row.get("_owner_source_root") == str(root) for row in twins) if twins else door)
+        witness["schedule_facts"] = (_schedule_witness_facts(ctx, item, twins[0] if len(twins) == 1 else {}, install)
+                                     if own else {})
+        for key in aliases:
+            index.setdefault(key, []).append(witness)
+    items = schedule_items(ctx)  # this run's own schedule text: read here, under its schedule id and supplier
+    rows = [{**row, SOURCE_INSTALL: install} if isinstance(row, dict) and row.get("source") == SCHEDULE_TEXT
+            and row in items else _with_schedule_facts(row, index) if isinstance(row, dict) else row for row in rows]
+    root_id = str(metadata.get("root_task_id") or getattr(ctx, "task_id", "") or "")  # as ``scheduled_origin`` names it
+    return keep_admitted_recipient(rows, metadata, install, root, root_id)
+
+
+def _schedule_witness_facts(ctx, item, twin, install):
+    from ouroboros.owner_held_state import REPLY_RECEIPT, is_addressed
+    from ouroboros.owner_relay import owner_row_address
+
+    facts = {SOURCE_INSTALL: install}
+    carried = twin.get("carried")
+    if (is_addressed(carried) and carried.get("work_reply") is True
+            and isinstance(receipt := carried.get(REPLY_RECEIPT), dict)
+            and receipt.get("holder") == str(getattr(ctx, "task_id", "") or "")
+            and item.get("msg_id") == (source := owner_row_address(twin))):
+        facts[ADDRESSED_REPLY] = {"destination": receipt.get("destination"), "source": source,
+                                 "row_sha256": item["row_sha256"]}
+        facts.update(addressed_reply_descriptions(item, twin))
+    return facts
+
+
+def _with_schedule_facts(row, index):
+    # A partial address must unambiguously name one message, and never override a contradicting complete identity.
+    witnesses = list({id(item): item for key in _source_aliases(row) for item in index.get(key, ())
+                      if row.get("source") == item.get("source") and row.get("content") == item.get("content")
+                      and _citation_source_matches(row, item) is not False}.values())
+    if not witnesses:
+        return row
+    anchor = max(witnesses, key=lambda item: bool(item.get("row_sha256")))
+    if not all(item["schedule_facts"].get(SOURCE_INSTALL) and _citation_source_matches(anchor, item) is True
+               for item in witnesses):
+        return row
+    for item in witnesses:
+        row = _copy_schedule_witness(row, {**item, **item["schedule_facts"]})
+    return row
+
+
+def _copy_schedule_witness(original, other):
+    """Stamp a new schedule input from this work's witness, never from a stored assignment."""
+    if not other.get(SOURCE_INSTALL) or original.get(SOURCE_INSTALL) not in (None, "", other[SOURCE_INSTALL]):
+        return original
+    keys = ("row_sha256", "chat_id", "client_message_id", "ts", *PLACE_FACTS)
+    if any(original.get(key) and other.get(key) and str(original[key]) != str(other[key]) for key in keys):
+        return original
+    return {**original, **{key: other[key] for key in (*keys, ADDRESSED_REPLY, SOURCE_INSTALL, "attachments", "reply_to")
+                          if other.get(key) and not original.get(key)}}
+
+
+def _shared_source_index(basis, prior, history, destination, earlier, previous_objective, uncited):
+    """Check every retired assignment source, including earlier excerpts and recorded choices."""
+    from ouroboros.chronicle_quotes import separate_quote_spans
+    from ouroboros.owner_words import CITED, OWNER_PRESS, OWNER_WORD_SOURCES
+
+    shared = None
+    for index, old in enumerate(prior):
+        if not isinstance(old, dict) or (old.get("basis") != CITED
+                                        and old.get("source") not in OWNER_WORD_SOURCES | {"place_owner", OWNER_PRESS}):
+            continue
+        anchor = old.get(SHARED_SOURCE, index)
+        if type(anchor) is not int or not 0 <= anchor <= index or not isinstance(prior[anchor], dict):
+            raise ScheduleRefused("owner_basis_unidentified", "The earlier source could not be identified.")
+        original = prior[anchor]
+        same = _citation_source_matches(basis, original)
+        if same is False and anchor != index:
+            same = _citation_source_matches(basis, old)
+        if same is False:
+            continue
+        if same is None:
+            raise ScheduleRefused("owner_basis_unidentified", "Could not identify the cited owner message.")
+        previous = (old.get("cited") if old.get("basis") == CITED else
+                    old.get(PREVIOUS_OBJECTIVE, previous_objective if earlier <= index < uncited else None))
+        if OWNER_PRESS in (old.get("source"), basis.get("source")):
+            raise ScheduleRefused("owner_basis_not_separate", "The earlier recorded choice does not authorize this replacement.")
+        # Another source gave every objective since (its citation, the Schedules door): this uncited message is a separate
+        # instruction, with no earlier span inside it to keep apart. Its recorded audience is still checked below.
+        separate_message = (previous is None and index >= uncited and old.get("basis") != CITED
+                            and old.get("source") != "place_owner")
+        if basis.get("content") != original.get("content") or not (separate_message or separate_quote_spans(
+                previous, basis.get("cited"), original.get("content"))):
+            detail = ("The earlier uncited assignment cannot be distinguished from this request in the same message. "
+                      "Create a separate schedule for the new request or ask the owner for a new instruction."
+                      if old.get("basis") != CITED else "Cite the separate replacement request in the message.")
+            raise ScheduleRefused("owner_basis_not_separate", detail)
+        if not all(i in history and assignment_history_refs(prior[i], history[i], destination, basis.get(SOURCE_INSTALL))
+                   for i in {anchor, index}):
+            raise ScheduleRefused("owner_basis_destination_unverified", "Could not verify the original audience.")
+        if previous is not None and old.get("basis") != CITED:
+            # The old objective identifies a span, not a separate condition or an owner citation.
+            old[PREVIOUS_OBJECTIVE] = previous
+            history[index].pop("condition", None)
+        shared = anchor
+    return shared
+
+
+def _replace_assignment_words(current, incoming, carried, basis, *, declare=False):
+    """Keep earlier sources as scoped context, distinguishing surviving conditions from superseded consent."""
+    from ouroboros.chronicle_quotes import quote_in
+    from ouroboros.consciousness_authority import schedule_owner_corpus
+    from ouroboros.owner_words import CITED, OWNER_WORD_SOURCES, PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_TEXT, merged_corpus
+
+    previous_objective = _patch_value(current, "objective")
+    prior = list(current.get("prior_owner_corpus") or [])
+    earlier, history, active = len(prior), {}, []
+    audience = assignment_destination(current)
+    snapshots, by_text, by_digest = Counter(), defaultdict(set), defaultdict(set)
+
+    def index_row(index, row):
+        snapshots[assignment_snapshot_key(row)] += 1
+        by_text[assignment_value_key(row.get("content"))].add(index)
+        if digest := row.get("row_sha256"):
+            by_digest[str(digest)].add(index)
+
+    for index, row in enumerate(prior):
+        if isinstance(row, dict):
+            index_row(index, row)
+
+    def matches_for(row):  # True/None needs equal text or a matching full digest; all other pairs are distinct.
+        text, digest = assignment_value_key(row.get("content")), str(row.get("row_sha256") or "")
+        return sorted(by_text.get(text, set()) | by_digest.get(digest, set()))
+
+    def cites(row):
+        return row.get("basis") == CITED or row.get("source") == "place_owner"
+
+    def retain(row, destination, *, condition=False):
+        if snapshots[assignment_snapshot_key(row)]:
+            return  # an earlier snapshot's unknown audience does not become known on another edit
+        index = len(prior)
+        prior.append(copy.deepcopy(row))
+        if (condition and assigned and index < uncited and isinstance(text := row.get("content"), str)
+                and quote_in(assigned, text)):
+            prior[index][PREVIOUS_OBJECTIVE] = assigned
+        index_row(index, row)
+        if not declare:
+            history[index] = {"source": PRIOR_ASSIGNMENT_SOURCE, "prior_index": index, "destination": destination,
+                              **({"condition": True} if condition else {})}
+
+    stored = schedule_owner_corpus(current)
+    # Uncited stored words are this text's conditions only if they came with it; its span only without a citation.
+    same_text, uncited = words_came_with_text(current), uncited_sources(current)
+    assigned = previous_objective if same_text else None
+    for row in stored:
+        if row.get("source") == PRIOR_ASSIGNMENT_SOURCE:
+            if not declare:
+                history[row["prior_index"]] = row
+        elif declare or cites(row):
+            retain(row, audience)
+    for row in stored if not declare else ():
+        if row.get("source") == PRIOR_ASSIGNMENT_SOURCE or cites(row):
+            continue
+        identities = {i: _citation_source_matches(row, prior[i]) for i in matches_for(row) if cites(prior[i])}
+        if (index := next((i for i, same in identities.items() if same is True), None)) is None:
+            retain(row, audience, condition=same_text and None not in identities.values()
+                   and row.get("source") in OWNER_WORD_SOURCES | {SCHEDULE_TEXT})
+        elif index >= earlier and all(row.get(key) == prior[index].get(key) for key in (ADDRESSED_REPLY, SOURCE_INSTALL)):
+            # Complete the citation from its own stored companion, not from the current editor's copy.
+            snapshots[assignment_snapshot_key(prior[index])] -= 1
+            prior[index].update({key: copy.deepcopy(row[key]) for key in ("attachments", "reply_to")
+                                 if row.get(key) and not prior[index].get(key)})
+            snapshots[assignment_snapshot_key(prior[index])] += 1
+    uncited = min(uncited, len(prior))
+    if basis and assignment_destination(incoming) != audience:
+        audience = None
+    shared = _shared_source_index(basis, prior, history, audience, earlier, assigned, uncited) if basis else None
+    for row in carried if not declare else ():
+        if row.get("source") == PRIOR_ASSIGNMENT_SOURCE or (shared is not None and _citation_source_matches(row, basis) is True):
+            continue
+        matches = {_citation_source_matches(row, prior[i]) for i in matches_for(row)}
+        if True not in matches:
+            if None in matches or cites(row):
+                retain(row, None)  # an unattributed edit-time copy proves no earlier recipient
+            else:
+                active.append(row)
+    if shared is not None:
+        basis = assignment_excerpt(basis, shared)
+    if prior:
+        incoming["prior_owner_corpus"] = prior
+    metadata = incoming.setdefault("task", {}).setdefault("metadata", {})
+    corpus = merged_corpus([basis] if basis is not None else [], active) + list(history.values())
+    if corpus:
+        metadata["owner_corpus"] = corpus
+    else:
+        metadata.pop("owner_corpus", None)
+    if (basis is None and (metadata.get("objective_author") or {}).get("kind") != "schedule_api"
+            and _patch_value(incoming, "objective") != previous_objective):
+        uncited = len(prior) + len(active)  # a run's uncited objective may have come from any message held now
+    keep_corpus_text(incoming, uncited)
+
+
+def materialize_assignment_history(record, task, *, drive_root=None):
+    """Carry applicable earlier conditions separately from the superseded assignment and its authorization.
+
+    Read from the stored definition (``record``, the row this task was built from) for the task's recipient, so the
+    occurrence reads it once more when Project resolution settles a different one (``schedule_occurrence._prepare``)."""
+    from ouroboros.install_identity import recorded_id
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD
+
+    metadata = task["metadata"]
+    for key in (SCHEDULE_PLACE, SCOPED_EXCERPT_REFS, SCHEDULE_FIELD):  # facts of this reading alone
+        metadata.pop(key, None)
+    corpus = ((record.get("task") or {}).get("metadata") or {}).get("owner_corpus")
+    corpus = corpus if isinstance(corpus, list) else []
+    if not words_came_with_text(record) and any(
+            isinstance(row, dict) and row.get("source") != PRIOR_ASSIGNMENT_SOURCE for row in corpus):
+        # Words not proven to have come with this text: read as its next replacement keeps them, each in its own
+        # audience, never as this text's owner words. Nothing stored changes.
+        virtual = {**record, "task": {**record["task"], "metadata": dict(record["task"]["metadata"])}}
+        _replace_assignment_words(record, virtual, [], None)
+        record, corpus = virtual, virtual["task"]["metadata"].get("owner_corpus") or []
+        metadata.pop("owner_corpus", None)  # the template's copy this task was built with
+    install = recorded_id(drive_root) if corpus and drive_root is not None else ""
+    if destination := assignment_destination({"task": task}):
+        metadata[SCHEDULE_PLACE] = destination  # frozen: what this run carries on keeps it (``keep_admitted_recipient``)
+    if destination != assignment_destination(record):
+        destination = None
+    addresses = assignment_history_addresses(record, corpus, destination, install)
+
+    if corpus:
+        active = [row for row in corpus if not isinstance(row, dict) or (
+            row.get("source") != PRIOR_ASSIGNMENT_SOURCE and assignment_source_in_scope(row, addresses, destination, install))]
+        if refs := sorted({ref for row in active if isinstance(row, dict) and row.keys() & {SHARED_SOURCE, SOURCE_RECIPIENT}
+                           for ref in scoped_excerpt_refs(row)}):
+            metadata[SCOPED_EXCERPT_REFS] = refs  # frozen separately from the displayed owner rows
+        if active:
+            metadata["owner_corpus"] = [without_schedule_facts(row) if isinstance(row, dict) else row for row in active]
+        else:
+            metadata.pop("owner_corpus", None)
+    if items := earlier_source_items(record, corpus, addresses, destination, install, schedule_id=metadata.get("schedule_id")):
+        metadata[SCHEDULE_FIELD] = items
+
+
+def _declared_fact(row: dict, *, agent: bool = False) -> dict:
+    """Facts of the exact row left by this locked write, before the audit projection."""
+    from ouroboros.consciousness_authority import is_declared_own, schedule_author, schedule_requires_own_time
+
+    return {**({"declared_own": True} if is_declared_own(row.get("writer_origin")) else {}),
+            **({"own_work": True} if schedule_author(row) == "own" else {}),
+            **({"requires_own_time": True} if agent and schedule_requires_own_time(row) else {})}
+
+
+def _declaration_refusal(current: dict, changed_fields: list) -> None:
     """A ``mine`` update declares a really new assignment of independent work, without owner words; else refused."""
     from supervisor.followup_policy import relation_kind
 
@@ -297,19 +592,18 @@ def _declaration_refusal(current: dict, incoming: dict, changed_fields: list) ->
             "money and deadline" if relation == "related" else "mine declares independent work your own; this "
             "schedule's relationship to its origin is not recorded (restore it with a relation first)")
             + "; nothing changed")
-    ((incoming.get("task") or {}).get("metadata") or {}).pop("owner_corpus", None)  # own work carries no owner words
 
 
 def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: str,
                          task_id: str = "", drive_root=None,
                          writer_kind: str = "consciousness", writer_metadata: Any = None,
-                         agent: bool = False, declare: bool = False) -> dict:
+                         agent: bool = False, declare: bool = False, owned_by: Any = None) -> dict:
     """Change only supplied authored fields in one audited table write.
 
     Refusals return a typed no-change result; in particular adoption is staged,
     so an invalid edit of a legacy row leaves its durable bytes untouched.
     ``agent``/``declare``: an agent tool's edit and its ``mine``, passed to the author rule
-    (``stamp_schedule_writer``); ``author_changed`` says when a declared row became my human's.
+    (``stamp_schedule_writer``); ``author_changed`` compares the two recorded assignment authors.
     """
     from supervisor.schedule_occurrence import remember_claim_basis, fingerprint, _read_back, _unstarted_claim
 
@@ -320,10 +614,10 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
             raise ScheduleRefused("reason_required", "a reason is required to edit a schedule")
         if not isinstance(patch, dict) or set(patch) - _PATCH_FIELDS:
             raise ScheduleRefused("invalid_patch", "patch contains unsupported fields")
-        with schedule_transaction(root):
+        with schedule_table_transaction(root):
             data = load_schedule_store(root)
             before = next((r for r in data["tasks"] if str(r.get("id") or "") == wanted), None)
-            if before is None:
+            if before is None or (owned_by is not None and not owned_by(before)):
                 raise ScheduleRefused("not_found", "schedule not found")
             current = copy.deepcopy(before)
             adopted = adopt_legacy_skill_row(current)
@@ -332,20 +626,31 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
             remember_claim_basis(current)
             _collapse_description_copies(current)
             incoming, changed_fields = _patched_definition(current, patch)
-            # A task's edit: the text it changed is the task's (``tools.followup._update_schedule``).
+            # A changed public field records its supplier, separately from assignment ownership.
             _stamp_text_authors(current, incoming, {"kind": "task", "task_id": str(task_id)} if task_id else None)
             if declare:
-                _declaration_refusal(current, incoming, changed_fields)
+                _declaration_refusal(current, changed_fields)
+            new_assignment = bool({"objective", "context"} & set(changed_fields))
+            if new_assignment:
+                basis = writer_metadata.get("owner_basis") if isinstance(writer_metadata, dict) else None
+                carried = [] if declare else [row for row in patch.get("owner_corpus") or [] if isinstance(row, dict)]
+                _replace_assignment_words(current, incoming, carried,
+                                          basis if not declare and isinstance(basis, dict) and basis.get("basis") == "cited" else None,
+                                          declare=declare)
+                if _patch_value(current, "owner_corpus") != _patch_value(incoming, "owner_corpus"):
+                    changed_fields = sorted([*changed_fields, "owner_corpus"])
             changed = bool(changed_fields or adopted)
             reconsidered = False
             if changed:
                 from ouroboros.consciousness_authority import stamp_schedule_writer
+                from ouroboros.peer_letters import letter_origin
                 from supervisor.followup_policy import relation_kind
 
                 _collapse_description_copies(incoming)
-                stamp_schedule_writer(incoming, writer_kind, writer_metadata,  # the same work unless its assignment changed
-                                      started_root=relation_kind(incoming) == "independent", agent=agent,
-                                      declare=declare, same_work=not ({"objective", "context"} & set(changed_fields)))
+                relationship = relation_kind(incoming)
+                letter_step = relationship == "related" and letter_origin(current.get("writer_origin")) is not None
+                stamp_schedule_writer(incoming, writer_kind, writer_metadata, started_root=relationship == "independent",
+                                      agent=agent, declare=declare, same_work=letter_step or not new_assignment)
                 if fingerprint(before) != fingerprint(incoming):
                     incoming.pop("hold", None)
                     occ = current.get("occurrence") or {}
@@ -374,9 +679,9 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
                 recorded = _audit_schedule_mutation(phase="outcome", result="adopted", before=before, after=incoming, **adoption)
             status = "updated" if changed else "unchanged"
             recorded = _audit_schedule_mutation(phase="outcome", result=status, before=before, after=incoming, **audit) and recorded
-            from ouroboros.consciousness_authority import is_declared_own
-            author_changed = is_declared_own(before.get("writer_origin")) and not is_declared_own(incoming.get("writer_origin"))
-            return {**incoming, "status": status, "changed_fields": changed_fields, "author_changed": author_changed,
+            from ouroboros.consciousness_authority import schedule_author
+            prior_author, author = schedule_author(before), schedule_author(incoming)
+            return {**incoming, "status": status, "changed_fields": changed_fields, "author_changed": prior_author != author,
                     "audit": "recorded" if recorded else "incomplete", "reconsidered_claim": reconsidered}
     except (ScheduleRefused, ScheduleStoreUnreadable) as exc:
         status = (exc.status if isinstance(exc, ScheduleRefused) else
@@ -406,7 +711,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     host-written authors stand (``tools.followup``).
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
-    with schedule_transaction(root):
+    with schedule_table_transaction(root):
         data = load_schedule_store(root)
         tasks = list(data.get("tasks") or [])
         from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
@@ -437,14 +742,15 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             # Normalization below drops template lineage; keep its provenance.
             incoming["followup_origin"] = origin_of(incoming)
         from ouroboros.consciousness_authority import stamp_schedule_writer
-        from ouroboros.peer_letters import separate_work_refusal
+        from ouroboros.peer_letters import letter_origin, separate_work_refusal
 
         # The record seam: work a letter began writes no independent schedule (refused before stamp, audit and write).
         if relation_kind(incoming) == "independent" and (refusal := separate_work_refusal(writer_metadata,
                                                                                           "an independent schedule")):
             raise ScheduleRefused("letter_work_starts_no_separate_schedule", refusal)
-        stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,  # ``mine`` on a new row
-                              started_root=relation_kind(incoming) == "independent")
+        if existing is None:
+            stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
+                                  started_root=relation_kind(incoming) == "independent")
         incoming["task"] = normalize_template(incoming)
         _require_template_effort(incoming["task"])  # refused before the audit intent: nothing changed
         if text_supplier is not None:
@@ -452,8 +758,18 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             # the words a run carried into the row are the row's, never a caller's copy.
             _stamp_text_authors(existing, incoming, text_supplier)
             kept = ((existing or {}).get("task") or {}).get("metadata") or {}
-            if "owner_corpus" in kept:
-                incoming["task"]["metadata"]["owner_corpus"] = copy.deepcopy(kept["owner_corpus"])
+            keys = ("owner_corpus",)
+            if existing and relation_kind(existing) == "related" and letter_origin(existing.get("writer_origin")) is not None:
+                keys += ("root_cost_ceiling_usd",)  # a form may replace the template, not the letter's producer cap
+            if existing is not None and "writer_origin" not in existing:
+                # An old task can have an execution stamp without an assignment author. A public
+                # form does not carry those host facts; take their values (or absence) from disk.
+                keys += ("initiator", "usage_category", "consciousness_autonomy")
+            for key in keys:
+                if key in kept:
+                    incoming["task"]["metadata"][key] = copy.deepcopy(kept[key])
+                else:
+                    incoming["task"]["metadata"].pop(key, None)
         elif incoming.get("followup_origin"):
             # A host follow-up's text is its scheduling task's (the tool stamps it; an older template gains it).
             incoming["task"]["metadata"].setdefault("objective_author", {
@@ -489,11 +805,16 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                 _audit_schedule_mutation(phase="outcome", result=refusal.status,
                                          before=existing, **audit)
                 raise
+            if (text_supplier is not None and incoming.get("kind") != "notify"
+                    and _assignment_changed(existing, incoming)):
+                _replace_assignment_words(existing, incoming, [], None)
         if existing is None and isinstance(continuation_of, dict):
             incoming["continuation_of"] = dict(continuation_of)
         _collapse_description_copies(incoming)
         if existing is not None and fingerprint(existing) != fingerprint(incoming):
             incoming.pop("hold", None)
+        if existing is None:  # this writer's own citation, not one its run carried from earlier work
+            keep_corpus_text(incoming, 0 if isinstance(writer_metadata, dict) and writer_metadata.get("owner_basis") else None)
         incoming.setdefault("enabled", True)
         incoming.setdefault("created_at", utc_now_iso())
         incoming["updated_at"] = utc_now_iso()
@@ -518,9 +839,9 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
 def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                           actor: str, task_id: str = "",
                           drive_root: pathlib.Path | None = None,
-                          expected_hold_id: str = "", relation: str = "",
+                          expected_hold_id: str = "", relation: str = "", expected_assignment_revision: str = "",
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
-                          owned_by: Any = None, agent: bool = False) -> Dict[str, Any]:
+                          owned_by: Any = None, agent: bool = False, owner_door: bool = False) -> Dict[str, Any]:
     """Apply one owner-governed future-dispatch mutation, audited intent-first.
 
     Affects DISPATCH only: a task already admitted from this schedule keeps
@@ -529,18 +850,37 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
     unknown in-flight run is not the same claim as no run at all. ``owned_by``,
     a narrowed caller's ownership predicate, is judged on the stored row under the
     same transaction; a row it does not own reads ``not_found`` with nothing written.
-    ``agent``: an agent tool's step, passed to the author rule (``stamp_schedule_writer``).
+    ``owner_door`` is supplied only by the owner gateway, not the caller's JSON or the agent tool.
     """
     wanted, operation = str(schedule_id or "").strip(), str(action or "").strip().lower()
-    if operation not in SCHEDULE_ACTIONS:
+    root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
+    outcome = _mutate_schedule_row(operation, wanted, reason=reason, actor=actor, task_id=task_id, root=root,
+                                   expected_hold_id=expected_hold_id, relation=relation, writer_kind=writer_kind,
+                                   writer_metadata=writer_metadata, owned_by=owned_by, agent=agent, owner_door=owner_door,
+                                   expected_assignment_revision=expected_assignment_revision)
+    if "schedule" in outcome:
+        # An observation of existing work, not part of the future-dispatch decision.
+        from ouroboros.utils import in_worker_process
+
+        if in_worker_process():
+            outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
+        else:
+            with _store._queue()._queue_lock:
+                outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
+    return outcome
+
+
+def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, expected_hold_id, relation,
+                         writer_kind, writer_metadata, owned_by, agent, owner_door, expected_assignment_revision):
+    allowed = SCHEDULE_ACTIONS | {OWNER_ASSIGN_ACTION} if owner_door and not agent else SCHEDULE_ACTIONS
+    if operation not in allowed:
         return {"ok": False, "changed": False, "status": "invalid_action",
-                "schedule_id": wanted, "allowed": sorted(SCHEDULE_ACTIONS), "audit": "not_written"}
+                "schedule_id": wanted, "allowed": sorted(allowed), "audit": "not_written"}
     if not wanted:
         return {"ok": False, "changed": False, "status": "missing_schedule_id", "audit": "not_written"}
     if not str(reason or "").strip():
         return {"ok": False, "changed": False, "status": "reason_required",
                 "schedule_id": wanted, "audit": "not_written"}
-    root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
     from supervisor.followup_policy import origin_of, policy_view, resolve_relation, restore_followup, relation_kind
     resolved = None
     if operation == "restore" and relation:
@@ -552,7 +892,7 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
             return {"ok": False, "changed": False, "status": str(exc), "schedule_id": wanted,
                     "audit": "not_written"}
     try:
-        with schedule_transaction(root):
+        with schedule_table_transaction(root):
             try:
                 data = load_schedule_store(root)
             except ScheduleStoreUnreadable as exc:
@@ -563,6 +903,12 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
             if current is None or (owned_by is not None and not owned_by(current)):
                 return {"ok": False, "changed": False, "status": "not_found",
                         "schedule_id": wanted, "audit": "not_written"}
+            if operation == OWNER_ASSIGN_ACTION:
+                revision = assignment_revision(current)
+                if not revision or revision != expected_assignment_revision:
+                    return {"ok": False, "changed": False, "status": "assignment_changed",
+                            "schedule_id": wanted, "audit": "not_written",
+                            "detail": "The confirmed schedule is no longer current. Review it again before taking over."}
             try:
                 _adopt_stored_row(root, data, current)
             except ScheduleRefused as exc:
@@ -588,9 +934,10 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                 return {"ok": False, "changed": False, "status": "audit_unavailable",
                         "schedule_id": wanted, "audit": "not_written",
                         "detail": "the schedule audit log could not be written; nothing was changed"}
-            running = _store._schedule_running_or_queued(wanted, root)
             detail = ""
-            if operation == "disable":
+            if operation == OWNER_ASSIGN_ACTION:
+                status = "updated"
+            elif operation == "disable":
                 current["enabled"] = False
                 status = "updated"
             elif operation == "delete":
@@ -612,8 +959,10 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
             if changed:
                 _collapse_description_copies(current)
                 from ouroboros.consciousness_authority import stamp_schedule_writer
-                stamp_schedule_writer(current, writer_kind, writer_metadata,  # a lifecycle step of the same work
-                                      started_root=relation_kind(current) == "independent", same_work=True, agent=agent)
+                taking = operation == OWNER_ASSIGN_ACTION
+                stamp_schedule_writer(current, "owner" if taking else writer_kind, None if taking else writer_metadata,
+                                      started_root=relation_kind(current) == "independent", same_work=not taking,
+                                      agent=agent, adopt=taking)
                 current["updated_at"] = utc_now_iso()
                 data["tasks"] = tasks
                 _write_scheduled_tasks(data, root)
@@ -630,10 +979,9 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                 "ok": bool(achieved and recorded), "changed": changed,
                 "status": ("changed_audit_incomplete" if (changed and not recorded) else status),
                 "schedule_id": wanted, "operation_id": operation_id,
-                "running_or_queued": running,
                 "audit": "recorded" if recorded else ("incomplete" if changed else "not_written"),
                 **({"detail": detail} if detail else {}),
-                "schedule": _audit_row(current), **_declared_fact(current),
+                "schedule": lifecycle_receipt_row(current, agent=agent), **_declared_fact(current, agent=agent),
             }
     except ScheduleLockTimeout as exc:
         return {"ok": False, "changed": False, "status": "lock_timeout",

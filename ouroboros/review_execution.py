@@ -432,6 +432,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
             slot.model,
             getattr(slot, "transport_timeout_sec", None),
             getattr(request, "deadline_at", ""),
+            bool(slot.use_local),
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))
@@ -749,9 +750,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if not recovering:
             from ouroboros.delegate_registration_policy import minted_root, resolve_for_start
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
-                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id,
-                    operation_id=str(invocation.operation_id or ""), root=root, source=invocation.checking_source,
-                    shape=shape, thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, route_id=route.route_id)
+                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
+                    operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
+                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and _effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
@@ -799,7 +800,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     **({"project_persistent": persistent} if registration_resolution is not None else {}),
                     route=route.route_id, surface=surface, slot_id=slot_id,
                     **store_facts({"handshake_store_id": getattr(gateway, "store_identity", ""), "store_identity_unproven": True}),
-                    root_task_id=root_task_id, parent_task_id=parent_task_id, review_source_delivery=delivery_facts,  # #112: recovery replays the row's lineage
+                    root_task_id=root_task_id, parent_task_id=parent_task_id,  # #112: recovery replays the row's lineage
                     work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
                     **usage_custody, **checking.get("custody", {}), **seat_engine)
             except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
@@ -1344,6 +1345,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         return drive
 
     def _run_session(self) -> None:
+        from ouroboros.review_continuation import PREFIX
+
         request, slot = self.assignment.request, self.assignment.slot
         try:  # Local argument preparation, before any delegated transport can run.
             root, drive, prompt = str(request.session_root or "").strip(), self._custody_drive(), self.session_prompt
@@ -1379,7 +1382,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 checking_source=getattr(request, "checking_source", None) or None,
                 answer_binding=(review_operation_binding(request, slot, self.assignment.call_id)
                                 if request.surface == "multi_model_review" else None),
-                first_send_only=bool(self._first_send_only and not self._handoff_entered),
+                first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
+                                 or (self._first_send_only and not self._handoff_entered)),
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:

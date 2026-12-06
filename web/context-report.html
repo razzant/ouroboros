@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oRsJszf+exuUysORs+XzShC2IjVcxyqzHA1z0O5yLvU='; style-src 'sha256-XVBibiwh/cdPsZWEXePYhggsKZiXopwU4yV78/48+fc='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-sakVi27xd0A0pAJNVMxy62M5rg8w1BwSJAfUVYGPzuc='; style-src 'sha256-mQZIvFjxfMTWnLNMOVgRGxgQAEhXsd6C7pfQ1UwBaaw='; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Beautiful Context</title><style>
@@ -68,8 +68,8 @@ dd { margin: 0; min-width: 0; }
 .rows[data-kind="tools"] > .row > summary, .rows[data-kind="functions"] > .row > summary {
   grid-template-columns: 0.75rem 1.5rem minmax(0, 14rem) minmax(0, 1fr) max-content; }
 .row > summary::-webkit-details-marker { display: none; }
-.row > summary::before { content: "\203A"; color: var(--meta); }
-.row[open] > summary::before { transform: rotate(90deg); }
+.row > summary > .caret { align-self: center; width: 0.75rem; height: 0.75rem; fill: currentColor; color: var(--meta); }
+.row[open] > summary > .caret { rotate: 90deg; }
 .row > summary .what { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .row[open] > summary .what { color: var(--meta); }
 .role { min-width: 0; font-weight: 600; }
@@ -148,6 +148,20 @@ const bytes = (number) => (number < 1024 ? `${number} byte${number === 1 ? '' : 
   : number < 1024 * 1024 ? `${count(Math.ceil(number / 1024))} KiB` : `${count(Math.ceil(number / 1024 / 102.4) / 10)} MiB`);
 const pretty = (value) => JSON.stringify(value, null, 2);
 const MESSAGE_ROLES = new Map([['system', 'Instructions'], ['user', 'User input'], ['assistant', 'Model'], ['tool', 'Tool result']]);
+// The house caret: the Fluent chevron-right-20-regular path (web/modules/fluent_glyphs.js), drawn inline because this
+// document loads nothing; CSS gives it the meta ink and turns it down while its row is open.
+const CARET_PATH = 'M7.646 4.147a.5.5 0 0 1 .707-.001l5.484 5.465a.55.55 0 0 1 0 .779l-5.484 5.465a.5.5 0 0 1-.706-.708L12.812 10L7.647 4.854a.5.5 0 0 1-.001-.707';
+function caret() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'caret');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', CARET_PATH);
+  svg.append(path);
+  return svg;
+}
 function element(tag, className, content) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -385,7 +399,7 @@ function section(title, key, masked) {
     const path = `$.${key}${Array.isArray(body[key]) ? `[${index}]` : ''}`;
     const hidden = masked.has(path);
     const label = MESSAGE_ROLES.get(role) || role;
-    head.append(element('span', 'meta', String(index + 1)), element('span', 'role', key === 'messages' || key === 'input' ? label : role),
+    head.append(caret(), element('span', 'meta', String(index + 1)), element('span', 'role', key === 'messages' || key === 'input' ? label : role),
       element('span', 'what', said.slice(0, 240).split('\n', 1)[0]),
       element('span', 'meta how', size(JSON.stringify(item).length) + (hidden ? ' · secret masked' : '')));
     row.append(head);

@@ -12,10 +12,11 @@ from ouroboros.config import runtime_setting
 from ouroboros.model_wait import monotonic_now
 
 from dataclasses import asdict, replace
+from functools import partial
 import logging
 import pathlib
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 log = logging.getLogger("review_substrate")
 
@@ -337,7 +338,8 @@ class ReviewCoordinator:
             )
         )
 
-    def run(self, request: ReviewRequest, slots: List[ReviewSlot]) -> ReviewRunResult:
+    def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
+            bind_pending_invocation: Callable[[str, str, str], None] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -357,7 +359,11 @@ class ReviewCoordinator:
 
         if not request.reconcile_only and not request.checking_source:
             from ouroboros.review_checking import wave_checking_source
-            request.checking_source = wave_checking_source(request.session_root, slots, data_root=self._custody_drive_root())
+            request.checking_source = wave_checking_source(
+                request.session_root, slots, data_root=self._custody_drive_root(),
+                plan_reading=request.surface == "plan_review")
+            if request.surface == "plan_review" and request.checking_source and request.policy.get("plan_attachment_sources"):
+                request.checking_source["plan_attachment_sources"] = request.policy["plan_attachment_sources"]
 
         base_scope = current_usage_scope() or UsageScope()
         usage_meta = (
@@ -403,6 +409,9 @@ class ReviewCoordinator:
             # Timing and worker lifetime belong to review_custody. This inner
             # scope preserves the landed per-row Skill Review attribution on
             # delegated start, recovery and settlement rows.
+            if bind_pending_invocation is not None:
+                # The caller's callback belongs to this wave, not to the shared ToolContext.
+                checkpoint = partial(bind_pending_invocation, slot.slot_id, operation_id)
             with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
                 return self._run_slot(
                     request,
@@ -849,12 +858,13 @@ def run_review_request(
     drive_root: pathlib.Path | None = None,
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
+    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool
     (``review_pool_slots`` / ``triad_delivery_slots``) or composed for its wave;
     the substrate never picks reviewers itself."""
     coordinator = ReviewCoordinator(llm=llm, drive_root=drive_root, usage_ctx=usage_ctx)
-    return coordinator.run(request, slots)
+    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation)
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported

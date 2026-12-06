@@ -306,7 +306,7 @@ def test_failed_python_install_persists_stderr_tail(monkeypatch, tmp_path):
     from ouroboros.marketplace import isolated_deps
 
     def fake_run(cmd, **kwargs):
-        if "venv" in cmd:
+        if "a2a-sdk" not in cmd:  # the environment and its own pip are made
             bin_dir = tmp_path / "skill" / ".ouroboros_env" / "python" / ("Scripts" if os.name == "nt" else "bin")
             bin_dir.mkdir(parents=True, exist_ok=True)
             (bin_dir / ("python.exe" if os.name == "nt" else "python")).write_text("", encoding="utf-8")
@@ -386,10 +386,149 @@ def test_python_packages_are_batched_into_one_pip_invocation(monkeypatch, tmp_pa
             {"kind": "pip", "package": "secondpkg"},
         ],
     )
-    pip_installs = [cmd for cmd in calls if "pip" in cmd and "install" in cmd]
+    pip_installs = [cmd for cmd in calls if {"firstpkg", "secondpkg"}.intersection(cmd)]
     assert len(pip_installs) == 1
     assert "firstpkg" in pip_installs[0]
     assert "secondpkg" in pip_installs[0]
+
+
+@pytest.mark.parametrize("work", [False, True], ids=["service", "work_container"])
+def test_packages_install_with_the_services_pip_and_in_a_work_container_with_its_own(monkeypatch, tmp_path, work):
+    """An environment's own pip can be as old as the interpreter that made it; the release the lock holds fetches. A
+    work container is its administrator's image: it makes and fills its environments as before."""
+    import importlib.metadata
+
+    from ouroboros.marketplace import isolated_deps
+    from ouroboros.work_skill_payloads import CONTAINER_PYTHON
+
+    calls, env_root = [], tmp_path / "skill" / ".ouroboros_env"
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: calls.append((list(cmd), kwargs["env"])) or {"returncode": 0})
+    if work:
+        monkeypatch.setattr(isolated_deps.work_domain, "is_work", lambda path: True)
+    isolated_deps._install_python_packages(["wheelpkg"], env_root, 1)
+    *made, (install, env) = calls
+    if work:
+        assert [cmd for cmd, _env in made] == [[CONTAINER_PYTHON, "-m", "venv", str(env_root / "python")]]
+        assert install[1:] == ["-m", "pip", "install", "--only-binary=:all:", "wheelpkg"]
+    else:
+        runner = str(importlib.metadata.distribution("pip").locate_file("pip/__pip-runner__.py"))
+        assert install[1:] == [runner, "install", "--only-binary=:all:", "wheelpkg"]
+        assert env["PYTHONNOUSERSITE"] == "1", "the child sees only the environment and that one pip"
+
+
+def test_a_service_pip_without_a_record_of_its_files_is_no_silent_empty_seed(monkeypatch, tmp_path):
+    import importlib.metadata
+
+    from ouroboros.marketplace import isolated_deps
+
+    info, calls = tmp_path / "pip-26.10.dist-info", []  # above the floor as PEP 440 orders it, below it as text
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: pip\nVersion: 26.10\n", encoding="utf-8")
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: importlib.metadata.Distribution.at(info))
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: calls.append(list(cmd)) or {"returncode": 0})
+    with pytest.raises(RuntimeError, match="no record of its files"):
+        isolated_deps._install_python_packages(["wheelpkg"], tmp_path / "skill" / ".ouroboros_env", 1)
+    assert len(calls) == 1 and "--without-pip" in calls[0], "the environment itself is made; no pip is run in it"
+
+
+def _service_pip(tmp_path, monkeypatch, version):
+    """The service's pip as ``version``, with one recorded file: metadata only, the floor stays the module's."""
+    import importlib.metadata
+
+    root = tmp_path / f"service-pip-{version}"
+    info = root / f"pip-{version}.dist-info"
+    (root / "pip").mkdir(parents=True)
+    info.mkdir()
+    (root / "pip" / "__init__.py").write_text("", encoding="utf-8")
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: pip\nVersion: {version}\n", encoding="utf-8")
+    (info / "RECORD").write_text(f"pip/__init__.py,sha256=AAAA,0\n{info.name}/RECORD,,\n", encoding="utf-8")
+    real = importlib.metadata.distribution
+    fake = importlib.metadata.Distribution.at(info)
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: fake if name == "pip" else real(name))
+    return root
+
+
+def test_a_service_pip_below_the_floor_fetches_nothing_and_a_retry_after_the_sync_installs(monkeypatch, tmp_path):
+    """A service whose dependency sync failed can still have an older pip: its install stops before that pip runs or
+    its files are read, the new environment keeps its mark, and the same call after a sync seeds it and installs.
+    26.10 passes the 26.2.2 floor as PEP 440 orders it (as text it would not). A work container is its image's."""
+    from ouroboros.marketplace import isolated_deps
+
+    calls, env_root = [], tmp_path / "skill" / ".ouroboros_env"
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: calls.append(list(cmd)) or {"returncode": 0})
+    _service_pip(tmp_path, monkeypatch, "26.2.1")
+    with pytest.raises(RuntimeError, match=r"pip is 26\.2\.1, older than 26\.2\.2, so it downloaded no Python package; retry"):
+        isolated_deps._install_python_packages(["wheelpkg"], env_root, 1)
+    assert len(calls) == 1 and "--without-pip" in calls[0], "only the environment is made"
+    assert (env_root / isolated_deps._PIP_SEED_MARK).is_dir()
+    synced = _service_pip(tmp_path, monkeypatch, "26.10")
+    calls.clear()
+    isolated_deps._install_python_packages(["wheelpkg"], env_root, 1)
+    *_made, seed, install = calls  # the faked venv is not on disk, so it is made again
+    runner = str(synced / "pip" / "__pip-runner__.py")
+    assert seed[1:5] == [runner, "install", "--no-index", "--ignore-installed"] and "pip==26.10" in seed
+    assert install[1:] == [runner, "install", "--only-binary=:all:", "wheelpkg"]
+    assert not (env_root / isolated_deps._PIP_SEED_MARK).exists()
+    _service_pip(tmp_path / "work", monkeypatch, "26.2.1")
+    monkeypatch.setattr(isolated_deps.work_domain, "is_work", lambda path: True)
+    assert isolated_deps._pip(env_root) == ["-m", "pip"]
+
+
+def test_a_bare_python_step_runs_the_environments_python_and_other_names_resolve_as_before(monkeypatch, tmp_path):
+    """A Windows venv has ``python.exe`` and seldom ``python3.exe``: a bare ``python3`` step must not take a PATH
+    Python past it. Before the venv exists, ``python``/``python3`` come from PATH, else the app's interpreter; a bare
+    ``pip`` has no such fallback, and names with a path or other commands are never rewritten."""
+    import sys
+
+    from ouroboros.marketplace import isolated_deps
+
+    skill_dir, outside = tmp_path / "skill", tmp_path / "outside"
+    env_root = isolated_deps.isolated_env_dir(skill_dir)
+    env_root.mkdir(parents=True)
+    outside.mkdir()
+    exe = ".exe" if os.name == "nt" else ""
+    for name in ("python3", "tool"):
+        (outside / f"{name}{exe}").write_text("#!/bin/sh\n", encoding="utf-8")
+        (outside / f"{name}{exe}").chmod(0o755)
+    ran = []
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: ran.append(cmd[0]) or {"returncode": 0})
+
+    def step(name, path):
+        ran.clear()
+        isolated_deps._run_install_step({"argv": [name, "-V"]}, env_root, {"PATH": path}, 1)
+        return ran[0]
+
+    norm = lambda value: os.path.normcase(str(value))  # noqa: E731
+    assert norm(step("python3", str(outside))) == norm(outside / f"python3{exe}")
+    assert step("python", str(tmp_path / "empty")) == sys.executable
+    assert step("pip", str(tmp_path / "empty")) == "pip"
+    bin_dir = env_root / "python" / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    (bin_dir / f"python{exe}").write_text("", encoding="utf-8")  # the venv's interpreter, and no python3 beside it
+    env = isolated_deps.augment_env_for_skill_deps({"PATH": str(outside)}, skill_dir)
+    for name in ("python3", "python"):
+        assert step(name, env["PATH"]) == str(bin_dir / f"python{exe}")
+    assert norm(step("tool", env["PATH"])) == norm(outside / f"tool{exe}")
+    assert step("./python3", env["PATH"]) == str((env_root / "python3").resolve())
+
+
+def test_a_new_python_env_gets_its_pip_beside_npm_packages_installed_first(monkeypatch, tmp_path):
+    from ouroboros.marketplace import isolated_deps
+
+    def npm(package, env_root, *args, **kwargs):  # leaves its lock, whose packages have a path and no name
+        (env_root / "node").mkdir()
+        (env_root / "node" / "package-lock.json").write_text(
+            '{"packages": {"": {}, "node_modules/left-pad": {"version": "1.3.0"}}}', encoding="utf-8")
+        return []
+
+    calls = []
+    monkeypatch.setattr(isolated_deps, "_install_node_package", npm)
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: calls.append(list(cmd)) or {"returncode": 0})
+    specs = [{"kind": "npm", "package": "left-pad"}, {"kind": "pip", "package": "wheelpkg"}]
+    record = isolated_deps.install_isolated_dependencies(tmp_path, "skill", tmp_path / "skill", specs)
+    assert [row["kind"] for row in record["resolved_packages"]] == ["npm"], "the lock was there, and the record still has it"
+    venv, seed, install = calls
+    assert "--without-pip" in venv and "--no-index" in seed and install[-1] == "wheelpkg"
 
 
 def _governing_pin(monkeypatch, events, *, prepared: str = "", planned: str = "/planned/node"):

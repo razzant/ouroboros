@@ -33,8 +33,8 @@ def test_resume_authority_refusal_is_conflict_not_missing_task(monkeypatch, kind
     # A typed refusal of a task that exists is a conflict, never Not Found; only an id the queue does not hold is.
     ({"ok": False, "error": "panic_requires_owner_resume"}, 409),
     ({"ok": False, "error": "stop_not_resumable"}, 409),
-    ({"ok": False, "error": "selection_authority_unavailable"}, 409),
     ({"ok": False, "error": "selection_observation_required"}, 409),
+    ({"ok": False, "error": "root_hard_cap_exhausted"}, 409),
     ({"ok": False, "error": "task_not_pending"}, 404),
 ])
 def test_resume_preserves_the_same_ordinary_refusal_as_the_mind(monkeypatch, refusal, status):
@@ -47,6 +47,7 @@ def test_resume_preserves_the_same_ordinary_refusal_as_the_mind(monkeypatch, ref
     assert response.status_code == status
     assert response.json()["error"] == outcome["error"]
     assert response.json()["message"] == outcome["message"]
+    assert "resume_refused" not in response.json()
     if "blockers" in outcome:
         assert response.json()["blockers"] == outcome["blockers"]
 
@@ -112,3 +113,66 @@ def test_resume_runs_off_the_web_loop_with_the_owner_door_and_named_unknowns_bou
     assert seen["task_id"] == "saved" and seen["door"] == "api_task_resume"
     assert seen["unknown"] == {"ids": ["op-1"], "text": "seen it"}
     assert owner_door_bound() == {} and accepted_unknown() == {}  # nothing leaks past the call
+
+
+# #3891: the supervisor's structural refusals answer 503 marked resume_refused, in resume_outcome's own words
+# (never "no answer", never a generic store sentence); a record may already have been written.
+@pytest.mark.parametrize("code", [
+    "snapshot_not_persisted", "grant_not_recorded", "sleep_retention_unwritable",
+    "pause_record_unreadable", "owner_pause_custody_unreadable", "owner_pause_fence_unwritable",
+    "accounting_unavailable", "root_accounting_unavailable",
+    "cancellation_authority_unavailable", "monetary_authority_unavailable", "selection_authority_unavailable",
+])
+def test_resume_structural_refusal_is_a_marked_503_in_the_supervisors_words(monkeypatch, code):
+    from ouroboros.work_stop import resume_outcome
+
+    outcome = resume_outcome({"ok": False, "error": code})
+    monkeypatch.setattr("supervisor.queue.resume_budget_paused_task", lambda _id: outcome)
+    with TestClient(Starlette(routes=[Route("/api/tasks/{task_id}/resume", api_task_resume, methods=["POST"])])) as client:
+        response = client.post("/api/tasks/saved/resume")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"] == code and body["resume_refused"] is True
+    assert body["message"] == outcome["message"]  # the real reason, not a substituted sentence
+
+
+def test_unreadable_control_resume_is_a_marked_503_from_the_supervisor(tmp_path, monkeypatch):
+    from ouroboros import budget_pause as bp
+    from tests._budget_pause_exact_helpers import _install_queue, _parked
+
+    _, state, _ = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    task, _ = _parked(tmp_path, monkeypatch, task_id="saved", scope="task")
+    row = bp.budget_pause_row(tmp_path, task["id"])
+    assert row["state"] == bp.STATE_PAUSED
+    row.update(reason="authority", rail=bp.RAIL_CONTROL_AUTHORITY, cause="dispatch_fence_unreadable")
+    bp.set_budget_pause(tmp_path, task["id"], row)
+    task["_budget_pause"] = bp.exact_pause_marker(row)
+    (tmp_path / "state/queue_dispatch.json").write_text("{", encoding="utf-8")
+
+    with TestClient(Starlette(routes=[Route("/api/tasks/{task_id}/resume", api_task_resume, methods=["POST"])])) as client:
+        response = client.post("/api/tasks/saved/resume")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"] == "control_authority_unreadable" and body["resume_refused"] is True
+    assert "stopped for spending" in body["message"]
+    assert "_budget_pause_resume" not in task and bp.budget_pause_row(tmp_path, task["id"])["state"] == bp.STATE_PAUSED
+
+
+def test_resume_non_string_reason_is_400_before_the_attempt(monkeypatch):
+    calls = []
+    monkeypatch.setattr("supervisor.queue.resume_budget_paused_task", lambda _id: calls.append(_id) or {"ok": True})
+    with TestClient(Starlette(routes=[Route("/api/tasks/{task_id}/resume", api_task_resume, methods=["POST"])])) as client:
+        response = client.post("/api/tasks/saved/resume", json={"reason": 42})
+    assert response.status_code == 400 and response.json()["reason_code"] == "invalid_reason_type"
+    assert calls == [], "the malformed body reached the operation"
+
+
+def test_resume_undefined_outcome_is_an_unmarked_503(monkeypatch):
+    monkeypatch.setattr("supervisor.queue.resume_budget_paused_task", lambda _id: {"ok": False})
+    with TestClient(Starlette(routes=[Route("/api/tasks/{task_id}/resume", api_task_resume, methods=["POST"])])) as client:
+        response = client.post("/api/tasks/saved/resume")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"] == "resume_outcome_unknown" and body["reason_code"] == "resume_outcome_unknown"
+    assert "resume_refused" not in body  # unknown, never a confirmed refusal

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import pathlib
 import time
 from types import SimpleNamespace
 
@@ -86,10 +87,15 @@ def test_sweep_stale_temp_files(tmp_path):
     # even when old (its suffix "backup" is not the atomic hex/dot signature).
     userfile = sub / ".config.tmp.backup"
     userfile.write_text("keep me", encoding="utf-8")
+    # Nor one whose suffix is all digits, such as a result saved as ``.report.tmp.2026``: no writer's form.
+    dated = tmp_path / "task_results" / "artifacts" / "t1" / ".report.tmp.2026"
+    dated.parent.mkdir(parents=True)
+    dated.write_text("a published result", encoding="utf-8")
 
     aged = time.time() - 7200
     os.utime(old, (aged, aged))
     os.utime(userfile, (aged, aged))
+    os.utime(dated, (aged, aged))
 
     # Project shelves an owner Reset set aside are the owner's record: nothing in them is swept,
     # while the same leftover beside a live shelf still is.
@@ -107,9 +113,35 @@ def test_sweep_stale_temp_files(tmp_path):
     assert fresh.exists()        # too young — kept (may be an in-flight write)
     assert real.exists()         # not a temp file — untouched
     assert userfile.exists()     # non-atomic-signature dotfile — never deleted
+    assert dated.exists()        # nor a published file merely named like one
 
     # missing dir is a no-op, never raises
     assert sweep_stale_temp_files(tmp_path / "does-not-exist") == 0
+
+
+def test_the_atomic_signature_is_each_writer_s_form_and_no_other_name():
+    """``is_atomic_temp`` names what the writers make (``.{name}.tmp.`` and pid, tid and an 8-hex uuid, pid and an
+    8-hex uuid, pid and a 32-hex uuid, or a 32-hex uuid alone; a hex uuid may be all digits), so the sweep reaps each
+    one's orphan and an artifact listing hides each one's write in flight; a name any writer could not have made,
+    such as a result saved as ``.report.tmp.2026``, is a file like any other."""
+    import threading
+    import uuid
+
+    from ouroboros.artifact_storage import compression_sibling
+    from ouroboros.temp_sweep import atomic_temp_path, is_atomic_temp
+
+    pid, tid, made = os.getpid(), threading.get_ident(), uuid.uuid4().hex
+    writers = [atomic_temp_path(pathlib.Path("state.json")).name, compression_sibling(pathlib.Path("out.log")).name,
+               f".usage.jsonl.tmp.{pid}.{tid}.{made[:8]}",  # utils, usage_journal, evidence_packs
+               f".events.jsonl.tmp.{pid}.{made[:8]}",  # observability
+               f".betterleaks.tmp.{pid}.{made}",  # betterleaks_runtime, verified_download
+               f".chat.jsonl.tmp.{made}", f".token.json.tmp.{made}",  # chat_annotations, source_retention, peer_links
+               ".state.json.tmp.1.2.12345678"]  # a uuid of digits alone
+    others = [".report.tmp.2026", ".report.tmp.20261205", ".report.tmp.2026.12.05", ".config.tmp.backup",
+              ".state.json.tmp.", ".state.json.tmp.1.2.abcdef123", ".state.json.tmp.1.2.ABCDEF12",
+              "state.json.tmp.1.2.abcdef12", ".state.json.tmp.1.2.abc"]
+    assert [name for name in writers if not is_atomic_temp(name)] == []
+    assert [name for name in others if is_atomic_temp(name)] == []
 
 
 def test_sweep_covers_the_tmp_scripts_fallback(tmp_path):

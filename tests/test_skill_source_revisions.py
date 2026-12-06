@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import sys
 
 import pytest
@@ -120,6 +121,78 @@ def test_revision_and_folder_survive_add_catalog_install_and_update(drive, remot
     record = read_install_record(drive, "gamma")
     assert (record["release"]["commit"], record["release"]["path"], record["release"]["version"]) == (
         newer, "pack/gamma", "3.0.0")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Git checkout and filesystem execute bits require POSIX modes")
+def test_git_skill_install_and_replace_keep_execute_bits_under_umask(drive, tmp_path, monkeypatch):
+    repo = tmp_path / "local-origin"
+    repo.mkdir()
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    git("init", "-q", cwd=repo)
+    git("config", "core.filemode", "true", cwd=repo)
+    rows, row = sources.with_added_source([], kind="git", url=str(repo), name="Mode Fixtures", trust="trusted")
+    name, item_id = "exec-regression", f"{row['id']}/exec-regression"
+    folder = write_skill(repo / "skills", name, "1.0.0")
+    script, neighbor = folder / "helper.sh", folder / "data.txt"
+    neighbor.write_bytes(b"fixture data\x00\n")
+    target = drive / "skills" / "ouroboroshub" / name
+    modes = []
+
+    for version, mask, verb in [("1.0.0", 0o022, "install"), ("1.1.0", 0o037, "replace")]:
+        write_skill(repo / "skills", name, version)
+        script.write_bytes(f"#!/bin/sh\n# fixture release {version}\n".encode())
+        script.chmod(0o755)
+        neighbor.chmod(0o644)
+        commit = commit_all(repo, version)
+        git_modes = {row.split("\t", 1)[1].rsplit("/", 1)[-1]: row.split()[0]
+                     for row in git("ls-tree", "-r", "HEAD", cwd=repo).splitlines()}
+        assert (git_modes[script.name], git_modes[neighbor.name]) == ("100755", "100644")
+
+        # Materialize the pinned source with all Git execute bits first. This makes
+        # the replacement's stricter destination mask a separately observable check.
+        previous_mask = os.umask(0o022)
+        try:
+            assert not catalog.refresh_source(drive, row).get("error")
+            offered_row, offered, snapshot = catalog.find_item(drive, item_id, rows=rows)
+            checkout = catalog.entry_payload_dir(drive, offered_row, snapshot, name)
+            assert stat.S_IMODE((checkout / script.name).stat().st_mode) == 0o755
+            os.umask(mask)
+            if verb == "install":
+                result = installer.install_item(drive, item_id, rows=rows, expected_digest=offered["digest"])
+            else:
+                assert _item(drive, rows, item_id)["installed"]["update_available"]
+                result = installer.update_installed(drive, name, mode=verb, digest=offered["digest"], rows=rows)
+        finally:
+            os.umask(previous_mask)
+        assert result["acceptance"]["accepted"], result
+        record = read_install_record(drive, name)["release"]
+        assert (record["version"], record["commit"], record["digest"]) == (version, commit, offered["digest"])
+        paths = [target / script.name, target / neighbor.name]
+        assert [path.read_bytes() for path in paths] == [script.read_bytes(), neighbor.read_bytes()]
+        modes.append((verb, *[oct(stat.S_IMODE(path.stat().st_mode)) for path in paths]))
+
+    assert modes == [("install", "0o755", "0o644"), ("replace", "0o740", "0o640")]
+
+    # Mode-only revisions do not change the catalog's byte-based identity.
+    script.chmod(0o644)
+    mode_only = commit_all(repo, "clear execute bit only")
+    assert git("diff", "--summary", "HEAD^", "HEAD", cwd=repo) == "mode change 100755 => 100644 skills/exec-regression/helper.sh"
+    assert not catalog.refresh_source(drive, row).get("error")
+    offered = _item(drive, rows, item_id)
+    assert offered["digest"] == record["digest"] and not offered["installed"]["update_available"]
+    assert installer.install_item(drive, item_id, rows=rows)["already_installed"]
+    assert read_install_record(drive, name)["release"]["commit"] == commit
+    assert stat.S_IMODE((target / script.name).stat().st_mode) == 0o740
+
+    previous_mask = os.umask(0o022)
+    try:
+        result = installer.update_installed(drive, name, mode="replace", digest=offered["digest"], rows=rows)
+    finally:
+        os.umask(previous_mask)
+    assert result["acceptance"]["accepted"], result
+    assert read_install_record(drive, name)["release"]["commit"] == mode_only
+    assert stat.S_IMODE((target / script.name).stat().st_mode) == 0o644
+    assert (target / script.name).read_bytes() == script.read_bytes()
 
 
 def test_a_hub_inside_a_folder_serves_hosted_and_pointer_entries_from_that_folder(drive, remote, tmp_path):

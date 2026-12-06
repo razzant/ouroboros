@@ -53,22 +53,32 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
-def test_checkpoint_for_fallback_exhaustion_keeps_one_selected_frame(tmp_path):
+@pytest.mark.parametrize('failure,cause', [
+    ({'failure_code': 'quota_exhausted'}, 'quota_exhausted'),
+    ({'failure_code': 'transport_unavailable', 'provider_code': 'remote_scope_unconfirmed'}, 'remote_scope_unconfirmed')])
+def test_checkpoint_for_fallback_exhaustion_keeps_one_selected_frame(tmp_path, failure, cause):
     ctx, limit = _loop_ctx(tmp_path)
     ctx.route_wait_on_primary = True
     ctx.route_choice = {'kind': 'following', 'source': 'main'}
     limit.tool_schemas = [{'function': {'name': 'primary_only'}}]
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.primary_route_observation import FALLBACK_TRIAL_KIND
+
     rows = [{'role': 'system', 'content': 'nano'}, {'role': 'user', 'content': 'Reply was length limited.'}]
     schemas = [{'function': {'name': 'nano_only'}}]
-    call = SimpleNamespace(messages=rows, tool_schemas=schemas, model_role='fallback:0', active_model='alternate',
+    # A restored frame keeps the record of selection, not an instruction to take the alternate again.
+    trial = bound_host_row(FALLBACK_TRIAL_KIND, '[SYSTEM NOTICE]\n[Fallback route] At time T the host prepared an alternate request.')
+    call = SimpleNamespace(messages=[*rows, trial], tool_schemas=schemas, model_role='fallback:0', active_model='alternate',
         active_use_local=False, active_context_mode='nano', fallback_is_primary=False,
-        fallback_entry_failure={'failure_code': 'quota_exhausted'})
+        fallback_entry_failure=failure)
     with wc.model_call_scope(limit):
         wc.save_model_call(model_call=call)
     saved = wc.read_working(tmp_path, 'pause-task', 1)[1]
     route = saved['route']
-    assert saved['messages'] == rows and saved['tool_schemas'] == schemas
+    assert saved['messages'] == [*rows, trial] and saved['tool_schemas'] == schemas
+    assert call.messages[-1] is trial  # the live request keeps what it sent
     assert saved['context_model_role'] == route['_lead_role'] == 'fallback:0'
+    assert route['_lead_cause'] == cause  # what a restored card says is what the live one did
     assert route['active_context_mode'] == 'nano' and route['active_model'] == 'alternate'
     assert not route['route_wait_on_primary'] and route['route_choice']['source'] == 'fallback'
     assert ctx.route_wait_on_primary and limit.tool_schemas == [{'function': {'name': 'primary_only'}}]
@@ -1230,7 +1240,45 @@ def test_s3_integration_pin_working_recovery_restores_its_saved_cost_ceiling(tmp
     assert resumed[6].ceiling_usd == 7.0 and registry._ctx._cost_ceiling is resumed[6]
 
 
-def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False, legacy=False):
+@pytest.mark.parametrize("writer", ["working", "owner_wait"])
+def test_verified_new_id_restores_the_predecessors_legacy_context_exposure(tmp_path, monkeypatch, writer):
+    from ouroboros import owner_wait
+    from ouroboros.model_send_seal import persist_physical_candidate
+    from ouroboros.tools.compact_context import record_context_view
+
+    ctx = _registry(tmp_path, monkeypatch, "t-wait", 1)._ctx
+    messages = [{"role": "user", "content": "Check the saved result."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "done", "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"notes.txt"}'}}]},
+                {"role": "tool", "tool_call_id": "done", "content": "Exact synthetic result."}]
+    saved = persist_physical_candidate(tmp_path, task_id=ctx.task_id, attempt_id="old-send",
+                                      candidate={"messages": messages}, candidate_facts={})
+    capture = SimpleNamespace(candidate_manifest_ref=saved["manifest_ref"], attempt_id="old-send")
+    record_context_view(ctx, messages, [], physical_capture=capture)
+    proven = ctx._last_context_observation["exposed_units"]
+    assert proven
+    # Before this correction's observation version, recovery rechecks the sent
+    # evidence, not the previously (possibly under-)credited unit list.
+    del ctx._last_context_observation["exposure_version"]
+    ctx._last_context_observation["exposed_units"] = []
+    ctx._inspected_context_view = dict(ctx._last_context_observation)
+    ctx._pending_compaction = {"observed": dict(ctx._last_context_observation)}
+
+    state = json.loads(json.dumps(owner_wait.continuation_state(ctx, messages, {}, {}, 3, [], set())))
+    write_task_result(tmp_path, "ordinary-restore", "running")
+    unrelated = _registry(tmp_path, monkeypatch, "ordinary-restore", 2)
+    owner_wait.restore_continuation_state(unrelated, state, [], {}, {}, set())
+    assert unrelated._ctx._last_context_observation["exposed_units"] == []
+    assert unrelated._ctx._last_context_observation["exposure_basis"] == "unavailable"
+
+    fresh, _ = cold_continuation(ctx, {}, monkeypatch, writer=writer, new_id=True, messages=messages)
+    assert fresh.task_id != ctx.task_id
+    assert fresh._last_context_observation["exposed_units"] == proven
+    assert fresh._inspected_context_view == fresh._pending_compaction["observed"] == fresh._last_context_observation
+    assert fresh._last_context_observation["physical_source_ref"] == saved["manifest_ref"]
+
+
+def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False, legacy=False, messages=None):
     """``ctx`` saved through a real writer — the rolling working checkpoint (its encoder turns non-JSON values into
     opaque markers) or a parked owner wait (strict JSON) — attached to a retry by the supervisor's own carrier
     (``restart_retention._recovery_source``) and continued as a new worker process does: a fresh context, the
@@ -1241,7 +1289,9 @@ def cold_continuation(ctx, trace, monkeypatch, *, writer="working", new_id=False
     from ouroboros.tools.registry import ToolContext
     from supervisor.restart_retention import _recovery_source
 
-    root, messages = ctx.drive_root, [{"role": "user", "content": "task"}]
+    root = ctx.drive_root
+    if messages is None:
+        messages = [{"role": "user", "content": "task"}]
     ctx.task_attempt = 1  # a worker's context always names its attempt
     write_task_result(root, ctx.task_id, "running")
     if writer == "owner_wait":

@@ -14,10 +14,17 @@ import { renderChatMarkdown } from '../modules/chat_markdown.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const encoder = new TextEncoder();
 const URL_SOURCE = { url: '/api/tasks/task-1/artifacts/report.md' };
+// A control holding one shared glyph: its words, accessible name, tooltip, the glyph's geometry and whether it is round.
+const glyphPath = (html) => /\sd="([^"]+)"/.exec(html)?.[1];
+const glyphOf = (button) => ({ words: button.textContent, name: button.getAttribute('aria-label'), tip: button.getAttribute('title'),
+    glyph: button.querySelector('svg')?.querySelector('path')?.getAttribute('d') ?? null, round: button.classList.contains('btn-glyph') });
 
 // A real fetch Response over a stream that records how much the reader pulled.
 function streamed(bytes, { status = 200, headers = {}, chunk = 1024, stallAfter = Infinity, failAfter = Infinity } = {}) {
@@ -287,7 +294,8 @@ class FakeElement {
             const node = this.ownerDocument.createElement(tag);
             for (const [, name, value = ''] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(name, value);
             stack.at(-1).append(node);
-            if (!['br', 'input', 'img'].includes(tag.toLowerCase())) stack.push(node);
+            // A void element, or one closed in its own tag (an SVG glyph's `<path …/>`), holds nothing.
+            if (!['br', 'input', 'img'].includes(tag.toLowerCase()) && !attrs.trimEnd().endsWith('/')) stack.push(node);
         }
     }
     get tabIndex() { return this.attrs.has('tabindex') ? Number(this.attrs.get('tabindex')) : this.tagName === 'BUTTON' ? 0 : -1; }
@@ -609,9 +617,32 @@ test("owner uploads read beside the delivered reader, other files keep the dialo
             .find((node) => node.querySelector('.chat-file-name').textContent === name);
         const dialog = () => fx.doc.body.querySelector('.chat-file-dialog');
         const title = () => (dialog()?.open ? dialog().querySelector('.chat-file-dialog-title').textContent : null);
-        assert.deepEqual(['notes.md', 'log.txt', 'plan.pdf'].map((name) => card(own, name).querySelector('.chat-file-more').textContent),
-            ['Read', 'Read', '•••']);
+        // Read where the reader opens it; exactly the shell's More (no text) where the file opens the dialog, and
+        // the set's document as the file's own glyph, in the owner's cards (chat_attachments.js) and the delivered
+        // ones (chat_media.js) alike. A path is compared whole: an empty svg or another glyph is named, not passed.
+        const pathOf = (key) => FLUENT[key].match(/ d="([^"]+)"/)[1];
+        const [MORE, DOCUMENT] = [pathOf('more-horizontal-20-regular'), pathOf('document-20-filled')];
+        // The small DOM has no combinators: the svg children of the holder, then their path children, by tag.
+        const tagged = (node, tag) => (node?.children || []).filter((child) => child.tagName?.toLowerCase() === tag);
+        const drawn = (root, selector) => tagged(root.querySelector(selector), 'svg')
+            .flatMap((svg) => tagged(svg, 'path').map((path) => path.getAttribute('d')));
+        const end = (root, name) => {
+            const node = card(root, name);
+            assert.deepEqual(drawn(node, '.chat-file-glyph'), [DOCUMENT], `${name} wears the set's document`);
+            const more = node.querySelector('.chat-file-more');
+            if (!more) return '';
+            const words = more.textContent.trim();
+            const paths = drawn(node, '.chat-file-more');
+            if (words) return paths.length ? `words and a glyph: ${words}` : words;
+            return paths.length === 1 && paths[0] === MORE ? 'more' : `drawn ${JSON.stringify(paths)}`;
+        };
+        assert.deepEqual(['notes.md', 'log.txt', 'plan.pdf'].map((name) => end(own, name)), ['Read', 'Read', 'more']);
+        assert.deepEqual(['report.md', 'report.pdf'].map((name) => end(report.wrapper, name)), ['Read', 'more']);
         assert.deepEqual(['report.md', 'report.pdf'].map((name) => Boolean(card(report.wrapper, name).querySelector('.is-read'))), [true, false]);
+        // A file nothing can open (its download failed) has no end at all, yet wears the same document.
+        const lost = owner('Lost', [uploadView('lost.pdf', 'file', { available: false, unavailable: 'download_failed' })]);
+        assert.equal(end(lost, 'lost.pdf'), '');
+        assert.equal(card(lost, 'lost.pdf').querySelector('.chat-file-meta').textContent.includes('could not be downloaded'), true);
 
         // The owner's own Markdown and text read in the same reader, from the upload the card names.
         for (const name of ['notes.md', 'log.txt']) {
@@ -634,6 +665,13 @@ test("owner uploads read beside the delivered reader, other files keep the dialo
         assert.equal(fx.reader(), null, 'a released card opens nothing');
         card(report.wrapper, 'report.pdf').click();
         assert.equal(title(), 'report.pdf');
+        // Its head is the file's name and the way out, the shared × alone and named (#4373 item 7); its actions follow.
+        assert.deepEqual(wayOut(dialog().querySelector('[data-file-action="close"]')), sharedClose('Close'));
+        assert.deepEqual(dialog().querySelector('.chat-file-dialog-actions').children.map((button) => button.dataset.fileAction),
+            ['open', 'download']);
+        const part = (node) => ['chat-file-dialog-title', 'chat-file-dialog-actions', 'chat-file-dialog-close'].find((name) => node.classList.contains(name));
+        assert.deepEqual(dialog().querySelector('.chat-file-dialog-panel').children.map(part),
+            ['chat-file-dialog-title', 'chat-file-dialog-actions', 'chat-file-dialog-close'], 'the keys reach the file\'s actions first, as in the reader');
         fx.media.release(report.dropped);
         assert.equal(title(), 'report.pdf', 'the emptied bubble that never reached the feed owns nothing');
         fx.media.release(report.wrapper);
@@ -757,6 +795,48 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
         // In place before showModal (the engine's own close restores it) and back after close: never scrolled.
         assert.deepEqual(returned, [{ preventScroll: true }, { preventScroll: true }], 'the chat keeps its place');
         assert.equal(fx.doc.activeElement, tile.card, 'focus is back on the tile');
+    } finally {
+        fx.restore();
+    }
+});
+
+// The reader's head (#4373 item 7, owner decision 27.11.2026): its view is the shared strip, the chosen view `.active`
+// on every paint (the strip's fill follows that) and pressed for a reader; its way out is the shared ×, its zoom the
+// shared − and +, each named by its accessible name, which is also its tooltip: no word Close and no typed mark.
+test("the reader's head: the view is the shared strip, the way out and the zoom are the shared glyphs, named", async () => {
+    const fx = readerFixture();
+    const images = imageCapture(fx.doc);
+    try {
+        const notes = fx.item('notes.md');
+        fx.reader.open({ ...notes.file, filename: 'notes.md', kind: 'markdown' }, { owner: notes.node, returnFocus: notes.card });
+        fx.held.pending[0].answer('# Notes', { headers: { 'content-length': '7' } });
+        await settle();
+        const strip = fx.dialog().querySelector('.document-reader-views');
+        const views = () => strip.querySelectorAll('[data-reader-view]').map((button) => [button.dataset.readerView,
+            button.classList.contains('ui-segment') && !button.classList.contains('btn'), button.classList.contains('active'),
+            button.getAttribute('aria-pressed')]);
+        assert.deepEqual([strip.hidden, strip.classList.contains('ui-segment-group')], [false, true]);
+        assert.deepEqual(views(), [['formatted', true, true, 'true'], ['source', true, false, 'false']]);
+        strip.querySelector('[data-reader-view="source"]').click();
+        assert.deepEqual(views(), [['formatted', true, false, 'false'], ['source', true, true, 'true']], 'the choice moves with the press');
+        assert.equal(fx.view().source, '# Notes');
+        strip.querySelector('[data-reader-view="formatted"]').click();
+        assert.deepEqual(views(), [['formatted', true, true, 'true'], ['source', true, false, 'false']], 'and back, on every paint');
+        assert.deepEqual(wayOut(fx.dialog().querySelector('[data-reader-action="close"]')), sharedClose('Close document'));
+        fx.dialog().querySelector('[data-reader-action="close"]').click();
+
+        const tile = fx.item('chart.png');
+        fx.reader.open(imageFile(ARTIFACT_PNG), { owner: tile.node, returnFocus: tile.card });
+        images[0].dispatch('load');
+        await settle();
+        const zoom = [...fx.dialog().querySelectorAll('[data-reader-zoom]')].map(glyphOf);
+        assert.deepEqual(zoom, [
+            { words: '', name: 'Zoom out', tip: 'Zoom out', glyph: glyphPath(SHELL_ICONS.minus), round: true },
+            { words: 'Reset', name: null, tip: null, glyph: null, round: false },
+            { words: '', name: 'Zoom in', tip: 'Zoom in', glyph: glyphPath(SHELL_ICONS.plus), round: true },
+        ]);
+        assert.notEqual(glyphPath(SHELL_ICONS.minus), glyphPath(SHELL_ICONS.plus), 'two marks, never one twice');
+        assert.equal(fx.dialog().querySelector('.document-reader-views').hidden, true, 'an image has no view to choose');
     } finally {
         fx.restore();
     }

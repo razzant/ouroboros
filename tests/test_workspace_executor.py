@@ -218,10 +218,12 @@ def test_run_command_with_executor_ref_uses_local_for_unmapped_task_drive_cwd(tm
     assert (task_drive / "local.txt").read_text(encoding="utf-8") == "ok"
 
 
-def test_run_script_with_docker_executor_ref_uses_local_for_unmapped_task_drive_cwd(tmp_path, monkeypatch):
+@pytest.mark.parametrize("network", ["none", "host"])
+def test_docker_executor_ref_refuses_unmapped_task_drive_cwd_and_keeps_file_tools(tmp_path, monkeypatch, network):
     from ouroboros.tool_access import resource_root_path
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     system_repo = tmp_path / "system"
     workspace = tmp_path / "workspace"
     data = tmp_path / "data"
@@ -233,12 +235,12 @@ def test_run_script_with_docker_executor_ref_uses_local_for_unmapped_task_drive_
         drive_root=data,
         workspace_root=workspace,
         workspace_mode="external",
-        task_id="script-task-drive",
+        task_id=f"script-task-drive-{network}",
         executor_ref={
             "type": "docker_exec",
             "id": "docker-executor",
             "container_name": "benchmark-container",
-            "network": "none",
+            "network": network,
             "workspace_host_path": str(workspace),
             "workspace_backend_path": "/workspace",
         },
@@ -248,7 +250,7 @@ def test_run_script_with_docker_executor_ref_uses_local_for_unmapped_task_drive_
     registry = ToolRegistry(repo_dir=system_repo, drive_root=data)
     registry.set_context(ctx)
 
-    result = registry.execute(
+    script_res = registry.execute_result(
         "run_script",
         {
             "interpreter": "python3",
@@ -256,10 +258,54 @@ def test_run_script_with_docker_executor_ref_uses_local_for_unmapped_task_drive_
             "cwd": str(task_drive),
         },
     )
+    assert script_res.status != "ok"
+    assert "outside this task's Docker executor mappings" in script_res.text
+    assert script_res.meta.get("operation_outcome") == "completed_no_effect"
+    assert not (task_drive / "script-local.txt").exists()
+    assert not (task_drive / "tmp_scripts").exists()
 
-    assert "script-local" in result
-    assert "EXECUTOR_TRACE" not in result
-    assert (task_drive / "script-local.txt").read_text(encoding="utf-8") == "ok"
+    cmd_res = registry.execute_result(
+        "run_command",
+        {
+            "cmd": [sys.executable, "-c", "from pathlib import Path; Path('cmd-local.txt').write_text('ok')"],
+            "cwd": str(task_drive),
+        },
+    )
+    assert cmd_res.status != "ok"
+    assert "outside this task's Docker executor mappings" in cmd_res.text
+    assert cmd_res.meta.get("operation_outcome") == "completed_no_effect"
+    assert not (task_drive / "cmd-local.txt").exists()
+
+    svc_res = registry.execute_result(
+        "start_service",
+        {
+            "name": "host-escape",
+            "cmd": [sys.executable, "-c", "from pathlib import Path; Path('svc-local.txt').write_text('ok')"],
+            "cwd": str(task_drive),
+        },
+    )
+    assert svc_res.status != "ok"
+    assert "outside this task's Docker executor mappings" in svc_res.text
+    assert svc_res.meta.get("process_not_started") is True
+    assert not (task_drive / "svc-local.txt").exists()
+
+    verify_res = registry.execute_result(
+        "verify_and_record",
+        {
+            "contract_kind": "explicit_command",
+            "check": [sys.executable, "-c", "from pathlib import Path; Path('ver-local.txt').write_text('ok')"],
+            "cwd": str(task_drive),
+        },
+    )
+    assert verify_res.status != "ok"
+    assert "outside this task's Docker executor mappings" in verify_res.text
+    assert verify_res.meta.get("operation_outcome") == "completed_no_effect"
+    assert not (task_drive / "ver-local.txt").exists()
+
+    # Host-Python file tools on task_drive keep working under docker_exec.
+    write_res = registry.execute_result("write_file", {"root": "task_drive", "path": "note.txt", "content": "kept"})
+    assert write_res.status == "ok", write_res.text
+    assert "kept" in registry.execute("read_file", {"root": "task_drive", "path": "note.txt"})
 
 
 def test_run_script_external_workspace_uses_workspace_temp_script_path(tmp_path, monkeypatch):

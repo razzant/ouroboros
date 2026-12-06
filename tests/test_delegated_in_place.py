@@ -167,7 +167,7 @@ def test_the_wired_refusals_are_typed_unrun_and_send_nothing(tmp_path, monkeypat
 
 def test_a_non_git_write_root_is_refused_toward_the_folder_strategy(tmp_path, monkeypatch):
     from ouroboros.force_remove import force_rmtree
-    from tests import test_delegate_continuation as continuation_tests
+    from tests import _delegate_start_shared as continuation_tests
 
     original = continuation_tests._delegating_ctx
 

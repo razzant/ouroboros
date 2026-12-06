@@ -395,22 +395,180 @@ def _section(text: str, title: str) -> str:
 MAIN_TASK = {"id": "turn0001", "type": "task", "chat_id": 1, "_is_direct_chat": True}
 
 
+EXCERPT = "Release 7.13.2 is out."  # the reacted message's words: no shown row holds them
+
+
+def _compact_reaction_history(root):
+    from ouroboros import places
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    _install(root)
+    place = places.connect_place(root, connector="bridge", provider="telegram", account_id="bot-1", label="Team")
+    places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="anton",
+                      account_id="bot-1")
+    rooms = {thread: presence_chat_id(conversation_key("telegram", "bot-1", "-100", thread)) for thread in ("t1", "t2")}
+
+    def row(thread, minute, actor, text="", *, account="bot-1", reaction=None, recorded=("thread_id",), excerpt=True):
+        transport = {"provider": "telegram", "account_id": account, "conversation_id": "-100",
+                     **({"thread_id": thread} if recorded else {}),
+                     "actor": {"kind": "user", "platform_actor_id": actor, "display_name": actor.title()}}
+        if reaction:
+            transport["message"] = {"reaction": {"schema_version": 1, **reaction, "target": {
+                "message_id": "m42", "author": {"is_self": True},
+                **({"excerpt": {"text": EXCERPT, "truncated": False}} if excerpt else {})}}}
+        return shared.msg(_ts(minute), text, chat_id=rooms[thread], source="presence:telegram", transport=transport,
+                          presence_provenance={"place_id": place.place_id})
+
+    rows = {"no thread": row("t1", 39, "fay", "Which notes?", recorded=()),
+            "ann": row("t1", 40, "ann", "Could you check the release notes?"),
+            "added": row("t1", 41, "bo", reaction={"change": "add", "new": [{"value": "👍"}]}),
+            "removed": row("t1", 42, "bo", reaction={"change": "remove", "old": [{"value": "👍"}]}),
+            "other account": row("t1", 43, "cy", "Posted from the other account.", account="bot-2"),
+            "my human": row("t1", 44, "anton", "Ship it."),
+            "mine": shared.msg(_ts(45), "Checked: fine.", chat_id=rooms["t1"], direction="out", type="presence_delivery",
+                               task_id="p1", source="presence:telegram", transport={
+                                   "provider": "telegram", "account_id": "bot-1", "conversation_id": "-100",
+                                   "thread_id": "t1", "delivery": {"state": "delivered"}}),
+            "dee": row("t2", 46, "dee", "Same question here."),
+            "counted": row("t2", 47, "eve", reaction={"change": "count", "counts": [{"value": "👍", "count": 3}]})}
+    # A history import makes t1 read by send time; the reaction itself is a late live arrival, not an import.
+    rows["imported"] = {**row("t1", 38, "fay", "Earlier context."), "type": "place_arrival", "place_id": place.place_id,
+                        "historical_import": {"version": 1, "import_id": "earlier", "authorship": "participant",
+                                              "received_at": _ts(49)}}
+    late = row("t1", 50, "gia", reaction={"change": "add", "new": [{"value": "💡"}]}, excerpt=False)
+    rows["no excerpt"] = {**late, "type": "place_arrival", "place_id": place.place_id,
+                          "source_order": {"time": _ts(37), "order": None}}
+    shared.append(root / "logs" / "chat.jsonl", *rows.values())
+    return {thread: str(chat) for thread, chat in rooms.items()}, rows
+
+
+def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp_path):
+    """Read reaction forms and stored-order holding ranges from the same captured two-thread history."""
+    from ouroboros import memory_form_facts as form_facts, memory_view_conversation_forms as forms
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    rooms, rows = _compact_reaction_history(tmp_path)
+    # Then a note of mine written in thread t1 by no transport at all; its root task is Main's. And my human's answer
+    # to a card a work asked there, as ``task_decision._record_quiz_answer_history`` writes it where the card was
+    # published: a root that is no Presence turn asks in its own room (``presence_owner_contact.contact_origin``),
+    # a place room for one a link's letter started (``peer_letters_api._room``). Its label is fixed: "Owner".
+    local = shared.msg(_ts(48), "Local tool note.", direction="out", task_id="work-Z", root_task_id="work-Z",
+                       chat_id=int(rooms["t1"]))
+    answer = shared.msg(_ts(49), "Ship it today", chat_id=int(rooms["t1"]), direction="system", type="quiz_answer",
+                        source="owner_quiz_answer", task_id="letter-1",
+                        quiz={"quiz_id": "q-7", "options": ["Ship today", "Wait"], "answered_index": 0})
+    shared.append(tmp_path / "logs" / "chat.jsonl", local, answer)
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    block = text[text.index("## Other conversations"):]
+    # Main shows these rows, once, in this room: no room line there states a transport.
+    assert f"\n[Ouroboros (task work-Z); {_addr(local)}] Local tool note." in text[:text.index("## Other conversations")]
+    assert f"\n[Owner; {_addr(answer)}] [answer q-7] chose (1) Ship today" in text[:text.index("## Other conversations")]
+    line = {name: next(shown for shown in block.splitlines() if _addr(row) in shown) for name, row in rows.items()}
+    via = "provider=telegram; account=bot-1; conversation=-100; thread="
+    for thread, room in rooms.items():  # the transport once, in its room line
+        assert f"rows via [{via}{thread}] unless a row names its own; memory_read(room_id='{room}', rows=true)" in block
+    assert line["ann"] == f"[Ann; {_addr(rows['ann'])}] Could you check the release notes?"
+    assert line["mine"] == f"[Ouroboros (task p1) [delivery=delivered]; {_addr(rows['mine'])}] Checked: fine."
+    assert line["other account"] == (f"[Cy [provider=telegram; account=bot-2; conversation=-100; thread=t1]; "
+                                     f"{_addr(rows['other account'])}] Posted from the other account.")
+    assert line["no thread"] == (f"[Fay [provider=telegram; account=bot-1; conversation=-100]; "
+                                 f"{_addr(rows['no thread'])}] Which notes?")
+    assert line["my human"].startswith(f"[my human: Anton [{via}t1]; {_addr(rows['my human'])}] Ship it.")
+    short = "on this account's message m42 (excerpt by address)]"
+    assert line["added"] == f"[Bo; {_addr(rows['added'])}] [Reaction, not speech: added 👍 {short}"
+    assert line["removed"] == f"[Bo; {_addr(rows['removed'])}] [Reaction, not speech: removed 👍 {short}"
+    assert line["counted"] == f"[Eve; {_addr(rows['counted'])}] [Reaction, not speech: counts observed: 👍 3 {short}"
+    assert line["no excerpt"] == (f"[Gia; {_addr(rows['no excerpt'])}] [Reaction, not speech: added 💡 "
+                                 "on this account's message m42]")
+    assert block.index(line["no excerpt"]) < block.index(line["added"]) < block.index(line["removed"])
+    assert all(line[name].count(row["ts"]) == 1 for name, row in rows.items()) and EXCERPT not in block
+
+    # Seen from a Project's work, Main is another conversation and the note and the answer stand in the room they were
+    # written in: in one room block, under its room line, the group's rows leave it their transport, and the note and
+    # the fixed label say they have none, never seeming to have come by it.
+    elsewhere = _view(tmp_path, {"id": "bound", "type": "task", "chat_id": 1})[1]
+    other = _section(elsewhere, "## Other conversations")
+    room_block = other[other.index(f"[chat_id={rooms['t1']}] — "):]
+    room_block = re.split(r"\n#{2,4} ", room_block, maxsplit=1)[0]
+    assert f"rows via [{via}t1] unless a row names its own" in room_block
+    assert f"\n[Ann; {_addr(rows['ann'])}] Could you check the release notes?" in room_block
+    assert f"\n[Ouroboros (task work-Z) [transport not recorded]; {_addr(local)}] Local tool note." in room_block
+    assert (f"\n[Owner [transport not recorded; source=owner_quiz_answer]; {_addr(answer)}] [answer q-7] chose (1) "
+            "Ship today") in room_block
+
+    # The same old address reads its stored row whole: the transport and the target's words.
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    added = _addr(rows["added"])
+    parts = {part["sources"][0]["address"]: part
+             for part in form_facts.ordinary_composition(snapshot)["blocks"]["room"]["parts"]
+             if part["kind"] == "conversation_row"}
+    for name, thread in (("added", "t1"), ("removed", "t1"), ("counted", "t2"), ("no excerpt", "t1")):
+        address = _addr(rows[name])
+        part = parts[address]
+        assert part["form"] == ("whole" if name == "no excerpt" else "reaction_excerpt_omitted")
+        [source] = part["sources"]
+        reader = source["read"]
+        assert reader == {"tool": "memory_read", "arguments": {"room_id": rooms[thread], "rows": True,
+                                                               "from": address, "to": address}}
+        read = _memory_read(ctx, **reader["arguments"])
+        assert _ROWS.findall(read) == [address]
+        assert (EXCERPT in read) == (name != "no excerpt")
+        if name == "added":
+            assert (f"[Bo [{via}t1]; {added}] [Reaction, not speech: added 👍 on this account's message m42: "
+                    f"\"{EXCERPT}\" (excerpt)]") in read
+    answered = _addr(answer)
+    assert f"[Owner; {answered}] [answer q-7] chose (1) Ship today" in _memory_read(
+        ctx, room_id=rooms["t1"], rows=True, **{"from": answered, "to": answered})
+
+    # What the view carries is what its holding prices: each room's shown reaction lines, once, never as words.
+    priced, counts = [], {}
+    def hold(kind, _text, reader, **held):
+        if kind == "reactions in other conversations":
+            priced.append((held["tokens"], reader))
+
+    form_facts._hold_conversations(snapshot, {}, hold, len, counts)
+    shown = ["\n".join(line[name] for name in names) for names in (("no excerpt", "added", "removed"), ("counted",))]
+    chars = sum(mv.json_chars(piece) for piece in shown) + 2 * (len(shown) - 1)
+    assert sum(tokens for tokens, _reader in priced) == (chars + 5) // 4
+    assert counts["reactions in other conversations"] == {"conversations": 1}
+
+    # Follow the holding's actual recipe. It encloses the selected rows in stored order; other rows may lie inside.
+    readers = [_READER.fullmatch(reader) for _tokens, reader in priced]
+    assert all(readers)
+    [(room, first, last)] = [match.groups() for match in readers if match.group(1) == rooms["t1"]]
+    stored = _ROWS.findall(_memory_read(ctx, room_id=room, rows=True, **{"from": first, "to": last}))
+    expected = [_addr(rows[name]) for name in ("added", "removed", "no excerpt")]
+    assert [address for address in stored if address in expected] == expected
+    assert (first, last) == (expected[0], expected[-1])
+
+    # A view captured before words kept their author still names one: the label its head prints, in either head's
+    # shape, a provenance bracket's ";" included (the older head led with the time).
+    word = next(word for group in snapshot.conversations for room in group["rooms"] for word in room["words"]
+                if word["address"] == _addr(rows["dee"]))
+    old = {key: value for key, value in word.items() if key not in ("author", "speaker")}
+    assert old["head"] == f"[Dee; {_addr(rows['dee'])}]" and forms._latest_unread([old])[1] == "Dee"
+    older = {**old, "head": f"[{old['ts']}; Dee [{via}t2]; {old['address']}]"}
+    assert forms._latest_unread([older])[1] == f"Dee [{via}t2]"
+
+
 def test_lane_one_is_people_and_my_words_verbatim_and_nothing_else_is_signed_ouroboros(tmp_path):
     rooms, rows = _install(tmp_path)
     assert ChronicleStore(tmp_path).activation()["metadata"]["lineage_epoch"]["pos"] == 4
     snapshot, text = _view(tmp_path, MAIN_TASK)
     lane1 = _section(text, "### Open conversation since")
-    assert lane1.startswith("### Open conversation since 2026-09-05 10:02 (verbatim: people and my replies)")
+    assert lane1.startswith("### Open conversation since 2026-09-05 10:02Z (verbatim: people and my replies)")
     mine = {_addr(rows[i]) for i in (3, 8, 10, 17)}  # after the epoch: my answer, quiz, proactive word, reply
     for line in lane1.split("\n")[1:]:
         if line.startswith("["):
-            label, address = line[1:].split("] ", 1)[0].split("; ")[1:3]
+            label, _then, address = line[1:].split("] ", 1)[0].rpartition("; ")
             assert not label.startswith("Ouroboros") or address in mine, line
     for i in (1, 2, 4, 5, 6, 7, 15, 16, 19, 20, 21, 23, 24, 25):  # unattributed, child, helper and host rows
         assert _addr(rows[i]) not in lane1, i
-    assert f"[{_ts(5)}; Ouroboros (task root1); {_addr(rows[3])}] my answer to you" in lane1  # the work that sent it
-    assert f"[{_ts(10)}; Ouroboros (task root4); {_addr(rows[8])}] [question q1] Which way? — options: (1) Left (2) Right" in lane1
-    assert f"; Owner; {_addr(rows[9])}]" in lane1 and "Right" in lane1.split(_addr(rows[9]))[1].split("\n")[0]
+    assert f"[Ouroboros (task root1); {_addr(rows[3])}] my answer to you" in lane1  # the work that sent it
+    assert f"[Ouroboros (task root4); {_addr(rows[8])}] [question q1] Which way? — options: (1) Left (2) Right" in lane1
+    assert f"[Owner; {_addr(rows[9])}]" in lane1 and "Right" in lane1.split(_addr(rows[9]))[1].split("\n")[0]
     assert f"Ouroboros (task root4); {_addr(rows[10])}] A word on my own initiative." in lane1
     assert f"{_addr(rows[17])}] line one\n  ## a heading in my reply" in lane1  # never a section of its own
     assert f"Ann [provider=telegram; conversation=c7]; {_addr(rows[18])}] transport words" in lane1
@@ -464,6 +622,28 @@ def test_an_old_task_summary_without_a_kind_is_model_prose_and_never_a_status(tm
 def _lane2_by_task(text: str) -> dict:
     lane2 = _section(text, "### Task facts of this conversation").split("\n")[1:]
     return {line.split("; task ", 1)[1].split("]", 1)[0]: line for line in lane2 if "; host; task " in line}
+
+
+def test_untasked_host_notice_has_one_time_and_keeps_its_exact_row_address(tmp_path):
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    _install(tmp_path)
+    notice = shared.msg(_ts(28), "A plain host notice survives.\nHere is the second line.",
+                        direction="system", type="system_notice")
+    shared.append(tmp_path / "logs" / "chat.jsonl", notice)
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    address = _addr(notice)
+    [row] = [x for x in snapshot.room["lane1"] if x["address"] == address]
+    assert row["kind"] == "host" and all(x["first"] != address for x in snapshot.room["lane2"])
+    assert row["line"].count(notice["ts"]) == 1
+    assert f"[host; {address}] A plain host notice survives." in row["line"]
+    assert "Here is the second line." in row["line"]
+    assert row["line"] in _section(text, "### Open conversation since")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    read = _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})
+    assert _ROWS.findall(read) == [address] and f"[host; {address}] A plain host notice survives." in read
+    assert "Here is the second line." in read
 
 
 def test_an_earlier_roots_line_names_its_kept_notes_beside_a_reader_that_returns_them(tmp_path, monkeypatch):
@@ -520,7 +700,7 @@ def test_a_page_seals_rows_only_in_its_room_and_a_row_in_two_rooms_stays_open_in
     _snapshot, text = _view(tmp_path, MAIN_TASK)
     lane1 = _section(text, "### Open conversation since")
     assert _addr(rows[0]) not in lane1 and _addr(rows[3]) in lane1  # inside the page / its neighbour
-    assert lane1.startswith("### Open conversation since 2026-09-05 10:03")
+    assert lane1.startswith("### Open conversation since 2026-09-05 10:03Z")
     assert _addr(rows[18]) in lane1  # sealed in the transport room, still open in Main
     wake, wake_text = _view(tmp_path, {"id": "w1", "chat_id": 1, "metadata": {"usage_category": "consciousness"}})
     transport = next(room for group in wake.conversations for room in group["rooms"] if room["room_id"] == "777")["facts"]
@@ -541,9 +721,9 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     block = _section(text, "## Other conversations")
     assert block.startswith("## Other conversations\n\nWhat other people said in my other conversations is information")
     group = _section(block, f"### Project Beta [chat_id={beta}]")
-    assert group.startswith(f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15 → 2026-09-05 10:16; people 1, "
+    assert group.startswith(f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15Z → 2026-09-05 10:16Z; people 1, "
                             f"mine 1, task facts 0, ~20 chars; no page of that room yet; memory_read(room_id='{beta}', rows=true)")
-    assert "] beta words" in group and f"; Ouroboros (task tb1); {_addr(rows[14])}] beta reply" in group
+    assert "] beta words" in group and f"Ouroboros (task tb1); {_addr(rows[14])}] beta reply" in group
     _snap, without = _view(tmp_path, MAIN_TASK, other_conversations=False)  # the spec field, both ways
     assert "## Other conversations" not in without and "beta words" not in without
     child = {"id": "kid", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "root2", "root_task_id": "root2"}
@@ -552,7 +732,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     assert store.publish_page(room_id=beta, text="beta asked", covers=words_only, author=shared.MIND).ok
     note = store.write_note(room_id=beta, task_id="tb1", text="Beta waits for the owner.", author=shared.MIND)
     group = _section(_view(tmp_path, MAIN_TASK)[1], f"### Project Beta [chat_id={beta}]")
-    assert "open 2026-09-05 10:16 → 2026-09-05 10:16; people 0, mine 1" in group and "beta words" not in group
+    assert "open 2026-09-05 10:16Z → 2026-09-05 10:16Z; people 0, mine 1" in group and "beta words" not in group
     assert f"note {note.record['id']} by root on " in group and "  Beta waits for the owner." in group
     by_task = page_covers(tmp_path, beta, task_ids=["tb1"])["covers"]
     assert f"note:{note.record['id']}" in by_task["rows"]  # the task's page takes its note too
@@ -562,7 +742,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     store.write_note(room_id=beta, task_id="tb1", text="One more thought on beta.", author=shared.MIND)
     again = _section(_view(tmp_path, MAIN_TASK)[1], f"### Project Beta [chat_id={beta}]")
     assert again.startswith(f"### Project Beta [chat_id={beta}]\nno open rows; pages of that room: 2, last covered row "
-                            f"2026-09-05 10:16; memory_read(room_id='{beta}', rows=true)\nnote ")  # a note alone holds it
+                            f"2026-09-05 10:16Z; memory_read(room_id='{beta}', rows=true)\nnote ")  # a note alone holds it
 
 
 def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_and_the_floors_summed_line(tmp_path):
@@ -584,15 +764,15 @@ def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_a
     assert facts == {"rows": 21, "people": 4, "mine": 4, "task_facts": 13, "chars": chars, "earliest": _ts(2),
                      "latest": _ts(27), "notes": 0, "pages": 0, "last_covered": ""}
     assert f"## This room (Main [chat_id=1]) — head {store.room_head('1')}\n" in text  # the header keeps what changes slowly
-    head = "### This room now\nopen 2026-09-05 10:02 → 2026-09-05 10:27; people 4, mine 4, "
+    head = "### This room now\nopen 2026-09-05 10:02Z → 2026-09-05 10:27Z; people 4, mine 4, "
     assert f"{head}task facts 13, ~{chars} chars; my notes not yet sealed: 0; no page of this room yet" in text
     block = _section(text, "## Other conversations")
-    assert (f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15 → 2026-09-05 10:16; people 1, mine 1, task facts 0, "
+    assert (f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15Z → 2026-09-05 10:16Z; people 1, mine 1, task facts 0, "
             f"~20 chars; no page of that room yet; memory_read(room_id='{beta}', rows=true)") in block
     quiet = [room for group in snapshot.conversations for room in group["rooms"]]  # what the last rung counts
     assert sorted(room["room_id"] for room in quiet) == sorted([str(rooms["alpha"]), beta, "777"])
     assert mv._rooms_line(quiet) == (
-        "3 open rooms; open 2026-09-05 10:13 → 2026-09-05 10:20; people 3, mine 2, task facts 1, "
+        "3 open rooms; open 2026-09-05 10:13Z → 2026-09-05 10:20Z; people 3, mine 2, task facts 1, "
         f"~{sum(room['facts']['chars'] for room in quiet)} chars; no page of these rooms yet; "
         "memory_read(room_id='*', start=0)")
     # A page over rows 10:05-10:10 of Main; a note in Main; the transport's one spoken row sealed.
@@ -607,14 +787,14 @@ def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_a
     sealed = sum(len(rows[i]["text"]) for i in range(3, 9))
     assert facts == {"rows": 15, "people": 4, "mine": 2, "task_facts": 9, "chars": chars - sealed, "earliest": _ts(2),
                      "latest": _ts(27), "notes": 1, "pages": 1, "last_covered": _ts(10)}
-    head = "### This room now\nopen 2026-09-05 10:02 → 2026-09-05 10:27; people 4, mine 2, "
+    head = "### This room now\nopen 2026-09-05 10:02Z → 2026-09-05 10:27Z; people 4, mine 2, "
     assert (f"{head}task facts 9, ~{chars - sealed} chars; my notes not yet sealed: 1; pages of this room: 1, "
-            "last covered row 2026-09-05 10:10") in text
+            "last covered row 2026-09-05 10:10Z") in text
     assert "sealed up to" not in text and "sealed through" not in text and "frontier" not in text
     quiet = [room for group in snapshot.conversations for room in group["rooms"]]
     assert mv._rooms_line(quiet).startswith(
-        "3 open rooms; open 2026-09-05 10:13 → 2026-09-05 10:17; people 2, mine 2, task facts 1, ")
-    assert "; pages of these rooms: 1, last covered row 2026-09-05 10:20; memory_read(" in mv._rooms_line(quiet)
+        "3 open rooms; open 2026-09-05 10:13Z → 2026-09-05 10:17Z; people 2, mine 2, task facts 1, ")
+    assert "; pages of these rooms: 1, last covered row 2026-09-05 10:20Z; memory_read(" in mv._rooms_line(quiet)
     # A child of a Main task counts the same room the same way, whatever its view prints of the rows.
     child, _text = _view(tmp_path, {"id": "kid", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "root2",
                                     "root_task_id": "root2"})
@@ -636,7 +816,7 @@ def test_this_room_has_its_head_retold_records_origin_words_and_notes(tmp_path):
     _snap, again = _view(tmp_path, {"id": "ra1", "chat_id": rooms["alpha"]})
     assert "### Words that started this work" not in again and shared.ORIGIN in _section(again, "### Open conversation")
     main_snapshot, main_text = _view(tmp_path, MAIN_TASK)
-    whole = "#### legacy-b00-r1 — 2026-09-05 10:00 → 2026-09-05 10:01"
+    whole = "#### legacy-b00-r1 — 2026-09-05 10:00Z → 2026-09-05 10:01Z"
     # Main's integrator reads its first-block retelling whole in the story, so the room page does not repeat it;
     # a view without the story reads it on the room page.
     assert whole + " — Main — 2 rows retold in 14 chars\n  Old Main talk." in mv.render_story(main_snapshot)
@@ -738,11 +918,11 @@ def test_main_room_page_shows_the_room_less_retellings_whole_to_a_nanny_and_the_
     assert mv.render_story(nanny) == "" and nanny.spec.room_id == "1"
     retold = _section(mv.render_room(nanny), "### Retold before the update (helper retelling, not lived)")
     assert "A room-less era." not in retold and "The retired flat summary" not in retold and "legacy-b02-rlegacy" not in retold
-    assert "#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05\n  Main talk." in retold
-    assert "#### legacy-b01-r1 — 2026-09-02 00:00 → 2026-09-02 00:03 (block period)\n  Main was quiet." in retold  # Main's own: no label
+    assert "#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z\n  Main talk." in retold
+    assert "#### legacy-b01-r1 — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period)\n  Main was quiet." in retold  # Main's own: no label
     # By address (F4) the line says what it holds.
     short = mv.render_room(nanny, mv.FloorLevel(addressed=(("F4", ("legacy-b01-r1",)),)))
-    assert ("#### legacy-b01-r1 — 2026-09-02 00:00 → 2026-09-02 00:03 (block period) — 15 chars — "
+    assert ("#### legacy-b01-r1 — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — 15 chars — "
             "memory_read(node_id='legacy-b01-r1')") in short and "  Main was quiet." not in short
     bound_task = {"id": "bound", "chat_id": 1}  # bound to alpha
     bound = mv.capture_memory_view(tmp_path, bound_task, mv.view_spec_for_task(bound_task, tmp_path))
@@ -867,11 +1047,11 @@ def test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_
     for task in ({"id": "bound", "chat_id": 1}, MAIN_TASK):  # the Project's own root and Main's integrator
         _snapshot, text = _view(tmp_path, task)
         words = _section(text, "### Open conversation")
-        assert f"; Ouroboros (task bound), privately to the owner; row:1@{_ts(40)}#" in words, task
-        assert f"; Ouroboros (task bound), privately to the owner; row:1@{_ts(41)}#" in words and "[question qp]" in words
-        assert f"; Owner; row:1@{_ts(42)}#" in words and "[answer qp] chose (1) Research only" in words
+        assert f"[Ouroboros (task bound), privately to the owner; row:1@{_ts(40)}#" in words, task
+        assert f"[Ouroboros (task bound), privately to the owner; row:1@{_ts(41)}#" in words and "[question qp]" in words
+        assert f"[Owner; row:1@{_ts(42)}#" in words and "[answer qp] chose (1) Research only" in words
         assert words.count(source) == 3 and "f" * 64 not in words  # exact source facts, no fingerprints
-        assert f"; Ouroboros (task bound); row:1@{_ts(43)}#" in words  # an ordinary notice stays ordinary
+        assert f"[Ouroboros (task bound); row:1@{_ts(43)}#" in words  # an ordinary notice stays ordinary
     read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="bound", current_chat_id=1), rows=True)
     assert read.count(source) == 3
     evidence = [row for row in read_room_source(tmp_path, rooms["alpha"])["rows"]
@@ -1304,3 +1484,238 @@ def test_the_floors_estimate_of_my_humans_addressed_words_is_the_line_it_draws(t
             assert lines == [forms.owner_pointer(word) for word in owners.values()]
         held = holding_room(snapshot, level)["tokens"]
         assert held["owner words in other rooms"] == view_tokens("\n".join(lines))
+
+
+def test_standalone_host_notices_keep_their_own_route_in_a_place_room(tmp_path):
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    rooms, _ = _compact_reaction_history(tmp_path)
+    room = rooms["t1"]
+    telegram = {"provider": "telegram", "account_id": "bot-1", "conversation_id": "-100", "thread_id": "t1"}
+    slack = {"provider": "slack", "account_id": "bot-3", "conversation_id": "C000012"}
+    rows = [shared.msg(_ts(51 + n), text, chat_id=int(room), direction="system", type="terminal_incident",
+                       task_id="subject-only", **({"transport": transport} if transport else {}))
+            for n, (text, transport) in enumerate((("Local incident.", {}), ("Slack incident.", slack),
+                                                  ("Telegram incident.", telegram)))]
+    shared.append(tmp_path / "logs" / "chat.jsonl", *rows)
+    _, text = _view(tmp_path, {"id": "bound", "type": "task", "chat_id": 1})
+    block = text[text.index("## Other conversations"):]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    telegram_label = "provider=telegram; account=bot-1; conversation=-100; thread=t1"
+    labels = ("transport not recorded", "provider=slack; account=bot-3; conversation=C000012", telegram_label)
+    assert f"rows via [{telegram_label}] unless a row names its own" in block
+    for index, (row, label) in enumerate(zip(rows, labels)):
+        addr = _addr(row)
+        assert f"\n[host [{label}]; {addr}] {row['text']}" in block
+        exact = _memory_read(ctx, room_id=room, rows=True, **{"from": addr, "to": addr})
+        standalone = "host" if index == 0 else f"host [{label}]"
+        assert f"[{standalone}; {addr}] {row['text']}" in exact
+        assert _ROWS.findall(exact) == [addr]
+
+
+def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and_honest_reading(tmp_path):
+    """End-to-end 1A invariant:
+    - Standalone System rows (including role-less stored rows like worker_readiness_notice, signed
+      reminder/safety/skill notices, standalone terminal_incident, and unknown future host types)
+      stay in chronological lane 1 under F1 instead of collapsing into 'earlier tasks'.
+    - Interleaved identical machine notices coalesce to one line anchored at the newest occurrence
+      with ×N, first..last timestamps/addresses; different Details/instruction, human repeats,
+      signed host words, and agent notes never coalesce.
+    - Other conversations show standalone host notices (coalesced) without creating page debt.
+    - memory_reading expands all coalesced positions into order but credits ONLY the shown newest
+      representative in whole_positions (BIBLE P1 whole-read rule); partial sealing recomputes cleanly.
+    """
+    from ouroboros import host_notice, memory_floor as mf, memory_reading as mr
+    from ouroboros import memory_view_conversation_forms as conv_forms
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    root = tmp_path / "data"
+    rooms = shared.projects(root)
+
+    def _sys(ts, kind, text, *, task_id="", notice=None, card_row=False, role=None, extra=None):
+        row = {"ts": ts, "direction": "system", "chat_id": 1, "type": kind, "task_id": task_id, "text": text}
+        if role is not None:
+            row["role"] = role
+        if notice is not None:
+            row["notice"] = notice
+        if card_row:
+            row["card_row"] = True
+        if extra:
+            row.update(extra)
+        return row
+
+    drift_a = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline aaaa, observed cccc; missing")
+    drift_b = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline bbbb, observed cccc; missing")
+    drift_b_other_instr = host_notice.notice("worker_checkout_drift", step="restart", instruction="git status", details="state baseline bbbb, observed cccc; missing")
+    rows = [
+        # Older completed tasks that F1 collapses into 'earlier tasks':
+        {"ts": _ts(1), "direction": "system", "chat_id": 1, "type": "task_summary", "summary_kind": "terminal_root_projection",
+         "task_id": "old-t1", "status": "completed", "text": "Old task 1 Done"},
+        {"ts": _ts(2), "direction": "system", "chat_id": 1, "type": "task_summary", "summary_kind": "terminal_root_projection",
+         "task_id": "old-t2", "status": "completed", "text": "Old task 2 Done"},
+        # Interleaved machine drift notices (no 'role' field, matching live dialog.sqlite):
+        _sys(_ts(3), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        shared.msg(_ts(4), "ok", client_message_id="m1"),
+        _sys(_ts(5), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        _sys(_ts(6), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b),
+        shared.msg(_ts(7), "ok", client_message_id="m2"),
+        _sys(_ts(8), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        _sys(_ts(9), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b),
+        _sys(_ts(10), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b_other_instr),
+        # Signed / authored rows that must NEVER coalesce even when identical:
+        _sys(_ts(11), "reminder", "Reminder · Ouroboros · check deploy", role="system"),
+        _sys(_ts(12), "reminder", "Reminder · Ouroboros · check deploy", role="system"),
+        _sys(_ts(13), "safety_notice", "Safety Supervisor · flagged push", role="system"),
+        _sys(_ts(14), "safety_notice", "Safety Supervisor · flagged push", role="system"),
+        _sys(_ts(15), "skill_notice", "Notice · monitor · disk 90%", role="system"),
+        _sys(_ts(16), "skill_notice", "Notice · monitor · disk 90%", role="system"),
+        # Standalone subject-task System notices (steer_not_delivered, task_not_started, terminal_incident) & unknown future type:
+        _sys(_ts(17), "terminal_incident", "Delivery exhausted after 3 retries on task t-dead", task_id="t-dead"),
+        _sys(_ts(18), "steer_not_delivered", "Owner steer could not be delivered to running task t-steer", task_id="t-steer"),
+        _sys(_ts(19), "task_not_started", "Budget exhausted so task t-unstarted did not start", task_id="t-unstarted"),
+        _sys(_ts(20), "future_host_alert", "Brand new future host condition without allowlist"),
+        # Card-placed row (real CARD_ROW_PLACEMENTS value) stays in lane 2:
+        _sys(_ts(21), "task_pause_notice", "Paused on card", task_id="t-card", card_row="timeline"),
+        # Project room row + host-only Project beta rows (2 distinct reminders to prove F6a counts occurrences > 1):
+        shared.msg(_ts(22), "project opening", chat_id=rooms["alpha"], client_message_id="p1"),
+        {"ts": _ts(23), "direction": "system", "chat_id": rooms["beta"], "type": "reminder", "role": "system",
+         "task_id": "", "text": "Reminder · Ouroboros · beta host-only notice 1 " + ("detail " * 40)},
+        {"ts": _ts(24), "direction": "system", "chat_id": rooms["beta"], "type": "reminder", "role": "system",
+         "task_id": "", "text": "Reminder · Ouroboros · beta host-only notice 2 " + ("detail " * 40)},
+    ]
+    shared.append(root / "logs" / "chat.jsonl", *rows)
+    shared.import_all(root)
+    assert ChronicleStore(root).ensure_activated()["kind"] == "activation"
+
+    # 1) Main room under ordinary F1 collapse:
+    snap, _whole = _view(root, MAIN_TASK)
+    ordinary_text = mv.render_room(snap, mf.ordinary_level(snap))
+    assert "earlier tasks" in ordinary_text
+    # Drift A (3 interleaved rows) coalesced once with ×3; Drift B (2 rows) coalesced with ×2;
+    # Drift B with instruction stays separate and shows [Instruction: git status]:
+    assert "Repeated ×3," in ordinary_text
+    assert "Repeated ×2," in ordinary_text
+    assert "[Instruction: git status]" in ordinary_text
+    assert ordinary_text.count("Reminder · Ouroboros · check deploy") == 2
+    assert ordinary_text.count("Safety Supervisor · flagged push") == 2
+    assert ordinary_text.count("Notice · monitor · disk 90%") == 2
+    assert ordinary_text.count("] ok") == 2  # owner's identical "ok" rows never coalesce
+    assert "Delivery exhausted after 3 retries on task t-dead" in ordinary_text
+    assert "Owner steer could not be delivered to running task t-steer" in ordinary_text
+    assert "Budget exhausted so task t-unstarted did not start" in ordinary_text
+    assert "Brand new future host condition without allowlist" in ordinary_text
+    assert "Paused on card" not in ordinary_text  # card_row stays in lane 2 (folded by F1)
+    assert "host notices " in ordinary_text  # room_facts reports host notices separately
+
+    # 1b) F7p opening/pointer and F7a range preserve ×3 multiplicity and first..last endpoints (AST-05 / C-4):
+    drift_a_item = next(it for it in snap.room["lane1"] if it.get("occurrences") == 3)
+    assert f"repeated ×3, {drift_a_item['first']}..{drift_a_item['address']}" in mv._row_pointer(drift_a_item, "words")
+    assert f"repeated ×3, {drift_a_item['first']}..{drift_a_item['address']}" in mv._row_opening(drift_a_item, "words")
+    f7a_line = mv._rows_line(snap.room, [drift_a_item])
+    assert f"from='{drift_a_item['first']}', to='{drift_a_item['address']}'" in f7a_line and "3 host notices" in f7a_line
+    from ouroboros import memory_form_facts as mff
+    comp_src = mff._composition_source(drift_a_item, room_id="1")
+    assert comp_src["occurrences"] == 3 and comp_src["read"]["arguments"]["from"] == drift_a_item["first"]
+    assert comp_src["read"]["arguments"]["to"] == drift_a_item["address"]
+    f7p_counts = mff.form_counts(snap, mv.FloorLevel((("F7p", (drift_a_item["address"],)),)))
+    assert f7p_counts["emergency"]["room openings"]["sources"] == 3
+    # W2-02 / W2-2: _rows_reader and holding_room["largest"] cover full stored_bounds (first..last, incl. imported order):
+    assert f"from='{drift_a_item['first']}', to='{drift_a_item['last']}'" in mff._rows_reader("1", [drift_a_item])
+    imported_item = {
+        **drift_a_item,
+        "pos": 10, "first_pos": 10, "last_pos": 40,
+        "address": "row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa",
+        "first": "row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa",
+        "last": "row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb",
+        "stored_bounds": ("row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa", "row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb"),
+        "occurrences": 2,
+    }
+    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mv._rows_line(snap.room, [imported_item])
+    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mff._rows_reader("1", [imported_item])
+    assert "repeated ×2, row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa..row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb" in mv._row_pointer(imported_item, "words")
+    # W2-04: folded_rooms still preserves an engaged room holding owed folds + unread even without owner/told/untold words:
+    folded_only_group = {
+        "key": "proj:foldonly", "label": "FoldOnly", "latest": _ts(25), "running": [], "place": False,
+        "rooms": [{"room_id": "9999", "label": "FoldOnly", "engaged": True, "overheard": False, "first": 1,
+                   "words": [{"id": "9999:r1", "kind": "human", "owner_side": False, "rank": 2, "pos": 5, "ts": _ts(25), "address": "row:9999@1#aa"}],
+                   "folds": [{"count": 2, "owing": 2, "from": "a", "to": "b", "sentence": "folded"}],
+                   "notes": [], "tasks": [], "facts": {}}],
+    }
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly",)})
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly", "unread")})
+    # Under the group's line its folds stay shown and owe nothing; its unread word still does, as the line of a room
+    # where I spoke owes a telling unless the window's count names its unread words (test_memory_waiting's home test).
+    folds_alone = {**folded_only_group, "rooms": [{**folded_only_group["rooms"][0], "words": []}]}
+    assert "9999" not in conv_forms.folded_rooms([folds_alone], {"F6g": ("proj:foldonly",)})
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6g": ("proj:foldonly",)})
+    # Repeats and reactions are host facts too: a room holding only those owes no telling under its line, so a sealed
+    # reply followed by reactions stays sealed (the unread word above still owes one).
+    repeats_alone = {**folded_only_group, "rooms": [{**folded_only_group["rooms"][0], "folds": [], "words": [
+        {**folded_only_group["rooms"][0]["words"][0], "id": "9999:r2", "rank": 1, "again": True}]}]}
+    assert "9999" not in conv_forms.folded_rooms([repeats_alone], {"F6g": ("proj:foldonly",)})
+
+    # 2) Other conversations (Project alpha looking at Main & host-only beta):
+    proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}
+    proj_snap, proj_whole = _view(root, proj_task)
+    other_block = proj_whole[proj_whole.index("## Other conversations"):]
+    assert "Repeated ×3," in other_block
+    assert "Owner steer could not be delivered to running task t-steer" in other_block
+    assert "Brand new future host condition without allowlist" in other_block
+    main_group = next(g for g in proj_snap.conversations if any(r["room_id"] == "1" for r in g["rooms"]))
+    main_data = conv_forms._sources(main_group)
+    assert main_data["rooms"]["1"]["host"]
+    as_line_1 = conv_forms.render_group(main_group, set(), set(), 1, data=main_data)
+    assert "Repeated ×3," in as_line_1
+    # AST-08: chronological order preserved in as_line=1 (owner 'ok' at ts 4 appears before future_host_alert at ts 20):
+    assert as_line_1.index("] ok") < as_line_1.index("Brand new future host condition without allowlist")
+    as_line_2 = conv_forms.render_group(main_group, set(), set(), 2, data=main_data)
+    assert "host notices; memory_read(room_id='1', rows=true)" in as_line_2
+
+    # C-1 / AST-06 / AST-07: host-only remote room beta emits F6g all:<key>, reports holding_room tokens,
+    # counts host notices in F6g/F6a form_counts, and NEVER enters folded_rooms() (no false Light draft):
+    beta_group = next(g for g in proj_snap.conversations if any(r["room_id"] == str(rooms["beta"]) for r in g["rooms"]))
+    f6_steps = conv_forms.floor_steps([beta_group])
+    assert any(ident == "all:" + beta_group["key"] for ident, _w, _s in f6_steps["F6g"])
+    assert str(rooms["beta"]) not in conv_forms.folded_rooms([beta_group], {"F6g": (beta_group["key"],)})
+    beta_hold = mff.holding_room(proj_snap, mv.FloorLevel((("F6g", (beta_group["key"],)),)))
+    assert beta_hold["tokens"].get("host notices in other conversations", 0) > 0
+    f6g2_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6g", ("all:" + beta_group["key"],)),)))
+    assert f6g2_counts["host"]["host notices"]["sources"] == 2
+    f6a_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6a", (beta_group["key"],)),)))
+    assert f6a_counts["emergency"]["conversation count"]["sources"] == 2
+
+    # 3) Honest memory_reading spans (BIBLE P1 whole-read rule):
+    assert len(drift_a_item["positions"]) == 3
+    assert drift_a_item["pos"] == drift_a_item["positions"][-1]
+    whole_pos = set(mr.whole_positions(snap.room, {}))
+    assert drift_a_item["pos"] in whole_pos
+    for earlier_pos in drift_a_item["positions"][:-1]:
+        assert earlier_pos not in whole_pos, "unshown coalesced members must not count as read whole"
+    raw_order = [p for it in snap.room["lane1"] for p in (it.get("positions") or (it["pos"],))]
+    spans = mr.runs(raw_order, whole_pos)
+    for earlier_pos in drift_a_item["positions"][:-1]:
+        assert not mr.inside(spans, earlier_pos), "runs() must break at unshown coalesced members"
+
+    # 4) Partial seal recomputes cleanly without bridging sealed boundary:
+    # Seal through the first owner row (ts 1..4), which covers the 1st of the 3 drift_a rows;
+    # the remaining 2 drift_a rows recompute honestly as ×2 (never ×3 across the sealed boundary).
+    first_owner = next(it for it in snap.room["lane1"] if it["ts"] == _ts(4))
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    registry = ToolRegistry(repo_dir=repo, drive_root=root)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=root, task_id="integrator-1", current_chat_id=1))
+    sealed = json.loads(registry.execute(
+        "chronicle_write",
+        {
+            "kind": "page", "room_id": "1",
+            "text": "Sealed early drift episode and first check-in.",
+            "covers": {"to": first_owner["address"]},
+        },
+    ))
+    assert sealed["ok"] is True
+    snap_after, text_after = _view(root, MAIN_TASK)
+    assert "Repeated ×3," not in text_after
+    assert text_after.count("Repeated ×2,") == 2  # surviving 2 drift_a + 2 drift_b
+    assert "Brand new future host condition without allowlist" in text_after
+

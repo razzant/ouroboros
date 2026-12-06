@@ -914,7 +914,7 @@ def test_a_legacy_main_row_without_the_witness_stays_held_with_its_old_refusal(t
     _aborted(system, tmp_path, turn)
     [held] = system.workers.PENDING
     assert "_project_scope_none" not in held, "restore never backfills historical scope from absence"
-    assert held["_project_admission_restore_hold"]["reason"] == "project_routing_fence_lookup_failed"
+    assert held["_project_admission_restore_hold"]["reason"] == "project_assignment_unproven"
     assert "missing or invalid" in held["_project_admission_restore_hold"]["detail"]
 
 
@@ -1550,7 +1550,9 @@ def test_a_room_turn_stopped_before_its_bound_frame_returns_on_the_basis_its_res
     assert [(frame["type"], sorted(frame["facts"])) for frame in turn.frames] == [
         ("direct_turn_bound", ["_project_admission", "project_id"])]
     assert "_project_admission" not in row
-    assert (row["metadata"]["lead"], row["metadata"]["processing"]) == ({"source": "main"}, {"source": "default"})
+    started_with = {key: room["model_choice"][key] for key in ("model", "use_local")}
+    assert (row["metadata"]["lead"], row["metadata"]["processing"]) == (
+        {"source": "room", **started_with, "copied": True}, {"source": "default"})
     assert (stored["task_attempt"], stored["execution_owner"]["kind"], row["project_id"]) == (0, "direct", "room")
     _save_work(tmp_path, turn)
     _door(system, monkeypatch, tmp_path, door)

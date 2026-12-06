@@ -12,8 +12,13 @@ from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa
 from tests._store_shared import seed_result
 
 
-@pytest.mark.parametrize("summary", ["Проверка завершена.", "Проверка завершена.\n\n42 строки в /tmp/result.csv. Следующий шаг за владельцем.", ""])
-def test_completion_gist_is_short_on_cards_room_rows_and_live_frames(tmp_path, summary, healthy_main):
+@pytest.mark.parametrize(("summary", "opening", "line"), [
+    ("Проверка завершена.", "Проверка завершена.", None),
+    ("Проверка завершена.\n\n42 строки в /tmp/result.csv. Следующий шаг за владельцем.", "Проверка завершена.", None),
+    ("Проверил оба формата, в т. ч. таблицы. Ошибок нет.", "Проверил оба формата, в т.", "Проверил оба формата, в т. ч. таблицы."),
+    ("", "", None),
+])
+def test_completion_gist_is_short_on_cards_room_rows_and_live_frames(tmp_path, summary, opening, line, healthy_main):
     from ouroboros.gateway.ws import _encode
     from ouroboros.task_results import load_task_result
     from tests._wake_summary_shared import seed_wake
@@ -38,19 +43,247 @@ def test_completion_gist_is_short_on_cards_room_rows_and_live_frames(tmp_path, s
     chat = json.loads(_encode({**terminal, "type": "chat"}))
     log = json.loads(_encode({"type": "log", "data": {**terminal, "type": "task_done"}}))["data"]
     for row in (room_row, detail.json(), card, chat, log):
-        assert row.get("wake_summary", "") == ("Проверка завершена." if summary else "")
+        assert (row.get("wake_summary", ""), row.get("wake_line")) == (opening, line)
     for row in (detail.json(), card, chat, log):
         assert row["suggested_name"] == title
     assert load_task_result(tmp_path, task_id)["wake_summary"] == terminal["wake_summary"] == summary
+
+
+_LINE = "Проверил оба формата, в т. ч. таблицы."
+_GIST = _LINE + " Ошибок нет."
+_CUT = "Проверил оба формата, в т."  # the gist's first sentence: the name task_finalization cuts for a run it names
+_OWN_WAKE = {"initiator": "consciousness", "wake_cause": "own_clock", "consciousness_cause": "own",
+             "work_kind": "consciousness"}  # a run whose closing sentence names it (summary_names_run)
+# The real browser readers, as chat.js runs them for each carrier: the card holds the work's recorded name (a task_named,
+# or the start row's on a portal, which bindRow writes on the card alone), takes the carrier's own ``suggested_name`` if it
+# has one (a portal's completion row says only ``task_name``), then its closing sentence and episode facts
+# (noteTaskDetails); its title and closingLine say the rest. With a subject, the work's first card also hands on to a
+# Continue admitted under it.
+_BROWSER = """import { closingLine, historicalTerminalFacts, syncClosingSentence } from './web/modules/settled_card.js';
+import { createTaskEpisodes } from './web/modules/task_episodes.js';
+globalThis.document = { createElement: () => ({ set textContent(value) {  // the text serializer escapeHtmlText reads
+    this.innerHTML = String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'); } }) };
+let text = ''; for await (const chunk of process.stdin) text += chunk;
+const { rows, names, receipts, subject, lateName, portal, start } = JSON.parse(text);
+const card = (groupId) => ({ groupId, isSubagent: false, finished: false, suggestedName: start, titleEl: { textContent: start },
+    root: { dataset: portal ? { portal: '1' } : {}, hidden: false, isConnected: true }, episodesEl: { innerHTML: '', hidden: true } });
+const read = (episodes, record, row, name) => {
+    const facts = receipts ? historicalTerminalFacts(row) : row;
+    if (name) episodes.rename(record, name);
+    if (facts.suggested_name) episodes.rename(record, facts.suggested_name);
+    syncClosingSentence(record, facts);
+    episodes.note(record, facts);
+    if (lateName && name) episodes.rename(record, name);  // a raw task_named of the same name after the ending
+    record.finished = true;
+};
+const heads = rows.map((row, index) => {
+    const records = new Map([['work', card('work')]]);
+    read(createTaskEpisodes({ records, reanchor: () => false, activity: () => null }), records.get('work'), row, names[index]);
+    return [records.get('work').titleEl.textContent, closingLine(records.get('work'))];
+});
+let chain = null;
+if (subject) {
+    const records = new Map([['origin', card('origin')], ['next', card('next')]]);
+    const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+    read(episodes, records.get('origin'), { ...rows[0], continued_by: { state: 'admitted', successor_task_id: 'next' } }, names[0]);
+    episodes.rename(records.get('next'), 'Continue: ' + subject);
+    chain = { title: records.get('next').titleEl.textContent, origin: records.get('origin').episode.name,
+        history: records.get('next').episodesEl.innerHTML.split('data-episode="2"')[0] };
+}
+process.stdout.write(JSON.stringify({ heads, chain }));"""
+
+
+def _browser(rows, *, name="", receipts=False, subject="", late_name=False, portal=False, start=""):
+    """Each carrier's card head and closing line as the browser shows them once the card holds ``name`` (one name, or
+    one per row; with ``late_name`` announced again after the ending), and with ``subject`` the Continue's card;
+    ``portal``: Main's card of a work that moved into a Project, named ``start`` by its start row."""
+    import pathlib
+    import subprocess
+
+    from ouroboros.preflight_node import resolve_node
+
+    node = resolve_node()
+    assert node, "the card's one-head proof requires Node"
+    names = list(name) if isinstance(name, (list, tuple)) else [name] * len(rows)
+    run = subprocess.run([node, "--input-type=module", "-e", _BROWSER],
+                         input=json.dumps({"rows": rows, "names": names, "receipts": receipts, "subject": subject,
+                                           "lateName": late_name, "portal": portal, "start": start}),
+                         text=True, encoding="utf-8", cwd=pathlib.Path(__file__).resolve().parents[1], capture_output=True,
+                         timeout=60)
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)
+
+
+def test_a_name_that_is_its_closing_sentence_shows_the_longer_line_once_on_every_carrier(tmp_path, healthy_main):
+    """A wake's closing sentence names an untitled run (``task_finalization``): its name is the gist's first sentence,
+    which every carrier keeps as ``wake_summary``, so the equality every name reader already uses still holds (a legacy
+    root's included), and ``wake_line`` adds the longer line shown once in that name's place: on a task read, a list
+    row, a reload, a live frame, a raw ``task_named`` after the ending, a Continue's first episode and a pruned
+    result's receipt alike. Another name stays, its line under it, and so does a title of the same bytes (an admission's
+    or a Continue's adoption, which every carrier of that record says as ``title``): neither gives way to a Continue's
+    subject. Reads leave the stored rows as written."""
+    from ouroboros import dialogue_store
+    from ouroboros.gateway.completion_gist import short_gist
+    from ouroboros.gateway.ws import _encode
+    from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.project_naming import summary_stands_as_name
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._dialogue import rows
+    from tests._store_shared import delete_result
+    from tests._wake_summary_shared import seed_wake
+    from tests.test_task_list_selection import client_for
+
+    other = "Проверил оба формата"
+    cases = {"cut-0001": ("", _CUT, [_LINE, ""]), "like-0002": (other, other, [other, _LINE]),
+             "titled-0003": (_CUT, _CUT, [_CUT, _LINE]),
+             "coined-0004": ("Weekly report", _CUT, [_CUT, _LINE])}  # a titled work's other name is no sentence's
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    terminal = {}
+    for task_id, (title, name, _head) in cases.items():
+        stored = seed_wake(tmp_path, task_id=task_id, title=title, suggested_name=name, wake_summary=_GIST)
+        terminal[task_id] = {"direction": "out", "chat_id": 1, "ts": stored["ts"], "task_id": task_id, "text": "Done",
+                             "wake_summary": _GIST, "task_terminal_status": "completed", "suggested_name": name,
+                             **({"title": title} if title else {})}  # as the stored ending and task_done carry it
+    (logs / "chat.jsonl").write_text("".join(json.dumps(row) + "\n" for row in terminal.values()), encoding="utf-8")
+
+    def reload():
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+        return {row["task_id"]: row for row in json.loads(response.body)["messages"] if row.get("task_id") in cases}
+
+    def written():  # the room's stored rows of each work, as the reads leave them
+        return {task_id: [(row.get("wake_summary"), "wake_line" in row) for row in rows(tmp_path)
+                          if row.get("task_id") == task_id] for task_id in cases}
+
+    room, client = reload(), client_for(tmp_path)
+    before = written()
+    assert all(before.values()) and all(entry == (_GIST, False) for entries in before.values() for entry in entries)
+    listed = {row["task_id"]: row for row in client.get("/api/tasks").json()["tasks"] if row["task_id"] in cases}
+    for task_id, (title, name, head) in cases.items():
+        detail = client.get("/api/tasks/" + task_id).json()
+        frames = [json.loads(_encode({**terminal[task_id], "type": "chat"})),
+                  json.loads(_encode({"type": "log", "data": {**terminal[task_id], "type": "task_done"}}))["data"]]
+        told = [room[task_id], detail, listed[task_id], *frames]
+        assert [(row["wake_summary"], row["wake_line"]) for row in told] == [(_CUT, _LINE)] * 5, task_id
+        assert short_gist(room[task_id]) == room[task_id] and short_gist(detail) == detail, "a second projection"
+        subject = "Why the weekly totals differ"
+        shown = _browser(told, name=name, subject=subject, late_name=True)
+        assert shown["heads"] == [head] * 5, (task_id, shown["heads"])
+        assert (shown["chain"]["title"], shown["chain"]["origin"]) == (name if title else subject, name)
+        assert shown["chain"]["history"].count(_LINE) == 1
+        assert ("chat-live-episode-summary" in shown["chain"]["history"]) is bool(title), "the line once, beside a name"
+        saved = load_task_result(tmp_path, task_id)
+        assert (saved["wake_summary"], saved["suggested_name"], saved.get("title") or "") == (_GIST, name, title)
+        assert summary_stands_as_name(saved) is (shown["heads"][0][0] == _LINE), "the server's reading of the same name"
+    # A source gone for good: the publication's receipt (``historical_terminal``) keeps the recorded name and sentence.
+    task = {"id": "gone-0003", "chat_id": 1, "root_task_id": "gone-0003", "delegation_role": "root"}
+    result = write_task_result(tmp_path, task["id"], "completed", result="Done", wake_summary=_GIST, suggested_name=_CUT,
+                               metadata=dict(_OWN_WAKE), **{key: value for key, value in task.items() if key != "id"})
+    dialogue_store.append(tmp_path, "progress", {"task_id": task["id"], "chat_id": 1, "content": "Checking the formats",
+                                                 "ts": "2026-09-06T00:00:00Z"})
+    assert append_terminal_task_projection(tmp_path, task["id"], task, result, {"chat_id": 1})
+    delete_result(tmp_path, task["id"])
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    [gone] = [row for row in json.loads(response.body)["messages"] if row.get("task_id") == task["id"]]
+    assert (gone["historical_terminal"]["wake_summary"], gone["historical_terminal"]["wake_line"]) == (_CUT, _LINE)
+    assert _browser([gone], name=_CUT, receipts=True)["heads"] == [[_LINE, ""]]
+    assert written() == before, "reads and projections leave the recorded rows as written"
+
+
+_READY = "Ready! also checked the tables."
+
+
+# The work's stored name and gist, the card's [head, closing line], and the word each of its carriers says.
+@pytest.mark.parametrize(("fields", "head", "word"), [
+    ({"suggested_name": "Ready!", "model_coined_name": "Ready!", "wake_summary": _READY}, ["Ready!", _READY], False),
+    ({"suggested_name": "Checked e.g. CSV.", "wake_summary": "Checked e.g. CSV."}, ["Checked e.g. CSV.", ""], True),
+], ids=["coined-name", "older-whole-gist"])
+def test_the_record_says_on_every_carrier_whether_its_name_stands_in_for_its_sentence(
+        tmp_path, monkeypatch, healthy_main, fields, head, word):
+    """Equal or unequal first sentences cannot tell where a name came from; the work's whole record can, and each of
+    its carriers says it as ``named_by_summary``. A name its namer coined (the top-level ``model_coined_name``, the same
+    bytes) stays the head with its longer line under it, even as the gist's first sentence; an older name that was the
+    whole one-sentence gist stands in, though that first sentence is shorter, so a Continue takes its subject, as
+    ``summary_stands_as_name`` reads the same record. A room row, its receipt once the result is gone, a task read, a
+    list row, a live frame and both ``task_done`` writers' frames agree; reads leave the record and its rows as written."""
+    from ouroboros import headless
+    from ouroboros.gateway.ws import _encode
+    from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.project_naming import summary_stands_as_name
+    from ouroboros.task_results import load_task_result
+    from supervisor import events, events_task_done
+    from tests._dialogue import rows
+    from tests._store_shared import delete_result
+    from tests._wake_summary_shared import seed_wake
+    from tests.test_task_list_selection import client_for
+
+    task_id, name, subject = "work-0001", fields["suggested_name"], "Why the totals differ"
+    monkeypatch.setattr(headless, "terminal_task_files_ready", lambda *a: True)
+    monkeypatch.setattr(events, "_authoritative_terminal_cost", lambda *a: {})
+    stored = seed_wake(tmp_path, task_id=task_id, canonical_terminal_projection=None, **fields)
+    task = {"id": task_id, "chat_id": 1, "root_task_id": task_id, "delegation_role": "root"}
+    assert append_terminal_task_projection(tmp_path, task_id, task, stored, {"chat_id": 1})
+
+    def reload():
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+        return {row["task_id"]: row for row in json.loads(response.body)["messages"] if row.get("task_id") == task_id}
+
+    client = client_for(tmp_path)
+    [own] = [row for row in rows(tmp_path) if row.get("task_id") == task_id]
+    told = [reload()[task_id], client.get("/api/tasks/" + task_id).json(),
+            next(row for row in client.get("/api/tasks").json()["tasks"] if row["task_id"] == task_id),
+            json.loads(_encode({**own, "type": "chat"}))]
+    for write in (events_task_done._handle_task_done,
+                  lambda event, ctx: events_task_done._resolve_lifecycle_fault(event, ctx, "running")):
+        captured = []
+        monkeypatch.setattr(events, "_finish_task_done_dispatch", lambda *a, **kw: captured.append(kw["task_done_event"]))
+        write({"task_id": task_id, "status": "completed"}, SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}))
+        told.append(json.loads(_encode({"type": "log", "data": captured[-1]}))["data"])
+    shown = _browser(told, name=name, subject=subject, late_name=True)
+    assert (shown["heads"], shown["chain"]["title"]) == ([head] * 6, subject if word else name)
+    assert [row.get("named_by_summary") for row in (own, *told)] == [word] * 7
+    saved = load_task_result(tmp_path, task_id)
+    assert summary_stands_as_name(saved) is word, "the server's reading of the same record"
+    assert {key: saved.get(key) for key in fields} == fields and not saved.get("title")
+    delete_result(tmp_path, task_id)
+    gone = reload()[task_id]  # a source gone for good: its publication's receipt says the word it was written with
+    assert (gone.get("named_by_summary"), gone["historical_terminal"].get("named_by_summary")) == (word, word)
+    assert _browser([gone], name=name, receipts=True)["heads"] == [head]
+    assert [row for row in rows(tmp_path) if row.get("task_id") == task_id][0] == own, "the row as written"
+
+
+def test_each_ending_a_row_carries_is_projected_by_itself_and_the_source_stays_whole():
+    """A row's receipt, nested outcome and current outcome may belong to other attempts: each is projected from its
+    own gist, projecting changes none of the dicts it read, and a second projection moves nothing."""
+    import copy
+
+    from ouroboros.gateway.completion_gist import short_gist
+
+    heading = "Итог\n\nПроверил оба формата, в т. ч. CSV. Ошибок нет."
+    row = {"task_id": "t", "task_attempt": 3, "suggested_name": "Authored name", "wake_summary": "Done. Next.",
+           "historical_terminal": {"task_attempt": 1, "wake_summary": _GIST},
+           "task_outcome": {"task_attempt": 2, "wake_summary": heading},
+           "current_outcome": {"task_attempt": 3, "wake_summary": "Done. Next.", "wake_line": "stale"}}
+    source = copy.deepcopy(row)
+    shown = short_gist(row)
+    assert ("wake_line" in shown, shown["current_outcome"]) == (False, {"task_attempt": 3, "wake_summary": "Done."})
+    assert (shown["historical_terminal"]["wake_summary"], shown["historical_terminal"]["wake_line"]) == (_CUT, _LINE)
+    assert shown["task_outcome"]["wake_line"] == "Итог\n\nПроверил оба формата, в т. ч. CSV."
+    assert row == source
+    assert short_gist(shown) == shown
+    untouched = {"task_id": "u", "historical_terminal": {"status": "done"}}
+    assert short_gist(untouched) is untouched
 
 
 def test_schedule_gists_shorten_listed_rows_and_leave_other_answers_as_they_are():
     from ouroboros.gateway.completion_gist import short_schedule_gists
     assert short_schedule_gists({"available": False}) == {"available": False}  # an unavailable reader's answer
     rows = {"available": True, "tasks": [{"id": "s1", "last_outcome": {"line": "Done. 42 rows in /tmp/r.csv."}},
-                                         {"id": "s2", "last_outcome": {"line": "Host notice. Detail.", "notice": True}}]}
+                                         {"id": "s2", "last_outcome": {"line": "Host notice. Detail.", "notice": True}},
+                                         {"id": "s3", "outcome": {"line": "Shipped the fix, e.g. Unicode stops. Tests pass."}}]}
     shown = short_schedule_gists(rows)
     assert shown["tasks"][0]["last_outcome"]["line"] == "Done." and shown["tasks"][1] == rows["tasks"][1]
+    assert shown["tasks"][2]["outcome"]["line"] == "Shipped the fix, e.g."
     assert rows["tasks"][0]["last_outcome"]["line"] == "Done. 42 rows in /tmp/r.csv."  # the cached outcome stays whole
 
 

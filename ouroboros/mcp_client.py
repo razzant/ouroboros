@@ -123,7 +123,7 @@ class MCPServerConfig:
     secret_values: tuple[str, ...] = field(default=(), repr=False)
     configuration_warnings: tuple[str, ...] = ()
     headers: Dict[str, str] = field(default_factory=dict, repr=False)
-    # Owner pin: call schemas from task start in every request; otherwise loaded on demand (the map lists it).
+    # Owner pin: ask for call schemas from task start (Low/Max; grants and model limits apply), else on demand via the map.
     schemas_at_start: bool = False
     # stdio only: a task loop's calls share one session (mcp_task_session); listings stay per call.
     task_session: bool = False
@@ -751,7 +751,7 @@ async def _list_tools_async(cfg: MCPServerConfig, *, timeout_sec: int) -> List[D
             return tools_raw
 
     # Server listings and draft probes name no task; no task's Pause gates them.
-    with carrying_server_stderr():
+    with carrying_server_stderr(), mcp_catalog.carrying_http_rejection():
         return await asyncio.wait_for(submit_async_preparation(_do_with_session), timeout=timeout_sec)
 
 
@@ -798,7 +798,7 @@ async def _call_tool_async(
         return returned
 
     # Launch admission precedes transport entry: a stdio server starts there.
-    with carrying_server_stderr():
+    with carrying_server_stderr(), mcp_catalog.carrying_http_rejection():
         try:
             pending = submit_async_preparation(_do)
         except (OwnerPauseRefused, ModelWaitInterrupted, PhysicalDispatchInterrupted, UsageAccountingError, StoreError) as exc:
@@ -1474,8 +1474,11 @@ class MCPManager:
                 raise TypeError("MCP transport returned a non-ToolResult outcome")
         # Two classes before Python 3.11. A runner the join outlived keeps its own outcome.
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            # A task session's own close may still be ending (mcp_task_session): the call stays unsent.
-            not_sent, closing = unsent(exc), getattr(exc, "mcp_unsent_closing", False) is True
+            # A task session can prove no send before it can prove transport exit. An answer
+            # contradicts either no-send fact; do not certify zero effect in either case.
+            answered = getattr(exc, "mcp_server_answered", False) is True
+            closing = getattr(exc, "mcp_unsent_closing", False) is True and not answered
+            not_sent = unsent(exc) and not closing and not answered
             text = (
                 f"⚠️ MCP_TOOL_TIMEOUT: server {cfg.id!r} did not respond in {timeout}s. "
                 + ("The tool call was not submitted; its session and transport have closed."
@@ -1487,7 +1490,8 @@ class MCPManager:
             ) + server_stderr_note(exc)
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)  # no answer, sent or not
             return ToolResult(status="timeout", code="MCP_TIMEOUT", text=text,
-                              meta={"mcp_call_not_sent": not_sent or closing})
+                              meta={"mcp_call_not_sent": not_sent or closing,
+                                    "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
         except mcp_oauth.MCPAuthRequired as exc:  # the server ran nothing: no grant, refused refresh or token
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
             return ToolResult(status="unavailable", code="MCP_AUTH_REQUIRED", text=f"⚠️ {exc}",

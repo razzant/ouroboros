@@ -428,7 +428,7 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // (search from flagUp: the earlier `let … = false;` declaration also matches)
     const replaySection = chatSource.slice(flagUp, chatSource.indexOf('_historyReplayActive = false;', flagUp));
     assert.match(replaySection, /withStableViewport\(\(\) => \{/);
-    assert.match(replaySection, /learnSubagentLineage\(msg\)/);
+    assert.match(replaySection, /messages\.forEach\(learnSubagentLineage\);/);
     assert.doesNotMatch(replaySection, /await /);
     // Both finished-transition paths share settleLiveCard; the task-bound
     // review lifecycle keeps its own trigger. The replay decision stays ONLY

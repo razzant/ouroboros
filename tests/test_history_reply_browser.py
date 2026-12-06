@@ -3521,7 +3521,8 @@ def test_a_late_answer_quotes_its_question_and_its_press_goes_to_main_and_back(d
             facts["room_head"] = _quote_head(quote)
             assert [part[0] for part in facts["room_head"]] == [
                 "chat-quote-author", "chat-quote-room", "chat-quote-when", "chat-quote-away"], facts
-            assert facts["room_head"][1][1] == "· Main" and facts["room_head"][3][1] == "↗", facts
+            assert facts["room_head"][1][1] == "· Main" and facts["room_head"][3][1] == "", facts
+            assert quote.locator(".chat-quote-away svg[data-glyph='fluent']").count() == 1, facts
             expect(quote.locator(".chat-quote-text")).to_have_text("Which format should the weekly report use?")
             assert quote.get_attribute("data-derived-question") == "1"
             facts["opening_words"] = in_room.locator(":scope > .message").inner_text()

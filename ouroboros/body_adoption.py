@@ -829,8 +829,16 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
     serving push follows only an adoption that full evidence qualified.
     """
     try:
+        from ouroboros.launch_roots import foreign_checkout, same_location
+        from supervisor.git_ops import current_drive_root, current_repo_dir
         from supervisor.update_merge import external_host_restart_smoke
 
+        # Finalization uses this explicit pair; its fact writer and push use the process's Git binding (#4696).
+        if (not (same_location(repo_dir, current_repo_dir()) and same_location(data_dir, current_drive_root()))
+                or foreign_checkout(repo_dir, data_dir)):
+            log.warning("Body adoption not settled at boot: %s with %s is not this process's Git pair; "
+                        "the handoff is left as found", repo_dir, data_dir)
+            return {}
         result = finalize_on_boot(data_dir, repo_dir, supervisor_ready=supervisor_ready,
                                   native_smoke=external_host_restart_smoke)
     except Exception:

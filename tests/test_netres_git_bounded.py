@@ -211,8 +211,10 @@ def test_git_network_bounded_timeout_kills_tree_and_repo_stays_operable(tmp_path
     assert _git(clone, "rev-parse", "origin/main") == new_tip
 
 
-def test_push_to_remote_timeout_keeps_diagnostics_in_logs(monkeypatch, caplog):
-    monkeypatch.setattr(git_ops, "_has_remote", lambda _name: True)
+def test_push_to_remote_timeout_keeps_diagnostics_in_logs(tmp_path, monkeypatch, caplog):
+    repo = _seed_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(
         git_ops,
         "_git_network_bounded",
@@ -226,6 +228,7 @@ def test_push_to_remote_timeout_keeps_diagnostics_in_logs(monkeypatch, caplog):
 
 def test_push_to_remote_tags_timeout_stays_best_effort(tmp_path, monkeypatch, caplog):
     repo = _seed_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
     _git(repo, "branch", "feature")
     _git(repo, "tag", "-a", "v1", "-m", "release")
     commit = _git(repo, "rev-parse", "HEAD")
@@ -347,8 +350,10 @@ def test_commit_path_auto_push_timeout_is_best_effort_warning(tmp_path, monkeypa
     monkeypatch.setattr(update_merge, "managed_assisted_tx_for",
                         lambda _task_id, _meta: (None, ""))
 
-    # The push leg stays REAL: _auto_push → push_to_remote → bounded runner.
-    monkeypatch.setattr(git_ops, "_has_remote", lambda _name: True)
+    # The push leg stays REAL: _auto_push → push_to_remote → bounded runner, to a chosen code copy.
+    repo = _seed_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(
         git_ops,
         "_git_network_bounded",

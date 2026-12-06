@@ -5,7 +5,8 @@ shared review mechanism (owner, 21.10): since then a skill review's durable reco
 ledger (``surface="skill"``) and nothing writes here. The Skills card's history and the chat card's
 detail of an old row still read it, bounded as before: every reader windows the 4 MB tail, and
 ``review_round`` / ``snapshot_attempt`` / ``snapshot_revised`` of rows that never persisted them are
-derived at read time (``normalize_history``). Rows are never rewritten.
+derived at read time (``normalize_history``). Rows are never rewritten. ``ledger_history_rows`` projects the
+skill's ledger records as the card's later history rows; ``allocate_ordinals`` counts both for a new title.
 """
 
 from __future__ import annotations
@@ -30,12 +31,16 @@ _UI_REVIEW_FIELDS = (
 )
 
 
-def review_ui_row(value: Dict[str, Any]) -> Dict[str, Any]:
+def review_ui_row(value: Dict[str, Any], *, legacy: bool = False) -> Dict[str, Any]:
     from ouroboros.review_execution_projection import normalize_review_executions
 
     row = {key: value[key] for key in _UI_REVIEW_FIELDS if key in value}
     if "executions" in row:
-        row["executions"] = normalize_review_executions(row["executions"])
+        executions = normalize_review_executions(row["executions"])
+        # An old flattened API badge cannot distinguish its pricing label from a reply's own name.
+        row["executions"] = normalize_review_executions([
+            {"kind": entry["kind"]} if entry["kind"] != "harness" else entry for entry in executions
+        ]) if legacy else executions
     return row
 
 
@@ -227,7 +232,7 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
                 for a in actors if a["status"] != "responded"]
     usage = skill_result_usage(drive_root, skill_name, result)
     outcome = {"skill": skill_name, "status": status, "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
-               "cost_usd": usage.get("cost_usd"), "total_tokens": usage.get("total_tokens"),
+               "total_usd": usage.get("total_usd"), "total_tokens": usage.get("total_tokens"),
                "findings": [{**f, "model": f.get("model") or f.get("seat_id")} for f in findings],
                "reviewer_models": reviewer_models(result), "raw_actor_records": degraded, "error": reason,
                "record_id": str(record.get("record_id") or ""), "panel": dict(record.get("panel") or {})}
@@ -259,7 +264,7 @@ def review_history_detail(
     the history file: findings are the already-normalized items, and degraded (non-responsive) reviewers are
     disclosed by model + status with a pointer instead of the raw body."""
     from ouroboros.skill_loader import _sanitize_skill_name
-    from ouroboros.skill_review import render_skill_review_block
+    from ouroboros.skill_review_output import render_skill_review_block, saved_skill_review_display
     from ouroboros.skill_review_status import (
         STATUS_BLOCKERS,
         STATUS_CLEAN,
@@ -294,43 +299,17 @@ def review_history_detail(
     if task_id and not _task_owns_review(record, task_id, skill_name):
         return {"error": "Review does not belong to this task.", "status_code": 404}
     raw_actors = [
-        actor for actor in (record.get("raw_actor_records") or [])
-        if isinstance(actor, dict)
+        {**actor, "slot_id": str(actor.get("slot_id") or f"legacy-actor-{i}"),
+         "raw_text": "(raw reviewer output withheld from chat; stored in review_history.jsonl)"}
+        for i, actor in enumerate(record.get("raw_actor_records") or [], 1) if isinstance(actor, dict)
     ]
-    actor_models = [
-        str(actor.get("model_id") or actor.get("model") or "reviewer")
-        for actor in raw_actors
-    ]
-    duplicate_models = {
-        model for model in actor_models if actor_models.count(model) > 1
-    }
-    duplicate_occurrences: Dict[str, int] = {}
-    labeled_actors = []
-    for actor in raw_actors:
-        model = str(actor.get("model_id") or actor.get("model") or "reviewer")
-        slot_id = str(actor.get("slot_id") or "")
-        duplicate_occurrences[model] = duplicate_occurrences.get(model, 0) + 1
-        qualifier = slot_id or f"legacy-actor-{duplicate_occurrences[model]}"
-        label = f"{model} [{qualifier}]" if model in duplicate_models else model
-        labeled_actors.append((actor, label))
     findings = [
-        {**item, "model": label}
-        for actor, label in labeled_actors
+        {**item, "slot_id": actor["slot_id"], **({"additional": True} if actor.get("additional") else {})}
+        for actor in raw_actors
         for item in (actor.get("parsed_items") or [])
         if isinstance(item, dict)
     ]
-    reviewer_models = [
-        label for _actor, label in labeled_actors
-    ]
-    degraded_actors = [
-        {
-            "model_id": label,
-            "status": str(actor.get("status") or "unknown"),
-            "raw_text": "(raw reviewer output withheld from chat; stored in review_history.jsonl)",
-        }
-        for actor, label in labeled_actors
-        if str(actor.get("status") or "") != "responded"
-    ]
+    reviewer_models = [f"{actor.get('model_id') or actor.get('model') or 'unknown'} [{actor['slot_id']}]" for actor in raw_actors]
     status = str(record.get("status") or "pending")
     terminal_reason = str(record.get("terminal_reason") or "")
     lifecycle_status = str(
@@ -349,7 +328,7 @@ def review_history_detail(
         } else (terminal_reason or status))
     )
     attempt = int(record.get("snapshot_attempt") or 1)
-    outcome = {
+    outcome = saved_skill_review_display(drive_root, {
         "skill": skill_name,
         "status": status,
         "content_hash": str(record.get("content_hash") or ""),
@@ -358,11 +337,11 @@ def review_history_detail(
         "review_round": int(record.get("review_round") or attempt),
         "snapshot_attempt": attempt,
         "snapshot_revised": bool(record.get("snapshot_revised")),
-        "raw_actor_records": degraded_actors,
+        "raw_actor_records": raw_actors,
         "error": error_note,
-    }
+    })
     markdown = sanitize_tool_result_for_log(render_skill_review_block(outcome, attempt_idx=attempt))
-    if degraded_actors:
+    if any(str(actor.get("status") or "") != "responded" for actor in raw_actors):
         markdown += (
             "\n\n_A terminal reviewer slot that never started or refused has no "
             "physical-attempt ledger row; incomplete attempt coverage can therefore be final._"
@@ -395,4 +374,72 @@ def review_history_detail(
     }
 
 
-__all__ = ["find_history_job_bounded", "iter_history_rows_bounded", "load_history", "normalize_history", "review_history_path", "review_history_detail"]
+def ledger_history_rows(drive_root: pathlib.Path, skill_name: str) -> list[Dict[str, Any]]:
+    """This skill's review ledger records as the card's history rows, oldest first: the lifecycle facts the
+    record's brief kept (job, group, source), the gate's status of its verdict, its panel and executions,
+    and a Skills-page record's stopped seats the page itself may continue (``continuable_seats``)."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_continuation import continuable_seats
+    from ouroboros.review_execution_projection import ledger_seat_executions
+    from ouroboros.tools.review_change import review_result
+    from ouroboros.tools.review_skill import outcome_status, reviewer_access_refusal, skill_record_rows
+
+    rows: list[Dict[str, Any]] = []
+    for row in reversed(skill_record_rows(drive_root, skill_name, limit=10)):
+        try:
+            record = ledger.load_record(drive_root, str(row.get("record_id") or ""))
+        except ValueError:
+            record = None
+        if not record:
+            continue
+        result = review_result(record, reused=False)
+        status, _findings, reason = outcome_status(result)
+        facts = dict((record.get("brief") or {}).get("skill") or {})
+        settled = str(record.get("state") or "") == "settled"
+        code, _, settings_page = reviewer_access_refusal(result)
+        rows.append({
+            "ts": str(record.get("ts") or ""), "status": status, "review_status": status,
+            "job_status": "completed" if settled else "running", "lifecycle_status": "succeeded" if settled else "running",
+            "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
+            "job_id": str(facts.get("job_id") or record.get("record_id") or ""), "record_id": str(record.get("record_id") or ""),
+            "group_id": str(facts.get("group_id") or ""), "source": str(facts.get("source") or ""),
+            "task_id": str(record.get("task_id") or ""), "root_task_id": str(record.get("root_task_id") or ""),
+            "dispatch_refusal_code": code, "dispatch_refusal_settings": settings_page,
+            "terminal_reason": reason, "started_at": str(record.get("ts") or ""), "finished_at": str(record.get("ts") or ""),
+            "panel": dict(record.get("panel") or {}),
+            "executions": [execution for seat in record.get("rows") or [] if isinstance(seat, dict)
+                           for execution in ledger_seat_executions(seat)],
+            # Only the page's own reviews (``gateway.extensions._ApiReviewCtx``): a task's are its own to continue.
+            **({"continuable_seats": offers} if record.get("task_id") == "api_skill_review"
+               and (offers := continuable_seats(record)) else {}),
+        })
+    return rows
+
+
+def allocate_ordinals(drive_root: pathlib.Path, skill_name: str, group_id: str, content_hash: str) -> tuple[int, int, bool]:
+    """Presentation ordinals of the next review: its round in the group, its attempt on this snapshot, and
+    whether the snapshot changed since the last one — counted over the group's legacy history rows and this
+    skill's ledger records (never review authority: the card's title and the chat line)."""
+    from ouroboros.tools.review_skill import skill_record_rows
+
+    legacy = [row for row in load_history(drive_root, skill_name, limit=0)
+              if str(row.get("group_id") or "") == group_id]
+    records = skill_record_rows(drive_root, skill_name, limit=200)
+    hashes = [str(row.get("content_hash") or "") for row in legacy] + [
+        str((row.get("subject") or {}).get("tree_sha") or "") for row in reversed(records)]
+    last = hashes[-1] if hashes else ""
+    return len(hashes) + 1, hashes.count(content_hash) + 1, bool(last and last != content_hash)
+
+
+def review_title(payload: Dict[str, Any]) -> str:
+    content_hash = str(payload.get("content_hash") or "")[:12] or "unknown"
+    revised = " — revised snapshot" if payload.get("snapshot_revised") else ""
+    return (
+        f"Skill review round {int(payload.get('review_round') or 1)} — "
+        f"snapshot {content_hash} (attempt {int(payload.get('snapshot_attempt') or 1)})"
+        f"{revised}"
+    )
+
+
+__all__ = ["allocate_ordinals", "find_history_job_bounded", "iter_history_rows_bounded", "ledger_history_rows", "load_history",
+           "normalize_history", "review_history_path", "review_history_detail", "review_title"]

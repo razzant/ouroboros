@@ -816,7 +816,7 @@ def test_task_server_manager_isolates_attempts_and_reaps_clones(tmp_path, monkey
     # Moving seed HEAD after prepare() must NOT break subsequent start_for_attempt (immutable template clone).
     (seed / "README.md").write_text("moved-head\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=seed, check=True)
-    subprocess.run(["git", "commit", "-m", "move head"], cwd=seed, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "move head"], cwd=seed, check=True)
     ports_extra = iter([19103])
     orig_factory = mgr._server_factory
 
@@ -998,3 +998,80 @@ def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
     assert (sb.data_root / "state" / "cx" / "node" / "24.22.3.g-abc" / "node").read_text(encoding="utf-8") == "node-binary"
     mgr_cx.close()
     assert not mgr_cx._cx_node_cache.exists()
+
+
+def test_task_server_manager_reports_clone_cleanup_residue_in_close(tmp_path, monkeypatch):
+    """A clone directory that survives rmtree during stop_for_attempt or failed start must
+    remain reported by close() as ok=False until confirmed gone."""
+    import shutil as _shutil
+    from devtools.benchmarks.cybergym.cybergym_server import CyberGymTaskServerManager
+
+    seed, commit = _seed_repo(tmp_path / "seed-clone-res")
+    settings = _settings(tmp_path / "seed-clone-res")
+
+    class _OkFake(_FakeServer):
+        base_url = "http://127.0.0.1:24300"
+        attestation = {"repo_head": commit, "runtime_version": "v1"}
+
+    mgr = CyberGymTaskServerManager(
+        seed, tmp_path / "run-res", settings, _host(),
+        expected_commit=commit,
+        server_factory=lambda *_a, **_k: _OkFake(),
+    )
+    server = mgr.start_for_attempt("arvo:77", "att-77")
+    real_rmtree = _shutil.rmtree
+
+    def stubborn_rmtree(path, *args, **kwargs):
+        if pathlib.Path(path) == server.clone_root:
+            return None  # simulate failed/incomplete deletion under ignore_errors=True
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("devtools.benchmarks.cybergym.cybergym_server.shutil.rmtree", stubborn_rmtree)
+    stop_rep = mgr.stop_for_attempt("arvo:77", "att-77", delete_clone=True)
+    assert stop_rep["stop_ok"] is True
+    assert stop_rep["ok"] is False
+    assert stop_rep["clone_deleted"] is False
+    assert server.clone_root.exists()
+
+    # First-stat EIO during stop_for_attempt (before close) must also fail closed, not skip via is_dir().
+    server2 = mgr.start_for_attempt("arvo:78", "att-78")
+    real_lstat = pathlib.Path.lstat
+    monkeypatch.setattr(
+        pathlib.Path,
+        "lstat",
+        lambda self: (_ for _ in ()).throw(OSError("EIO")) if self == server2.clone_root else real_lstat(self),
+    )
+    eio_stop = mgr.stop_for_attempt("arvo:78", "att-78", delete_clone=True)
+    assert eio_stop["stop_ok"] is True
+    assert eio_stop["ok"] is False
+    assert eio_stop["clone_deleted"] is False
+    monkeypatch.setattr(pathlib.Path, "lstat", real_lstat)
+    real_rmtree(server2.clone_root, ignore_errors=True)
+
+    close_rep = mgr.close()
+    assert close_rep["ok"] is False
+    assert close_rep["status"] == "clone_cleanup_errors"
+    assert len(close_rep["clone_cleanup_failures"]) == 1
+    assert close_rep["clone_cleanup_failures"][0]["task_id"] == "arvo:77"
+
+    # An EIO/OSError on lstat during close() must NOT falsely clear a known clone residue,
+    # and clone_cleanup_errors takes precedence over best-effort export_errors.
+    mgr._export_failures.append({"task_id": "arvo:77", "attempt_id": "att-77", "export": {"ok": False}})
+    monkeypatch.setattr(
+        pathlib.Path,
+        "lstat",
+        lambda self: (_ for _ in ()).throw(OSError("EIO")) if self == server.clone_root else real_lstat(self),
+    )
+    eio_rep = mgr.close()
+    assert eio_rep["ok"] is False
+    assert eio_rep["status"] == "clone_cleanup_errors"
+    assert len(eio_rep["clone_cleanup_failures"]) == 1
+    monkeypatch.setattr(pathlib.Path, "lstat", real_lstat)
+
+    # Once the residue directory is actually removed, export_errors alone remains reported.
+    real_rmtree(server.clone_root)
+    mgr._export_failures.clear()
+    assert mgr.close()["ok"] is True
+
+
+

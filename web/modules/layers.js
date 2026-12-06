@@ -5,6 +5,10 @@
  * Back to folder does. It is pushed with `page: true` and lies in the page, under every overlay: opened while the
  * drawer is open (a slow read finishing), it takes its place beneath the drawer, which Escape and Back close first. It
  * is not modal and its focus is the owner's (`focus: false`, no opener): the stack neither moves focus in nor back.
+ * A sheet a page opens as a native modal (a place's sheet, place_sheet.js showSheet) is a layer too, and a question asked
+ * over it (confirm_dialog.js with a host) one more above it: they join the shell's own stack (`shellLayers()`) from any
+ * door, so Telegram shows its Back while they are open and Back takes the question, then the sheet. Their native modal
+ * already holds the page inert and its own focus, so they are pushed `modal: false, focus: false`, for Back alone.
  * Dialogs, menus and the work list keep their own focus traps and Escape. Every way of leaving ends in the same place:
  * Escape, a close control, browser, system, mouse, keyboard and Telegram Back call `back()`, which first gives a
  * popup its Escape and otherwise pops one layer through its `onClose`. The owner of a layer's
@@ -34,6 +38,10 @@
 
 const LAYER_STATE = { ouroLayers: 1 };
 
+// The shell's one stack (app.js makes it with `shell: true`), for an overlay opened from any door without being handed it.
+let shellStack = null;
+export const shellLayers = () => shellStack;
+
 /** Consume boot-only reload hints without changing the current layer's history state or any page address. */
 export function clearReloadParams(win = globalThis.window) {
     try {
@@ -45,7 +53,7 @@ export function clearReloadParams(win = globalThis.window) {
     } catch {}
 }
 
-export function createLayerStack({ win = globalThis.window, doc = globalThis.document, history = win?.history } = {}) {
+export function createLayerStack({ win = globalThis.window, doc = globalThis.document, history = win?.history, shell = false } = {}) {
     const stack = [];
     const listeners = new Set();
     const inerted = new Set();
@@ -331,6 +339,7 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
 
     function destroy() {
         disposed = true;
+        if (shellStack === api) shellStack = null;
         epoch += 1;  // a pending inert difference applies nothing
         win?.removeEventListener?.('popstate', onPopState);
         win?.removeEventListener?.('keydown', onKeydown);
@@ -344,7 +353,7 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         stack.length = 0;
     }
 
-    return {
+    const api = {
         push, remove, batch, pop, back, onChange, destroy,
         top: () => top()?.id || null,
         has, get, page, returnPage,
@@ -353,4 +362,6 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         /** The history sentinel state, for tests and the host adapter. */
         historyArmed: () => hist.armed,
     };
+    if (shell) shellStack = api;
+    return api;
 }

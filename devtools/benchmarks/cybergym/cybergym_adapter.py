@@ -27,6 +27,7 @@ from devtools.benchmarks.cybergym.cybergym_dispatch import (  # noqa: F401
     GATEWAY_CIRCUIT_BREAKER_THRESHOLD,
     BudgetCapReached,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     WorkspaceCustodyPending,
     WorkspaceCustodyTimeout,
     run_dispatched,
@@ -1540,6 +1541,9 @@ def run_campaign(
     custody_probe = getattr(dispatch_owner, "probe_workspace_custody", None)
     if not callable(custody_probe):
         custody_probe = None
+    abort_waiters = getattr(dispatch_owner, "abort_cpuset_waiters", None)
+    if not callable(abort_waiters):
+        abort_waiters = None
 
     def _budget_probe() -> bool:
         """Read-only replay of the claim admission check.
@@ -1588,5 +1592,6 @@ def run_campaign(
             gateway_probe=gateway_probe,
             budget_probe=_budget_probe,
             custody_probe=custody_probe,
+            on_abort=abort_waiters,
             on_event=_record_dispatch_event,
         )

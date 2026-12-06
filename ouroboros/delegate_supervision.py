@@ -607,6 +607,7 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
         payload = {"replay_of": _replay_fact(replay_of), **unseen_wake_view(
             payload, seen, ctx, getattr(ctx, "messages", None), replay_of.get("payload"))}
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    from ouroboros.delegate_progress import ASKED, fit_spilled_view
     from ouroboros.tool_capabilities import tool_result_limit
 
     budget = tool_result_limit("delegate_wait")
@@ -641,9 +642,9 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
     envelope: dict[str, Any] = {
         key: (str(value)[:600] if isinstance(value, str) else value)
         for key in ("replay_of", "status", "ok", "host_code", "run_id", "state", "last_seq", "reason",
-                    "waiting_on_user", "async_questions_only", "continuation", "continuation_note",
-                    "sleep", "previous_model_response", "cache_horizon_note", "leaf_live_input",
-                    "receipt")
+                    "observed_status", "observed_reason", "waiting_on_user", "async_questions_only", "continuation",
+                    "continuation_note", "sleep", "previous_model_response", "cache_horizon_note", "leaf_live_input",
+                    "receipt", "inspection_checkpoint", *ASKED, "observed_activity")
         if (value := payload.get(key)) not in (None, "")
     }
     envelope["supervision_wake_id"] = wake_id
@@ -662,6 +663,7 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
             "Read it with the supplied read_file arguments before relying on omitted detail."
         ),
     }
+    fit_spilled_view(envelope, budget)  # its questions first; the activity's rows yield before any event summary
     rendered = json.dumps(envelope, ensure_ascii=False, indent=2)
     while len(rendered) > budget and summaries:
         summaries.pop()
@@ -673,13 +675,9 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
         envelope["wake_delivery"]["wake_events_summarized"] = 0
         envelope["wake_delivery"]["wake_events_omitted"] = len(events)
         rendered = json.dumps(envelope, ensure_ascii=False, indent=2)
-    if len(rendered) > budget and isinstance(envelope.get("coordination_context"), dict):
-        context = envelope["coordination_context"]
-        envelope["coordination_context"] = {
-            "state": "available_in_full_wake_source",
-            "observed_at": str(context.get("observed_at") or ""),
-            "root_task_id": str(context.get("root_task_id") or ""),
-        }
+    if len(rendered) > budget and isinstance(context := envelope.get("coordination_context"), dict):
+        envelope["coordination_context"] = {"state": "available_in_full_wake_source", **{
+            key: str(context.get(key) or "") for key in ("observed_at", "root_task_id")}}
         rendered = json.dumps(envelope, ensure_ascii=False, indent=2)
     if len(rendered) > budget:
         envelope = {
@@ -688,14 +686,15 @@ def _render_wake_payload(ctx: Any, payload: dict[str, Any], replay_of: Optional[
             **({"ok": False, "host_code": str(payload.get("host_code") or "")}
                if payload.get("ok") is False else {}),
             "run_id": str(payload.get("run_id") or "")[:200],
-            **{key: payload[key] for key in ("waiting_on_user", "async_questions_only", "continuation",
-                                             "continuation_note", "sleep", "previous_model_response",
-                                             "leaf_live_input", "receipt") if key in payload},
+            **{key: envelope[key] for key in ("observed_status", "waiting_on_user", "async_questions_only",
+                                              "continuation", "continuation_note", "sleep", "previous_model_response",
+                                              "leaf_live_input", "receipt", "inspection_checkpoint", *ASKED,
+                                              "observed_activity") if key in envelope},
             "supervision_wake_id": wake_id,
             "coordination_context": {"state": "available_in_full_wake_source"},
             "wake_delivery": envelope["wake_delivery"],
         }
-        rendered = json.dumps(envelope, ensure_ascii=False, indent=2)
+        fit_spilled_view(envelope, budget, last=True)  # the activity yields to its source before a question row
     return _wake_result(envelope, source)
 
 
@@ -1078,8 +1077,8 @@ def _publish_wake_facts(ctx: Any, descriptor: dict[str, Any], woke_by: str, payl
     included), before ``pending_wake`` is stored, so a replay repeats the recorded facts
     exactly: when the wait was armed, the time since arming, the mode and what woke it.
     The previous response's timestamp and request TTL are separate, not cache state.
-    A quiet status drops the read's own ``waited_sec``/``quiet_for_sec`` and its generic
-    keep-watching/cancel note; a run paused on its question keeps the PAUSED note."""
+    A quiet read (an inspection's too) drops its own ``waited_sec``/``quiet_for_sec`` and its
+    generic keep-watching/cancel note; a run paused on its question keeps the PAUSED note."""
     armed = descriptor.get("armed_epoch")
     if armed:
         payload["sleep"] = {
@@ -1088,7 +1087,7 @@ def _publish_wake_facts(ctx: Any, descriptor: dict[str, Any], woke_by: str, payl
             "mode": str(descriptor.get("mode") or "answered_at_call"),
             **({"woke_by": woke_by} if woke_by else {}),
         }
-    if str(payload.get("status") or "") in _QUIET_STATUSES:
+    if {str(payload.get("status") or ""), str(payload.get("observed_status") or "")} & _QUIET_STATUSES:
         payload.pop("waited_sec", None)
         payload.pop("quiet_for_sec", None)
         if payload.get("waiting_on_user"):
@@ -1233,14 +1232,18 @@ def _publish(ctx: Any, descriptor: dict[str, Any], woke_by: str = "", *, questio
         if terminal:
             payload.update(status="terminal_custody", terminal_facts=terminal)
     checkpoint = descriptor.get("checkpoint") if isinstance(descriptor.get("checkpoint"), dict) else {}
-    if checkpoint:
-        due = woke_by == "timeout" and not wakes and str(payload.get("status") or "") in _QUIET_STATUSES
-        if due:
-            payload = {"status": "inspection_checkpoint", "run_id": target,
-                       "reason": str(checkpoint.get("reason") or ""), "last_seq": int(payload.get("last_seq") or cursor)}
+    if checkpoint:  # the timer alone (no event, mail, cancel, terminal or question) is the look, quiet or refused
+        reason, refused = str(checkpoint.get("reason") or ""), payload.get("ok") is False
+        due = woke_by == "timeout" and not wakes and (refused or str(payload.get("status") or "") in _QUIET_STATUSES)
+        if due:  # a refusal stays whole; a quiet read keeps its facts, not the timeline texts no inspection showed
+            payload = {**payload, "inspection_checkpoint": {"reason": reason}} if refused else {
+                "status": "inspection_checkpoint", "run_id": target, "observed_status": payload["status"],
+                "reason": reason, "observed_activity": {"extent": "missing"},
+                **({"observed_reason": payload["reason"]} if payload.get("reason") else {}),
+                **{k: v for k, v in payload.items() if k not in ("status", "run_id", "reason", "timeline_tail")},
+                "last_seq": payload["last_seq"] if type(payload.get("last_seq")) is int else cursor}
         _emit(ctx, "delegate_supervision_checkpoint_consumed", {
-            "run_id": target, "reason": str(checkpoint.get("reason") or ""),
-            "consumed_by": "scheduled_checkpoint" if due else "real_event"})
+            "run_id": target, "reason": reason, "consumed_by": "scheduled_checkpoint" if due else "real_event"})
     if not woke_by.startswith("control:"):
         from ouroboros.model_sleep import question_sources
 

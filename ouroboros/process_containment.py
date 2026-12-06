@@ -121,6 +121,15 @@ def pid_environment_assignment_state(pid: int, key: str, value: str) -> str:
     return ENV_ASSIGNMENT_UNREADABLE
 
 
+def _stat_fields_live(fields: "list[bytes]") -> bool:
+    """Whether parsed Linux ``/proc/<pid>/stat`` suffix fields (after ')') represent a live process.
+
+    A thread-group leader in state ``Z`` with ``num_threads > 1`` (field 20 -> suffix index 17)
+    still has executing non-leader threads and is live.
+    """
+    return fields[0] != b"Z" or (len(fields) > 17 and int(fields[17]) > 1)
+
+
 def pid_is_zombie(pid: int) -> bool:
     """Whether ``pid`` is an already-exited process still holding a table slot. A SIGKILLed child of
     THIS process keeps its pid, pgid and ``ps`` row until someone ``wait()``s it, and the preflight
@@ -132,7 +141,7 @@ def pid_is_zombie(pid: int) -> bool:
             # comm is parenthesised and may contain ')', so state is the field after the LAST.
             with open(f"/proc/{int(pid)}/stat", "rb") as handle:
                 fields = handle.read().rpartition(b")")[2].split()
-            return bool(fields) and fields[0] == b"Z"
+            return bool(fields) and not _stat_fields_live(fields)
         out = subprocess.run(["ps", "-o", "state=", "-p", str(int(pid))],
                              capture_output=True, text=True, timeout=10)
         return out.returncode == 0 and (out.stdout or "").strip().startswith("Z")
@@ -167,30 +176,48 @@ def process_group_has_live_members(pgid: int) -> bool:
     return _pl.process_group_is_alive(pgid)
 
 
-def _linux_group_members(pgids: "set[int]") -> "tuple[dict[int, dict[str, bytes]], bool]":
-    """One /proc listing; a vanished row makes negative membership incomplete."""
+_PGID_GONE = object()
+_PGID_DENIED = object()
+
+
+def _linux_group_members(pgids: "set[int]") -> "tuple[dict[int, dict[str, bytes]], set[int], bool]":
+    """One /proc listing filtered by kernel ``getpgid``; open ``stat`` only for members.
+
+    Unrelated PIDs that exit before ``getpgid`` are skipped so host-wide churn
+    cannot stall command retirement; a denied ``getpgid`` (``EPERM``), a member
+    that vanishes before ``stat``, or a PGID mismatch marks the negative read
+    incomplete. A zombie thread-group leader with ``num_threads > 1`` counts as
+    live because non-leader threads are not listed at top-level ``/proc``.
+    """
     members = {pgid: {} for pgid in pgids}
     live = set()
     complete = True
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
+        pgid = _pl.process_group_id(int(name), gone=_PGID_GONE, denied=_PGID_DENIED)
+        if pgid is _PGID_DENIED:
+            complete = False
+            continue
+        if pgid is _PGID_GONE or pgid not in members:
+            continue
         try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                fields = handle.read().rpartition(b")")[2].split()
+            with open(f"/proc/{name}/stat", "rb", buffering=0) as handle:
+                fields = handle.read(4096).rpartition(b")")[2].split()
         except (FileNotFoundError, ProcessLookupError):
-            complete = False  # it may have forked a member absent from this listing
+            complete = False  # confirmed member exited mid-read: may have forked an unlisted child
             continue
         if len(fields) < 5:
             raise ValueError("unreadable /proc stat row")
-        pgid = int(fields[2])
-        if pgid in members:
-            members[pgid][name] = fields[0]
-            if fields[0] != b"Z":
-                live.add(pgid)
-                if live == pgids:
-                    break  # positive witnesses need no further enumeration
-    return members, complete
+        if int(fields[2]) != pgid:
+            complete = False  # process moved groups between getpgid and stat
+            continue
+        members[pgid][name] = fields[0]
+        if _stat_fields_live(fields):
+            live.add(pgid)
+            if live == pgids:
+                break  # positive witnesses need no further enumeration
+    return members, live, complete
 
 
 _QUIET_REREADS = 4  # bounded confirming reads; churn past them stays unknown
@@ -199,11 +226,13 @@ _QUIET_REREADS = 4  # bounded confirming reads; churn past them stays unknown
 def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bool]]:
     """Read Linux groups without spawning; confirm only apparent-quiet groups.
 
-    A single listing can miss a child forked before its parent's stat becomes Z.
-    Quiet requires the same zombie membership in two consecutive reads, the
-    later with no vanished row. A reaped orphan or an unrelated exit gets a few
-    bounded rereads; still unsettled stays unknown and defers retirement to a
-    later spawn, never command admission. No result survives this call.
+    Already-absent groups short-circuit via ``killpg(pgid, 0)``. For present
+    groups, quiet requires the same nonempty single-thread zombie membership in
+    two fresh consecutive reads, the later complete (no denied lookup and no
+    vanished or group-changed member).     Residual: a background member that forks and is reaped before ``getpgid``
+    on both consecutive reads (or a credential-changed descendant hidden by a
+    ``hidepid=2`` mount alongside a visible zombie leader) can escape this
+    census and remains covered by task-scope env-marker cleanup at task end.
     macOS and Windows keep their owner/idle/stop retirement paths.
     """
     wanted = {int(pgid) for pgid in pgids if int(pgid) > 0}
@@ -211,20 +240,35 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
         return {}
     if _pl.IS_WINDOWS or not os.path.isdir("/proc"):
         return None
+    result: dict[int, bool] = {}
+    alive: set[int] = set()
+    for pgid in wanted:
+        if _pl.process_group_is_alive(pgid):
+            alive.add(pgid)
+        else:
+            result[pgid] = False
+    if not alive:
+        return result
     try:
-        previous, _ = _linux_group_members(wanted)
-        result = {pgid: True for pgid, rows in previous.items()
-                  if any(state != b"Z" for state in rows.values())}
+        previous, prev_live, _ = _linux_group_members(alive)
+        for pgid in prev_live:
+            result[pgid] = True
+        for pgid, rows in previous.items():
+            if not rows and pgid not in result and not _pl.process_group_is_alive(pgid):
+                result[pgid] = False
         quiet = {pgid for pgid, rows in previous.items() if rows and pgid not in result}
         for reread in range(_QUIET_REREADS):
             if not quiet:
                 break
             if reread:
                 time.sleep(0.002)  # a just-killed tree's orphans are still being reaped
-            current, complete = _linux_group_members(quiet)
+            current, cur_live, complete = _linux_group_members(quiet)
             for pgid, rows in current.items():
-                if any(state != b"Z" for state in rows.values()):
+                if pgid in cur_live:
                     result[pgid] = True
+                elif not rows:
+                    if not _pl.process_group_is_alive(pgid):
+                        result[pgid] = False  # reaped during reread; still-present stays unknown
                 elif complete and rows == previous[pgid]:
                     result[pgid] = False
             quiet = {pgid for pgid in quiet if pgid not in result}
@@ -232,6 +276,75 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
         return result
     except (OSError, ValueError):
         return None  # unreadable is never an empty tree; no ps fallback here
+
+
+KILLED_GROUP_SETTLE_SEC = 1.0  # physical bound: SIGKILLed members finishing their exit, not a judgment
+
+
+def settled_remains(read, held: dict, killed: bool):
+    """``read()``: whether an exited root's tree still runs; after a kill, re-read while it says live, inside the
+    handle's one settle window.
+
+    A member SIGKILLed a moment ago can still be exiting when the census reads it (state not yet Z), which reads as a
+    live witness; one read then left the exited leader retained until some later probe. The window opens at the
+    handle's first such read and never reopens, so later probes of a tree that stays live add no wait. Nothing is
+    signalled again and liveness stays fail-closed: a tree still live when the window ends stays retained."""
+    remains = read()
+    if remains is not True or not killed:
+        return remains
+    until = held.setdefault("_ouroboros_settle_until", time.monotonic() + KILLED_GROUP_SETTLE_SEC)
+    while remains is True and time.monotonic() < until:
+        time.sleep(0.01)
+        remains = read()
+    return remains
+
+
+def seconds_left(deadline) -> float:
+    """What a monotonic ``deadline`` still allows; nothing without one, so a caller that has none never waits."""
+    return 0.0 if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def awaited_remains(read, deadline):
+    """``read(wait)`` for the ordinary stop, which confirms until its own ``deadline`` and adds no other wait.
+
+    ``wait`` is what that deadline still allows, and the read spends it in one place: on the handle's witness lock,
+    while the child's own starter retires the same handle (every other caller is refused there at once, and that
+    refusal looks like a lost witness). The wait ends at the starter's release, so a retirement that commits just
+    before the deadline is met; a poll would sleep through it. A tree that says live is read again every 50 ms (its
+    killed members' exits), the last time at the deadline; a POSIX membership census that cannot be read answers
+    live, conservatively, and is polled like one. An unknown is never asked again: a birth that could not be read, an
+    unreadable identity or a reaped leader is not contention, and a lock still held when the wait ran out is an
+    unknown too. Only a measured False reads as ended."""
+    remains = read(seconds_left(deadline))
+    while remains is True and seconds_left(deadline) > 0:
+        time.sleep(min(0.05, seconds_left(deadline)))
+        remains = read(seconds_left(deadline))
+    return remains
+
+
+def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:
+    """Retire a held witness only on the sample ``sample()`` just gave, never on one carried across a wait.
+
+    ``sample()`` reads the tree (False: measured empty; a batch's reader answers from the batch's census).
+    ``consume(busy)`` asks, without waiting, to release the witness as a measured retirement, and tells ``busy`` when
+    it was refused by the handle's lock alone. Only that refusal is another owner on the handle: the sample is
+    dropped, ``await_owner`` waits for that owner inside what ``deadline``
+    still allows (the ordinary stop's own; nothing for a caller without one), and the tree is measured again, because
+    a group read empty before the wait can hold a running member after it. A release refused inside the lock (an
+    identity or a system call that failed) is no contention and is not asked again. Once the deadline has come no new
+    sample is taken: only a measured retirement the other owner committed meanwhile still counts.
+    True once the witness is consumed, or gone; False otherwise: the handle stays unsettled and named."""
+    while True:
+        if sample() is not False:
+            return False
+        busy: list = []
+        if not held.get("_ouroboros_group_held") or consume(busy) or not held.get("_ouroboros_group_held"):
+            return True
+        if not busy or seconds_left(deadline) <= 0:
+            return False
+        await_owner(seconds_left(deadline))
+        if seconds_left(deadline) <= 0:
+            return held.get("_ouroboros_group_held") is None
 
 
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:

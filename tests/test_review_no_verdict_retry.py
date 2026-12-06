@@ -167,8 +167,8 @@ def test_a_plain_skill_review_repeat_after_an_empty_answer_asks_the_reviewer_aga
     for outcome, tokens, usd in [(first, 120, 0.10), (second, 250, 0.20), (third, 250, 0.20)]:
         record = review_ledger.load_record(skill.drive, outcome.record_id)
         measured = skill_review_progress(skill.drive, "weather", record["review_wave_id"], final=True)
-        assert (measured["total_tokens"], measured["cost_usd"]) == (tokens, usd)
-        assert (outcome.total_tokens, outcome.cost_usd) == (tokens, usd)
+        assert (measured["total_tokens"], measured["total_usd"]) == (tokens, usd)
+        assert (outcome.total_tokens, outcome.total_usd) == (tokens, usd)
 
 
 def test_skill_continuation_checks_its_custody_key_after_billing_ids_split(tmp_path, monkeypatch):
@@ -263,7 +263,7 @@ def test_a_seat_fenced_by_pause_before_launch_is_a_free_refusal(skill):
     assert skill.reviewer.sends == []
     [(_, _, state, _)] = _seats(refused.record_id, skill.drive)
     assert state == "not_dispatched" and not refused.paid
-    assert (refused.total_tokens, refused.cost_usd) == (0, 0.0)
+    assert (refused.total_tokens, refused.total_usd) == (0, 0.0)
     assert [paid for _, paid, _ in _attempts(skill.drive, "review_skill")] == [False]
 
 

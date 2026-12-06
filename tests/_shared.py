@@ -8,12 +8,90 @@ callers need them at module import time.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import pathlib
 import re
+import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock
+
+
+def installed_closure(names=("pytest", "pytest-xdist", "pytest-timeout", "starlette", "typing_extensions")):
+    """NAMES as installed for this session (by default pytest, its two plugins the gate uses and what this suite's
+    conftest imports besides), with their dependencies: ``files``, each ``(file, its path in a site)``, to copy into an
+    interpreter's site, and the lock lines naming them (``pins``). Nothing is installed or fetched."""
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from packaging.requirements import Requirement
+
+    pending, pins, files = list(names), {}, []
+    while pending:
+        dist = metadata.distribution(pending.pop())
+        name = dist.metadata["Name"].lower().replace("_", "-")
+        if name in pins:
+            continue
+        pins[name] = dist.version
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        assert not direct.get("dir_info", {}).get("editable"), f"editable test dependency: {name}"
+        assert dist.files is not None, f"missing installed file inventory: {name}"
+        files += [(dist.locate_file(file), pathlib.Path(*file.parts)) for file in dist.files
+                  if not (file.is_absolute() or ".." in file.parts or "__pycache__" in file.parts)]
+        for text in dist.requires or ():
+            requirement = Requirement(text)
+            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
+                pending.append(requirement.name)
+    return SimpleNamespace(files=files, pins="".join(f"{name}=={version}\n" for name, version in pins.items()))
+
+
+def base_interpreter() -> str:
+    """This interpreter outside a venv, else the one its venv was made from: what reads its own site-packages and a user
+    site. Before Python 3.11 a POSIX venv names itself as its base executable, a link to the base interpreter's file."""
+    if sys.prefix == sys.base_prefix:
+        return sys.executable
+    base = getattr(sys, "_base_executable", "") or sys.executable
+    return base if os.name == "nt" else os.path.realpath(base)
+
+
+# What an isolated nested session imports beyond the standard library: pytest and its plugins, and what the conftest's
+# fixtures import of ouroboros (starlette, httpx, PyYAML, typing_extensions), with their dependencies.
+SUITE = ("pytest", "pytest-xdist", "pytest-timeout", "starlette", "typing_extensions", "httpx", "PyYAML")
+
+
+@functools.cache
+def suite_python() -> str:
+    """The interpreter of a test's own isolated child: a pytest or run_tests.py command, or a host it starts under
+    ``isolated_environment`` (a server, worker or launcher), which imports what this session imports although that
+    environment and scripts/safe_test.py give it an empty user base and no user site on purpose.
+
+    That is this interpreter, unless this session reads a commit gate's verified copy of the managed packages as its
+    user site (``test_environment.active_managed_user_base``), which such a child does not read. Then it is a venv made
+    once per process from the base interpreter with its site-packages, and ahead of them a byte copy (a clone where the
+    filesystem makes one) of that copy's site, as the gate selected and verified it: the gate's own order without a
+    user site, whatever the child imports, and nothing from elsewhere, so what the base holds (a browser driver's heavy
+    distribution included) is never copied. A host that restarts by exec keeps it, as its ``sys.executable``. Nothing
+    is installed or fetched, and no copied file runs while it is made; the session's temp directory disposes of it."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from ouroboros.artifact_storage import clone_or_copy2
+    from ouroboros.test_environment import active_managed_user_base
+
+    startup = sys.modules.get("site")
+    if not active_managed_user_base(startup):
+        return sys.executable
+    root = pathlib.Path(tempfile.mkdtemp(prefix="suite-python-"))
+    env = {key: value for key, value in os.environ.items() if key != "__PYVENV_LAUNCHER__"}  # the base stays itself
+    subprocess.run([base_interpreter(), "-I", "-m", "venv", "--without-pip", "--system-site-packages", str(root)],
+                   env=env, capture_output=True, check=True, timeout=120)
+    python = str(root / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                             env=env, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    shutil.copytree(startup.USER_SITE, purelib, copy_function=clone_or_copy2, dirs_exist_ok=True)
+    return python
 
 
 def answer_projects(route, rows):
@@ -23,6 +101,32 @@ def answer_projects(route, rows):
 
     wanted = parse_qs(urlparse(route.request.url).query).get("id")
     route.fulfill(json={"projects": [row for row in rows if not wanted or row["id"] == wanted[0]]})
+
+
+def press_native_clear(page, selector):
+    """A real press on the engine's own clear (×) of a filled search field, which Chromium and WebKit each draw at the
+    field's trailing end a little apart: presses step in from that end (one elsewhere only moves the caret). Returns how
+    far in the press that emptied the field landed, or None when none did (no clear is drawn)."""
+    field = page.locator(selector)
+    box = field.bounding_box()
+    for inset in range(2, 36, 2):
+        page.mouse.click(box["x"] + box["width"] - inset, box["y"] + box["height"] / 2)
+        if field.input_value() == "":
+            return inset
+    return None
+
+
+# A page's glyph that points to the line's end, read where it is drawn (Playwright `evaluate` on the glyph's element):
+# its computed `scale` left to right, then right to left as i18n.js turns an RTL language on, the document's own
+# direction put back. ["none", "-1 1"] is a glyph that its direction mirrors (DESIGN §10 "Icons").
+LINE_END_SCALES = """el => {
+    const root = document.documentElement, was = root.getAttribute('dir'), scale = () => getComputedStyle(el).scale;
+    const ltr = scale();
+    root.dir = 'rtl';
+    const rtl = scale();
+    if (was === null) root.removeAttribute('dir'); else root.setAttribute('dir', was);
+    return [ltr, rtl];
+}"""
 
 
 def producer_evidence_dir(fallback, name, *, env=()):
@@ -498,3 +602,14 @@ def run_absent_in(store_id):
     error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
     error.problem = {"error": "no such run", "context": {"storeId": store_id}}
     return error
+
+
+def _finish_reset(drive):
+    from supervisor import state_initialization as reset
+
+    reset_id = reset.request_runtime_reset(drive, launch_protection=lambda: "local")
+    assert reset.hand_off_runtime_reset(drive, []) == "reset_requested"
+    reset.accept_runtime_reset(drive, boot_protection=lambda: "local")
+    receipt = reset.reset_status(drive)
+    assert receipt["status"] == "complete" and receipt["reset_id"] == reset_id
+    return reset_id

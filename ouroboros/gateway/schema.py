@@ -222,7 +222,7 @@ CONTRACT_MODULES = (
     "ouroboros.gateway.skill_source_contracts", "ouroboros.gateway.skill_mcp_contracts",
     "ouroboros.gateway.call_contracts", "ouroboros.gateway.sign_in_contracts",
     "ouroboros.gateway.work_contracts", "ouroboros.gateway.project_folder_contracts",
-    "ouroboros.gateway.peer_contracts", "ouroboros.gateway.logs",
+    "ouroboros.gateway.peer_contracts", "ouroboros.gateway.logs", "ouroboros.gateway.github_origin",
 )
 _CONTRACT_CACHE: Dict[str, Any] = {}
 

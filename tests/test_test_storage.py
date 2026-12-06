@@ -13,6 +13,7 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 from ouroboros.test_environment import declare_scratch, retain_tree
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -54,6 +55,45 @@ def test_safe_test_registered_private_copy_routes_implicit_evidence_to_task_stor
     assert b"TASK_OWNED_EVIDENCE" in next(evidence.glob("command-*/stdout.bin")).read_bytes()
 
 
+def test_safe_test_routes_private_copy_evidence_via_owner_locator_without_data_dir(tmp_path, monkeypatch):
+    """When claudexord strips OUROBOROS_DATA_DIR and supplies OUROBOROS_OWNER_DATA_ROOT,
+    implicit safe_test private-copy evidence routing still reaches the task store."""
+    from ouroboros import artifacts, subagent_worktrees
+
+    data = tmp_path / "owner_data"
+    temp_parent = tmp_path / "temp"
+    data.mkdir()
+    temp_parent.mkdir()
+    task_id = "safe-test-owner-locator-task"
+    subagent_worktrees._put_record({"path": str(REPO), "task_id": task_id}, data)
+    env = os.environ.copy()
+    env.pop("OUROBOROS_DATA_DIR", None)
+    env.pop("OUROBOROS_APP_ROOT", None)
+    env.pop("OUROBOROS_TEST_EVIDENCE_ROOT", None)
+    env["OUROBOROS_OWNER_DATA_ROOT"] = str(data)
+    monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
+    # Run safe_test.py from a subprocess that unsets OUROBOROS_DATA_DIR itself, bypassing
+    # conftest._isolated_child_env's automatic injection of the outer pytest data root.
+    launcher = (
+        "import os, subprocess, sys; "
+        "e = dict(os.environ); e.pop('OUROBOROS_DATA_DIR', None); e.pop('OUROBOROS_APP_ROOT', None); "
+        "raise SystemExit(subprocess.run(sys.argv[1:], env=e).returncode)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", launcher, sys.executable, "-I", "-S", str(REPO / "scripts" / "safe_test.py"),
+         "--temp-parent", str(temp_parent), "--", sys.executable, "-c",
+         "import os; print('LOCATOR_EVIDENCE', 'OUROBOROS_OWNER_DATA_ROOT' in os.environ)"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    evidence = Path(next(line.split(" ", 1)[1] for line in result.stderr.splitlines()
+                         if line.startswith("SAFE_TEST_EVIDENCE ")))
+    expected = artifacts.task_artifact_dir_path(data, task_id) / "source_handles" / "test-evidence"
+    assert evidence.is_relative_to(expected)
+    out = next(evidence.glob("command-*/stdout.bin")).read_bytes()
+    assert b"LOCATOR_EVIDENCE False" in out
+
+
 @pytest.mark.parametrize("red,keep", [(False, False), (True, False), (False, True)])
 def test_known_pytest_scratch_released_with_complete_raw_output_and_diagnostics(tmp_path, red, keep):
     probe = tmp_path / "probe"
@@ -69,7 +109,7 @@ def test_probe(tmp_path):
     print('STDOUT_HEAD' + 'o' * 100_000 + 'STDOUT_TAIL', flush=True)
     sys.stderr.write('STDERR_HEAD' + 'e' * 100_000 + 'STDERR_TAIL\\n')
     assert ''' + str(not red) + "\n", encoding="utf-8")
-    args = [sys.executable, "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(probe),
+    args = [suite_python(), "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(probe),
             "--confcutdir", str(probe), "-o", "addopts=", "-q", "-s", str(probe)]
     result, evidence = _safe(tmp_path, args, keep=keep)
     assert result.returncode == int(red), result.stderr
@@ -434,7 +474,7 @@ def test_nested():
     assert run.returncode == 0, run.stderr
     print(run.stderr, flush=True)
 ''')
-    result, evidence = _safe(tmp_path, [sys.executable, '-m', 'pytest', '-p', 'tests.conftest',
+    result, evidence = _safe(tmp_path, [suite_python(), '-m', 'pytest', '-p', 'tests.conftest',
         '--rootdir', str(probe), '--confcutdir', str(probe), '-o', 'addopts=', '-q', '-s', str(probe)])
     assert result.returncode == 0, result.stdout + result.stderr
     record = json.loads((evidence / 'result.json').read_text())

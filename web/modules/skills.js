@@ -11,8 +11,8 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
-    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, observePurposeFolds, patchInstalledSkillEnrichment,
-    renderInstalledSkillCard, skillReviewRequestKey,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillCardElement, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere,
+    observePurposeFolds, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
     renderRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
@@ -29,7 +29,9 @@ import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLab
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import {
     blockingGrantItems, boundedText, emitSkillLifecycle, escapeHtmlAttr as escapeHtml, grantBlocks, renderSkillRepairPrompt,
     reviewTone, reviewReady,
@@ -56,7 +58,7 @@ export const SKILLS_ACTIONS = '<button id="skills-update-all" class="btn btn-def
 export function skillsViewsTemplate() {
     return `
             <div class="skills-search-chrome" data-chrome-pane="installed">
-                <input type="search" class="ui-control skills-search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off">
+                <label class="ui-search skills-search">${SHELL_ICONS.search}<input type="search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off"></label>
                 <div class="skills-filter-strip scroll-fade-x" id="skills-installed-filters" role="group" aria-label="Show" data-scroll-x></div>
             </div>
             <div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome" hidden></div>
@@ -589,7 +591,7 @@ export function initSkills(ctx = {}) {
         filtersEl.innerHTML = INSTALLED_FILTERS.map(([key, label]) => {
             const count = counts ? counts[key] : null;
             const hide = key !== 'all' && count === 0 && filter !== key;
-            return hide ? '' : `<button type="button" class="filter-chip skills-category${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="skills-category-count">${count}</span>`}</button>`;
+            return hide ? '' : `<button type="button" class="filter-chip${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="filter-count">${count}</span>`}</button>`;
         }).join('');
     }
 
@@ -629,13 +631,11 @@ export function initSkills(ctx = {}) {
     function paintInstalled({ replace = false } = {}) {
         if (!snapshot?.rawSkills || destroyed) return;
         const skills = projected();
-        const pageFacts = pageModuleFacts();
-        const options = cardOptions;
         const cards = new Map(Array.from(container.querySelectorAll(':scope > .skills-card')).map((card) => [cardRowKey(card), card]));
         let replacementFocus = null;
         if (replace) {
             closeMenus();
-            container.innerHTML = skills.map((skill) => renderInstalledSkillCard(skill, reviewingSkills, repairingSkills, snapshot.live, options())).join('');
+            container.innerHTML = skills.map((skill) => renderInstalledSkillCard(skill, reviewingSkills, repairingSkills, snapshot.live, cardOptions())).join('');
         } else {
             for (const skill of [...skills].reverse()) {
                 const key = installedSkillRowKey(skill);
@@ -649,21 +649,18 @@ export function initSkills(ctx = {}) {
                         const focused = card.contains(document.activeElement)
                             || (ownsMenu && activeMenu.popover.contains(document.activeElement));
                         if (ownsMenu) closeMenus();
-                        const template = document.createElement('template');
-                        template.innerHTML = renderInstalledSkillCard(skill, reviewingSkills, repairingSkills, snapshot.live, options());
-                        const fresh = template.content.firstElementChild;
+                        const fresh = installedSkillCardElement(document, skill, reviewingSkills, repairingSkills, snapshot.live, cardOptions());
                         card.replaceWith(fresh);
                         if (focused) replacementFocus = fresh;
                     } else {
-                        patchInstalledSkillEnrichment(card, skill, reviewingSkills, repairingSkills, snapshot.live, options(),
+                        patchInstalledSkillEnrichment(card, skill, reviewingSkills, repairingSkills, snapshot.live, cardOptions(),
                             activeMenu?.card === card ? activeMenu.popover : card);
                         if (activeMenu?.card === card) activeMenu.binding.reposition();  // a reason that came or went
                     }
                     cards.delete(key);
                 } else {
-                    const template = document.createElement('template');
-                    template.innerHTML = renderInstalledSkillCard(skill, reviewingSkills, repairingSkills, snapshot.live, options());
-                    container.insertBefore(template.content.firstElementChild, container.firstElementChild);
+                    const fresh = installedSkillCardElement(document, skill, reviewingSkills, repairingSkills, snapshot.live, cardOptions());
+                    container.insertBefore(fresh, container.firstElementChild);
                 }
             }
             for (const card of cards.values()) {
@@ -758,7 +755,7 @@ export function initSkills(ctx = {}) {
             if (snapshot === next) paintInstalled();
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
-        // Skills' service sign-ins (the card's meta line and tray); an unread status shows none and keeps the last one.
+        // Skills' service sign-ins; unread statuses keep the last known values.
         void reloadSignIn({ signal: controller.signal }).catch(() => {});
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
@@ -1193,7 +1190,7 @@ export function initSkills(ctx = {}) {
         }
         if (action === 'open_secrets' || action === 'open_engines') {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
-            // returns to the pressed control, or for a menu's item to that menu's ⋮ (WebKit focuses no pressed button).
+            // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
             const page = action === 'open_engines' ? 'engines' : 'accounts';
             void ctx.openSettings?.(page, { row: String(options.keys || '').split(',')[0].trim(), opener });
@@ -1345,6 +1342,10 @@ export function initSkills(ctx = {}) {
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
         const target = event.target;
+        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, {
+            onSaved: (res) => { applyStandingSnapshot(snapshot, res); paintInstalled(); },
+            onConflict: () => void readInstalled(), showToast,
+        });
         if (!target?.classList?.contains('skills-toggle')) return;
         const name = target.dataset.skill;
         if (!name) return;

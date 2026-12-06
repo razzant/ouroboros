@@ -76,7 +76,7 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
                 elif isinstance(message, str):
                     await asyncio.wait_for(websocket.send_text(message), SOCKET_SEND_TIMEOUT_SECONDS)
                 elif hub.closed:
-                    await websocket.close(code=1000)
+                    await websocket.close(code=1000, reason="call_closed")
                     return
                 else:
                     await asyncio.sleep(SOCKET_POLL_SECONDS)
@@ -103,6 +103,7 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
             if receiving not in done:
                 if sender is None and hub.closed:
                     reason = "call_closed"
+                    await websocket.close(code=1000, reason=reason)
                     break
                 if sender is not None and sender.done():
                     await sender

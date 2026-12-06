@@ -90,6 +90,9 @@ class ToolContext:
     active_model_override: Optional[str] = None
     active_effort_override: Optional[str] = None
     active_use_local_override: Optional[bool] = None
+    active_route_options: Optional[Dict[str, Any]] = None
+    active_route_options_route: str = ""
+    active_route_options_by: str = "mind"
     task_model_override: Optional[str] = None
     task_use_local_override: Optional[bool] = None
     # CW2 (v6.34.0): the loop publishes the effective context mode each round so

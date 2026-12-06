@@ -160,6 +160,9 @@ def test_native_grok_keeps_serving_until_a_refused_catalog_is_reconciled(host_wo
         (host_world.env.repo_dir / "passage.txt").write_text(note, encoding="utf-8")
         async with stack(host_world, monkeypatch, "grok") as live:
             host, call, wire = live.host, live.call, live.wire
+            # Grok's session serves past its window (no renewal for size): the refusal path runs on the same native
+            # adapter without that declaration, as an estimator route that still renews before its line.
+            monkeypatch.setattr(type(call.session), "serves_past_window", False)
             serving = tuple(call.serving_catalog())
             resident = {s["function"]["name"] for s in serving}
             catalog = {s["function"]["name"]: s for s in host.tools.schemas()}

@@ -35,7 +35,7 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 15  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payloads; 13–14: workspace lookup/start order; 15: task bindings
+SCHEMA_VERSION = 16  # 15: task bindings; 16: legacy plan reader candidates
 STORE_WAIT_SEC = 10.0
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
@@ -1526,7 +1526,7 @@ class Txn:
         for kind in ROW_BACKED_FIELDS:
             wanted = document.get(kind) if isinstance(document.get(kind), dict) else {}
             current = held.get(kind, {})
-            if kind == "swarm_fanouts":  # immutable producer facts survive stale replicas/older writers
+            if kind == "swarm_fanouts":  # immutable producer facts survive stale writes
                 wanted = {**wanted, **current}
             for op_id in current.keys() - wanted.keys():
                 self.delete_handoff(task_id, str(op_id))

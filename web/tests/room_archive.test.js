@@ -7,6 +7,7 @@ import { archiveDoor, archiveOffered, openRoomArchive } from '../modules/room_ar
 import { createHistoryControls } from '../modules/chat_render_batch.js';
 import { applyPayload, currentPayload, CODE_PREFIX } from '../modules/i18n.js';
 import { domDouble } from './dom_double.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const refusal = (fields = { project_registry: 'unavailable' }) => Object.assign(new Error('refused'), {
     status: 503, body: { messages: [], error: 'history_source_unavailable', reason_code: 'history_source_unavailable', ...fields },
@@ -233,6 +234,8 @@ test('a readable list again says so, and closing hands Main back to its own hist
     await settle();
     assert.match(r.q('.room-archive-status').textContent, /can be read again/);
     assert.equal(r.q('[data-archive-older]').hidden, true);
+    // Its way out is the shared ×, named, the name also its tooltip (#4373 item 7).
+    assert.deepEqual(wayOut(r.q('[data-archive-close]')), sharedClose('Close'));
     r.q('[data-archive-close]').click();
     assert.equal(r.handle.closed, true);
     assert.equal(r.doc.body.children.includes(r.dialog), false, 'closing removes the reader');

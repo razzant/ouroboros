@@ -3,7 +3,7 @@
     "id": "test_degraded_outcomes_render_with_typed_severity",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "taskOutcomeSeverity,"
+    "value": "taskTerminalSummary,"
   },
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
@@ -915,7 +915,7 @@
     "id": "test_sync_history_sweep_rederives_block_presence",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "                function mountReplayedCard(rec) {\n                    if (rec?._anchorOrderDirty && !rec.isSubagent && rec.root?.isConnected) {\n                        insertMessageNode(rec.root, { reorderExisting: true });\n                        rec._anchorOrderDirty = false;\n                    }\n                    ensureLiveCardVisible(rec);\n                }"
+    "value": "                function mountReplayedCard(rec) {\n                    if (rec?._anchorOrderDirty && !liveCardRecords.has(rec.parentGroupId) && rec.root?.isConnected) {\n                        insertMessageNode(rec.root, { reorderExisting: true });\n                        rec._anchorOrderDirty = false;\n                    }\n                    ensureLiveCardVisible(rec);\n                }"
   },
   {
     "id": "test_sync_history_sweep_rederives_block_presence",

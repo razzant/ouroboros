@@ -62,11 +62,14 @@ def test_web_package_lock_root_entries_match_version():
     assert version_carrier_desyncs(version, web_package_lock_text=lock_text, detailed=True) == []
 
 
-def test_push_to_remote_push_tags_compatibility(monkeypatch):
+def test_push_to_remote_push_tags_compatibility(tmp_path, monkeypatch):
     from supervisor import git_ops
+    from tests._workspace_git import git, git_repository
 
     commands = []
-    monkeypatch.setattr(git_ops, "_has_remote", lambda _name: True)
+    repo = git_repository(tmp_path / "repo", unborn=True)
+    git(repo, "remote", "add", "origin", str(tmp_path / "code-copy"))
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(
         git_ops,
         "_git_network_bounded",
@@ -306,8 +309,7 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     )
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = ("(exact mirror of `PROTECTED_RUNTIME_PATHS` plus the protected prefix in "
-              "`ouroboros/runtime_mode_policy.py`):")
+    marker = "(`PROTECTED_RUNTIME_PATHS` and prefix in `ouroboros/runtime_mode_policy.py`):"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
     sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence

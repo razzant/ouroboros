@@ -390,6 +390,25 @@ def test_sdk_extra_body_overrides_the_projected_tier_even_if_null(override):
     assert submitted_processing_mode(target, candidate) == (override or "")
 
 
+@pytest.mark.parametrize("plugins,charged", [
+    ([{"id": "context-compression", "enabled": False}], False),
+    ([{"id": "context-compression", "enabled": False}, {"id": "web"}], True),
+    ([{"id": "context-compression", "enabled": True}], True),
+    ([{"id": "context-compression"}], True),
+    ([{"id": "web"}], True),
+])
+@pytest.mark.parametrize("sdk_carrier", [False, True])
+def test_compression_opt_out_does_not_make_an_ordinary_reservation_unknown(plugins, charged, sdk_carrier):
+    from ouroboros.transport_custody import attempt_pricing_fields
+
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+    fields = {"plugins": plugins}
+    wire = {"model": "vendor/model", **({"extra_body": fields} if sdk_carrier else fields)}
+    expected = ({"force_unknown_reservation": True, "unpriced_add_on": True} if charged
+                else {"estimate_ordinary_pool": True})
+    assert attempt_pricing_fields(target, wire) == expected
+
+
 def test_fast_headers_preserve_other_beta_intent():
     target = {"provider": "anthropic", "contract_headers": {"anthropic-beta": "another-beta"}}
     assert processing_contract_headers(target, {"speed": "fast"})["anthropic-beta"] == "another-beta,fast-mode-2026-02-01"

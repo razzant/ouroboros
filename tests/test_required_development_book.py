@@ -407,6 +407,41 @@ def test_a_soft_work_room_shortfall_starts_with_the_real_room_in_its_notice(tmp_
     assert "Start room at planning was smaller than" not in plain and "Start room is smaller than requested" not in plain
 
 
+def test_cold_form_replay_keeps_the_required_book_notice_and_its_wire_placement(tmp_path, fixed_density):
+    from ouroboros import memory_floor as floor
+    from ouroboros.context_measurement import BOOK_NOTE_KEY, measured_book_placement
+    from ouroboros.primary_route_observation import restored_selection
+
+    tokens = 40_000
+    window = _tight_window(tmp_path, "max", headroom=math.ceil(tokens * RATIO) - 40_000 + 5_000)
+    tail = "Fresh facts follow the room."
+    core = replace(_core(tmp_path, required=True, book_tokens=tokens), dynamic_text=tail)
+    capture = _plan(tmp_path, core, "max", window)
+    shown = capture.max_projection
+    start, end = shown.book_placement.note_span
+    notice = _blocks(capture, "max")[-1]["text"][start:end]
+    assert "Start room at planning was smaller than" in notice
+
+    snap = memory_view.snapshot_from_json(core.memory_view_json)
+    address = snap.room["lane1"][0]["address"]
+    assert address not in dict(floor.kept_level(snap, shown.memory_facts).addressed).get("F2", ())
+    owner, messages = SimpleNamespace(_view_forms=[f"F2:{address}"]), []
+    restored = restored_selection(owner, capture, messages)
+    chosen = restored.max_projection
+    assert address in dict(floor.kept_level(snap, chosen.memory_facts).addressed)["F2"]
+    assert messages == [] and _book_blocks(restored, "max") == _book_blocks(capture, "max")
+    system = _blocks(restored, "max")
+    placement = measured_book_placement(restored, "max", restored.messages_for("max"))
+    first, last = placement.note_span
+    assert first < start and system[-1]["text"][first:last] == notice
+    assert system[-1]["text"].count(notice) == 1 and system[-1]["text"][last:] == "\n\n" + tail
+    assert chosen.memory_facts[BOOK_NOTE_KEY] == shown.memory_facts[BOOK_NOTE_KEY] > 0
+    assert required_book_addition(restored, "max") == required_book_addition(capture, "max")
+    ordinary = placement.ordinary_system(system)
+    assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in ordinary)
+    assert notice not in ordinary[-1]["text"] and ordinary[-1]["text"].endswith(tail)
+
+
 def test_a_low_start_line_does_not_call_the_required_book_a_map(tmp_path, fixed_density):
     from ouroboros.context_view_facts import low_start_line
 
@@ -419,6 +454,55 @@ def test_a_low_start_line_does_not_call_the_required_book_a_map(tmp_path, fixed_
     plain = _plan(tmp_path, _core(tmp_path, **shape), "max", 330_000)
     assert _choices(plan) == _choices(plain)  # its words follow the choices, never enter them
     assert "stays whole" not in low_start_line(plain, "low", "t") and "runs in Low for now, not in your Max:" in low_start_line(plain, "low", "t")
+
+
+@pytest.mark.parametrize('delta', [-120, 120])
+def test_low_rebind_prices_the_selected_request_without_its_book_note(tmp_path, fixed_density, delta):
+    from ouroboros.context_measurement import BOOK_NOTE_KEY, rebind_request_sizes
+    from ouroboros.section_floor import reheaded
+
+    book = 40_000
+    core = replace(_core(tmp_path, book_tokens=book),
+                   dynamic_head_text='Stable knowledge.', dynamic_text='Runtime clock: 16:28Z.')
+    window = _tight_window(tmp_path, 'low', headroom=math.ceil(book * RATIO) - 40_000 + 5_000)
+    plain = _plan(tmp_path, core, 'low', window)
+    held = replace(_plan(tmp_path, replace(core, development_required=True), 'low', window),
+                   provider='local', route_base_url='http://127.0.0.1:8123/v1')
+    shown = held.low_projection
+    placement = shown.book_placement
+    assert plain.initial_mode == held.initial_mode == 'low'
+    assert shown.memory_facts[BOOK_NOTE_KEY] > 0 and placement is not None and placement.note_span is not None
+    blocks = _blocks(held, 'low')
+    begin, end = placement.note_span
+    note = blocks[-1]['text'][begin:end]
+    assert note.startswith('Start room at planning was smaller')
+    assert placement.ordinary_system(blocks) == _blocks(plain, 'low')
+
+    # A book map can yield and a first-send note can follow the original carrier.
+    # An equal string in that later part or in the exact owner tail is not the book note.
+    def changed(system):
+        tail = {**system[-1], 'text': system[-1]['text'] + '\n\n' + note}
+        return [*system[:-1], reheaded(tail, 'Stable knowledge.', 'Map at its parts.')]
+
+    expected, physical = changed(_blocks(plain, 'low')), changed(blocks)
+    shifted = placement.after_rehead(len(physical[-1]['text']) - len(blocks[-1]['text']) - len(note) - 2)
+    assert shifted.ordinary_system(physical) == expected
+    shown = replace(shown, book_placement=shifted)
+    tail = [*held.messages_for('low'), {'role': 'user', 'content': note}]
+
+    def rows(system):
+        return [*fit._request_rows(system, held.user_content_json, current_messages=tail,
+                                   room_data=shown.room_data), {'role': 'user', 'content': 'Tool-frame notice.'}]
+
+    physical_rows = rows(physical)
+    full = fit.estimate_context_prompt_tokens(physical_rows, SCHEMAS, provider='local', base_url=held.route_base_url)
+    ordinary = fit.estimate_context_prompt_tokens(rows(expected), SCHEMAS, provider='local', base_url=held.route_base_url)
+    assert full > ordinary
+    assert rebind_request_sizes(held, shown, 'low', physical_rows, SCHEMAS,
+                                measured_input_tokens=full + delta, reasoning_effort='') == (ordinary + delta, delta, 0)
+    assert rebind_request_sizes(held, replace(shown, book_placement=None), 'low', physical_rows, SCHEMAS,
+                                measured_input_tokens=full + delta, reasoning_effort='') == (
+                                    full + delta, delta, required_book_addition(held, 'low'))
 
 
 def test_reprojection_keeps_the_book_and_asks_nothing_of_memory_for_it(tmp_path, fixed_density):
@@ -700,7 +784,7 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
     forecast shows the projected mode and states that actual admission and final navigation are unknown until a
     matching exact local count (Astra's 165,496 window / 65,536 reply reserve frame), while definite cases keep
     ``starts ...``."""
-    from ouroboros import memory_floor
+    from ouroboros import memory_counterfactual, memory_floor
 
     core = _booked(_core(tmp_path, required=True, page_chars=2_000), tmp_path, book_body=BOOK_BODY)
     snapshot = memory_view.snapshot_from_json(core.memory_view_json)
@@ -714,11 +798,11 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
     big_map = replace(big_map, development_md=core.development_md)
     for preferred, captured, mode, mode_label in (("low", core, "low", "Low"), ("max", core, "max", "Max"),
                                                   ("max", big_map, "low", memory_floor.TEMPORARY_LOW)):
-        deferred = memory_floor.counterfactual_starts(_plan(tmp_path, captured, preferred, window, provider="local"),
+        deferred = memory_counterfactual.counterfactual_starts(_plan(tmp_path, captured, preferred, window, provider="local"),
                                                       {"same": snapshot})
         assert deferred["measured"] and deferred["arms"]["same"]["mode"] == mode
         assert deferred["arms"]["same"]["local_admission_deferred"] is True
-        lines = "\n".join(memory_floor.counterfactual_lines(deferred))
+        lines = "\n".join(memory_counterfactual.counterfactual_lines(deferred))
         assert f"- same: projected {mode_label} (local required-handbook admission deferred: actual admission and final navigation" in lines
         assert "- same: starts " not in lines
 
@@ -730,9 +814,9 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
         (_plan(tmp_path, _booked(_core(tmp_path, required=False, page_chars=2_000), tmp_path, book_body=BOOK_BODY),
                "low", window, provider="local"), "Low"),
     ):
-        definite = memory_floor.counterfactual_starts(plan, {"same": snapshot})
+        definite = memory_counterfactual.counterfactual_starts(plan, {"same": snapshot})
         assert "local_admission_deferred" not in definite["arms"]["same"]
-        assert f"- same: starts {expected_mode};" in "\n".join(memory_floor.counterfactual_lines(definite))
+        assert f"- same: starts {expected_mode};" in "\n".join(memory_counterfactual.counterfactual_lines(definite))
 
 
 def test_step_book_map_keeps_the_at_planning_book_notice_without_a_stale_remaining_count(main_call, tmp_path, fixed_density):
@@ -1485,6 +1569,7 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
     maps. A fresh start at the same window, a reply-inside TOTAL (``source="refusal"``), and a TOTAL smaller than the
     book plus reply floor must still raise ``MinimumViewUnfit``."""
     from ouroboros import held_notes, owner_wait
+    from ouroboros.agent_dispatch import _context_capacity_terminal
     from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
     from ouroboros.llm_attempt import main_context_fit_refusal
     from ouroboros.tools.compact_context import record_context_view
@@ -1532,6 +1617,13 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
         _plan(tmp_path, resumed_core, "low", gap_window, source="refusal")
     with pytest.raises(fit.MinimumViewUnfit, match="directly required handbook"):
         _plan(tmp_path, resumed_core, "low", book + NANO_MIN_HEADROOM_TOKENS - 2_000, source="metadata")
+    with pytest.raises(fit.MinimumViewUnfit, match="directly required handbook") as refused:
+        _plan(tmp_path, resumed_core, "low", 4096, source="refusal")
+    assert refused.value.estimated_input_tokens - refused.value.required_book_tokens > refused.value.window["admitted"]
+    record, usage, _ = _context_capacity_terminal(refused.value)
+    for text in (record, usage["host_notice_row"]["notice"]["details"]):
+        assert "handbook alone exceeds the input available" in text
+        assert "without it the start fits" not in text
 
 
 def test_owner_max_temporary_low_keeps_the_maps_parts_on_a_wider_cold_route(tmp_path, fixed_density, monkeypatch):
@@ -1682,9 +1774,9 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
        ``physical_calls=None`` pauses, abandoned-attempt pauses and ``physical_calls>=1`` pauses restore as NOT unread
        (preserving unknown-attempt fences and never newly shortening detailed maps); ONLY an exact live pause proven
        ``never sent`` (``physical_calls == 0``) keeps ``start_unread`` True so its first real send may still yield a map.
-    3) ``memory_floor.counterfactual_starts`` clears ``held_note_resume`` even without held heads so fresh selection
+    3) ``memory_counterfactual.counterfactual_starts`` clears ``held_note_resume`` even without held heads so fresh selection
        preview stays distinct from real cold restore."""
-    from ouroboros import context, continuation_tools, held_notes, memory_floor, owner_wait, working_checkpoint
+    from ouroboros import context, continuation_tools, held_notes, memory_counterfactual, memory_floor, owner_wait, working_checkpoint
     from ouroboros.capability_evidence import utc_now_iso
     from ouroboros.context_budget import bound_host_row
     from ouroboros.loop_round_limits import start_unread
@@ -1737,7 +1829,7 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
     assert _rows(roomy_cold) == ["body_map"]
     snapshot = memory_view.snapshot_from_json(roomy_cold.core.memory_view_json)
     before_resume = dict(roomy_cold.core.held_note_resume)
-    preview = memory_floor.counterfactual_starts(roomy_cold, {"now": snapshot})
+    preview = memory_counterfactual.counterfactual_starts(roomy_cold, {"now": snapshot})
     assert roomy_cold.core.held_note_resume == before_resume
     assert "body_map" not in [name for name, _saved in preview["arms"]["now"]["host"]]
     roomy_fresh = build(1_000_000, source="local_health")
@@ -1748,7 +1840,7 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
         tight_cold = replace(build(tight_start, source="local_health", held_note_resume=empty_resume),
                              core=replace(roomy_fresh.core, held_note_resume=empty_resume))
         assert _rows(tight_cold) == []
-        tight_preview = memory_floor.counterfactual_starts(tight_cold, {"now": snapshot})
+        tight_preview = memory_counterfactual.counterfactual_starts(tight_cold, {"now": snapshot})
         assert tight_cold.core.held_note_resume == empty_resume
         assert "body_map" in [name for name, _saved in tight_preview["arms"]["now"]["host"]]
 
@@ -1877,7 +1969,7 @@ def test_the_physical_cut_is_sized_without_the_book(tmp_path, monkeypatch):
     size = estimate_context_prompt_tokens(messages, [])
     seen = {}
 
-    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0):
+    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
         seen.update(measured=measure(seed), raw=estimate_context_prompt_tokens(seed, []), usable=usable)
         return seed, None
 
@@ -1907,7 +1999,8 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     room = 20_000
     window = (math.ceil((plain.low_projection.estimated_tokens + fit.tool_schema_tokens(SCHEMAS) + book) * RATIO)
               + RESERVE + room)
-    plan = _plan(tmp_path, _core(tmp_path, required=required, book_tokens=book), "low", window)
+    plain, plan = (_plan(tmp_path, _core(tmp_path, required=flag, book_tokens=book), "low", window)
+                   for flag in (False, required))
     plan = replace(plan, model=MODEL, provider="claudexor", model_role="main", model_route=ROUTE)
     grown = [*plan.messages_for("low"),
              {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -1940,13 +2033,27 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     assert not any(row.get("checkpoint_kind") in {"context_memory_coarsened", "context_fit_low_retry"} for row in rows)
     usage = ctx.accumulated_usage
     assert required_book_addition(plan, "low") > plan.core.required_book_tokens()  # its start note rides with it
-    assert usage["_context_required_book_tokens"] == math.ceil(required_book_addition(plan, "low") * RATIO)
+    final_plain = [plain.messages_for("low")[0], *ctx.messages[1:]]
+    estimate = lambda rows: fit.estimate_context_prompt_tokens(
+        rows, ctx.tool_schemas, provider=plan.provider, reasoning_effort=ctx.active_effort,
+        base_url=plan.route_base_url)
+    assert usage["_context_required_book_tokens"] == (
+        math.ceil(estimate(ctx.messages) * RATIO) - math.ceil(estimate(final_plain) * RATIO))
     # The loop's own end of this path (Opus's counterexample: context_overflow, a promised Continue, none offered).
     limit = SimpleNamespace(messages=ctx.messages, drive_root=tmp_path, drive_logs=ctx.drive_logs, task_id="grown",
                             round_idx=ctx.round_idx, event_queue=None, tool_schemas=SCHEMAS, accumulated_usage=usage)
     assert renew_after_refusal(limit, ctx.tools) is False
     text, usage, trace = loop._handle_provider_unavailable(_limit_ctx(tmp_path, usage), error_kind="context_overflow")
     assert usage["reason_code"] == "context_capacity" and "Context mode" in text and "a Continue keeps it" in text
+    # Its row says what stopped, that this attempt was not sent, what is saved and the Continue episode, the choices
+    # as its step; the refused request, its route and its sizes are its Details (#3773).
+    said = usage["host_notice_row"]
+    assert said["record"] == text and (said["notice"]["code"], said["notice"]["step"]) == ("context_capacity", "required_book")
+    assert ("The next request, with the development handbook this task requires, does not fit this model's window; "
+            "it was not sent.") in said["text"]
+    for word in ("are saved", "If Continue is available, it starts a new episode", "with this same requirement", "may still not fit"):
+        assert word in said["text"], word
+    assert MODEL in said["notice"]["details"]
     # What the input is without the book: the admission's own refusal of this round's unchanged measured request.
     slot = usage[SIZE_REFUSAL_KEY]
     usable = slot["capacity"] - slot["reserve"]
@@ -1958,6 +2065,33 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     assert outcome["outcome_axes"]["execution"]["status"] == "infra_failed" and outcome["reason_code"] == "context_capacity"
     row = {"status": "failed", "reason_code": outcome["reason_code"], "outcome_axes": outcome["outcome_axes"]}
     assert continuation_offer({**row, "root_task_id": "grown", "task_contract": {KEY: True}}, "grown")["eligible"]
+
+
+@pytest.mark.parametrize("case", ["unsent", "provider", "stale", "absent", "walk_sent", "walk_unsized"])
+def test_the_row_says_not_sent_only_of_the_deciding_attempt(case):
+    """The unsent clause is the fact of the attempt that decided the round, the request ``request_window_fact`` names
+    (#3773): this round's own known-window prediction says it, and nothing else does: a request a provider refused, an
+    earlier round's refusal, none at all, a walk whose deciding request was sent (a skipped alternative's own prediction
+    stays that alternative's) or a walk whose deciding failure was no size refusal."""
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY, required_book_cause, required_book_row
+
+    own = {"round": 4, "model": "m", "kind": "input", "tokens": 950_000, "basis": "known_window_prediction",
+           "reserve": 65_536, "capacity": 929_344, "book": 60_000}
+    skipped = [{"size": {**own, "model": "spare"}, "route": "spare", "model": "spare"}]
+    usage = {"unsent": {SIZE_REFUSAL_KEY: own},
+             "provider": {SIZE_REFUSAL_KEY: {**own, "basis": "provider_stated"}},
+             "stale": {SIZE_REFUSAL_KEY: {**own, "round": 3}},
+             "absent": {},
+             "walk_sent": {SIZE_REFUSAL_KEY: own, FALLBACK_PRESEND_SIZE_KEY: {
+                 "size": {**own, "basis": "sent_estimate"}, "skipped": skipped, "trailing_skip": True}},
+             "walk_unsized": {SIZE_REFUSAL_KEY: own, FALLBACK_PRESEND_SIZE_KEY: {"skipped": skipped, "trailing_skip": True}},
+             }[case]
+    record = "⚠️ The next request did not fit."
+    row = required_book_row(record, required_book_cause(usage, 4))
+    assert ("it was not sent" in row["text"]) is (case == "unsent")
+    assert "If Continue is available, it starts a new episode" in row["text"]
+    assert row["record"] == record and row["notice"] == {"code": "context_capacity", "step": "required_book",
+                                                          "details": "The next request did not fit."}
 
 
 EXPOSED = "Exposed command output.\n" * 24_000  # larger than the reply reserve: a start without it fits the window below
@@ -2186,17 +2320,24 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     stored = load_task_result(drive, "needs-book")
     assert stored["status"] == "failed" and stored["reason_code"] == "context_capacity"
     assert stored["outcome_axes"]["execution"]["reason_code"] == "context_capacity"
-    text = next(row["text"] for row in events if row.get("type") == "send_message" and row.get("task_id") == "needs-book")
-    assert "directly requires the whole development handbook" in text and "without it the start fits" in text
-    assert "the model's limit here is 150,000" in text
+    row = next(row for row in events if row.get("type") == "send_message" and row.get("task_id") == "needs-book")
+    text, notice, record = row["text"], row["progress_meta"]["notice"], stored["result"]
+    # The owner's row: the start's need against the limit as one template line, the choices as its step, and behind
+    # Details only what those two do not say; the result keeps the whole record (#3206).
+    assert text == notice["template"].format(**notice["values"]) and notice["values"]["limit"] == "150,000"
+    assert "with the development handbook it requires" in text and notice["step"] == "required_book"
     assert "window=" not in text, "a person reads the limit in words, never the refusal's key=value record"
+    details = notice["details"]
+    assert "directly requires the whole development handbook" in details and "without it the start fits" in details
+    assert "too small to start this work" not in details and details.split("\n\n", 1)[1] in record
+    assert "the model's limit here is 150,000" in record
     # The measured parts name the handbook on its own and add up to the input: the core part excludes it.
-    measured = text.split("Measured, in tokens: ", 1)[1]
+    measured = details.split("Measured, in tokens: ", 1)[1]
     parts = dict(re.findall(r"(core, request and tools|handbook|further memory) ([\d,]+)", measured))
     total = int(re.match(r"input ([\d,]+)", measured).group(1).replace(",", ""))
     assert "handbook" in parts and sum(int(value.replace(",", "")) for value in parts.values()) == total, measured
-    assert "larger window" in text and "Context mode" in text and "without this requirement" in text
-    assert "Error during processing" not in text and "task_exception" not in json.dumps(stored.get("outcome_axes"))
+    assert "larger window" in record and "Context mode" in record and "without this requirement" in record
+    assert "Error during processing" not in record and "task_exception" not in json.dumps(stored.get("outcome_axes"))
     # Nothing is invented for this attempt: its own loop evidence is absent, never a zero or a no-effect claim.
     loop_usage = stored["loop_outcome"]["usage"]
     assert loop_usage["prompt_tokens"] is None and loop_usage["total_rounds"] is None
@@ -2273,8 +2414,8 @@ def test_the_terminal_preserves_saved_work_started_custody_and_unknown_money(tmp
     assert stored["reason_code"] == "context_capacity" and stored["delegated_runs_unreconciled"] == ["run-a1"]
 
 
-@pytest.mark.parametrize("fields", [{"_is_direct_chat": True}, {"_presence_turn": True, "_is_direct_chat": True}])
-def test_a_direct_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch, fields):
+def test_an_inline_presence_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch):
+    """A direct turn's refused start is its named outcome on every carrier (``test_context_minimum_view_unfit``)."""
     from ouroboros import agent as agent_module
 
     repo, drive, _ran = _agent_world(tmp_path, monkeypatch, 150_000)
@@ -2282,7 +2423,7 @@ def test_a_direct_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch, fields):
     monkeypatch.setattr(agent_module.OuroborosAgent, "_prepare_task_context", lambda *_a, **_kw: (_ for _ in ()).throw(
         fit.MinimumViewUnfit("cannot", fixed_tokens=1, memory_tokens=1, reserve_tokens=1, window_tokens=1, ratio=1.0)))
     with pytest.raises(fit.MinimumViewUnfit):
-        _real_agent(repo, drive)._handle_task_scoped(_queued("direct", **fields))
+        _real_agent(repo, drive)._handle_task_scoped(_queued("direct", _presence_turn=True, _is_direct_chat=True))
 
 
 def test_first_conversation_turn_names_the_same_attempt_at_start_and_finish(tmp_path, monkeypatch):
@@ -2399,3 +2540,133 @@ def test_a_starts_answer_review_requirement_rides_its_contract_through_promotion
     assert ack["ok"] is True, ack
     successor = next(row for row in workers.PENDING if row["id"] == ack["successor_task_id"])
     assert successor["task_contract"]["review_answer"] is True
+
+
+def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, fixed_density, monkeypatch):
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.section_floor import RequiredBookPlacement
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    lead = {"type": "text", "text": "rules"}
+    tail = {"type": "text", "text": "room"}
+    body = {"type": "text", "text": ""}
+    words = {"role": "user", "content": "exact "}
+    def envelope(parts):
+        return [{"role": "system", "content": parts, STABLE_PREFIX_BLOCKS_KEY: len(parts) - 1}, words]
+
+    estimate = fit.estimate_context_prompt_tokens
+    plain = envelope([lead, tail])
+    words["content"] += "a" * (320004 - estimate(plain, [], chars=True))
+    whole = envelope([lead, body, tail])
+    body["text"] += "b" * (492212 - estimate(whole, [], chars=True))
+    assert estimate(plain, []) == 80001 and estimate(whole, []) == 123053
+    shown = replace(p.low_projection, system_content_json=json.dumps(whole[0]["content"]),
+                    book_placement=RequiredBookPlacement(1, None))
+    p = replace(p, low_projection=shown)
+    for anchor in (None, InputAnchor(120000, 100000, 7, transcript_tokens=99997),
+                   InputAnchor(120000, 100000, 7, transcript_tokens=100003)):
+        kwargs = {"refused_density": 1.2} if anchor is None else {"anchor": anchor}
+        m = measure_main_fit(p, whole, [], profile="owner_low", rendered_mode="low",
+                             round_id="r", **kwargs).measurement
+        price = anchor.measure if anchor else lambda n: math.ceil(n * 1.2)
+        assert m.estimated_input_tokens == price(123053)
+        assert m.estimated_input_tokens - m.required_book_tokens == price(80001)
+        assert m.reprojection_input_tokens == (anchor.view_terms(123053)[1] if anchor else None)
+        from ouroboros import context_anchor, context_renewal
+        import copy
+
+        seen = []
+        def observe(rows, **_kwargs):
+            seen.append(True)
+            return rows, None
+        monkeypatch.setattr(context_renewal, "renewal_view", observe)
+        if anchor:
+            monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
+        for capacity, calls in ((price(80001), 0), (price(80001) - 1, 1)):
+            rows = copy.deepcopy(whole)
+            ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low", _context_measurement_density=1.2,
+                _context_measurement_basis=m.measurement_basis, _context_anchor_input_tokens=m.anchor_input_tokens,
+                _context_required_book_tokens=m.required_book_tokens, _context_capacity_total_tokens=capacity)
+            # Keep the physical cut inert: this test observes the renewal decision, not archival I/O.
+            monkeypatch.setattr(context_renewal, "physical_window_cut", lambda seed, **_kw: (seed, None))
+            assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(context_fit_plan=p, messages=rows)))
+            assert len(seen) == calls
+
+
+def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(tmp_path, fixed_density):
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.section_floor import RequiredBookPlacement
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    lead, tail, book = [{"type": "text", "text": text} for text in ("rules", "room", "")]
+    words = {"role": "user", "content": "exact "}
+    def envelope(parts):
+        return [{"role": "system", "content": parts, STABLE_PREFIX_BLOCKS_KEY: len(parts) - 1}, words]
+
+    estimate = fit.estimate_context_prompt_tokens
+    plain = envelope([lead, tail])
+    words["content"] += "a" * (320004 - estimate(plain, [], chars=True))
+    whole = envelope([lead, book, tail])
+    book["text"] += "b" * (492212 - estimate(whole, [], chars=True))
+    assert estimate(plain, []) == 80_001 and estimate(whole, []) == 123_053
+
+    anchor = InputAnchor(120_000, 100_000, round=1, transcript_tokens=100_000)
+    opts = dict(profile="owner_low", rendered_mode="low", round_id="r", anchor=anchor)
+    plain_fit = measure_main_fit(p, plain, [], **opts).measurement
+    assert plain_fit.reprojection_input_tokens == 80_001  # old ceil(96_002 / 1.2) gave 80_002
+    assert anchor.measure_prepared(plain_fit.reprojection_input_tokens) == plain_fit.estimated_input_tokens == 96_002
+    shown = replace(p.low_projection, system_content_json=json.dumps(whole[0]["content"]),
+                    book_placement=RequiredBookPlacement(1, None))
+    whole_fit = measure_main_fit(replace(p, low_projection=shown), whole, [], **opts).measurement
+    assert whole_fit.reprojection_input_tokens == 123_053
+    assert whole_fit.estimated_input_tokens - whole_fit.required_book_tokens == plain_fit.estimated_input_tokens
+
+    at_integer = InputAnchor(110_000, 100_000, round=1)
+    assert at_integer.measure_prepared(100) == 110 < math.ceil(100 * at_integer.density)
+
+
+@pytest.mark.parametrize("capacity,cuts", [(105_000, 0), (104_999, 1)],
+                         ids=["anchor_carries_the_seed", "one_token_below_the_anchored_seed"])
+def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
+        tmp_path, fixed_density, monkeypatch, capacity, cuts):
+    """Renewal uses the recorded round basis even when there is no handbook to remove."""
+    from ouroboros import context_anchor, context_renewal
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    words = {"role": "user", "content": "exact "}
+    rows = [{"role": "system", "content": [{"type": "text", "text": "rules"}],
+             STABLE_PREFIX_BLOCKS_KEY: 0}, words]
+    estimate = fit.estimate_context_prompt_tokens
+    words["content"] += "a" * (440_000 - estimate(rows, [], chars=True))
+    assert estimate(rows, []) == 110_000
+    anchor = InputAnchor(100_000, 100_000, round=7, transcript_tokens=105_000)
+    m = measure_main_fit(p, rows, [], profile="owner_low", rendered_mode="low", round_id="r",
+                         anchor=anchor).measurement
+    assert m.measurement_basis == "fresh_route_usage" and m.required_book_tokens == 0
+    assert m.anchor_input_tokens == 100_000 and m.estimated_input_tokens == anchor.measure(110_000) == 105_000
+    seen = []
+
+    def observe(rows, **_kwargs):
+        seen.append("renewed")
+        return rows, None  # observe the cut decision without archival I/O
+
+    def cut(seed, **_kwargs):
+        seen.append("cut")
+        return seed, None
+
+    monkeypatch.setattr(context_renewal, "renewal_view", observe)
+    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
+    ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low",
+                           _context_measurement_density=m.measurement_density,
+                           _context_measurement_basis=m.measurement_basis,
+                           _context_anchor_input_tokens=m.anchor_input_tokens,
+                           _context_required_book_tokens=m.required_book_tokens,
+                           _context_capacity_total_tokens=capacity)
+    assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(
+        context_fit_plan=p, messages=rows)))
+    assert seen == ["renewed"] + ["cut"] * cuts

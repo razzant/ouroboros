@@ -10,6 +10,7 @@ import { initDashboard } from '../modules/dashboard.js';
 import { initStorage } from '../modules/storage.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { countedFilterFaults } from './helpers/shared_parts.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const queueUrl = '/api/tasks?queue_only=1';
@@ -380,7 +381,7 @@ test('Activity delete requires confirmation and reports the withdrawal receipt',
         await click;
         assert.equal(sent.length, confirmed ? 1 : 0);
     }
-    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner deleted the schedule from Activity', expected_hold_id: '' }]);
+    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner confirmed Delete from Activity', expected_hold_id: '' }]);
     assert.deepEqual(toasts(), ['Schedule withdrawn.']);
 });
 
@@ -639,6 +640,10 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     initLogs({ mount, ws, state });
     const empty = mount.querySelector('[data-log-empty]');
     assert.equal(empty.hidden, true, 'nothing is said about an empty list while its history loads');
+    // While the first read is in flight no count is known: each chip's count is empty (ui.css gives it no room), never 0.
+    const counts = mount.querySelectorAll('.filter-chip').map((chip) => chip.querySelector('.filter-count'));
+    assert.ok(counts.length === 7 && counts.every((count) => count && count.textContent === ''), 'no count is said yet');
+    assert.deepEqual(countedFilterFaults(mount), [], 'each chip writes its words and its count in the shared parts');
     ws.emit('log', { data: live });
     finishEvents(response({ entries: [earlier] }));
     await settle();
@@ -675,10 +680,15 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     assert.deepEqual(chips.map(label), ['All', 'Tools', 'LLM', 'Errors', 'Tasks', 'System', 'Consciousness']);
     // A kind's words are its label, its count beside them (forced colours underline the chosen one's words alone).
     assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent), chips.map(label));
-    // Skills' strip whole (owner 14.11: every rule reused, not duplicated): its chip and its count, and no chip size,
-    // padding or touch rule of Logs' own. Each kind says how many entries the list holds of it, as "All 82" does on
+    // The shared filter whole (owner 14.11: every rule reused, not duplicated; 27.11: one look for a counted filter): the
+    // chip and its count, the small mark (ui.css .filter-chip, .filter-count), no class borrowed from Skills and no chip
+    // size, padding or touch rule of Logs' own. Each kind says how many entries the list holds of it, as "All 82" does on
     // Skills, and one it holds none of is hidden until chosen: at rest the strip says what the list holds, a failure too.
-    assert.ok(chips.every((chip) => chip.classList.contains('skills-category') && chip.lastChild.className === 'skills-category-count'));
+    // The chips stay mounted while the counts change, so the chosen filter, focus and the strip's scroll stay.
+    assert.ok(chips.every((chip) => chip.className.replace(' active', '') === 'filter-chip' && chip.lastChild.className === 'filter-count'));
+    assert.ok(chips.every((chip, at) => chip.lastChild === counts[at]), 'the mounted chips take their counts in place');
+    assert.deepEqual(countedFilterFaults(mount), [], 'and each count, once known, stands in its mark');
+    assert.ok(chips.every((chip) => /^\d+$/.test(chip.querySelector('.filter-count').textContent)), 'each kind says its count');
     const logsOwn = readFileSync(new URL('../style.css', import.meta.url), 'utf8').match(/[^{}]*\.logs-(?:filters|kinds)\b[^{]*\{[^}]*\}/g)
         .filter((rule) => !rule.includes('.skills-'));
     assert.ok(logsOwn.length && logsOwn.every((rule) => !/--control-|pointer: coarse/.test(rule)), logsOwn.join('\n'));
@@ -1581,6 +1591,36 @@ test('Activity keeps a queue row\'s own wait beside its known outcome and shows 
         'restart-root': '1', 'pending-root': undefined });
 });
 
+test('A Project hold beside another reason: the visible line says each once, before and after Resume and past its deadline', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const hold = { reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification',
+        detail: 'binding unavailable' };
+    const admission = { code: 'project_admission', text: hold.label };
+    const byOwner = { code: 'paused_by_owner', text: 'You paused it' };
+    const root = (id) => ({ id, type: 'task', task: { id, root_task_id: id, title: `Held ${id}`, project_admission_hold: hold } });
+    routes.set(queueUrl, response({ queue: { running: [], pending: ['before', 'after', 'expired'].map(root) } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [],
+        active_chat_activities_complete: true, works: [
+            // Before Resume: the owner's Pause speaks; the hold it will leave is its second reason.
+            projectedWork('before', 'paused', { because: [byOwner, admission] }),
+            // After Resume: the hold is said first (``classify_member``); the earlier attempt's helpers stay tails.
+            projectedWork('after', 'waiting', { because: [admission, { code: 'earlier_work_unconfirmed',
+                text: "Continue starts when the earlier attempt's work is confirmed finished" }],
+            tails: [{ code: 'helpers_running', count: 2, text: '2 subagents still working' }] }),
+            // Past its deadline the line says who paused it; the hold is not one of those reasons.
+            projectedWork('expired', 'paused', { because: [{ code: 'deadline_expired', text: 'Deadline expired' }, byOwner,
+                admission], controls: [{ action: 'stop', target: 'expired' }] })] }));
+    await initActivity({ mount, ws }).refresh();
+    const times = (id, words) => rowOf(mount, id).querySelector('.activity-sub').textContent.split(words).length - 1;
+    for (const id of ['before', 'after', 'expired']) assert.equal(times(id, hold.label), 1, id);
+    assert.equal(times('before', 'You paused it'), 1);
+    assert.equal(times('expired', 'You paused it'), 1);
+    assert.equal(times('expired', 'Deadline expired'), 1);
+    assert.equal(times('after', '2 subagents still working'), 1);
+    assert.equal(times('after', 'Continue starts'), 0, 'no start is promised while its Project check stands');
+});
+
 test('A retried row says only what the read of its current attempt says, and keeps its control', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);
@@ -1920,13 +1960,26 @@ test('Activity keeps a held Continue blocker readable without offering Pause or 
     activity.destroy();
 });
 
-test('Activity keeps saying Reading… while the switch reads what it would change, through a repaint', async (t) => {
+test('Activity keeps the preview through a repaint, then waits for the effective switch and refreshes schedules', async (t) => {
     // The preview read can take seconds on a large install; a repaint meanwhile (the tab shown again) is no reason to
     // look idle, and the turn still asks and sends once (review r2).
-    const { mount, routes, ws } = setup(t);
+    const { mount, routes, ws, calls } = setup(t);
     emptyActivity(routes);
     const frames = [];
-    ws.send = (frame) => frames.push(frame);
+    let polls = 0;
+    ws.send = (frame) => {
+        frames.push(frame);
+        routes.set(backgroundUrl, () => {
+            polls += 1;
+            if (polls === 1) return response({ bg_consciousness_enabled: true });
+            if (polls === 2) return response({ bg_consciousness_enabled: null, bg_consciousness_state: {
+                enabled: null, saved_enabled: true, status: 'starting', position: 'Saved switch: On',
+            } });
+            return response({ bg_consciousness_enabled: true, bg_consciousness_state: {
+                enabled: true, status: 'sleeping', position: 'Also on its own',
+            } });
+        });
+    };
     let release = () => {};
     routes.set('/api/consciousness?switch=on', () => new Promise((resolve) => {
         release = () => resolve(response({ lines: ['Ouroboros will also wake between your messages.'], places: [] }));
@@ -1940,8 +1993,12 @@ test('Activity keeps saying Reading… while the switch reads what it would chan
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true]);
     await activity.refresh();
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true], 'a repaint keeps the read said');
+    const scheduleReadsBefore = calls.filter((url) => url === schedulesUrl).length;
     release();
     await clicking;
     assert.deepEqual(frames, [{ type: 'command', cmd: '/bg start', ui_control: { name: 'consciousness_toggle' } }]);
-    assert.notEqual(toggle().textContent, 'Reading…');
+    assert.equal(polls, 3, 'polls only state and reuses the confirming read for repaint');
+    assert.equal(toggle().textContent, 'Turn off');
+    assert.equal(calls.filter((url) => url === schedulesUrl).length, scheduleReadsBefore + 1);
+    activity.destroy();
 });

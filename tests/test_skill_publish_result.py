@@ -686,6 +686,7 @@ def test_foreground_publish_timeout_waits_until_fake_mutator_terminalizes(tmp_pa
         execute_result=lambda name, args: LegacyTextResultAdapter.from_text(
             name, execute(name, args)
         ),
+        get_schema_by_name=lambda _name: None,
     )
     logs = tmp_path / "logs"
     logs.mkdir()

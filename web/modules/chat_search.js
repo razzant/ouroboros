@@ -13,7 +13,7 @@ import { apiClient, isStoreMigrating } from './api_client.js';
 import { authorOf } from './chat_reply_quote.js';
 import { foldHides } from './project_answer.js';
 import { fmt, tr } from './i18n.js';
-import { SHELL_ICONS, strokeIcon } from './page_icons.js';
+import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { formatMsgTime } from './utils.js';
 import { candidateBox, findIn, queryWords, rangesIn, searchKey, shownRow, snippetOf, wordPieces, wordStream } from './chat_search_words.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
@@ -34,8 +34,9 @@ const SLICE_MS = 12;
 // One registered highlight (style.css ::highlight(ouro-chat-find)) holds every room's marks: each surface adds and
 // removes only its own ranges, so closing one room's search never clears another's.
 const HIGHLIGHT = 'ouro-chat-find';
-const UP = strokeIcon('<path d="m18 15-6-6-6 6"/>', 16);
-const DOWN = strokeIcon('<path d="m6 9 6 6 6-6"/>', 16);
+// Newer and older match: the set's chevrons, never Back or the reading arrow (↓ latest).
+const UP = fluentIcon('chevron-up', 16, 'regular');
+const DOWN = fluentIcon('chevron-down', 16, 'regular');
 let surfaces = 0;
 
 function element(tag, className, attributes = {}) {
@@ -477,7 +478,9 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     }
 
     // ---- open and close ------------------------------------------------------------------------------------------
-    function openSearch() {
+    // Its Escape gives the keyboard back to where it was opened from, remembered on opening; a door that names itself
+    // (`returnTo`, as the room's status, room_work.js) is that place also when the search is already open.
+    function openSearch({ returnTo = null } = {}) {
         if (destroyed) return;
         if (!root) build();
         if (!open) {
@@ -488,6 +491,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             onLayout();
             if (String(input.value || '').trim()) schedule();  // the words kept from the last search, read again now
         }
+        if (returnTo?.isConnected && !root.contains(returnTo)) opener = returnTo;
         input.focus({ preventScroll: true });
         input.select();
     }

@@ -80,6 +80,10 @@ def test_canonical_body_and_event_precede_dispatch(tmp_path, monkeypatch, reques
         stored = custody.invocation_record(tmp_path, idempotency_key)
         assert stored["request"] == body == bodies[0]
         assert _digest(stored["request"]) == _digest(body)
+        if surface == "review":
+            assert stored["work_order_source_request"]["strict_model"] == {
+                "requested": True, "submitted": None, "reason": "engine_capability_missing",
+            }
         order.append("dispatch")
         return original_start(self, body, idempotency_key=idempotency_key)
 

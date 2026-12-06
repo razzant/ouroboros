@@ -62,6 +62,59 @@ def test_task_batches_use_store_and_canonical_projection(ctx):
     assert single["saved"]["reconstructed"] is True
 
 
+def test_a_result_saved_under_a_name_that_looks_temporary_is_listed_and_never_swept(ctx):
+    """``save_as`` takes any plain name, ``.report.tmp.2026`` included, and registers the published file: the task's
+    listing offers it and the temp sweep leaves it however old, while a writer's leftover beside it stays unlisted
+    and is reaped (``temp_sweep.is_atomic_temp`` names the writers' forms alone)."""
+    import os
+    import time
+
+    from ouroboros.temp_sweep import atomic_temp_path, sweep_stale_temp_files
+
+    result = call(ctx, op="json", kind="task_result", ids=["caller"], save_as=".report.tmp.2026")
+    assert result["status"] == "ok" and json.loads(saved(ctx, result))["result"] == "first"
+    published = artifacts.task_artifact_dir_path(ctx.drive_root, "caller") / ".report.tmp.2026"
+    leftover = atomic_temp_path(published.with_name("other.json"))
+    leftover.write_bytes(b"half a write")
+    for path in (published, leftover):
+        os.utime(path, (time.time() - 7200,) * 2)
+    rows = artifacts.collect_task_artifact_records(ctx.drive_root, "caller")
+    assert [row["name"] for row in rows] == [published.name]
+    assert sweep_stale_temp_files(ctx.drive_root, scripts=False) == 1
+    assert published.exists() and not leftover.exists()
+
+
+@pytest.mark.parametrize("measure", [True, False], ids=["measured", "unmeasured"])
+def test_a_result_saved_under_a_writers_temporary_form_is_listed_by_its_registration(ctx, monkeypatch, measure):
+    """``save_as`` also accepts a name in a writer's own temporary form and registers the file it publishes, so the
+    listing reads that registration before its temporary filter and offers the file, while an unregistered name in
+    the same form stays out unopened, beside it and inside a capture folder (registrations name top-level files)."""
+    from ouroboros import confined_files
+    from ouroboros.temp_sweep import atomic_temp_path, is_atomic_temp
+
+    name = ".report.tmp.1.2.abcdef12"
+    assert is_atomic_temp(name)
+    result = call(ctx, op="json", kind="task_result", ids=["caller"], save_as=name)
+    assert result["status"] == "ok" and json.loads(saved(ctx, result))["result"] == "first"
+    folder = artifacts.task_artifact_dir_path(ctx.drive_root, "caller")
+    capture = folder / artifacts.DELEGATED_CAPTURE_PREFIX / "run-1"
+    capture.mkdir(parents=True)
+    unregistered = [atomic_temp_path(folder / "other.json"), folder / ".report.tmp.1.2.abcdef13", capture / name]
+    for path in unregistered:
+        path.write_bytes(b"half a write")
+    opened, original = [], confined_files.ConfinedDirectory.open_for_read
+
+    def recording(self, entry, *args, **kwargs):
+        opened.append(entry)
+        return original(self, entry, *args, **kwargs)
+
+    monkeypatch.setattr(confined_files.ConfinedDirectory, "open_for_read", recording)
+    rows = artifacts.collect_task_artifact_records(ctx.drive_root, "caller", measure=measure)
+    assert [(row.get("relpath"), row["name"], row["size"], row["sha256"]) for row in rows] == [
+        (None, name, result["saved"]["size"], result["saved"]["sha256"])]  # unmeasured: the immutable registration's
+    assert opened == [name]
+
+
 def test_exact_whole_document_and_string_projection(ctx):
     raw = b'{ "z": 2, "primary_output": {"text":"line\\r\\n\\u03bb\\n"}, "a": 1 }\n'
     write(ctx, "state/review_ledger/review-one.json", raw)
@@ -689,6 +742,7 @@ def test_pack_index_sql_answers_the_cache_the_packing_pass_rebuilds(ctx, cache):
     raw = b'{"same": true}'
     _task(ctx.drive_root, "packed", blobs=1, payloads=[raw], handle=raw)
     pack_path, sidecar = packs.write_pack(ctx.drive_root, "packed", 1, packs.loose_members(ctx.drive_root, "packed"))
+    packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(ctx.drive_root, pack_path, sidecar)
     path = packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME
     authority = {p: p.read_bytes() for p in (pack_path, path.parent / "packed.members.json")}
@@ -1106,3 +1160,29 @@ def test_a_malformed_knowledge_history_line_is_a_named_gap_and_later_rows_still_
     assert result["source"]["gaps"] == {"malformed_lines": 1, "first_malformed_offset": len(head)}
     write(ctx, "memory/knowledge_history.jsonl", b"".join(json.dumps(r).encode() + b"\n" for r in rows))
     assert "gaps" not in call(ctx, op="jsonl", kind="knowledge_history", tail=10)["source"]
+
+
+def test_a_packed_blob_behind_an_index_of_another_lock_tier_answers_typed_until_its_rebuild(ctx, monkeypatch):
+    """After a move to another filesystem the packs index's header names the old lock tier: ``op=blob`` answers the
+    typed ``evidence_unavailable`` with reason ``tier_mismatch``, neither damage nor absence, and marks nothing; the
+    boot, the index's canonical writer, owes the rebuild, and the packing job's next run makes the same call return
+    the exact bytes."""
+    from ouroboros import evidence_packer, evidence_packs as packs, maintenance, store_journal
+    from tests.test_evidence_packs import _task
+
+    monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_ENFORCED)
+    raw = json.dumps({"message": {"content": "kept across the move"}}).encode()
+    refs, _ = _task(ctx.drive_root, "packed", blobs=1, payloads=[raw])
+    assert evidence_packer.run_pass(ctx.drive_root)["faults"] == 0
+    sha = refs[0]["sha256"]
+    assert not (ctx.drive_root / "observability" / "blobs").exists() or not any((ctx.drive_root / "observability" / "blobs").iterdir())
+    monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_NAME)  # the new filesystem's
+    moved = call(ctx, op="blob", sha256=sha, blob_kind="json")
+    assert (moved["status"], moved["code"], moved["reason"]) == ("unavailable", "evidence_unavailable", "tier_mismatch"), moved
+    assert not packs.index_owed(ctx.drive_root)
+    store_journal.prepare_archive(ctx.drive_root)
+    assert packs.index_owed(ctx.drive_root)
+    assert maintenance.run_job(ctx.drive_root, "evidence_packing")["state"] == "done"
+    answered = call(ctx, op="blob", sha256=sha, blob_kind="json", save_as="moved.json")
+    assert answered["status"] == "ok" and saved(ctx, answered) == raw, answered
+    assert store.header_tier(packs.packs_dir(ctx.drive_root) / packs.INDEX_NAME, packs._APPLICATION_ID) == store.TIER_NAME

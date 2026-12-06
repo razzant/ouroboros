@@ -144,27 +144,53 @@ def test_new_words_from_an_unnamed_author_stay_new_words_even_when_edited_before
         assert decide_attention(root, admission, replace(first_seen, message=message))[0] == "focus", message
 
 
-def test_bot_controls_stay_intact(focus):
+def test_bot_attention_follows_the_same_rules_as_a_persons(focus):
     root, place, admission, event = focus
     p.edit_place(root, place.place_id, "set_wakes", author="owner", wakes=["assigned", "any_message"])
-    # A bot the connector names no id for: who changed it is unknown, and the bot gate still holds. Without a
-    # ``from_bot`` item it reaches no live author, not even as background (the wildcard included) ...
+    # A bot the connector names no id for: who changed it is unknown — and that is context like a person's:
+    # background for the live author, never a wake, whatever the wake list says about bots.
     unnamed_bot = _change(event, actor={**UNNAMED, "is_bot": True})
     decision, details = decide_attention(root, admission, unnamed_bot)
-    assert (decision, details) == ("silent", {"reason": "change_actor_unknown", "background": False})
-    assert author_hears(decision, details, unnamed_bot) is None
-    # ... and with one selected it is background there, still never a wake or a new focus.
+    assert (decision, details) == ("silent", {"reason": "change_actor_unknown", "background": True})
+    assert author_hears(decision, details, unnamed_bot) is False
+    # ... and a selected ``from_bot`` item changes nothing here: it adds messages, it does not gate background.
     p.edit_place(root, place.place_id, "add_wake", author="owner", fact="from_bot")
     decision, details = decide_attention(root, admission, unnamed_bot)
     assert (decision, details) == ("silent", {"reason": "change_actor_unknown", "background": True})
     assert author_hears(decision, details, unnamed_bot) is False
-    # A named bot's change meets the existing bot gate: no ``from_bot`` item, no wake and no author mail.
+    # A named bot's change matches the ordinary wake kinds exactly like a person's.
     p.edit_place(root, place.place_id, "set_wakes", author="owner", wakes=["assigned"])
     named_bot = _change(event, actor={"platform_actor_id": "ci", "is_bot": True})
     decision, details = decide_attention(root, admission, named_bot)
-    assert details["reason"] == "no_wake_match" and author_hears(decision, details, named_bot) is None
+    assert decision == "focus" and author_hears(decision, details, named_bot) is True
     # New words of an unnamed person keep the ordinary path beside all of this.
     assert decide_attention(root, admission, replace(event, actor=dict(UNNAMED), facts=("assigned",)))[0] == "focus"
+
+
+def test_reply_only_wakes_for_both_people_and_bots(focus):
+    root, place, admission, event = focus
+    p.edit_place(root, place.place_id, "set_wakes", author="owner", wakes=["reply_to_me"])
+    person = replace(event, facts=("reply_to_me",))
+    bot = replace(person, source_event_id="event2", actor={"platform_actor_id": "B1", "is_bot": True})
+    assert p.observed_facts(person) == ("reply_to_me",)
+    assert p.observed_facts(bot) == ("reply_to_me", "from_bot")
+    assert decide_attention(root, admission, person)[0] == "focus"
+    assert decide_attention(root, admission, bot) == decide_attention(root, admission, person)
+
+    # The author kind alone is not a reason under Reply: group chatter is background, threaded follow-ups wake.
+    chatter = [replace(message, facts=("any_message",)) for message in (person, bot)]
+    for message in chatter:
+        decision, details = decide_attention(root, admission, message)
+        assert (decision, details) == ("silent", {"reason": "no_wake_match"})
+        assert author_hears(decision, details, message) is False
+        assert author_hears(decision, details, replace(message, thread_id="issue.7")) is True
+
+    p.edit_place(root, place.place_id, "set_wakes", author="owner", wakes=["from_bot"])
+    assert [decide_attention(root, admission, message)[0] for message in chatter] == ["silent", "focus"]
+    p.edit_place(root, place.place_id, "set_wakes", author="owner", wakes=["any_message"])
+    assert [decide_attention(root, admission, message)[0] for message in chatter] == ["focus", "focus"]
+    for is_bot in (False, True):
+        assert decide_attention(root, admission, _own(person, is_bot=is_bot)) == ("silent", {"reason": "own_account"})
 
 
 def test_host_capture_keeps_an_unattributed_change_and_its_live_author_hears_it_labelled(focus, client):

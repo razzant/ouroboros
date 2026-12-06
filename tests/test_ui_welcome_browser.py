@@ -181,7 +181,10 @@ def test_empty_main_greeting_contract(direct_server_with_data, engine):
             assert "theme" in appearance
             assert "greeting" not in appearance and "welcome" not in appearance
             _shoot_both_widths(page, evidence, "settings-appearance")
-            page.locator('[data-nav-page="chat"]').click()
+            # Returning to Main reads the preferences once. That read lands before (c) writes: served after the
+            # write it brings the new sentence to this open page, which is a read, not a push (a slow runner did it).
+            with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/api/ui/preferences")):
+                page.locator('[data-nav-page="chat"]').click()
 
             # (c) The existing API validates and merges a custom sentence. Nothing pushes
             # it to an open page; Main reads it when it next connects, as text, not markup.

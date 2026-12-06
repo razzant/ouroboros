@@ -103,7 +103,10 @@ def _replace(root: Any, task_id: str, expected: dict, replacement: dict) -> dict
         require_writable_task_result_schema(current)
         if current.get("status") in _TRULY_TERMINAL_STATUSES or current.get("budget_pause") != expected:
             raise BudgetPauseSuperseded("cold custody request changed")
-        return {**current, "budget_pause": replacement}
+        updated = {**current, "budget_pause": replacement}
+        if replacement.get("state") == "abandoned":
+            updated.pop("park_task", None)
+        return updated
 
     patch_document(root, task_id, update)
     return replacement

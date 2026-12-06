@@ -14,6 +14,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send
 
@@ -301,19 +302,15 @@ class _GigaChatLaneMixin:
                     if tcid and tcname:
                         call_id_to_name[tcid] = tcname
 
+                from ouroboros.llm_messages import normalize_tool_call_arguments_object
+
                 first = tool_calls[0] if isinstance(tool_calls[0], dict) else {}
                 fn = first.get("function") or {}
                 name = str(fn.get("name") or "")
-                args_raw = fn.get("arguments")
-                arguments: Dict[str, Any] = {}
-                if isinstance(args_raw, dict):
-                    arguments = args_raw
-                elif isinstance(args_raw, str) and args_raw.strip():
-                    try:
-                        arguments = json.loads(args_raw)
-                    except Exception:
-                        arguments = {}
-                gmsg["function_call"] = {"name": name, "arguments": arguments}
+                gmsg["function_call"] = {
+                    "name": name,
+                    "arguments": normalize_tool_call_arguments_object(fn.get("arguments")),
+                }
                 last_function_name = name
 
             out.append(gmsg)
@@ -440,9 +437,13 @@ class _GigaChatLaneMixin:
         }
         # The provider's cut marker survives normalization: consolidation refuses
         # a clipped correction by usage.response_finish_reason on every lane.
+        if (reported := _bounded_response_metadata_label(getattr(completion, "model", None))) is not None:
+            usage["reported_model"] = reported
         finish_reason = getattr(first, "finish_reason", None) if first is not None else None
         if isinstance(finish_reason, str) and finish_reason.strip():
             usage["response_finish_reason"] = finish_reason.strip()[:64]
+        preserve_round_finish(usage, message, value=finish_reason,
+                              present=sdk_choice_has_finish_reason(completion, finish_reason))
 
         if target.get("processing_preference"):
             from ouroboros._usage_response import processing_receipt

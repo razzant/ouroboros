@@ -171,7 +171,7 @@ const mountPermissions = rowsPage('permissions', {
     draw: (row) => {
         const rows = (...ids) => ids.map((id) => settingsRow(row(id))).join('');
         return card({ title: 'What it may change', rows: rows('OUROBOROS_RUNTIME_MODE') })
-            + card({ title: 'Who watches its actions', lead: 'The Safety Supervisor is a second model that reads a step before it runs.',
+            + card({ title: 'Who watches its actions', lead: 'The Safety Supervisor is a second model that checks selected actions before they run. It does not limit what a running program can access.',
                 rows: rows('OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor', 'permissions:second-check'),
                 after: note('data-safety-skips role="status"') + note('data-safety-spares role="status" hidden') + note('data-safety-exits hidden')
                     + note('data-safety-organization-rules hidden', 'Your organization’s rules apply too; its administrator sets them.') })
@@ -195,19 +195,21 @@ const mountPermissions = rowsPage('permissions', {
 /* ---- Appearance ---------------------------------------------------------------------------------------------------- */
 
 // Theme and size are this device's and their own modules write them (theme.js paints and takes the strip's presses,
-// interface_size.js the slider); the language is the install's (settings_language.js). Nothing here is a settings row
-// the helper writes, so the page binds none. The theme's options stand in theme.js's own order, the one its arrows,
-// Home and End walk.
+// interface_size.js the slider and the note that says how size works on this surface, in the Size row after its one
+// line, both describing the slider); the language is the install's (settings_language.js). Nothing here is a settings row the helper writes, so
+// the page binds none. The theme's options stand in theme.js's own order, the one its arrows, Home and End walk.
 function mountAppearance(container) {
     const custom = (row) => (row.id === 'appearance:theme'
         ? `<div class="ui-segment-group" role="radiogroup" data-theme-control aria-labelledby="setting-${row.id}-name">${[['light', 'Light'], ['dark', 'Dark'], ['system', 'System']]
             .map(([value, label]) => `<button type="button" class="ui-segment" role="radio" data-theme-choice="${value}">${label}</button>`).join('')}</div>`
         : `<span class="settings-slider" data-interface-size-row hidden><input type="range" id="interface-size" min="50" max="200" step="5" value="100"
-            data-interface-size-input aria-labelledby="setting-${row.id}-name"><output for="interface-size" data-interface-size-value data-i18n-skip>100%</output>
+            data-interface-size-input aria-labelledby="setting-${row.id}-name" aria-describedby="setting-${row.id}-meta interface-size-note"><output for="interface-size" data-interface-size-value data-i18n-skip>100%</output>
             <button type="button" class="btn btn-default btn-sm" data-interface-size-reset>Reset</button></span>`);
+    const fact = (row) => (row.id === 'appearance:size'
+        ? '<span class="settings-row-fact" id="interface-size-note" data-interface-size-note role="status" aria-live="polite"></span>' : '');
     container.innerHTML = card({ title: 'On this device', attrs: 'data-interface-size',
-        rows: ['appearance:theme', 'appearance:size'].map((id) => settingsRow(rowById(id), { custom })).join(''),
-        after: note('data-interface-size-note role="status" aria-live="polite"') + note('class="settings-card-note theme-status" data-theme-status role="status" aria-live="polite"')
+        rows: ['appearance:theme', 'appearance:size'].map((id) => settingsRow(rowById(id), { custom, fact })).join(''),
+        after: note('class="settings-card-note theme-status" data-theme-status role="status" aria-live="polite"')
             + note('data-shell-storage-status role="status" aria-live="polite"') })
         + languageBlockHtml();
     globalThis.ouroTheme?.mount();

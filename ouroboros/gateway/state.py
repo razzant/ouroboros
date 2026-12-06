@@ -178,13 +178,15 @@ def _describe_bg(request: Request) -> Callable[[bool], dict[str, Any]] | None:
 
 async def api_consciousness(request: Request) -> JSONResponse:
     """The Dashboard's read-only status, spend by cause, place labels and recent wakes; with ``?switch=on|off``,
-    what that turn would change, read at the press (``consciousness_view.read_switch_preview``)."""
+    what that turn would change, read at the press (``consciousness_view.read_switch_preview``).
+    ``localized=1`` uses the install's translation memory for ordinary preview sentences."""
     to = request.query_params.get("switch")
     if to in ("on", "off"):
         from ouroboros.consciousness_view import read_switch_preview
         state_line = _state_attr(request, "describe_bg_consciousness_state")  # its live wake and own tasks, if any
         running = await asyncio.to_thread(state_line, True) if state_line and to == "off" else None
-        preview = await asyncio.to_thread(read_switch_preview, request_drive_root(request), to, running)
+        options = {"localized": True} if request.query_params.get("localized") == "1" else {}
+        preview = await asyncio.to_thread(read_switch_preview, request_drive_root(request), to, running, **options)
         return JSONResponse(preview, headers={"Cache-Control": "no-store"})
     describe = _state_attr(request, "describe_consciousness")
     if describe is None:
@@ -1293,9 +1295,11 @@ async def api_state(request: Request) -> Response:
 
     try:
         ready = _state_attr(request, "supervisor_ready_event")
+        supervisor_error = _state_attr(request, "get_supervisor_error")
         publication = await publisher(getattr(request.app, "state", None), request_drive_root(request)).current(
             lambda direct, checkout: _production(request, direct, checkout),
-            tasks_ready=bool(ready is not None and ready.is_set()), builtin_dir=_builtin_dir(request))
+            tasks_ready=bool(ready is not None and ready.is_set()),
+            supervisor_failed=bool(callable(supervisor_error) and supervisor_error()), builtin_dir=_builtin_dir(request))
         since = str(request.query_params.get("bindings_since") or "")  # the revision of a map the client holds
         unchanged = bool(since) and since == publication.bindings_revision  # a failed read's "" never is
         body = response_body(publication, live_fields(request, publication), bindings_unchanged=unchanged)

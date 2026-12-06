@@ -3,7 +3,8 @@
 // folders, Deliverables, the installed program), its date and the growth since the count before it.
 // `POST /api/storage/measure` starts one complete count in a server child; `GET /api/storage` is its passive
 // projection, polled only while counting, listing or freeing (including trash deletion, not an entry the
-// maintenance child reported stuck) AND this tab is on screen. The bar is drawn only for a finished count (the
+// maintenance child reported stuck), or more slowly while a place's line says running, AND this tab is on screen.
+// The bar is drawn only for a finished count (the
 // owner's choice «Полоса и группы», 2026-10-05): five group shares that sum to the headline; a count replaces the saved
 // one only once its places finish, so the bar and the list stay while a new count runs. Each group
 // folds under its head, its places, sizes and removers one press away. Unknown is never zero: a place that could
@@ -20,12 +21,14 @@ import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
+import { removerLine, removersRunning } from './storage_removers.js';
 import { mountTabSettings } from './dashboard.js';
-import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, holdsPhrase, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
+import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
 
 export { durationLabel, formatBytes, whenLabel };
 
 const POLL_MS = 1000;
+const WATCH_MS = 5000;  // a pass another process runs is only watched: its line's own look, and then its end
 const POOL_PAGE = 500;  // the contract's largest page: the pool is read whole before anything can be sent
 const LIST_PAGE = 100;
 const MANUAL_PAGE = 50;  // a copy's entry lists its fifty largest unsaved paths: smaller pages than the other lists
@@ -66,85 +69,6 @@ const PLACE_WORDS = {
 // ---------------------------------------------------------------------------
 
 const words = (place) => PLACE_WORDS[place?.id] || { label: String(place?.id || ''), why: '' };
-
-// Who removes or shrinks what a place holds, and how its last pass ended (server `removers`, read fresh
-// on every answer): one plain line; unknown, unavailable and unsupported are said as such, never as zero.
-const JOB_WORDS = {
-    runtime_retirement: 'Retirement',
-    saved_states: 'Saved states for exact return',
-    custody_trash: 'Deleting moved folders',
-    evidence_packing: 'Evidence packing',
-    record_compression: 'Compression',
-    drive_settlement: 'Work folder settlement',
-    copy_retirement: 'Worktree retirement',
-    review_checkout_prune: 'Review copy retirement',
-    session_scratch_release: 'Scratch release',
-    engine_runtime_prune: 'Engine program copies',
-};
-const JOB_STATES = {
-    done: '{job}: done',
-    pending: '{job}: in progress',
-    running: '{job}: running',
-    failed: '{job}: failed',
-    never: '{job}: not run yet',
-    unsupported: '{job}: not supported on this system',
-    unavailable: '{job}: unknown, its record could not be read',
-};
-
-function engineLine(fact, now) {
-    const head = fmt('Removed by engine retention');
-    if (fact.state === 'none') return `${head} · ${fmt('no pass yet')}`;
-    if (fact.state === 'unsupported') return `${head} · ${fmt('last pass unknown: this engine does not report it')}`;
-    if (!['completed', 'held', 'truncated', 'failed'].includes(fact.state)) return `${head} · ${fmt('last pass unknown: the engine is not answering')}`;
-    const when = whenLabel(fact.at, now);
-    // The state says how the pass ended; a hold is said even when it held no folder (a namespace or an anchor set).
-    const parts = [head, fact.state === 'failed' ? fmt('last pass {when} failed', { when })
-        : fact.state === 'truncated' ? fmt('last pass {when} stopped early', { when })
-            : fact.state === 'held' && !(fact.held > 0) ? fmt('last pass {when} held', { when }) : fmt('last pass {when}', { when })];
-    if (isSize(fact.freed_bytes)) parts.push(fmt('{size} freed', { size: formatBytes(fact.freed_bytes) }));
-    if (fact.held > 0) {
-        parts.push(fact.held_since ? fmt('holding {n} folders since {when}', { n: number(fact.held), when: whenLabel(fact.held_since, now) })
-            : fmt('holding {n} folders', { n: number(fact.held) }));
-    }
-    if (fact.errors > 0) parts.push(plural(fact.errors, '{n} error', '{count} errors'));
-    return parts.join(' · ');
-}
-
-/** This place's own compression plane (task evidence, reviewer seat homes, closed log segments), never one total
- *  under two places: what it compressed, what that saved where reported, and an unfinished pass said as such. */
-function compressionLine(fact, job) {
-    const files = plural(fact.compressed, '{n} file compressed', '{count} files compressed');
-    const line = isSize(fact.saved_bytes) ? fmt('{job}: {files}, {size} saved', { job, files, size: formatBytes(fact.saved_bytes) })
-        : fmt('{job}: {files}', { job, files });
-    return fact.state === 'pending' ? fmt('{line}, in progress', { line }) : line;
-}
-
-function jobPhrase(fact, now) {
-    const job = fmt(JOB_WORDS[fact.id] || String(fact.id));
-    if (fact.last_error) {
-        return fmt('{job}: stopped by an error ({error}, {when})', { job, error: fact.last_error.class, when: whenLabel(fact.last_error.at, now) });
-    }
-    const compressing = fact.id === 'record_compression' && fact.state !== 'unsupported' && fact.compressed > 0;
-    if (Array.isArray(fact.holds) || isSize(fact.released)) {  // a pass's report: what it released, what it holds and why
-        // A count only from a pass that keeps one: a job that holds without counting what it released says none, never 0.
-        // An unfinished compression pass that has compressed nothing in this place yet is still said as in progress.
-        const head = compressing ? compressionLine(fact, job)
-            : fact.id === 'record_compression' && fact.state === 'pending' ? fmt(JOB_STATES.pending, { job })
-                : fact.at ? fmt('{job}: last change {when}', { job, when: whenLabel(fact.at, now) }) : job;
-        const parts = [head,
-            isSize(fact.released) ? plural(fact.released, '{n} released', '{count} released') : '',
-            holdsPhrase(fact, now), fact.errors > 0 ? plural(fact.errors, '{n} error', '{count} errors') : ''];
-        return parts.filter(Boolean).join(' · ');
-    }
-    if (compressing) return compressionLine(fact, job);
-    return fmt(JOB_STATES[fact.state] || '{job}: {state}', { job, state: String(fact.state || '') });
-}
-
-/** One place's removers as one line ('' when nothing removes it). */
-export function removerLine(removers, now = new Date()) {
-    const facts = Array.isArray(removers) ? removers.filter((fact) => fact && fact.id) : [];
-    return facts.map((fact) => (fact.id === 'engine' ? engineLine(fact, now) : jobPhrase(fact, now))).join(' · ');
-}
 
 function engineSplit(place) {
     const part = (name) => place.parts.find((row) => row.name === name)?.bytes || 0;
@@ -581,7 +505,9 @@ export function initStorage({ state, mount } = {}) {
 
     function schedule() {
         stopPolling();
-        if (!disposed && working() && onScreen()) timer = setTimeout(refresh, POLL_MS);
+        if (disposed || !onScreen()) return;
+        if (working()) timer = setTimeout(refresh, POLL_MS);
+        else if (removersRunning(response?.removers)) timer = setTimeout(refresh, WATCH_MS);
     }
 
     /** A read that names the count it holds gets no `count`: the held one stays. */

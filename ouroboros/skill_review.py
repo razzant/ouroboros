@@ -61,7 +61,7 @@ class SkillReviewOutcome:
     reviewer_models: List[str] = field(default_factory=list)
     content_hash: str = ""
     prompt_chars: int = 0
-    cost_usd: Optional[float] = None
+    total_usd: Optional[float] = None  # the wave's complete bill; None while any part is unknown
     raw_result: str = ""
     raw_actor_records: List[Dict[str, Any]] = field(default_factory=list)
     advisory_result: Dict[str, Any] = field(default_factory=dict)
@@ -94,6 +94,9 @@ class SkillReviewOutcome:
     total_tokens: Optional[int] = None
     progress: Dict[str, Any] = field(default_factory=dict)
     settlement: Any = field(default=None, repr=False, compare=False)  # originating worker only
+    continuation_unavailable: List[Dict[str, Any]] = field(default_factory=list)
+    # A continuation job's own successor operations (``None``: a whole wave); its job names only their executors.
+    own_operations: Optional[List[str]] = None
 
 
 def _apply_auto_grant_outcome(outcome: SkillReviewOutcome, skill: Any, auto_grant: Any) -> None:
@@ -138,7 +141,7 @@ def _run_deterministic_preflight(
         # the way a genuine payload gate failure (below) deliberately does.
         return SkillReviewOutcome(
             skill_name=skill.name,
-            status=STATUS_PENDING, cost_usd=0.0, total_tokens=0,
+            status=STATUS_PENDING, total_usd=0.0, total_tokens=0,
             content_hash=content_hash,
             error=(
                 "deterministic preflight infrastructure failure "
@@ -163,7 +166,7 @@ def _run_deterministic_preflight(
     # still records exactly why, just like the other PENDING review-time failures.
     outcome = SkillReviewOutcome(
         skill_name=skill.name,
-        status=STATUS_PENDING, cost_usd=0.0, total_tokens=0,
+        status=STATUS_PENDING, total_usd=0.0, total_tokens=0,
         findings=findings,
         reviewer_models=["deterministic_preflight"],
         content_hash=content_hash,
@@ -231,7 +234,7 @@ def plugin_api_admission_refusal_outcome(skill: Any, drive_root: pathlib.Path, *
     live_pass = bool(live is not None and not live.is_stale_for(content_hash) and review_status_grandfatherable(live.status))
     outcome = SkillReviewOutcome(
         skill_name=skill.name, status=STATUS_PENDING, findings=findings, reviewer_models=["plugin_api_admission"],
-        content_hash=content_hash, cost_usd=0.0, total_tokens=0,
+        content_hash=content_hash, total_usd=0.0, total_tokens=0,
         error="new review PASS refused (PluginAPI 2.0 admission): " + admission_error + (
             "; the existing hash-bound PASS for these bytes is preserved (grandfather) and nothing was persisted"
             if live_pass else ""))
@@ -260,7 +263,7 @@ def _admission_gate(skill: Any, drive_root: pathlib.Path, content_hash: str, per
 
 def unsent_review_outcome(skill_name: str, error: str, *, content_hash: str = "", code: str = "") -> SkillReviewOutcome:
     return SkillReviewOutcome(skill_name=skill_name, status=STATUS_PENDING, content_hash=content_hash, error=error,
-                              dispatch_refusal_code=code, cost_usd=0.0, total_tokens=0)
+                              dispatch_refusal_code=code, total_usd=0.0, total_tokens=0)
 
 
 def _compose(ctx: Any, reviewers: Any, reason: str) -> Tuple[Any, List[str], str]:
@@ -314,9 +317,10 @@ def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, re
     if refusal.get("kind") == "review_cycles_exhausted":
         refusal_code = "LEGACY_BLOCKED"
     prompt_chars = result.get("prompt_chars") or max((seat["brief_chars"] for seat in seats), default=0)
+    continued = (result.get("continuation") or {}).get("continued")
     return SkillReviewOutcome(
         skill_name=skill.name, status=status, findings=findings, reviewer_models=reviewer_models(result),
-        content_hash=subject.tree_sha, prompt_chars=prompt_chars, cost_usd=progress.get("cost_usd"), progress=progress,
+        content_hash=subject.tree_sha, prompt_chars=prompt_chars, total_usd=progress.get("total_usd"), progress=progress,
         total_tokens=progress.get("total_tokens"), raw_actor_records=legacy_actor_records(result), error=error,
         single_reviewer_no_diversity=int((result.get("panel") or {}).get("seats") or 0) < 2,
         paid=bool(result.get("paid", not result.get("reused") and not refusal)), record_id=str(result.get("record_id") or ""),
@@ -325,7 +329,9 @@ def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, re
         dispatch_refusal_code=refusal_code, dispatch_refusal_settings=settings_page, settlement=result.get("settlement"),
         panel=dict(result.get("panel") or {}), seats=seats,
         governance=dict(delivery.get("governance") or {}),
-        continuable_seats=list(result.get("continuable_seats") or []))
+        continuable_seats=list(result.get("continuable_seats") or []),
+        continuation_unavailable=list(result.get("continuation_unavailable") or []),
+        own_operations=None if continued is None else sorted({str(row.get("operation_id") or "") for row in continued} - {""}))
 
 
 def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebuttal: str = "",
@@ -445,6 +451,7 @@ def project_settled_skill_review(ctx, skill, drive_root, record, pending, job_id
     outcome = _outcome_from_result(skill, SimpleNamespace(tree_sha=digest, delivery=delivery), result,
                                    rebuttal_sha=pending.rebuttal_sha256, usage_root=skill_review_usage_root(ctx, drive_root),
                                    custody_root=ledger_root(ctx))
+    outcome.own_operations = pending.own_operations  # the record carries every answer; the job keeps its own operations
     owner = copy(ctx)
     owner._skill_review_lifecycle_guard, owner._skill_review_lifecycle_job_id = True, job_id
     _persist_projection(owner, skill, drive_root, outcome)
@@ -495,8 +502,10 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
         frozen = skill_subject(ctx, skill, content_hash, drive_root=binding.state_drive_root,
                                governance_root=serving_repo_dir_for(ctx))
     except ContinuationRefused as exc:  # refused before any choice (the offer names the next one), or recorded unsent
-        return unsent_review_outcome(skill_name, f"{exc}. {exc.consequence()} continuable_seats: {json.dumps(exc.offers, sort_keys=True)}",
-                        content_hash=content_hash, code="TOOL_ERROR" if exc.recorded else "TOOL_ARG_ERROR")
+        outcome = unsent_review_outcome(skill_name, f"{exc}. {exc.consequence()} continuable_seats: {json.dumps(exc.offers, sort_keys=True)}",
+                                        content_hash=content_hash, code="TOOL_ERROR" if exc.recorded else "TOOL_ARG_ERROR")
+        outcome.continuable_seats, outcome.continuation_unavailable = exc.offers, exc.unavailable
+        return outcome
     except (ValueError, LookupError, OSError, ReviewChangeArgumentError) as exc:
         # Collection can fail after a successor was sent. Its usage awaits the receipt.
         return SkillReviewOutcome(skill_name=skill_name, status=STATUS_PENDING, content_hash=content_hash,
@@ -611,7 +620,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
     else:
         result = review_result(record, reused=True)
     progress = skill_result_usage(skill_review_usage_root(ctx, binding.state_drive_root), name, result, custody_root=ledger_root(ctx))
-    usd = progress.get("cost_usd")
+    usd = progress.get("total_usd")
     result.update(total_tokens=progress.get("total_tokens"), wave_cost={"usd": progress.get("priced_usd") if usd is None else usd, "unknown": usd is None},
                   skill_review_reference={"record_id": record_id, "content_hash": digest,
                                           **({"job_id": job_id} if job_id else {})})
@@ -679,7 +688,7 @@ def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome:
         state = SkillReviewState(
             status=outcome.status, content_hash=outcome.content_hash, findings=list(outcome.findings),
             reviewer_models=list(outcome.reviewer_models), timestamp=utc_now_iso(), prompt_chars=outcome.prompt_chars,
-            cost_usd=outcome.cost_usd, total_tokens=outcome.total_tokens, raw_result="", raw_actor_records=list(outcome.raw_actor_records),
+            cost_usd=outcome.total_usd, total_tokens=outcome.total_tokens, raw_result="", raw_actor_records=list(outcome.raw_actor_records),
             review_profile=outcome.review_profile, panel=dict(outcome.panel), record_id=outcome.record_id,
             governance=dict(outcome.governance), seats=list(outcome.seats))
         try:

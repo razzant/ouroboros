@@ -38,6 +38,7 @@ ORIGIN_VERSION = 10
 CHAT_VERSION = 11
 WORKSPACE_VERSION = 13
 CUSTODY_START_VERSION = 14
+LEGACY_PLAN_READER_VERSION = 16
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -50,15 +51,19 @@ TASK_COLUMNS = {
     "origin": "TEXT",
     # The chat the task was admitted in, as the room rule reads it (``admitted_chat``), "" for none.
     "chat_id": "TEXT",
+    "legacy_plan_reader": "INTEGER",
 }
-SELECTION_COLUMNS = ("list_stable", "origin", "chat_id")  # selection, discovery and room facts no control reader needs
+SELECTION_COLUMNS = ("list_stable", "origin", "chat_id", "legacy_plan_reader")  # no control reader needs these facts
 CUSTODY_COLUMNS = {
     "root_task_id": "TEXT", "billing_group_id": "TEXT", "output_unread": "INTEGER",
     "payload_held": "INTEGER", "facts_derived": "INTEGER", "write_seq": "INTEGER NOT NULL DEFAULT 0",
     "registration_workspace": "TEXT",
 }
 # An older body's INDEXED BY probes name this predicate on a shared store: a later column keeps its own index.
-OWN_UNDERIVED = {"origin": "tasks_underived_origin", "chat_id": "tasks_underived_chat"}
+OWN_UNDERIVED = {"origin": "tasks_underived_origin", "chat_id": "tasks_underived_chat",
+                "legacy_plan_reader": "tasks_underived_legacy_plan_reader"}
+LEGACY_PLAN_READERS_INDEX = ("CREATE INDEX IF NOT EXISTS tasks_legacy_plan_readers ON tasks(task_id) "
+                             "WHERE legacy_plan_reader=1")
 TASK_UNDERIVED = " OR ".join(f"{name} IS NULL" for name in (*TASK_COLUMNS, "root_task_id") if name not in OWN_UNDERIVED)
 CUSTODY_UNDERIVED = "facts_derived IS NULL"
 CUSTODY_WORKSPACE_UNDERIVED = "registration_workspace IS NULL"
@@ -131,6 +136,7 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS tasks_underived_root ON tasks(task_id) WHERE root_task_id IS NULL",
     "CREATE INDEX IF NOT EXISTS tasks_origin ON tasks(origin) WHERE origin<>''",
     *(f"CREATE INDEX IF NOT EXISTS {index} ON tasks(task_id) WHERE {name} IS NULL" for name, index in OWN_UNDERIVED.items()),
+    LEGACY_PLAN_READERS_INDEX,
     "CREATE INDEX IF NOT EXISTS tasks_owner_pause ON tasks(owner_pause_state, task_id) WHERE owner_pause_state<>''",
     "CREATE INDEX IF NOT EXISTS tasks_budget_pause ON tasks(budget_pause_state, task_id) WHERE budget_pause_state<>''",
     "CREATE INDEX IF NOT EXISTS tasks_phase ON tasks(post_task_synthesis, task_id) WHERE post_task_synthesis<>''",
@@ -176,6 +182,12 @@ def upgrade(txn, held: int, target: int) -> None:
         txn.conn.execute(CUSTODY_START_INDEX)  # the existing STARTED fact needs no backfill
         for sql in (CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS):
             txn.conn.execute(sql)
+    if held < LEGACY_PLAN_READER_VERSION <= target and not any(held < version <= target for version in VERSIONS):
+        if not any(row["name"] == "legacy_plan_reader" for row in txn.conn.execute("PRAGMA table_info(tasks)")):
+            txn.conn.execute("ALTER TABLE tasks ADD COLUMN legacy_plan_reader INTEGER")
+        txn.conn.execute("CREATE INDEX IF NOT EXISTS tasks_underived_legacy_plan_reader ON tasks(task_id) "
+                         "WHERE legacy_plan_reader IS NULL")
+        txn.conn.execute(LEGACY_PLAN_READERS_INDEX)
 
 
 def _upgrade_projections(txn) -> None:
@@ -299,6 +311,7 @@ def admitted_chat(value: Any) -> str:
 
 def task_columns(document: dict) -> dict:
     from ouroboros.dialogue_store import origin_key
+    from ouroboros.task_results import PLAN_REVIEW_STATE_KEY, _TRULY_TERMINAL_STATUSES
     from ouroboros.task_status import stored_list_order_is_final
 
     fence = document.get("owner_pause") or {}
@@ -306,17 +319,26 @@ def task_columns(document: dict) -> dict:
     pause = pause if isinstance(pause, dict) else {}
     checkpoint = document.get("root_phase_checkpoint")
     wait = document.get("owner_wait")
+    terminal = str(document.get("status") or "") in _TRULY_TERMINAL_STATUSES
+    ext_state = (pause.get("external_custody") or {}).get("state") if isinstance(pause.get("external_custody"), dict) else ""
+    pause_state = "" if terminal and ext_state not in COLD_CUSTODY_STATES else str(pause.get("state") or "")
+    pause_facts = {k: v for k, v in pause.items() if k != "park_task"} if terminal and "park_task" in pause else pause
     try:
         attempt = int(pause.get("task_attempt") or 0)
     except (TypeError, ValueError, OverflowError):
         attempt = 0  # the exact malformed value remains in budget_pause_facts
+    # A discovery superset: only the packer's exact wave/receipt reader decides settlement.
+    state = document.get(PLAN_REVIEW_STATE_KEY)
+    waves = state.get("waves") if isinstance(state, dict) else None
+    legacy_reader = int(terminal and bool(waves) and (not isinstance(waves, list) or
+                        any(isinstance(wave, dict) and not wave.get("closed") for wave in waves)))
     return {
         "root_task_id": lineage_root(document),
         "owner_pause_state": str(fence.get("state") or "") if isinstance(fence, dict) else "",
         "owner_pause_fence_id": str(fence.get("fence_id") or "") if isinstance(fence, dict) else "",
         "owner_pause_facts": machine_json(fence),
-        "budget_pause_state": str(pause.get("state") or ""), "budget_pause_attempt": attempt,
-        "budget_pause_facts": machine_json(pause),
+        "budget_pause_state": pause_state, "budget_pause_attempt": attempt,
+        "budget_pause_facts": machine_json(pause_facts),
         "post_task_synthesis": str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else "",
         "owner_wait_state": str(wait.get("state") or "") if isinstance(wait, dict) else "",
         "owner_wait_reason": str(wait.get("reason") or "") if isinstance(wait, dict) else "",
@@ -324,7 +346,25 @@ def task_columns(document: dict) -> dict:
         "list_stable": int(stored_list_order_is_final(document)),
         "origin": origin_key(document.get("origin_message_ref")),
         "chat_id": admitted_chat(document.get("chat_id")),
+        "legacy_plan_reader": legacy_reader,
     }
+
+
+def legacy_plan_reader_backfill(txn) -> tuple[bool, set[str]]:
+    """Whether bounded derivation still owes a row; exact named damage needs only its manifests kept."""
+    if int(txn.meta("schema_version") or 1) < LEGACY_PLAN_READER_VERSION:
+        return True, set()
+    job = txn.meta("job:" + JOB)
+    known = {key: row["stamp"] for (scope, key), row in _named_damage(job if isinstance(job, dict) else {}).items()
+             if scope == "tasks"}
+    rows = txn.conn.execute("SELECT task_id,write_seq FROM tasks INDEXED BY tasks_underived_legacy_plan_reader "
+                            "WHERE legacy_plan_reader IS NULL LIMIT ?", (len(known) + 1,))
+    damaged = set()
+    for task, stamp in rows:
+        if known.get(task) != stamp:
+            return True, damaged
+        damaged.add(task)
+    return False, damaged
 
 
 def custody_columns(facts: dict) -> dict:
@@ -640,9 +680,16 @@ def pausing_envelopes(root):
                                 "WHERE budget_pause_state<>'' AND budget_pause_state='pausing' AND control_valid=1")
         saved = {}
         for task_id, facts in rows:
-            pause = json.loads(facts)
-            task = pause.get("park_task") or {}
-            if pause.get("source_ref") and task.get("id") == task_id and task.get("_is_direct_chat"):
+            try:
+                pause = json.loads(facts)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(pause, dict) or not pause.get("source_ref"):
+                continue
+            body, fault = own_document(task_id, txn.body_text(task_id))
+            sibling = body.get("park_task") if not fault and isinstance(body, dict) else None
+            task = sibling if isinstance(sibling, dict) and sibling else pause.get("park_task")
+            if isinstance(task, dict) and task.get("id") == task_id and task.get("_is_direct_chat"):
                 saved[task_id] = task
     return saved
 
@@ -685,7 +732,7 @@ def hot_facts_due(root: Any, row: dict, child: bool) -> bool:
 
     with store.open_store(root, write=False) as txn:
         schema = txn.meta("schema_version")
-        if schema is not None and int(schema) < VERSIONS[-1]:
+        if schema is not None and int(schema) < LEGACY_PLAN_READER_VERSION:
             return True
         if row.get("state") != "failed":
             return not _settled(txn, {})

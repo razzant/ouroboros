@@ -10,6 +10,8 @@ import {
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
+import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
@@ -32,13 +34,16 @@ function skill(overrides = {}) {
 
 test('one head: the name opens the detail sheet, marks stay beside it, the who line names the source', () => {
     const html = renderInstalledSkillCard(row('weather'));
-    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weathe<\/span><span class="skills-card-name-end"><span data-i18n-authored>r<\/span><span class="skills-card-name-more" aria-hidden="true">›<\/span><\/span><\/button>/);
+    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weathe<\/span><span class="ui-door-end"><span data-i18n-authored>r<\/span><span class="ui-door-sign" aria-hidden="true"><svg [^>]*>[^]*?<\/svg><\/span><\/span><\/button>/);
     assert.match(html, /data-official-mark[^>]*>[\s\S]*?Official<\/button>/, 'Official comes from the install record');
     assert.match(installedWhoHtml(row('weather')), /^Ouroboros · v0\.3\.1 · installed .* by Ouroboros$/);
     assert.match(installedWhoHtml(row('telegram')), /^Built in · v1\.3\.0 · came with Ouroboros /);
     assert.match(installedWhoHtml(row('zoom_meeting')), /^Made here · v0\.1\.0 · made here /);
     assert.equal((renderInstalledSkillCard(row('telegram')).match(/data-official-mark/g) || []).length, 1, 'built-in release carries one Official mark');
-    assert.doesNotMatch(html, / title="/, 'no explanation lives in a hover title');
+    // No explanation lives in a hover title: a tooltip only repeats a control's own name (its More's, owner decision
+    // 27.11.2026), so an explanation in a title still fails here.
+    const titles = [...html.matchAll(/<[^>]*\btitle="([^"]*)"[^>]*>/g)].filter(([tag, title]) => !tag.includes(`aria-label="${title}"`));
+    assert.deepEqual(titles.map(([, title]) => title), [], 'no explanation lives in a hover title');
 });
 
 test('Details lists each placed control in the Details row layout with a polarity-true Hide/Show', () => {
@@ -85,7 +90,9 @@ test('each attention tray is one sentence with its own actions, visible without 
     assert.match(problems, /Installed, but it doesn’t run and gets no keys until you decide\./);
     assert.match(problems, />Read findings</);
     assert.match(problems, /data-skill-action="repair"[^>]*>Ask Ouroboros to fix</);
-    assert.match(problems, /skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg[^>]*stroke="currentColor"/);
+    // Skip review keeps its warning beside its words: exactly the set's warning, as rendered.
+    const skip = problems.match(/skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg [^>]*>(.*?)<\/svg><\/span>Skip review</);
+    assert.equal(skip?.[1], FLUENT['warning-20-filled']);
 
     const reviewing = traysOf(renderInstalledSkillCard(row('whoop-health')));
     assert.match(reviewing, /Ouroboros reviews it before it runs or gets your keys\./);
@@ -98,13 +105,13 @@ test('each attention tray is one sentence with its own actions, visible without 
 
 test('a queued or polled skill review shows only the matching active job’s measured progress', () => {
     const current = { lifecycle_status: 'running', job_id: 'job', content_hash: 'v2', started_at: new Date().toISOString(),
-        progress: { rounds: 37, total_tokens: 12345, cost_usd: null } };
+        progress: { rounds: 37, total_tokens: 12345, total_usd: null } };
     const reviewing = skill({ content_hash: 'v2', lifecycle_kind: 'review', lifecycle_job_id: 'job', lifecycle_pending: true,
         review_status: 'pending', executable_review: false, review_gate: { executable_review: false }, skill_review: { current } });
     const tray = () => traysOf(renderInstalledSkillCard(reviewing));
     assert.ok(tray().includes(`37 rounds · ${(12345).toLocaleString()} tokens · started just now · cost unknown`));
     assert.match(tray(), />Skip review</);
-    current.progress = { rounds: 38, total_tokens: 19000, cost_usd: 0 };
+    current.progress = { rounds: 38, total_tokens: 19000, total_usd: 0 };
     assert.ok(tray().includes(`38 rounds · ${(19000).toLocaleString()} tokens · started just now · $0.00`));
     reviewing.lifecycle_job_id = 'another';
     assert.doesNotMatch(tray(), /38 rounds|19,000 tokens/);
@@ -376,12 +383,18 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
-test('the head\'s first line holds the name, the chip and then the switch and ⋮; purpose and who run under it', () => {
+test('the head\'s first line holds the name, the chip and then the switch and ⋯; purpose and who run under it', () => {
     const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
     const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
     assert.ok(row, 'the purpose follows the first line, outside it');
     const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
+    const card = drawn(html);
+    assert.deepEqual(moreTriggerFaults(card), []);
+    // It opens a menu and is drawn shut, before any use.
+    assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label'),
+        more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')]), [['', 'More actions for demo', 'menu', 'false']]);
     assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
     assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);
@@ -528,7 +541,7 @@ test('skill titles prefer the optional title, then connector label, then canonic
 
 test('a stopped Skills-page reviewer of these bytes is continued by its own action beside a new review', () => {
     // The real projection after a stopped seat (gateway /api/extensions): the job failed without a verdict
-    // and its record's card row offers the seat (skill_review_runner._ledger_history_rows).
+    // and its record's card row offers the seat (skill_review_history.ledger_history_rows).
     const offer = { seat_id: 'review-s', operation_id: 'op-1', run_id: 'run-1', cause: 'Account limit reached' };
     const stopped = (rows) => skill({ review_status: 'pending', review_gate: { executable_review: false }, executable_review: false,
         content_hash: 'h1', skill_review: { current: { lifecycle_status: 'failed', content_hash: 'h1', record_id: 'rl-1',
@@ -745,6 +758,21 @@ test('an unavailable reviewer connection points to its settings only for the sam
     assert.doesNotMatch(remote, /Accounts and keys/);
     s.skill_review.current.content_hash = 'v1';
     assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), />Open Accounts and keys</);
+});
+
+test('an owner action in flight keeps its moving chip over a reviewer refusal for the same files', () => {
+    for (const [code, idle] of [['missing_credential', 'Reviewer needs access'], ['connection_unavailable', 'Reviewer connection unavailable']]) {
+        const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
+            review_gate: { executable_review: false }, skill_review: { current: {
+                lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: code } } });
+        assert.deepEqual(chipOf(renderInstalledSkillCard(s)).slice(1), ['warn', idle]);
+        for (const [kind, label] of [['attest', 'Working…'], ['uninstall', 'Removing…'], ['delete', 'Deleting…']]) {
+            const html = renderInstalledSkillCard({ ...s, lifecycle_pending: true, lifecycle_kind: kind });
+            assert.deepEqual(chipOf(html).slice(1), ['neutral', label], `${kind} over ${code}`);
+            assert.match(html, MOVING);
+            assert.match(traysOf(html), /data-skill-action="review"[^>]*>Try again</);  // its next step once the action ends
+        }
+    }
 });
 
 test('a live worker with a missed heartbeat still polls and opens Details', () => {

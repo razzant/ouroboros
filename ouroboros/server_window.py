@@ -75,7 +75,7 @@ def wanted_ids(model: str) -> set:
     """The saved route spelling (``openai-compatible::name``) and the bare id a server lists."""
     from ouroboros.provider_models import parse_model_route
 
-    return {str(model), parse_model_route(model).model}
+    return {str(model), parse_model_route(model, use_local=False).model}
 
 
 def _same_model(name: Any, wanted: set) -> bool:
@@ -93,6 +93,32 @@ def _llama_props(payload: Any, wanted: set) -> int:
     if alias and not _same_model(alias, wanted):
         return 0
     return _positive(_dig(payload, ("default_generation_settings", "n_ctx")))
+
+
+def props_tools(payload: Any, wanted: set) -> Tuple[Optional[bool], str]:
+    """``(tools, identity)``: what llama.cpp's own ``GET /props`` states of this model's chat template and tools.
+    ``tools``: ``False`` when ``chat_template_caps`` holds ``supports_tools`` and ``supports_tool_calls`` both a real
+    ``false``, ``True`` for any other pair of real booleans, ``None`` (unknown) else; ``identity``: a digest of the
+    alias, the served file and the build, so another file or build under one name is another statement; ``""`` for a
+    document about another model (another or an empty alias: a router's root, a reused port).
+
+    Structural marks, never a build number: the map carries ``supports_object_arguments`` (builds after the generic
+    tool fallback, which put the catalogue in the prompt itself, was removed), and the document names no separate
+    ``chat_template_tool_use`` (an older getter reported the default template while a request with tools could take
+    that variant). Never a ``/v1/models`` listing: llama.cpp lists every model as ``["completion"]``."""
+    import hashlib
+    import json
+
+    if not isinstance(payload, dict) or not _same_model(payload.get("model_alias"), wanted):
+        return None, ""
+    identity = hashlib.sha256(json.dumps([payload.get(key) for key in ("model_alias", "model_path", "build_info")],
+                                         default=str).encode()).hexdigest()[:16]
+    caps = payload.get("chat_template_caps") if isinstance(payload.get("chat_template_caps"), dict) else {}
+    pair = caps.get("supports_tools"), caps.get("supports_tool_calls")
+    if (not isinstance(caps.get("supports_object_arguments"), bool) or "chat_template_tool_use" in payload
+            or not all(isinstance(value, bool) for value in pair)):
+        return None, identity
+    return any(pair), identity
 
 
 def _lmstudio_v0(payload: Any, wanted: set) -> int:
@@ -298,9 +324,129 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         return 0, ""
 
 
-def ollama_server_ready(target: dict, client: Any) -> Optional[bool]:
-    """Fresh recovery evidence; None means a known native address no longer answers as Ollama: another
-    program replaced it, or nothing names it and the next send states the hold."""
+def owned_local_server_ready(*, timeout: float) -> bool:
+    """One bodyless observation of the model the owned lane would actually select."""
+    import time
+
+    import httpx
+
+    from ouroboros.local_model import get_manager, local_dispatch_port
+    from ouroboros.local_model_server import LOCAL_WIRE_API_KEY, LOCAL_WIRE_MODEL, MEASURE_CHAT_PATH
+    from ouroboros.model_concurrency import built_in_route
+
+    until = time.monotonic() + timeout
+    port, manager = local_dispatch_port(), get_manager()
+    binding = manager.serving_context_evidence(bind_endpoint=True)
+    pid = binding.get("process_id")
+    remaining = until - time.monotonic()
+    if (binding.get("confirmed") is not True or binding.get("port") != port
+            or type(pid) is not int or pid <= 0 or remaining <= 0):
+        return False  # Do not contact an address this launch is not known to hold.
+    endpoint = server_root(built_in_route(port)["base_url"]) + MEASURE_CHAT_PATH
+    with httpx.Client(trust_env=False, timeout=remaining, follow_redirects=False) as client:
+        response = client.get(endpoint, headers={"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"})
+        if response.status_code != 200:
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+    return (isinstance(payload, dict) and type(payload.get("process_id")) is int
+            and payload["process_id"] == pid and payload.get("model") == LOCAL_WIRE_MODEL
+            and payload.get("chat_readiness") == "ready"
+            and local_dispatch_port() == port
+            and binding == manager.serving_context_evidence(bind_endpoint=True)
+            and time.monotonic() < until)
+
+
+def compatible_local_server_ready(target: dict, client: Any, *, until: float) -> str:
+    """Use documented program identity AND the selected model, not an opaque catalog or proxy response."""
+    import time
+
+    import httpx
+
+    from ouroboros.llm_ollama import _url
+
+    headers = dict(target.get("default_headers") or {})
+    if key := target.get("api_key"):
+        headers["Authorization"] = f"Bearer {key}"
+    model = target["resolved_model"]
+
+    def read(method, path):
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return None
+        return client.request(method, _url(target, path), headers=headers, timeout=remaining)
+
+    # The OpenAI-compatible client composes every request path from the configured base URL: its chat goes to
+    # ``<base>/chat/completions``. A server whose OpenAI-compatible API lives under its own ``/v1`` prefix
+    # (LM Studio) is this lane's target only when the configured base carries that prefix; without it the
+    # client's chat would leave the server's OpenAI-compatible route, so the server's own native document
+    # cannot establish readiness. The path is read from the configuration, never probed.
+    base_path = httpx.URL(str(target["base_url"]).strip()).raw_path.partition(b"?")[0].rstrip(b"/")
+
+    for program, path, shaped in PROGRAM_DOCUMENTS:
+        response = read("GET", path)
+        if response is None:
+            return ""
+        if response.status_code != 200:
+            continue
+        try:
+            payload = response.json()
+        except ValueError:
+            continue
+        if not shaped(payload):
+            continue
+        if program == "llama.cpp":
+            # b12421: /props names the program and loaded alias but not generation mode.
+            # /v1/models unconditionally adds completion; the default text modality
+            # is explicitly not positive capability evidence (vendor server README).
+            return ""
+        # LM Studio's REST v0 type belongs to the loaded model, not the server.
+        if not base_path.endswith(b"/v1"):
+            # The client would send its chat where this server does not serve one.
+            return ""
+        if any(row["id"] == model and row["state"] == "loaded" and row.get("type") in ("llm", "vlm")
+               for row in payload["data"]):
+            return program
+        return ""  # A recognized server is not reclassified through another program's probes.
+
+    if not base_path.endswith(b"/v1"):
+        return ""
+    response = read("GET", "/v1/models")
+    if response is None or response.status_code != 200:
+        return ""
+    try:
+        catalog = response.json()
+    except ValueError:
+        return ""
+    rows = catalog.get("data") if isinstance(catalog, dict) and catalog.get("object") == "list" else None
+    if not isinstance(rows, list) or not any(
+        isinstance(row, dict) and row.get("object") == "model" and row.get("owned_by") == "vllm"
+        and row.get("id") == model and isinstance(row.get("root"), str) and row["root"].strip()
+        and type(row.get("max_model_len")) is int and row["max_model_len"] > 0
+        for row in rows
+    ):
+        return ""
+
+    # vLLM v0.33.0 render-only also lists base models and returns 200 from /health.
+    # Only the generate router accepts POST at the Chat Completions path.
+    health = read("GET", "/health")
+    if health is None or health.status_code != 200:
+        return ""
+    chat = read("HEAD", "/v1/chat/completions")
+    if (chat is not None and chat.status_code == 405
+            and "POST" in (method.strip() for method in chat.headers.get("Allow", "").split(","))
+            and time.monotonic() < until):
+        return "vLLM"
+    return ""
+
+
+def ollama_server_ready(target: dict, client: Any, *, unnamed_on_absence: bool = False) -> Optional[bool]:
+    """Fresh native recovery evidence; no recognized version on an unclassified address can leave it unnamed.
+
+    On a known address the hold or confirmed replacement retains its own verdict; a named Ollama that could
+    not serve the selected model is always False and cannot be supplied by a different document."""
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.llm_ollama import OllamaProgramChanged, _current_version, _discoverable, _drive, _url
 
@@ -317,13 +463,18 @@ def ollama_server_ready(target: dict, client: Any) -> Optional[bool]:
 
     try:
         if not _drive(_current_version(target), read):
-            return False
+            return None if unnamed_on_absence else False
     except (OllamaProgramChanged, UnidentifiedRouteWithheld):
         return None
     except OllamaRouteUnsettledError:
         return False
     response = read("POST", "/api/show", {"model": target["resolved_model"]})
-    shown = response.json() if response.status_code == 200 else None
+    return ollama_chat_model(response.json() if response.status_code == 200 else None)
+
+
+def ollama_chat_model(shown: Any) -> bool:
+    """Whether Ollama's own ``/api/show`` answer is about a chat model of this server: no cloud proxy
+    (``remote_host``/``remote_model``), the architecture its own file states (``model_info``) and ``completion``."""
     if not isinstance(shown, dict) or shown.get("remote_model") or shown.get("remote_host"):
         return False
     architecture = _dig(shown, ("model_info", "general.architecture"))
@@ -396,7 +547,8 @@ def _ollama_window_target(provider, model, base_url, *, api_key=None, headers=No
     """Use this route's credentials and custom headers, never another connection's."""
     from ouroboros.llm_routing import resolve_target
     from ouroboros.provider_models import parse_model_route
-    target = dict(provider=provider, requested_model=model, resolved_model=parse_model_route(model).model, base_url=base_url)
+    target = dict(provider=provider, requested_model=model, base_url=base_url,
+                  resolved_model=parse_model_route(model, use_local=False).model)
     try:
         resolved = resolve_target(model)
         if resolved.get('provider') == provider and server_root(resolved.get('base_url')) == server_root(base_url):

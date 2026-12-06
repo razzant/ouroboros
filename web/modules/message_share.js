@@ -14,6 +14,7 @@
 import { fmt, fmtInto, tr } from './i18n.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { getMessageActions } from './message_actions.js';
 import { mountChatMarkdown } from './chat_markdown.js';
 import { readAppText, readCardBody } from './chat_cards.js';
@@ -42,13 +43,13 @@ const SHEET_HTML = `
                 <div class="document-reader-meta message-share-lead"></div>
             </div>
             <div class="document-reader-actions">
-                <div class="document-reader-views" role="group" aria-label="Format">
-                    <button type="button" class="btn btn-default" data-share-format="text" aria-pressed="true">Text</button>
-                    <button type="button" class="btn btn-default" data-share-format="card" aria-pressed="false">Card</button>
-                    <button type="button" class="btn btn-default" data-share-format="file" aria-pressed="false">File</button>
+                <div class="document-reader-views ui-segment-group" role="group" aria-label="Format">
+                    <button type="button" class="ui-segment active" data-share-format="text" aria-pressed="true">Text</button>
+                    <button type="button" class="ui-segment" data-share-format="card" aria-pressed="false">Card</button>
+                    <button type="button" class="ui-segment" data-share-format="file" aria-pressed="false">File</button>
                 </div>
             </div>
-            <button type="button" class="btn btn-default document-reader-close" data-share-action="close" aria-label="Close sharing">Close</button>
+            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-share-action="close" aria-label="Close sharing" title="Close sharing">${SHELL_ICONS.close}</button>
         </header>
         <div class="document-reader-body message-share-body scroll-fade-y is-quiet-focus" tabindex="0" role="region" aria-label="What would leave"></div>
         <footer class="message-share-foot">
@@ -532,10 +533,13 @@ export function registerMessageShare({ registry = getMessageActions(), win = glo
         refreshChoice(current);
     }
 
-    /** The source's formats, the one in use pressed; while Telegram prepares a message the preview holds still. */
+    /** The source's formats, the one in use chosen (the strip's .active) and pressed; while Telegram prepares a message
+     *  the preview holds still. */
     function syncFormats(current) {
         for (const node of current.dialog.querySelectorAll('[data-share-format]')) {
-            node.setAttribute('aria-pressed', String(current.mode === 'result' && node.dataset.shareFormat === current.format));
+            const chosen = current.mode === 'result' && node.dataset.shareFormat === current.format;
+            node.classList.toggle('active', chosen);
+            node.setAttribute('aria-pressed', String(chosen));
             node.disabled = Boolean(current.telegram);
         }
     }

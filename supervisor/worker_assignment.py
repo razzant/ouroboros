@@ -37,6 +37,7 @@ def _pool():
 
 
 log = logging.getLogger(__name__)
+_CONVERSATION_ONLY = object()
 
 
 def _direct_actor_still_registered(task_id: str) -> bool:
@@ -672,7 +673,7 @@ def needs_paid_admission(task: Dict[str, Any]) -> bool:
     except Exception:
         log.warning("Route of queued %s unresolved; the money stop holds it", task.get("id"), exc_info=True)
         return True
-    return paid_admission("local" if use_local else provider_for_model(model), None)
+    return paid_admission(provider_for_model(model, use_local=use_local), None)
 
 
 def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
@@ -780,19 +781,9 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
 
 
 def assign_tasks() -> None:
-    """One tick's assignment: warm returns, queue hygiene under Q, my human's returned turns onto the conversation
-    lane's carriers (``_assign_returned_turns``, under a fenced project pool too), then ``dispatch_choice.run_pass``
-    over free capacity (nothing is chosen or read when no worker is idle and no process may start; the machine is
-    read only when chosen work needs a new process), then growth to the demand that pass found, admitted by that
-    pass's reading."""
-    from ouroboros.store_hot_facts import statuses_ahead
-    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
-                                        observed_cancel_axes, write_task_result)
-    from supervisor import queue
-    from supervisor.dispatch_choice import run_pass
-    from supervisor.state import budget_remaining
+    """Grant warm returns, assign returned turns and project work, then reconcile the eligible lanes."""
+    from supervisor.conversation_lane import reconcile_without_project_assignment
     from supervisor.worker_owner_wait import grant_warm_returns
-    from supervisor.conversation_lane import note_returns_waiting, reconcile_under_project_fence, resumes_on_lane
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, reconcile_worker_capacity
 
     # The loop never waits behind an off-loop respawn or generation stop holding the lifecycle
@@ -802,10 +793,30 @@ def assign_tasks() -> None:
         return
     try:
         grant_warm_returns()
-        if _pool()._WORKER_POOL_DISABLED_REASON:
-            reconcile_under_project_fence()
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
+    passed = _assign_before_capacity()
+    if passed is None or not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
+        return
+    try:
+        if passed is _CONVERSATION_ONLY:
+            reconcile_without_project_assignment()
+        else:
+            reconcile_worker_capacity(*passed)
+    finally:
+        _WORKER_LIFECYCLE_LOCK.release()
+
+
+def _assign_before_capacity():
+    """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
+    from ouroboros.store_hot_facts import statuses_ahead
+    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
+                                        observed_cancel_axes, write_task_result)
+    from supervisor import queue
+    from supervisor.conversation_lane import note_returns_waiting, resumes_on_lane
+    from supervisor.dispatch_choice import run_pass
+    from supervisor.state import budget_remaining
+
     _tick_parked_work(queue)  # custody observation may wait on a remote operation
     st = _pool().load_state()  # the state file, and below the money projection, are read outside Q
     # The cancel hygiene's one statuses() SELECT is read here, before Q; rows queued since are read under it.
@@ -815,7 +826,7 @@ def assign_tasks() -> None:
         if not _pool()._drop_cancelled_pending():
             log.error("Task assignment blocked: cancellation authority or custody state is indeterminate")
             queue.persist_queue_snapshot(reason="cancellation_authority_indeterminate")
-            return
+            return None
         _pool()._retry_terminalization_pending_for_assignment(queue)
         from supervisor.task_admission import revalidate_project_holds
         revalidate_project_holds()
@@ -834,12 +845,12 @@ def assign_tasks() -> None:
         fenced = bool(_pool()._WORKER_POOL_DISABLED_REASON)  # the project pool's fence, never the lane's
         if fenced and not any(resumes_on_lane(task) for task in _pool().PENDING):
             note_returns_waiting(0)
-            return
+            return _CONVERSATION_ONLY
     try:  # every loop tick: ride the snapshot; a refusal re-reads exactly, reserve_attempt is the gate
         remaining = budget_remaining(st, strict=True, allow_stale=True)  # this tick refuses at zero
     except Exception:
         log.error("Task assignment blocked: monetary authority unavailable")
-        return
+        return None
     with _queue_lock:
         if remaining <= 0:
             planned = []
@@ -870,7 +881,7 @@ def assign_tasks() -> None:
                 )
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
-                    return
+                    return None
                 from supervisor.restart_retention import returned_before_body
 
                 seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
@@ -982,13 +993,6 @@ def assign_tasks() -> None:
                 _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, role="system", system_type="evolution_notice")
             queue.persist_queue_snapshot(reason="evolution_blocked_light")
 
-    if not _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) or fenced:
-        return  # a fenced project pool assigns only my human's returned turns, and grows nothing
-    passed = run_pass(queue, remaining, unresolved_invalid_id_set)
-    if passed is None:
-        return  # a malformed depth whose terminal could not be written stops this pass, growth included
-    if _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
-        try:
-            reconcile_worker_capacity(*passed)  # the demand, and the pass's reading of the machine
-        finally:
-            _WORKER_LIFECYCLE_LOCK.release()
+    if not _assign_returned_turns(queue, remaining, unresolved_invalid_id_set):
+        return None
+    return _CONVERSATION_ONLY if fenced else run_pass(queue, remaining, unresolved_invalid_id_set)

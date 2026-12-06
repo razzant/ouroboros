@@ -3,8 +3,10 @@
 Extracted from ``ouroboros/tools/delegate.py`` (size gate). The body follows each held run's
 speech (``delegate_feed``) and publishes it here as typed records; an engine without the run's
 journal keeps the timeline window view (``WindowObservations``, ``emit``). A ``delegate_wait``
-wake reads its run's detail once (``tools/delegate._read_run``) and renders its present state
-(``present_payload``); every read the host makes of a run is bounded (``bounded_poll``).
+wake reads its run's detail once (``tools/delegate._read_run``), with its rows' typed facts where
+the engine's catalog announces them (``timeline_facts_request``), and renders its present state
+(``present_payload``) beside what that snapshot reports of tool rows and compactions
+(``observed_activity``); every read the host makes of a run is bounded (``bounded_poll``).
 """
 
 from __future__ import annotations
@@ -13,8 +15,9 @@ import json
 import logging
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.utils import truncate_review_artifact
 
@@ -71,8 +74,194 @@ def _bounded(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# The engine's typed tool and context facts on a timeline row: names, statuses and codes only. A tool row's title,
+# detail, target and error summary may hold commands, search terms, output or credentials: they stay in the row's own
+# timeline view (``timeline_tail``) and are never copied into ``observed_activity`` or its source.
+_TOOL_TYPES = ("tool_call", "tool_result")
+_TOOL_FACTS = (("toolName", "tool"), ("toolStatus", "status"), ("severity", "severity"), ("attemptId", "attempt"))
+_COMPACTION_COMPLETED = "compaction_completed"  # a row's typed contextKind
+_EXTENT_PREFIX = "timeline."  # the engine's typed sentinels: truncated, evidence_incomplete, evidence_unavailable
+_SNAPSHOT = "run_detail_timeline_snapshot"
+_UNREQUESTED = ("not_announced", "catalog_unread")  # ``timeline_facts_request`` outcomes that asked for no facts
+
+
+def _preview(value: Any) -> Any:
+    """A served string under the timeline's shared disclosed bound (``_bounded``); any other value as served."""
+    return truncate_review_artifact(value, _TIMELINE_LABEL_CHARS) if isinstance(value, str) else value
+
+
 def timeline_tail(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
     return _bounded(_rows(detail))
+
+
+def _event_type(row: Dict[str, Any]) -> str:
+    """The row's typed ``harnessEventType``, ``""`` when it has none (absent, null or empty)."""
+    value = row.get("harnessEventType")
+    return value if isinstance(value, str) else ""
+
+
+def _tool_facts(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One tool row's facts (``_TOOL_FACTS``, exit code) exactly as served, None for a row naming no tool. A typed
+    row says call or result (``type``); a row without a type (an older engine's, or one whose type is null or empty)
+    names its tool and severity only, its type, status and code unreported: never read from its title, order,
+    severity or exit code."""
+    event = _event_type(row)
+    if event in _TOOL_TYPES:
+        item: Dict[str, Any] = {"type": event}
+    elif not event and isinstance(row.get("toolName"), str) and row["toolName"]:
+        item = {}
+    else:
+        return None
+    for key, name in _TOOL_FACTS:
+        if isinstance(row.get(key), str) and row[key]:
+            item[name] = row[key]
+    if isinstance(row.get("toolExitCode"), int) and not isinstance(row.get("toolExitCode"), bool):
+        item["exit_code"] = row["toolExitCode"]
+    return item
+
+
+def observed_activity(detail: Dict[str, Any], *, facts: str = "", stage: Optional[Callable[[List[Dict[str, Any]]],
+                      Dict[str, Any]]] = None, shown: int = _TIMELINE_TAIL) -> Dict[str, Any]:
+    """What the one detail read's bounded timeline snapshot reports of the run's tool rows (``_tool_facts``) and
+    completed context compactions (``contextKind``), each row on its own: no call is joined to a result (a use id
+    is not proven unique across an attempt's helper threads), no work success is read from ``ok``, and counts are
+    of rows in THIS snapshot, never distinct items or a lifetime total. Its extent is the engine's own typed
+    ``timeline.*`` sentinel rows found anywhere in it (``extent_markers``); none there is ``not_reported_in_snapshot``.
+
+    Call/result counts need a row with a typed ``harnessEventType``; without one, ``typed_fields`` says why (no
+    rows; the read did not ask, ``facts``: ``not_announced`` or ``catalog_unread``; else not reported in this
+    snapshot). Rows without a type count as ``untyped_tool_rows``. A count absent is unreported, never a zero.
+
+    The last ``shown`` tool rows ride as ``tool_rows``, each served string under the timeline's disclosed bound;
+    when they are not the snapshot's whole exact set (earlier rows, ``tool_rows_omitted``, or a shortened value),
+    ``stage`` keeps that whole set once (``activity_source``) and ``tool_rows_source`` is its address, or says
+    why there is none."""
+    if not isinstance(detail.get("timeline"), list):
+        return {"extent": _SNAPSHOT, "timeline": "absent"}
+    rows = [row for row in _rows(detail) if not str(row.get("type") or "").startswith(_EXTENT_PREFIX)]
+    markers = list(dict.fromkeys(_preview(str(row["type"])) for row in _rows(detail)
+                                 if str(row.get("type") or "").startswith(_EXTENT_PREFIX)))
+    out: Dict[str, Any] = {"extent": _SNAPSHOT, "rows": len(rows),
+                           **({"extent_markers": markers} if markers else {"earlier_rows": "not_reported_in_snapshot"})}
+    tools = [item for item in map(_tool_facts, rows) if item is not None]
+    typed = [item for item in tools if "type" in item]
+    if any(_event_type(row) for row in rows):
+        results = [_preview(item.get("status", "unreported")) for item in typed if item["type"] == "tool_result"]
+        out.update(tool_call_rows=len(typed) - len(results), tool_result_rows=len(results),
+                   result_status_rows=dict(sorted(Counter(results).items())))
+    else:
+        out["typed_fields"] = "no_rows" if not rows else facts if facts in _UNREQUESTED else "not_reported_in_snapshot"
+    if untyped := len(tools) - len(typed):
+        out["untyped_tool_rows"] = untyped
+    view = [{key: _preview(value) for key, value in item.items()} for item in tools[-shown:]] if shown > 0 else []
+    if view:
+        out["tool_rows"] = view
+    if omitted := len(tools) - len(view):
+        out["tool_rows_omitted"] = omitted
+    if omitted or view != tools[len(tools) - len(view):]:
+        out["tool_rows_source"] = _staged(stage, tools)
+    if compactions := sum(row.get("contextKind") == _COMPACTION_COMPLETED for row in rows):
+        out["compaction_completed_rows"] = compactions
+    return out
+
+
+def _staged(stage: Optional[Callable[[List[Dict[str, Any]]], Dict[str, Any]]], tools: List[Dict[str, Any]]) -> Any:
+    if stage is None:
+        return {"state": "not_staged"}
+    try:
+        return stage(tools)
+    except Exception as exc:  # noqa: BLE001 - the wake keeps its counts; the missing source is said, not hidden
+        log.warning("observed activity source was not staged", exc_info=True)
+        return {"state": "unavailable", "reason": type(exc).__name__}
+
+
+def activity_source(ctx: Any, run_id: str, *, view: bool = False) -> Callable[[Any], Dict[str, Any]]:
+    """Where a wake's ``observed_activity`` keeps its snapshot's whole set of tool facts when it shows fewer: the
+    task's actor-readable source store, write-once by digest, in the category an oversized wake spills to
+    (``delegate_supervision._render_wake_payload``). Its address reads with ``read_file``. With ``view`` it keeps
+    instead the read's whole ``observed_activity`` that its result had no room to show (``fit_activity``)."""
+    def stage(body: Any) -> Dict[str, Any]:
+        import pathlib
+
+        from ouroboros import delegate_custody
+        from ouroboros.artifacts import store_actor_source_bytes, task_id_for_artifacts
+
+        held = ({"holds": "this read's whole observed_activity, which its result could not show beside the "
+                 "questions", "observed_activity": body} if view else
+                {"holds": "every tool row of this snapshot, its typed facts as served (no title, detail, target or "
+                 "error text)", "tool_rows": body})
+        data = json.dumps({"run_id": run_id, "extent": _SNAPSHOT, **held}, ensure_ascii=False, indent=2).encode("utf-8")
+        return store_actor_source_bytes(pathlib.Path(getattr(ctx, "drive_root", None) or
+                                                     delegate_custody.custody_root(ctx)),
+                                        task_id_for_artifacts(ctx), category="tool_results",
+                                        source_id=f"delegate-activity-{'view-' if view else ''}{run_id}", data=data,
+                                        extension="json")
+    return stage
+
+
+def fit_activity(payload: Dict[str, Any], whole: Dict[str, Any], compact: Callable[[], Dict[str, Any]], limit: int,
+                 kept: str = "withheld_for_the_questions", *,
+                 source: Optional[Callable[[Any], Dict[str, Any]]] = None) -> None:
+    """Install a read's ``observed_activity`` in the room ``payload`` leaves under ``limit`` after everything already
+    in it, so nothing there (a question above all) yields to it: its whole view, else its counts beside the source
+    of its rows (``compact``: ``shown=0``). Without room for either it is ``{"state": kept}`` saying where it is;
+    given ``source`` (``activity_source(view=True)``), that state also carries where it keeps ``whole`` once (its
+    ``root`` and ``path`` are the ``read_file`` arguments), or why it could not. That state stays even past
+    ``limit``: an oversized wake keeps its exact whole at its own source (``_render_wake_payload``), so an answered
+    read's activity is never dropped."""
+    def fits(view: Dict[str, Any]) -> bool:
+        payload["observed_activity"] = view
+        return len(json.dumps(payload, ensure_ascii=False, indent=2)) <= limit
+
+    if fits(whole) or fits(compact()):
+        return
+    payload["observed_activity"] = {"state": kept, **({"source": {key: value for key, value in _staged(
+        source, whole).items() if key != "read"}} if source is not None else {})}
+
+
+def compact_activity(whole: Dict[str, Any], stage: Optional[Callable[[Any], Dict[str, Any]]]) -> Dict[str, Any]:
+    """``whole``'s counts without its shown rows, equal to ``observed_activity(..., shown=0)`` and made from ``whole``
+    itself: its rows' source when it staged one, else its shown rows (then the snapshot's exact whole set) staged
+    now, so one read stages one set once."""
+    if "tool_rows" not in whole:
+        return dict(whole)
+    out = {key: value for key, value in whole.items() if key not in ("tool_rows", "tool_rows_omitted",
+                                                                     "tool_rows_source")}
+    out["tool_rows_omitted"] = len(whole["tool_rows"]) + int(whole.get("tool_rows_omitted") or 0)
+    out["tool_rows_source"] = whole.get("tool_rows_source") or _staged(stage, whole["tool_rows"])
+    return out
+
+
+# The keys of a wake that carry its run's questions and their answer ids (``_fitted_pending``, the interactions payload).
+ASKED = ("pending_interactions", "interactions_omitted", "interactions_note", "interactions_delivery")
+_IN_WAKE_SOURCE = {"state": "in_full_wake_source"}
+
+
+def fit_spilled_view(view: Dict[str, Any], budget: int, *, last: bool = False) -> None:
+    """Fit the inline view of a wake whose exact whole is at its ``wake_delivery.source``
+    (``delegate_supervision._render_wake_payload``) so the questions its run asked and their answer ids (``ASKED``)
+    come before its activity. A checkpoint's own reason shows under the shared disclosed bound. Over ``budget`` the
+    activity's shown rows yield first (``compact_activity``: its counts stay, its rows at the wake source); with
+    ``last`` (the view's final shape) the activity then yields to the state naming that source, and only then
+    question rows, from the tail and counted (``interactions_omitted``)."""
+    checkpoint = view.get("inspection_checkpoint")
+    if isinstance(checkpoint, dict) and isinstance(checkpoint.get("reason"), str):
+        view["inspection_checkpoint"] = {**checkpoint, "reason": truncate_review_artifact(checkpoint["reason"], 600)}
+
+    def over() -> bool:
+        return len(json.dumps(view, ensure_ascii=False, indent=2)) > budget
+
+    if over() and isinstance(view.get("observed_activity"), dict) and "tool_rows" in view["observed_activity"]:
+        view["observed_activity"] = compact_activity(view["observed_activity"], lambda _rows: dict(_IN_WAKE_SOURCE))
+    if not last:
+        return
+    if over() and "observed_activity" in view:
+        view["observed_activity"] = dict(_IN_WAKE_SOURCE)
+    rows, omitted = list(view.get("pending_interactions") or []), int(view.get("interactions_omitted") or 0)
+    while rows and over():
+        rows.pop()
+        omitted += 1
+        view["pending_interactions"], view["interactions_omitted"] = rows, omitted
 
 
 @dataclass
@@ -219,15 +408,37 @@ def is_transient_git_object_race(exc: Exception) -> bool:
     )
 
 
+def timeline_facts_request(gateway: Any) -> str:
+    """Whether a wake's one detail read asks for its timeline rows' typed facts: ``requested`` where the engine's
+    own catalog announces the run-detail opt-in (``claudexor_observation.timeline_facts_supported``), the catalog its
+    descriptor generation shares with every route question, as this process already read it
+    (``claudexor_metadata.known_operations``); ``not_announced`` for an engine, or a transport such as a linked
+    Ouroboros, without it; ``catalog_unread`` while no read of that catalog has answered here (a cold worker, a remote
+    engine without a descriptor generation). The inspection never reads the catalog itself: without ``requested``
+    the plain read serves exactly as before. Never a probe of the parameter, never a second read of the detail."""
+    from inspect import getattr_static
+
+    from ouroboros.gateways.claudexor_metadata import known_operations
+    from ouroboros.gateways.claudexor_observation import timeline_facts_supported
+
+    if None in (getattr_static(gateway, name, None) for name in ("get_run_with_timeline_facts", "operations")):
+        return "not_announced"
+    operations = known_operations(gateway)
+    if operations is None:
+        return "catalog_unread"
+    return "requested" if timeline_facts_supported(operations) else "not_announced"
+
+
 def bounded_poll(
-    gateway: Any, run_id: str, seconds_left: float, *, strict: bool = False,
+    gateway: Any, run_id: str, seconds_left: float, *, strict: bool = False, timeline_facts: bool = False,
 ) -> Dict[str, Any]:
     """One poll that may not ask for longer than its caller has left (``poll_bound``).
 
     The client's read default is minutes-scale, which is wrong for a read bounded by a
     deadline: started a moment before it, the read could answer a minute after it.
     Strict review polls add a total wall-clock guard; ordinary reads keep the short-poll
-    floor and the phase-local timeout.
+    floor and the phase-local timeout. ``timeline_facts`` (``timeline_facts_request``) is
+    the same read with its rows' typed facts.
 
     A failure PROPAGATES, as the typed refusal the gateway already raised: swallowing it
     once handed the model a completed, uneventful wait nobody waited. One exception,
@@ -239,7 +450,11 @@ def bounded_poll(
 
     def poll(remaining: float) -> Dict[str, Any]:
         bound = poll_bound(remaining, strict=strict)
-        return _strict_poll(gateway, run_id, bound) if strict else gateway.get_run(run_id, timeout_sec=bound)
+        if strict:
+            return _strict_poll(gateway, run_id, bound)
+        if timeline_facts:
+            return gateway.get_run_with_timeline_facts(run_id, timeout_sec=bound)
+        return gateway.get_run(run_id, timeout_sec=bound)
 
     try:
         return poll(seconds_left)
@@ -481,15 +696,23 @@ def present_payload(
     budget: int,
     pending_interactions: Optional[List[Dict[str, Any]]] = None,
     async_questions_only: Optional[bool] = None,
+    facts: str = "",
+    stage: Optional[Callable[[List[Dict[str, Any]]], Dict[str, Any]]] = None,
+    source: Optional[Callable[[Any], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """A live run's present state, as the one read of a ``delegate_wait`` wake found it.
+    """A live run's present state, as the one read of a ``delegate_wait`` wake found it, with what that
+    read's timeline snapshot reports of its tool rows and compactions (``observed_activity``: ``facts``, ``stage``)
+    in the room its other facts leave inside the envelope headroom the question payload keeps (``fit_activity``);
+    when the questions fill that room, the activity's state still says where ``source``
+    (``activity_source(view=True)``) keeps this read's whole view, the wake spilling whole if it must.
 
     ``moved``: its journal went past the wake's cursor, so the run's timeline tail rides
     along (``progress``); otherwise ``no_progress``. A question the model already saw keeps
     riding beside ``waiting_on_user`` (``pending_interactions``, the caller's BOUNDED
     projection), so a nanny that escalated it is re-shown what the run is paused on. It is
-    MEASURED into the payload (``_fitted_pending``): per-field bounds alone left a
-    many-question set at 24k/51k chars against a 15k budget.
+    MEASURED into the payload's whole ``budget`` (``_fitted_pending``), before the activity
+    takes any room: per-field bounds alone left a many-question set at 24k/51k chars against a
+    15k budget.
 
     ``async_questions_only`` is the fact about the WHOLE pending set; omitted, it is judged on
     the full ``detail`` (``claudexor_observation.question_attention``), never on
@@ -524,9 +747,13 @@ def present_payload(
         payload["timeline_tail"] = timeline_tail(detail)
     else:
         payload["reason"] = "non_terminal_and_no_new_session_events_since_cursor"
-    _fitted_pending(payload, list(pending_interactions or []), budget)
     from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.delegate_output import _PAYLOAD_ENVELOPE_HEADROOM
 
+    _fitted_pending(payload, list(pending_interactions or []), budget)
     if isinstance(hold := summary_of(detail).get("peerHold"), dict):
         payload["held_there"] = dict(hold)
+    whole = observed_activity(detail, facts=facts, stage=stage)  # the same read, in the room left
+    fit_activity(payload, whole, lambda: compact_activity(whole, stage), budget - _PAYLOAD_ENVELOPE_HEADROOM,
+                 "withheld_for_room", source=source)
     return payload

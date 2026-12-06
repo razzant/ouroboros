@@ -131,9 +131,43 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
 def triad_fit_note() -> str:
     """What a packet says in place of the full snapshots it dropped to fit the strictest reviewer; the touched paths
     are the packet's own "Changed files" list, not repeated here."""
-    return ("TRIAD FIT NOTE: Full post-change snapshots were omitted because they duplicate the complete staged diff "
-            "and would exceed the strictest configured reviewer's input limit. Every touched path is listed under "
+    return ("TRIAD FIT NOTE: Full post-change snapshots were omitted to fit the strictest configured reviewer's input "
+            "limit, so unchanged lines of a touched file may be missing here. Every touched path is listed under "
             "\"Changed files\"; all added/deleted lines remain in the staged diff.")
+
+
+def pack_carries(review_root, touched_paths, pack: dict, build=None):
+    """This packet's touched-file pack and ``governance_context``'s ``full_files`` over it. Each path's entry is read
+    once, as ``build`` (``build_touched_file_pack``; the gate passes its patchable name) renders it over ``review_root``
+    with the ``pack`` arguments (a path withheld once the selection names it becomes its marker), and
+    ``carries.section()`` joins the files section the packet sends from those same entries. ``carries(path, text)``:
+    whether ``path``'s own entry is its whole text, exactly ``text``. A touched name is no such fact: a file withheld,
+    unreadable or differing from the installed rule carries none of that rule."""
+    from ouroboros.tools.review_file_pack import build_touched_file_pack
+    from ouroboros.tools.review_prompt_text import format_prompt_code_block
+
+    entries, build = {}, build or build_touched_file_pack
+
+    def entry(path: str) -> tuple:
+        if path in pack["exclude_paths"] or path not in entries:
+            entries[path] = build(pathlib.Path(review_root), [path], **pack)
+        return entries[path]
+
+    def carries(path: str, text: str) -> bool:
+        if path not in touched_paths:
+            return False
+        try:
+            got = entry(path)[0]
+        except Exception:
+            return False
+        text = text.replace("\r\n", "\n").replace("\r", "\n")  # the pack reads through universal newlines
+        return got == f"### {path}\n{format_prompt_code_block(text, pathlib.PurePosixPath(path).suffix.lstrip('.'))}\n"
+
+    def section() -> tuple:  # ``build_touched_file_pack``'s (text, omitted) for every touched path, from the entries
+        built = [entry(path) for path in touched_paths]
+        return "\n".join(part for part, _gone in built if part), [path for _part, gone in built for path in gone]
+    carries.section = section
+    return carries
 
 
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
@@ -141,8 +175,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
                      limits=None, seat_history=True, votes=None, layer=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
-    duplicated by the complete staged diff — full snapshots first, then unchanged
-    diff context. Each api slot's limit uses its REAL window from Capability
+    beyond the changed lines, which the staged diff keeps whole: full snapshots
+    first, then unchanged diff context. Each api slot's limit uses its REAL window from Capability
     Evidence (a hardcoded 1M treated a 200K reviewer as 1M-capable and lost its
     whole review to a deterministic prompt-too-long 400), with sub-1M windows
     scaling their reserves so a small-window slot gets a fit-sized pack, not a
@@ -263,6 +297,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
+        if without_files := getattr(getattr(assemble, "governance", lambda: None)(), "without_full_files", None):
+            assemble.settle(without_files())  # no full file carries a touched document from here: it is a matched unit
         prompt, stable_prefix_len = assemble(*rung)
         if input_limit and estimate_tokens(prompt) > input_limit:
             from ouroboros.tools.review_binary_context import StagedDiffUnavailable
@@ -542,8 +578,8 @@ PACKET_TEMPLATE_STABLE = """\
 
 Read the staged diff and the supplied post-change file context (both appear
 AFTER the governance documents below). On very large changes, the fit note may
-replace duplicated full-file snapshots with a path manifest; in that case the
-complete added/deleted lines remain in the staged diff. Review every checklist
+omit the full-file snapshots for space; unchanged lines may then be missing,
+and every added/deleted line remains in the staged diff. Review every checklist
 item, report every distinct current problem, and make every FAIL actionable
 with file/symbol evidence and a concrete remedy — deleting a mechanism or
 disclosing a residual are remedies too.
@@ -948,7 +984,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
         return {"system": text, "user": TRIAD_USER_TURN, "parts": list(parts), "sha": manifest["sha"],
                 "delivery": "retrieving", "manifest": manifest, "stable_prefix_len": 0}
     # A packet seat: the assembled change evidence, fit to the seat's window.
-    from ouroboros.tools.review_file_pack import build_touched_file_pack, pack_omission_note, triad_pack_exclusions
+    from ouroboros.tools.review_file_pack import pack_omission_note, triad_pack_exclusions
     from ouroboros.review_words import section_budget
 
     words = frozen_subject.review_words
@@ -960,16 +996,16 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     slot = ReviewSlot(slot_id=slot_id, model=model, session_profile=str(_field("session_profile") or ""),
                       use_local=_field("use_local", None))
     words_section = words.render(section_budget(_rv._triad_governance_usable_window([model], [slot])))
+    managed = frozen_subject.managed
+    pack = {"represent_binary": managed is not None, "m0_tree": getattr(managed, "m0_tree", "") or "",
+            "staged_tree": getattr(managed, "staged_tree", "") or "", "exclude_paths": set()}
+    carries = pack_carries(review_root, touched_paths, pack)
     governance = _rv._triad_governance_context(
         None, touched_paths, checklist_section, [model], [slot], governance_root=governance_root, layer=layer,
-        subject_root=review_root if layer != "body" else None, review_words=words)
-    managed = frozen_subject.managed
-    exclude_paths, exclusion_note = (set(), "") if managed is not None else triad_pack_exclusions(
+        subject_root=review_root if layer != "body" else None, review_words=words, full_files=carries)
+    pack["exclude_paths"], exclusion_note = (set(), "") if managed is not None else triad_pack_exclusions(
         review_root, touched_paths, prefix_texts=dict(governance.inline_whole_documents))
-    files_section, omitted = build_touched_file_pack(
-        review_root, touched_paths, represent_binary=managed is not None,
-        m0_tree=getattr(managed, "m0_tree", "") or "", staged_tree=getattr(managed, "staged_tree", "") or "",
-        exclude_paths=exclude_paths)
+    files_section, omitted = carries.section()
     if omitted:
         files_section += f"\n\n{pack_omission_note(omitted)}"
     if exclusion_note:
@@ -1000,7 +1036,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     full_words = words_section
     _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
 
-    def _settle(candidate):  # the fit ladder's last word on what the inline share selected
+    def _settle(candidate):  # the fit ladder's word on the governance: without full files, then settled by fit
         nonlocal governance
         governance = candidate
     _assemble.governance, _assemble.settle = (lambda: governance), _settle

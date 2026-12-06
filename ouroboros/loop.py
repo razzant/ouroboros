@@ -26,7 +26,7 @@ from ouroboros.llm_observability import round_starts, round_window
 from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_omissions, initial_tool_schemas, list_non_core_tools  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
-from ouroboros.model_wait import ModelWaitInterrupted
+from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
@@ -60,7 +60,7 @@ from ouroboros.loop_tool_execution import (
 from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
-from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words
+from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -173,6 +173,23 @@ def _finish_tool_tail(limit_ctx, tools, emit_progress, *budget):
             or _finish_tool_round_budget(limit_ctx, *budget, context_prepared=True))
 
 
+def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_calls: list,
+                         executor: StatefulToolExecutor, transport_wait: Any) -> None:
+    """Run the batch; a typed park keeps its closed results, and a warm return rejoins the tail."""
+    try:
+        handle_tool_calls(
+            tool_calls, tools, limit.drive_logs, limit.task_id, executor,
+            limit.messages, limit.llm_trace, limit.emit_progress, tool_schemas=limit.tool_schemas,
+            fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx,
+                round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"))
+    except ModelWaitInterrupted as error:
+        if not pause_control_kind(error):
+            raise
+        # Call IDs are closed. Save this batch on the selected rail, never retry
+        # a tool's work as if Main were still before its own model send.
+        _handle_model_wait_control(limit, error, transport_episode=transport_wait, post_batch=True)
+
+
 # D18a: `context_fit` owns the transcript seal; re-exported here because the
 # historical `from ouroboros.loop import seal_task_transcript` import surface
 # and `_loop().seal_task_transcript(...)` in loop_model_call.py address it here.
@@ -223,7 +240,7 @@ def _provider_unavailable_result(
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
     is_deadline_exhausted = "deadline_exhausted" in (kind, ctx.accumulated_usage.get("_last_llm_error_kind"),
                                                    ctx.accumulated_usage.get("reason_code"))
-    from ouroboros.loop_transport import deciding_failure, received_server_refusal
+    from ouroboros.loop_transport import received_server_refusal
     walk = ctx.accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     received_fault = not (unknown_outcome or is_deadline_exhausted or control_reason) and (
         received_server_refusal(ctx.accumulated_usage) or (walk.get("trailing_skip")
@@ -241,25 +258,46 @@ def _provider_unavailable_result(
                 waited_sec=waited_sec, interactive=interactive,
                 is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
             )
-            local = "local_capacity" if capacity_refusal(usage) else "local_engine" if engine_unanswered(usage) else ""
-            if is_transport_wait and not unknown_outcome and local:  # the install's own limit, no provider: the incident's words
-                usage["terminal_provider_cause"] = local
-            elif not (unknown_outcome or show_overflow or is_deadline_exhausted or control_reason or usage.get("resource_refusal")):
-                if server := received_server_refusal(usage):
-                    usage["terminal_provider_cause"] = server
-                elif deciding_failure(usage).get("failure_code") == "content_filter":
-                    usage["terminal_provider_cause"] = "content_filter"
+            usage.pop("terminal_provider_cause", None)
+            cause = terminal_display_cause(usage, ctx.round_idx)
+            if cause in {"provider_outcome_unknown", "unattributed_403"}:
+                usage["terminal_provider_cause"] = cause
+            elif is_transport_wait and (capacity_refusal(usage) or engine_unanswered(usage)):
+                usage["terminal_provider_cause"] = "local_capacity" if capacity_refusal(usage) else "local_engine"
+            elif (cause and not (show_overflow or is_deadline_exhausted or control_reason)
+                  and (cause == "request_not_sent" or not usage.get("resource_refusal"))):
+                usage["terminal_provider_cause"] = cause
             if (not salvaged and text == fallback != notice and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
-                    and round_failure_words(usage, ctx.round_idx)):  # any other round keeps the words of its own failure
+                    and (usage.get("terminal_provider_cause") or round_failure_words(usage, ctx.round_idx))):
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
                 if (published := _publish_model_forced_candidate(ctx, trace, text, str(usage["reason_code"]))) is not None:
                     trace.get("forced_finalization", {}).update(candidate_sha256=published.content_sha256, candidate_revision=published.revision)
+            if usage.get("reason_code") == "context_capacity" and (
+                    usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_SALVAGE or
+                    (usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE and text == notice)):
+                from ouroboros.context_view_facts import required_book_cause, required_book_row
+
+                usage["terminal_provider_cause"] = cause = required_book_cause(usage, ctx.round_idx)
+                usage["host_notice_row"] = required_book_row(notice, cause)
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 
+    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
+                                           compare_output_limit=not is_deadline_exhausted)
+    quota_terminal = (no_call == "resource_refusal_no_resend"
+                      and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
+                      and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
     candidate = _live_delivery_candidate(ctx)
-    salvaged = candidate.full_text if candidate is not None else _last_assistant_text(ctx.messages)
-    if candidate is None and not salvaged and ctx.drive_root is not None:
+    if candidate is not None:
+        salvaged = candidate.full_text
+    elif quota_terminal:
+        from ouroboros.outcomes import selected_final_answer
+
+        # Retained progress is evidence for Continue, not an already selected answer.
+        salvaged = selected_final_answer("", llm_trace)
+    else:
+        salvaged = _last_assistant_text(ctx.messages)
+    if not quota_terminal and candidate is None and not salvaged and ctx.drive_root is not None:
         try:
             from ouroboros.observability import latest_llm_response_text
             salvaged = latest_llm_response_text(pathlib.Path(ctx.drive_root), ctx.task_id) or ""
@@ -297,8 +335,17 @@ def _provider_unavailable_result(
         if usage.get("reason_code") == "provider_unavailable":
             usage["execution_status"] = RESULT_INFRA_FAILED
         return with_terminal_notice(text, usage, llm_trace)
-    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted)
+    from ouroboros.llm_substitution import UnrepairedRequestParameter
+
     if no_call:
+        if no_call == "resource_refusal_no_resend":
+            from ouroboros.budget_pause import pending_tool_call_ids
+
+            refusal = ctx.accumulated_usage["resource_refusal"]
+            refusal.pop("round", None)
+            if not (candidate or salvaged or unknown_outcome or is_deadline_exhausted or control_reason
+                    or RESTORED_UNKNOWN_ROUND_KEY in ctx.accumulated_usage or pending_tool_call_ids(ctx.messages)):
+                refusal["round"] = ctx.round_idx
         terminal_reason = ("resource_refusal_no_resend" if no_call == "resource_refusal_no_resend"
                            else "provider_unavailable")
         if record and not is_transport_wait:
@@ -325,12 +372,20 @@ def _provider_unavailable_result(
         f"[PROVIDER_UNAVAILABLE] No route returned a usable response.{met} The task is being INTERRUPTED, not "
         "completed. Summarize the verified work so far and state plainly what remains undone."
     )
-    text, usage, llm_trace = _forced_final_answer(
-        ctx, prompt=prompt, fallback_text=fallback,
-        reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
-        provider_terminal=not is_deadline_exhausted,
-        fallback_host_words=None if is_deadline_exhausted else not salvaged,
-    )
+    try:
+        text, usage, llm_trace = _forced_final_answer(
+            ctx, prompt=prompt, fallback_text=fallback,
+            reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
+            provider_terminal=not is_deadline_exhausted,
+            fallback_host_words=None if is_deadline_exhausted else not salvaged,
+        )
+    except UnrepairedRequestParameter as refusal:
+        ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code="provider_unavailable",
+                                     _acting_route_failure=refusal.failure)
+        text, usage, llm_trace = _forced_fallback_result(
+            ctx, llm_trace, fallback, reason_code="provider_unavailable", source="same_route_refusal_no_resend",
+            host_words=not salvaged,
+        )
     if not is_deadline_exhausted and usage.get("reason_code") == "provider_unavailable":
         usage["execution_status"] = RESULT_INFRA_FAILED
     return with_terminal_notice(text, usage, llm_trace)
@@ -408,8 +463,9 @@ def _resolve_loop_max_rounds(ctx: Any = None) -> Optional[int]:
 
 
 def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
-                              event_queue, task_id, drive_logs, tool_schemas) -> None:
-    """Observe the usable Main source after fallback/reclaim, before its reply.
+                              event_queue, task_id, drive_logs, tool_schemas, answer=None) -> None:
+    """Observe the usable Main source after fallback/reclaim, before its reply (``answer``, beside the route of the
+    operation that produced it: the recipient a Claudexor view went to, ``compact_context.answered_recipient``).
 
     This boundary captures canonical authored-view exposure; physical provider
     projections stay in request artifacts. Within one execution, whole-request
@@ -422,7 +478,8 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
 
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
-    record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None))
+    record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
+                        answer=(answer, accumulated_usage.get("_model_route")))
     note_view(ctx, accumulated_usage, messages)  # what this accepted request delivered whole (``memory_reading``)
     from ouroboros.own_time_seed import spend_offer  # the same usable answer's physical request spends a one-time fact
 
@@ -452,7 +509,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted = None, False
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
-    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
+    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
@@ -471,6 +528,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._primary_view = None  # a return resumes only the view this turn left (primary_route_observation.held_primary_view)
     ctx._accepted_model_route = ctx._left_review_wait = None  # a new turn waits on no left review
     ctx._pending_task_wait = None  # nor owes an earlier turn's native task wait (``native_task_wait``)
+    ctx._child_resumes_before_sleep = {}  # belongs to the live turn, never to a restored grant
     ctx._pre_delivery_noticed = ctx._red_check_noticed = False  # each notice part is told once per turn (a continuation restores its own)
 
 
@@ -624,6 +682,7 @@ def run_llm_loop(
                           if pending_candidate else None)
         while True:
             if not (free_redial or pending_tool_budget or pending_candidate):
+                accumulated_usage.pop("_quota_round", None)
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
             free_redial = False
             prepare_legacy_round(accumulated_usage, round_idx)
@@ -672,7 +731,6 @@ def run_llm_loop(
                 continue
             if isinstance(_held, tuple):  # the unknown no-resend terminal: zero provider calls
                 return _held
-            # The ordered pre-round exit owns supervisor grace, deadline and cost.
             _early_final = _maybe_early_finalize(
                 limit_ctx, tools, _controls, transport_episode=transport_wait, cost_ceiling=cost_ceiling)
             if _early_final is not None:
@@ -707,7 +765,8 @@ def run_llm_loop(
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 if (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                         and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
-                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id, model=active_model, emit_progress=emit_progress)):
+                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
+                            model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
                     msg, cost = None, 0.0
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
@@ -788,7 +847,8 @@ def run_llm_loop(
                 free_redial = True
                 continue
             from ouroboros.context_renewal import renew_after_refusal
-            if msg is None and renew_after_refusal(limit_ctx, tools):  # owner Q1=A: the same task in a fresh view
+            if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
+                context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
                 continue
             if msg is None:
                 # Exact actor routes skip generic substitution and fail as infrastructure.
@@ -800,7 +860,8 @@ def run_llm_loop(
                     interactive=transport_wait.interactive if transport_wait is not None else False)
                 return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
 
-            _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs, tool_schemas)
+            _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
+                                      tool_schemas, answer=msg)
             from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 
             tools._ctx._request_wire_custom_receipts = accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, ())
@@ -809,7 +870,7 @@ def run_llm_loop(
             output_recovery.latch_final_marker(limit_ctx, msg)  # a commentary or a cut is never the answer to fall back on
             # Every metered response counts as nanny progress; its delegate verb requests
             # anchor here, before the batch's saves or a park (a cold tail replays none).
-            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
+            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls, tools=tools)
             if not tool_calls:
                 if ctx._recovered_tool_draft and _last_assistant_text([{"role": "assistant", **msg}]):
                     ctx._recovered_tool_draft = None  # newer prose supersedes the tool-round draft
@@ -826,11 +887,7 @@ def run_llm_loop(
             _emit_round_progress(content, msg, emit_progress, llm_trace)
             limit_ctx.budget_tail = "tool"
             working_checkpoint.save_before_effects(limit_ctx)  # no tool starts over an unsaved batch
-            handle_tool_calls(
-                tool_calls, tools, drive_logs, task_id, stateful_executor,
-                messages, llm_trace, emit_progress, tool_schemas=tool_schemas,
-                fit_candidate=functools.partial(_measure_tool_result_batch, ctx,
-                    round_id=f"{accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{round_idx}"))
+            _dispatch_tool_batch(limit_ctx, tools, tool_calls, stateful_executor, transport_wait)
             round_starts(ctx)  # the next round's preparation starts at this batch's end
             working_checkpoint.save_or_log(limit_ctx, "post_batch")  # BEFORE any owner-wait park
             from ouroboros.loop_delivery import finish_completed_stop
@@ -1011,6 +1068,7 @@ from ouroboros.loop_forced_finalization import (  # noqa: E402, F401 -- intentio
     _prepare_forced_prompt,
 )
 
-from ouroboros.loop_routes import _apply_round_route_overrides  # noqa: E402, F401 -- loop facade
+from ouroboros.loop_routes import _apply_round_route_overrides, final_request  # noqa: E402, F401 -- loop facade
 from ouroboros.loop_routes import bind_round_route, after_mail
+from ouroboros.context_input_selection import project_start_input
 from ouroboros.route_choice import initial_round_route as _initial_round_route

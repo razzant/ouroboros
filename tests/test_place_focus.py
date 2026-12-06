@@ -107,7 +107,8 @@ def test_identity_conflict_and_legacy_facts(focus):
     assert decide_attention(root, admission, replace(event, facts=None))[0] == "silent"
     p.edit_place(root, place.place_id, "add_wake", author="owner", fact="legacy_addressed")
     assert decide_attention(root, admission, replace(event, facts=None))[0] == "focus"
-    assert decide_attention(root, admission, replace(event, actor={"is_bot": True}))[0] == "silent"
+    # The same addressed mention by a bot wakes exactly like a person's (the same attention rules).
+    assert decide_attention(root, admission, replace(event, actor={"is_bot": True}))[0] == "focus"
 
 
 def test_reply_guard_flag_reissue_silent_and_receipted(focus, monkeypatch):

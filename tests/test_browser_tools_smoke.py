@@ -25,6 +25,7 @@ from ouroboros.tools.browser import _CLICK_TIMEOUT_NOTE, _browse_page, _browser_
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.server_entrypoint import bound_service_socket
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests._safety_fixtures import disable_safety
 
 
 pytestmark = pytest.mark.browser
@@ -109,6 +110,7 @@ def static_page_url():
 
 
 def test_browser_tools_launch_real_chromium(tmp_path, static_page_url, monkeypatch):
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     from ouroboros.tools import browser as browser_mod
 
     subagent_ctx = ToolContext(
@@ -132,7 +134,6 @@ def test_browser_tools_launch_real_chromium(tmp_path, static_page_url, monkeypat
         raise RuntimeError("missing browser")
 
     with monkeypatch.context() as m:
-        m.setattr(browser_mod, "_playwright_ready", False)
         m.setattr(browser_mod, "_ensure_playwright_installed", fake_ensure_playwright_installed)
         with pytest.raises(RuntimeError, match="missing browser"):
             browser_mod._ensure_browser(subagent_ctx)
@@ -325,9 +326,8 @@ def widget_page_url():
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_builtin_renders_the_production_srcdoc_widget_and_its_bridge(tmp_path, monkeypatch, widget_page_url, engine):
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    import ouroboros.safety as safety
 
-    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     write_task_result(tmp_path, "root", "running", root_task_id="root")
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
@@ -401,7 +401,8 @@ def large_page_url():
         thread.join(timeout=5)
 
 
-def test_real_chromium_large_page_outputs_are_returned_whole(tmp_path, large_page_url):
+def test_real_chromium_large_page_outputs_are_returned_whole(tmp_path, large_page_url, monkeypatch):
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     try:

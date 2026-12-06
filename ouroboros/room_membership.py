@@ -266,7 +266,21 @@ def stamped_room_echo(row: Mapping[str, Any], entry_chat: int) -> bool:
             and row.get("direction") == "in" and row.get("source") == "web")
 
 
-def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: Callable[..., int]) -> FrozenSet[int]:
+def read_room_fact(read, *args, on_unreadable=None):
+    """A checked projection may name one unavailable fact without treating it as a negative answer."""
+    if on_unreadable is None:
+        return read(*args)
+    from ouroboros.store import StoreError
+
+    try:
+        return read(*args)
+    except (OSError, StoreError, ValueError) as exc:
+        on_unreadable(exc)
+        return None
+
+
+def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: Callable[..., int], *,
+              on_unreadable=None) -> FrozenSet[int]:
     """Every room the room rule puts one stored row in, as chat ids (binding-origin copies apart).
 
     ``rooms`` is the room rule (``projects_registry.RoomResolver``), the one the live bus addresses
@@ -277,7 +291,8 @@ def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: 
     Private Presence contact (its notice, question and their answers)
     is Main's and its work's Project's, never a place room's: one row, wherever it is shown. A place's
     rows stay its room's; the host's Done row of work it started also stands in the Project that work
-    lives in, as every root's does."""
+    lives in, as every root's does. Checked projections can report unavailable facts and keep other proofs;
+    ``project_chat_ids=None`` means the reservations are unavailable, not that there are no Projects."""
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
     from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.presence_owner_contact import private_main_row
@@ -288,39 +303,60 @@ def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: 
         return frozenset()
     from ouroboros.chat_references import telegram_chat_row
 
+    def work_room():
+        return read_room_fact(bound_room_chat, rooms, row, on_unreadable=on_unreadable)
+
+    def reply_room():
+        return (read_room_fact(reply_target_room, row, project_chat_ids, rooms, on_unreadable=on_unreadable)
+                if project_chat_ids is not None else None)
+
+    def known_nonproject_chat():
+        return project_chat_ids is not None and entry_chat not in project_chat_ids
+
     if row.get("direction") == "in" and telegram_chat_row(row.get("source"), entry_chat, row.get("client_message_id")):
         # The bridge's own chat id is a Telegram address, never a room's: its owner rows are Main's and that
         # conversation's, never a Project bearing the same number by that number alone; a Reply joins the room the
         # host decided for its turn, even that Project's (an older row's target there is this conversation's).
         ref = row.get("reply_to")
-        extra = reply_target_room(row, project_chat_ids, rooms)
+        extra = reply_room()
         decided = isinstance(ref, dict) and "telegram_room_chat_id" in ref
-        return frozenset({1, *({entry_chat} if entry_chat not in project_chat_ids else ()),
+        return frozenset({1, *({entry_chat} if known_nonproject_chat() else ()),
                           *({extra} if extra and (decided or extra != entry_chat) else ())})
     if private_main_row(dict(row)):
-        return frozenset({1, bound_room_chat(rooms, row)} & {1, *project_chat_ids})
+        work = work_room() if project_chat_ids is not None else None
+        return frozenset({1, work} & {1, *(project_chat_ids or ())})
     kind = row.get("type")
     if entry_chat == 1 and kind == "task_summary" and row.get("schedule_report_only") is True:
         return frozenset({1})  # a schedule's local terminal card is not a Place reply
     if row_provenance(row) == "place":  # a place's rows stay its room's; its work's Done row is its Project's too
-        work = bound_room_chat(rooms, row) if kind == "task_summary" else 0
-        return frozenset(({entry_chat} if entry_chat != 1 else set()) | ({work} if work in project_chat_ids else set()))
+        work = work_room() if kind == "task_summary" and project_chat_ids is not None else None
+        return frozenset(({entry_chat} if entry_chat != 1 else set()) |
+                         ({work} if work in (project_chat_ids or ()) else set()))
     speech = kind in WORK_SPEECH_ELSEWHERE_TYPES
     if row.get("direction") == "out" and row.get("logical_room_chat_id") == 1 and not kind:
         task = str(row.get("task_id") or "")
-        if task not in getattr(rooms, "bindings", {}):
-            return frozenset({1, *({entry_chat} if entry_chat not in project_chat_ids else ())})
-    bound = 0 if speech or kind in ORIGIN_ADDRESSED_NOTICE_TYPES else bound_room_chat(rooms, row)
+        bindings = read_room_fact(lambda: getattr(rooms, "bindings", {}), on_unreadable=on_unreadable)
+        if bindings is None:
+            return frozenset()  # this stamp's Main effect depends on absence of a binding
+        if task not in bindings:
+            return frozenset({1, *({entry_chat} if known_nonproject_chat() else ())})
     lifecycle = kind in MAIN_PINNED_ROW_TYPES
+    if lifecycle and entry_chat == 1:
+        return frozenset({1})  # Main's own lifecycle notices need neither the registry nor task lineage
+    bound = 0 if speech or kind in ORIGIN_ADDRESSED_NOTICE_TYPES else work_room()
+    if project_chat_ids is None:
+        # A proven unbound ordinary row shows in its own room whether it is reserved or not. Additional
+        # memberships are not known. A lifecycle row's placement does depend on that distinction.
+        return frozenset({entry_chat}) if bound == 0 and not lifecycle else frozenset()
     found = set()
-    if not lifecycle and (bound or entry_chat) in project_chat_ids:
+    if not lifecycle and bound is not None and (bound or entry_chat) in project_chat_ids:
         found.add(bound or entry_chat)
-    if not bound and entry_chat not in project_chat_ids and entry_chat != 1:
+    if bound == 0 and entry_chat not in project_chat_ids and entry_chat != 1:
         found.add(entry_chat)
-    if (entry_chat != HIDDEN_CHAT_ID and entry_chat not in project_chat_ids and (lifecycle or not bound)
+    if (entry_chat != HIDDEN_CHAT_ID and entry_chat not in project_chat_ids and (lifecycle or bound == 0)
             and not stamped_room_echo(row, entry_chat)):  # a stamped echo keeps its written address, replay included
         found.add(1)
-    extra = bound_room_chat(rooms, row) if speech else reply_target_room(row, project_chat_ids, rooms)
+    extra = work_room() if speech else reply_room()
     if extra in project_chat_ids:
         found.add(extra)
     return frozenset(found)
@@ -373,11 +409,11 @@ def binding_origin_allowed(entry_chat: int, row: Mapping[str, Any]) -> bool:
 
 
 def room_membership(chat_id: int, project_chat_ids: set, source_refs: list | Callable[[], list],
-                    rooms: Callable[..., int]):
+                    rooms: Callable[..., int], *, on_unreadable=None):
     """Canonical room membership shared by history, exact-row and evidence readers.
 
-    ``gateway.history_paging.room_lens`` addresses the Project admissions in the dialogue
-    store (its candidate superset); change both together. A Project also shows the owner
+    ``gateway.history_paging.room_lens`` (a candidate superset) and ``chat_chain.room_holds`` (a filter)
+    address the Project admissions in the dialogue store; change them with this rule. A Project also shows the owner
     message a binding names (its origin), kept by the room it was written in.
     Bounded readers can defer the origin lookup until a row actually needs it.
     Presentation-only hiding and cross-room question pointers belong to the UI caller.
@@ -386,14 +422,20 @@ def room_membership(chat_id: int, project_chat_ids: set, source_refs: list | Cal
 
     def matches(entry_chat: int, entry: Optional[dict] = None) -> bool:
         row = entry if isinstance(entry, dict) else {}
-        if chat_id in row_rooms(entry_chat, row, project_chat_ids, rooms):
+        unknown = [] if on_unreadable is not None else None
+        if chat_id in row_rooms(entry_chat, row, project_chat_ids, rooms,
+                                on_unreadable=unknown.append if unknown is not None else None):
             return True
-        if not (chat_id in project_chat_ids and source_refs and binding_origin_allowed(entry_chat, row)):
-            return False
-        if callable(source_refs):
-            from ouroboros.owner_relay import source_words
+        if chat_id in project_chat_ids and source_refs and binding_origin_allowed(entry_chat, row):
+            if callable(source_refs):
+                from ouroboros.owner_relay import source_words
 
-            return source_words(row) is not None and entry_matches_source_ref(row, source_refs())
-        return entry_matches_source_ref(row, source_refs)
+                if source_words(row) is not None and entry_matches_source_ref(row, source_refs()):
+                    return True
+            elif entry_matches_source_ref(row, source_refs):
+                return True
+        if unknown:
+            on_unreadable(unknown[0])  # only an undecided hit can change the selection
+        return False
 
     return matches

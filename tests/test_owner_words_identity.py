@@ -217,37 +217,63 @@ def test_one_message_is_one_row_whichever_carrier_names_it(tmp_path, carrier):
 
 
 @pytest.mark.parametrize("reader", ["helper", "writer", "evidence"])
-def test_two_identified_instructions_in_the_same_words_stay_two(tmp_path, reader):
-    """Astra R3 :35: two owner turns approve two assignments with the same "Yes."; create → update → fire keeps both
-    ids, and the helper's words, the page writer and the terminal evidence each keep two rows."""
+def test_two_identified_instructions_in_the_same_words_stay_two(tmp_path, monkeypatch, reader):
+    """Two owner turns approve different assignments with the same "Yes." Each reader can tell which is current."""
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.review_evidence_sections import _accept_owner_directives
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
     from tests.test_owner_words_carried import _owner_root
+    from tests.test_schedule_edit_words import _own_install
 
-    ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "first-yes"}})
-    _initialize_owner_directives(ctx, [{"role": "user", "content": "Yes."}])
-    assert _handle_schedule_followup(ctx, relation="independent", objective="Check staging.",
-                                     cron="0 9 * * 1").startswith("FOLLOWUP_SCHEDULED")
-    [registered] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
-    ctx.task_metadata["origin_message_ref"]["client_message_id"] = "second-yes"
-    del ctx._owner_directives
-    _initialize_owner_directives(ctx, [{"role": "user", "content": "Yes."}])
-    assert json.loads(_manage_schedules(ctx, action="update", schedule_id=registered["id"],
-                                       objective="Check production.", reason="Owner approved the change."))["ok"]
-    [updated] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    root = _owner_root(tmp_path).drive_root
+    _own_install(monkeypatch, root)
+
+    def turn(client_id, ts):
+        row = _stored(root, "Yes.", client_id, ts=ts)
+        ref = build_owner_message_ref(chat_id=1, client_message_id=client_id, ts=ts, text=row["text"])
+        ctx = _owner_root(tmp_path, {"origin_message_ref": ref, "origin_message_text": row["text"]})
+        ctx.current_chat_id = 1
+        _initialize_owner_directives(ctx, [{"role": "user", "content": row["text"]}])
+        return ctx, row
+
+    first, first_row = turn("first-yes", TS)
+    assert _handle_schedule_followup(first, relation="independent", objective="Check staging.",
+                                     owner_words="Yes.", cron="0 9 * * 1").startswith("FOLLOWUP_SCHEDULED")
+    [registered] = schedules.list_scheduled_tasks(root)["tasks"]
+    second, _ = turn("second-yes", "2026-09-30T05:42:00+00:00")
+    assert json.loads(_manage_schedules(second, action="update", schedule_id=registered["id"],
+                                       objective="Check the report.", reason="Owner approved the change.",
+                                       owner_words="Yes."))["ok"]
+    [updated] = schedules.list_scheduled_tasks(root)["tasks"]
+    [prior] = updated["prior_owner_corpus"]
+    assert (prior["client_message_id"], prior["content"]) == ("first-yes", "Yes.")
     successor = schedules._task_from_schedule(updated)
-    assert [row["client_message_id"] for row in successor["metadata"]["owner_corpus"]] == ["first-yes", "second-yes"]
-    live = SimpleNamespace(task_id="next-run", task_metadata=successor["metadata"])
+    assert [row["client_message_id"] for row in successor["metadata"]["owner_corpus"]] == ["second-yes"]
+    run_id = successor["id"]
+    live = SimpleNamespace(task_id=run_id, task_metadata=successor["metadata"])
     _initialize_owner_directives(live, [{"role": "user", "content": successor["text"]}])
     if reader == "helper":
-        words = [(row["text"], row["ref"]) for row in ow.governing_words_for_schedule(live)[ow.FIELD]]
+        packet = ow.governing_words_for_schedule(live)
+        words, history = packet[ow.FIELD], packet[ow.SCHEDULE_FIELD]
     elif reader == "evidence":
-        words = [(row["content"], row["client_message_id"]) for row in _accept_owner_directives(live, None, "next-run")]
+        rows = _accept_owner_directives(live, None, run_id)
+        words = [{"text": row["content"], "ref": f"chat 1 / {row['client_message_id']}"}
+                 for row in rows if row.get("source") in ow.OWNER_WORD_SOURCES]
+        history = [row for row in rows if row.get("source") == ow.SCHEDULE_TEXT]
     else:
-        words = [(row["text"], row["ref"]) for row in ow.task_owner_words(ctx.drive_root, "next-run", task=successor)[0]]
-    assert [text for text, _identity in words] == ["Yes.", "Yes."] and len({identity for _text, identity in words}) == 2
+        words = ow.task_owner_words(root, run_id, task=successor)[0]
+        history = ow.task_schedule_items(successor)
+        current_text = ow.render_owner_words(words, audience="writer")
+        prior_text = ow.render_schedule_text(history, audience="writer")
+        assert "second-yes" in current_text and "first-yes" not in current_text
+        assert "earlier consent does not authorize the current text" in prior_text
+    [active] = words
+    assert active["text"] == "Yes." and "second-yes" in active["ref"]
+    [earlier] = [row["content"] for row in history if row.get("supplier") == ow.PRIOR_ASSIGNMENT_SOURCE]
+    assert ("chat 1 / first-yes" in earlier or format_address(row_address(first_row)) in earlier)
+    assert "Yes." in earlier and "earlier consent does not authorize the current text" in earlier
+    assert "second-yes" not in earlier
 
 
 def test_rows_without_any_id_still_repeat_only_by_their_words():
@@ -729,19 +755,33 @@ def test_cited_owner_basis_accepts_only_my_humans_bytes_that_reached_this_run():
     assert ow.PLACE_CONFIRMED not in ow.OWNER_SOURCES and "place_owner" in ow.OWNER_SOURCES
 
 
-def test_form_citations_join_only_the_same_submission_and_one_recorded_field():
-    target = {"card_id": "card_0123456789abcdef", "submitted_values": {"from": "elm grove", "to": "reed bed"}}
-    original = {"source": "owner_mailbox", "msg_id": "elm-submission", "source_task_id": "elm-desk",
-                "content": "elm grove\nreed bed", "reply_to": target}
-    cite = {**original, "basis": "cited", "cited": "grove"}
-    for conflict in ({"cited": "grove\nreed"}, {"source": "initial_user"}, {"source_task_id": "reed-desk"},
-                     {"content": "elm grove"}, {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
-                     {"reply_to": {**target, "submitted_values": {"single": original["content"]}}}):
-        assert ow.merged_corpus([original], [{**cite, **conflict}]) == [original]
-    assert ow.merged_corpus([original], [cite]) == [cite]
-    other = {**cite, "msg_id": "second-elm-submission"}
+def test_a_legacy_form_keeps_its_identity_and_data_without_offering_a_citation():
+    from ouroboros.answer_facts import unrecorded_entry_text
+
+    card_id = "card_0123456789abcdef"
+    values = {"from": "elm grove", "to": "reed bed"}
+    target = {"card_id": card_id, "address": f"card {card_id} of task elm-desk",
+              "pressed_label": "Save", "submitted_values": values}
+    original = {"source": "owner_card_input", "msg_id": "elm-submission", "source_task_id": "elm-desk",
+                "content": unrecorded_entry_text("Save"), "reply_to": target}
+    for alternative in ({}, {"source_task_id": "reed-desk"}, {"content": "elm grove"},
+                        {"reply_to": {**target, "card_id": "card_fedcba9876543210"}},
+                        {"reply_to": {**target, "submitted_values": {"single": "elm grove\nreed bed"}}}):
+        assert ow.merged_corpus([original], [{**original, **alternative}]) == [original]
+    other = {**original, "msg_id": "second-elm-submission"}
     assert ow.merged_corpus([original], [other]) == [original, other]
     addressed = {**original, "client_message_id": "elm-inbox", "chat_id": "7"}
-    assert ow.merged_corpus([addressed], [{**addressed, **other}]) == [addressed]
+    same_client = {**addressed, "msg_id": other["msg_id"]}
+    assert ow.merged_corpus([addressed], [same_client]) == [addressed]
+    another_room = {**same_client, "chat_id": "8"}
+    assert ow.merged_corpus([addressed], [another_room]) == [addressed, another_room]
     anonymous = {**original, "msg_id": ""}
-    assert ow.merged_corpus([anonymous], [{**cite, "msg_id": ""}]) == [anonymous]
+    assert ow.merged_corpus([anonymous], [dict(anonymous)]) == [anonymous]
+
+    rows = ow.merged_corpus([addressed], [same_client])
+    [row] = rows
+    assert row["reply_to"]["submitted_values"] == values and row["reply_to"]["address"] == target["address"]
+    assert "entered_fields" not in row["reply_to"] and "basis" not in row and "cited" not in row
+    ctx = SimpleNamespace(task_id="elm-reader", task_metadata={}, _owner_directives=rows)
+    for text in ("grove", "reed bed", "grove\nreed", "Save"):
+        assert not ow.owner_words_contain(ctx, text) and ow.cited_owner_basis(ctx, text)[0] is None

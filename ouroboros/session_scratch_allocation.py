@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
+import stat
 import tempfile
+import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ouroboros import session_scratch as custody
@@ -78,7 +81,8 @@ def _published(record: pathlib.Path, nonce: str) -> Optional[bool]:
     return row.get("nonce") == nonce if isinstance(row, dict) else None
 
 
-def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, private: bool = False) -> pathlib.Path:
+def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, private: bool = False, *,
+                            workspace_mode: int = 0o777) -> pathlib.Path:
     """Under the caller's preparation lock: reuse its recorded workspace or allocate a schema-2 container.
 
     Publish only after container -> marker -> empty workspace. Failed preparation rolls back only those
@@ -128,7 +132,7 @@ def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, priva
         shared = pathlib.Path(work_domain.staging_path("scratch")) if managed else session_scratch_parent().resolve()
         if not managed and git_ancestor(shared) is not None:
             raise ValueError(f"{shared} is inside a Git working tree")
-        staged = stage_scratch(shared, "obs-", 0o777, new_scratch_identity, execution, managed)
+        staged = stage_scratch(shared, "obs-", workspace_mode, new_scratch_identity, execution, managed)
     path, workspace, row = staged
     try:
         atomic_write_json(record, row, fsync=True)
@@ -139,3 +143,68 @@ def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, priva
             discard(path, managed)
         raise
     return workspace
+
+
+def _absence_confirmed(path: pathlib.Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # unreadable is not absent
+    return False
+
+
+@contextlib.contextmanager
+def foreground_settings_scratch(ctx: Any, kept: list[str]):
+    """Own a fresh 0700 workspace before the caller can write Settings bytes into it."""
+    from ouroboros.force_remove import force_rmtree
+    from ouroboros.task_results import validate_task_id
+    from ouroboros.tool_access_paths import canonical_data_root
+    from ouroboros.utils import atomic_write_json
+    from ouroboros.workspace_preflight import OPEN_SCRATCH_DIR, SESSION_SCRATCH_DIRNAME
+
+    task_id = validate_task_id(getattr(ctx, "task_id", ""))
+    if not getattr(ctx, "drive_root", None) or work_domain.managed():
+        raise ValueError("no local task drive")
+    key = f"settings-files-{uuid.uuid4().hex}"
+    execution = pathlib.Path(ctx.repo_dir).resolve()
+    owner = custody._owned_directory(ctx.drive_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution)
+    note = canonical_data_root(ctx) / OPEN_SCRATCH_DIR / task_id / f"{key}.json"
+    record = owner / "scratch.json"
+    workspace = None
+    write_window_opened = False
+    try:
+        workspace = prepare_session_scratch(record, execution, workspace_mode=0o700)
+        for directory in (workspace.parent, workspace):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise OSError("private workspace permissions unavailable")
+        note.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(note, {"schema_version": 1, "owner": str(owner)}, fsync=True)
+        write_window_opened = True  # Settings bytes can only be written after this yield.
+        yield workspace
+    finally:
+        # Remove the credential workspace first; a failed unlink must not
+        # destroy its identity marker or the records the existing retirer needs.
+        if workspace is None:
+            if not custody.has_record(owner):
+                force_rmtree(owner)
+            if not _absence_confirmed(owner):
+                kept.append("records_unconfirmed")
+        else:
+            force_rmtree(workspace)
+            if not _absence_confirmed(workspace):
+                kept.append("files_unconfirmed" if write_window_opened else "records_unconfirmed")
+            else:
+                force_rmtree(workspace.parent)
+                if not _absence_confirmed(workspace.parent):
+                    kept.append("records_unconfirmed")
+                else:
+                    force_rmtree(owner)
+                    owner_removed = _absence_confirmed(owner)
+                    if owner_removed:
+                        with contextlib.suppress(OSError):
+                            note.unlink(missing_ok=True)
+                    if not owner_removed or not _absence_confirmed(note):
+                        kept.append("records_unconfirmed")

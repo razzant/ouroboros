@@ -200,9 +200,10 @@ def _source(model: str) -> str:
         return ""
 
 
-def _remote_engine(model: str, use_local: bool = False) -> str:
+def _remote_engine(model: str, use_local: Optional[bool] = None) -> str:
+    """The server engine ``model`` names on its lane (``None``: a typed text or a row, whose label is its lane)."""
     from ouroboros.provider_models import claudexor_engine
-    return "" if use_local or not model else claudexor_engine(model)
+    return claudexor_engine(model, use_local=use_local)
 
 def _unavailable(engine: str) -> str:
     return f"The server engine {engine!r} is unavailable (unconfigured, untrusted or switched off). Nothing was changed."
@@ -215,7 +216,7 @@ def _scope_active(settings: Optional[Mapping[str, Any]], known: Mapping[str, Map
     grants = _standing(normalize_grants(_reader(settings)(SCOPES_KEY) or None)[0], known)
     return granted(grants, found, scope) and any(route["scope"] == scope and same(route["recipient"], found) for route in routes(settings))
 
-def _reaches(known: Mapping[str, Mapping[str, Any]], model: str, use_local: bool = False) -> Optional[Dict[str, str]]:
+def _reaches(known: Mapping[str, Mapping[str, Any]], model: str, use_local: bool) -> Optional[Dict[str, str]]:
     """The recipient ``model`` reaches on an active engine (trusted, accepting new sessions), else ``None``."""
     if not (facts := known.get(_remote_engine(model, use_local))) or not facts["store"] or not facts["enabled"]:
         return None
@@ -260,7 +261,7 @@ def routes(settings: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if role == "safety" and _checker_managed():
             continue
         model, local = following_route(role, read=read)
-        reached = _reaches(known, model, bool(local))
+        reached = _reaches(known, model, local)
         if reached:
             found.append({"scope": role, "role": role, "model": model, "follows": _follows(role, read), "recipient": reached})
     if chat := _main_chat_recipient(settings, known):
@@ -348,7 +349,7 @@ def _checker_moves_there(before: Mapping[str, Any], after: Mapping[str, Any],
     if _checker_managed():
         return False
     moved = following_route("safety", read=after.get)
-    return moved != following_route("safety", read=before.get) and _reaches(known, moved[0], bool(moved[1])) is not None
+    return moved != following_route("safety", read=before.get) and _reaches(known, *moved) is not None
 
 
 def _key(route: Mapping[str, Any]) -> tuple:
@@ -359,18 +360,18 @@ def _checker(before: Mapping[str, Any], after: Mapping[str, Any], authority: boo
     """The checker Safety has now (``readiness``: ``configured``, ``missing`` or ``unknown`` as far as this Mac can
     tell) and the two answers: ``keep`` it as it is, or ``send`` the checks there (where the door may move the checker,
     or confirming the recipient moves nothing), each with why not."""
-    from ouroboros.provider_models import claudexor_engine, model_has_credentials_in_settings, provider_for_model
+    from ouroboros.provider_models import model_has_credentials_in_settings, provider_for_model
     from ouroboros.route_choice import following_route
 
     model, local = following_route("safety", read=before.get)
-    server = "" if local else claudexor_engine(model)
+    server = _remote_engine(model, local)
     if local:
         readiness = "configured" if str(before.get("LOCAL_MODEL_SOURCE") or "").strip() else "missing"
-    elif server or provider_for_model(model) == "claudexor":
+    elif provider_for_model(model, use_local=False) == "claudexor":
         readiness = "unknown"  # an engine's accounts are its own fact
     else:
-        readiness = "configured" if model_has_credentials_in_settings(model, dict(before)) else "missing"
-    why = _not_kept(before, after, model, server, readiness, pinnable)
+        readiness = "configured" if model_has_credentials_in_settings(model, dict(before), use_local=False) else "missing"
+    why = _not_kept(before, after, model, server, readiness, pinnable, local=local)
     moved = following_route("safety", read=after.get)  # ``next``: the checker this change would give it
     stays = following_route("safety", read=before.get) == moved
     out: Dict[str, Any] = {"previous": {"model": model, "use_local": bool(local), "follows": _follows("safety", before.get),
@@ -384,18 +385,23 @@ def _checker(before: Mapping[str, Any], after: Mapping[str, Any], authority: boo
 
 
 def _not_kept(before: Mapping[str, Any], after: Mapping[str, Any], model: str, server: str, readiness: str,
-              pinnable: bool) -> str:
+              pinnable: bool, *, local: bool = False) -> str:
     """Why the checker Safety has now cannot stay ("" when it can): a change that itself sets Safety's model or options,
-    a checker that could not answer, or one on a server engine that would take no new work after the change or whose
-    checks were never confirmed for that recipient."""
+    a checker that could not answer, one Safety's own slot cannot name (``_keep_checker`` writes it there), or one on a
+    server engine that would take no new work after the change or whose checks were never confirmed for that
+    recipient."""
     if not pinnable:
         return "This change itself sets or resets Safety's model or its options, so keeping the checker it has now is not part of it."
+    if not local and model.endswith(" (local)"):  # Safety's own slot reads that label as this computer's runtime
+        return (f"Its network model {model!r} ends in “ (local)”, which Safety's own model setting reads as this "
+                "computer's runtime, so it cannot be kept there by this change. Choose Safety's model in Settings › "
+                "Models first, or send the checks with this change.")
     if readiness == "missing":
         return "It has no key or local runtime here, so it could not answer."
     if not server:
         return ""
     known = engines(after)
-    reached = _reaches(known, model)
+    reached = _reaches(known, model, False)
     if reached is None:
         return f"Its engine {server!r} takes no new work now (untrusted, switched off or removed), so it cannot stay there."
     if not granted(_standing(normalize_grants(before.get(SCOPES_KEY))[0], known), reached, "safety"):
@@ -550,29 +556,21 @@ def _checker_route(settings: Mapping[str, Any]) -> tuple:
 def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: set) -> bool:
     """Safety's own slot set to the checker it has now, with the options it reads now; False when that would not
     leave its resolved route exactly as it lands."""
-    from ouroboros.model_slots import (
-        MODEL_ACCOUNTS_KEY,
-        MODEL_CONTEXT_WINDOWS_KEY,
-        MODEL_PROCESSING_PREFERENCES_KEY,
-        MODEL_ROLE_SETTINGS,
-        model_role_option,
-        normalize_model_role_options,
-    )
-    from ouroboros.route_choice import following_route
+    from ouroboros.model_slots import local_lane_label, normalize_model_role_options
 
-    model, local = following_route("safety", read=before.get)
     try:
-        prepared[MODEL_ROLE_SETTINGS["safety"]] = f"{model} (local)" if local and not model.endswith(" (local)") else model
-        for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
+        previous = _checker_route(before)
+        model, local, values = previous
+        prepared[_PIN_KEYS[0]] = local_lane_label(model, local)
+        for key, value in zip(_PIN_KEYS[1:], values):
             options = dict(normalize_model_role_options(key, prepared.get(key, before.get(key)))[0])
-            value = model_role_option(key, "safety", settings=dict(before))
             if options.get("safety") == value or (not value and "safety" not in options):
                 continue  # Safety's own entry already says it: nothing more is written
             options.pop("safety", None)
             if value:
                 options["safety"] = value
             prepared[key] = normalize_model_role_options(key, options)[1]
-        return _checker_route(_effective({k: v for k, v in prepared.items() if k not in removed})) == _checker_route(before)
+        return _checker_route(_effective({k: v for k, v in prepared.items() if k not in removed})) == previous
     except ValueError:
         log.warning("Safety's checker could not be kept as it is", exc_info=True)
         return False
@@ -582,12 +580,10 @@ def _clear_following_options(prepared: Dict[str, Any], before: Mapping[str, Any]
                              removed: set) -> str:
     """Do not carry an unchanged account or manual window to a different engine via an inherited role."""
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
-    from ouroboros.provider_models import claudexor_engine
     from ouroboros.route_choice import following_route
 
     def location(role, settings):
-        model, local = following_route(role, read=settings.get)
-        return "" if local else claudexor_engine(model)
+        return _remote_engine(*following_route(role, read=settings.get))
 
     moved = [role for role in FOLLOWING_ROLES if _follows(role, after.get)
              and location(role, before) != location(role, after)]
@@ -684,7 +680,7 @@ def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any]) -> Non
     model = str(choice.get("model") or "") if choice.get("kind") == "model" else ""
     engine = _remote_engine(model, bool(choice.get("use_local")))
     known = engines(_saved_settings()) if engine else {}  # a room on this Mac or a key reads no settings here
-    found = _reaches(known, model) if engine else None
+    found = _reaches(known, model, False) if engine else None
     if engine and found is None:
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _unavailable(engine))
     consents = room_consents(project)
@@ -767,10 +763,8 @@ def seated_review(slot: Any) -> Iterator[None]:
         _REVIEW_ROW.reset(token)
 
 
-def _selected_recipient(model: str, found: Mapping[str, str]) -> bool:
-    from ouroboros.provider_models import claudexor_engine
-
-    return claudexor_engine(model) == found["engine"] and _source(model) == found["source"]
+def _selected_recipient(model: str, found: Mapping[str, str], use_local: Optional[bool] = None) -> bool:
+    return _remote_engine(model, use_local) == found["engine"] and _source(model) == found["source"]
 
 
 def _agent_purpose(role: str, found: Mapping[str, str], waiter: Any, carrier: Optional[Mapping[str, Any]] = None, task_id: str = "") -> str:
@@ -779,7 +773,7 @@ def _agent_purpose(role: str, found: Mapping[str, str], waiter: Any, carrier: Op
         return ""  # only the wait's own confirmation can authorize a changed catalog route
     if role.startswith("reviewer:"):
         binding = _REVIEW_ROW.get()
-        return "agent" if binding and binding[0] == role and _selected_recipient(binding[1], found) else ""
+        return "agent" if binding and binding[0] == role and _selected_recipient(binding[1], found, False) else ""
     raw = getattr(waiter, "task", None)
     task = raw if isinstance(raw, Mapping) else carrier
     cid = str(task.get("id") or task.get("task_id") or "") if isinstance(task, Mapping) else ""
@@ -795,7 +789,7 @@ def _agent_purpose(role: str, found: Mapping[str, str], waiter: Any, carrier: Op
             actor = cognitive["selected_supervisor_snapshot"]
         elif followed := cognitive.get("follows_role"):
             return send_purpose(followed, in_check=False)  # this role follows the live binding, not today's leaf
-        elif not cognitive["use_local_model"] and _selected_recipient(cognitive["model"], found):
+        elif _selected_recipient(cognitive["model"], found, cognitive["use_local_model"]):
             return send_purpose(cognitive["source_role"], in_check=False)
         else:
             return ""
@@ -920,7 +914,7 @@ def _card_recipient(raw: Any) -> Optional[Dict[str, str]]:
     field = "" if not carrier else "recipient" if carrier["source"] == "owner" else OWNER_RECIPIENT_KEY if carrier["source"] in CITED_LEAD_SOURCES else ""
     rec = raw.get(field) if field else None
     found = complete(rec) if isinstance(rec, Mapping) and rec.get("purpose") == "work" else None
-    return found if (found and not carrier["use_local"] and _remote_engine(carrier["model"], False) == found["engine"] and _source(carrier["model"]) == found["source"]) else None
+    return found if found and _selected_recipient(carrier["model"], found, carrier["use_local"]) else None
 
 def _card_consent(root: Any, task_id: str) -> Optional[Dict[str, str]]:
     from ouroboros.task_results import load_task_result
@@ -984,13 +978,11 @@ def _live_settings() -> Optional[Dict[str, Any]]:
 def _work_consent(role: str, found: Dict[str, str], waiter: Any) -> bool:
     """This work's own consent for ``role`` (a wait card's switch, held by its wait): its recipient for the purpose the
     call has now (a check's data only under a ``safety`` consent), while the switch still names it."""
-    from ouroboros.provider_models import claudexor_engine
-
     held = (getattr(waiter, "recipients", None) or {}).get(role) if waiter is not None else None
     purpose = "safety" if send_purpose(role) == "safety" else "work"
-    model = str(((getattr(waiter, "overrides", None) or {}).get(role) or {}).get("model") or "")
+    switch = (getattr(waiter, "overrides", None) or {}).get(role) or {}
     return (isinstance(held, Mapping) and held.get("purpose") == purpose and same(complete(held), found)
-            and claudexor_engine(model) == found["engine"] and _source(model) == found["source"])
+            and _selected_recipient(str(switch.get("model") or ""), found, bool(switch.get("use_local"))))
 
 
 def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: Any = None) -> None:
@@ -1033,8 +1025,8 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
                                f"{target.get('source')!r} as it is now, so nothing was sent there. It is confirmed "
                                "where that model is chosen (Main's or a room's model sheet, a work's card or its wait "
                                "card); "
-                               "for Main and the roles that follow it also on the engine's page in Settings › "
-                               "Claudexor engines.")
+                               "for Main and the roles that follow it also with Review what goes there on the "
+                               "engine's page in Settings › Claudexor engines.")
 
 
 def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, category: str = "", *, own: bool = False,

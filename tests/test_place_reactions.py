@@ -226,11 +226,27 @@ def test_identity_advertises_the_context_as_the_strict_integer(room):
 # --- A live author hears context, never a wake ---
 
 
-def test_live_author_hears_a_resolved_reaction_as_labelled_background(room):
+@pytest.mark.parametrize("actor,reaction,wakes", [
+    (USER, fact(resolution="unresolved"), ["any_message"]),  # General's author is not the target's
+    (ANON, fact("count", resolution="unresolved"), ["any_message"]),
+])
+def test_unresolved_or_foreign_reactions_stay_room_only(room, actor, reaction, wakes):
+    world = room(wakes)
+    lease = author_in(world)
+    try:
+        response = world.client.post("/presence/turn", json=wire(world.event, actor, reaction))
+    finally:
+        lease.release()
+    assert response.json()["outcome"] == "silent" and not mail(world.root) and not world.calls
+    assert attention(world.root)[0]["reason"] == "reaction_context_only"
+
+
+@pytest.mark.parametrize("actor", [USER, {**USER, "is_bot": True}])
+def test_live_author_hears_a_resolved_reaction_as_labelled_background(room, actor):
     world = room(["any_message"])
     lease = author_in(world)
     try:
-        response = world.client.post("/presence/turn", json=wire(world.event))
+        response = world.client.post("/presence/turn", json=wire(world.event, actor))
     finally:
         lease.release()
     assert response.json()["outcome"] == "silent" and not world.calls
@@ -242,22 +258,6 @@ def test_live_author_hears_a_resolved_reaction_as_labelled_background(room):
     assert "Reaction, not speech: added thumbsup" in rendered[0]
     assert json.loads(entry["text"])["event"] == ""
     assert attention(world.root)[0]["reason"] == "current_author"
-
-
-@pytest.mark.parametrize("actor,reaction,wakes", [
-    (USER, fact(resolution="unresolved"), ["any_message"]),  # General's author is not the target's
-    (ANON, fact("count", resolution="unresolved"), ["any_message"]),
-    ({**USER, "is_bot": True}, fact(), ["any_message"]),  # the existing bot gate: no from_bot item
-])
-def test_unknown_conversation_or_unselected_bot_stays_room_only(room, actor, reaction, wakes):
-    world = room(wakes)
-    lease = author_in(world)
-    try:
-        response = world.client.post("/presence/turn", json=wire(world.event, actor, reaction))
-    finally:
-        lease.release()
-    assert response.json()["outcome"] == "silent" and not mail(world.root) and not world.calls
-    assert attention(world.root)[0]["reason"] == "reaction_context_only"
 
 
 @pytest.mark.parametrize("actor", [{**USER, "is_bot": True}, CHAT])

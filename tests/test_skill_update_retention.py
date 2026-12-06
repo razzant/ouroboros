@@ -812,6 +812,67 @@ def test_install_review_waits_for_previous_revision(release, monkeypatch, replac
         assert "pending_update" not in read_install_record(drive, "demo")
 
 
+@pytest.mark.parametrize("verdict", ["clean", "blockers"])
+def test_a_continuation_of_the_previous_revision_leaves_the_update_to_its_own_review(release, monkeypatch,  # noqa: F811
+                                                                                    verdict):
+    """A's record finishes while B is installed and B's own review waits for the lane: B, its pending update
+    and the rollback backup stay until B's review decides."""
+    from ouroboros import skill_review_runner as runner
+
+    drive, _, _, item = release
+    old_digest, _ = _pending(release)
+    digest, backup = item["digest"], skill_state_dir(drive, "demo") / "update_backup.json"
+    continuing, finish_continuation, waiting = threading.Event(), threading.Event(), threading.Event()
+    seen_by_own_review, finished = [], {}
+
+    def continuation(ctx, name):  # the stopped seat of A's record answers; no reviewer is dispatched here
+        continuing.set()
+        assert finish_continuation.wait(10)
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=old_digest, record_id="record-A")
+
+    def own_review(ctx, name):
+        skill = find_skill(drive, name)
+        seen_by_own_review.append((skill.content_hash, read_install_record(drive, name)["pending_update"]["digest"],
+                                   backup.is_file()))
+        save_review_state(drive, name, SkillReviewState(status=verdict, content_hash=skill.content_hash))
+        return SkillReviewOutcome(skill_name=name, status=verdict, content_hash=skill.content_hash)
+
+    def observe(*args, **kwargs):  # B's install-triggered review, started by the real starter
+        result = run_skill_review_lifecycle_blocking(*args, review_impl=own_review, **kwargs)
+        if result.get("busy_content_hash"):
+            waiting.set()
+        return result
+
+    def continue_record_a():
+        finished["result"] = run_skill_review_lifecycle_blocking(
+            SimpleNamespace(drive_root=drive, repo_dir=drive.parent, messages=[]), "demo", review_impl=continuation,
+            repo_path="", requested_reference={"content_hash": old_digest, "record_id": "record-A"})
+
+    worker = threading.Thread(target=continue_record_a, name="continue-record-a")
+    worker.start()
+    starter = None
+    try:
+        assert continuing.wait(10)
+        monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
+        installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent, task_id="B"))
+        assert waiting.wait(10)  # B's review waits for the lane the continuation holds
+        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+    finally:
+        finish_continuation.set()
+    worker.join(10)
+    starter.join(15)
+    assert not worker.is_alive() and not starter.is_alive()
+    assert finished["result"]["content_hash"] == old_digest
+    assert seen_by_own_review == [(digest, digest, True)], read_install_record(drive, "demo").get("update_rejected")
+    record = read_install_record(drive, "demo")
+    assert "pending_update" not in record and not backup.exists()
+    if verdict == "clean":
+        assert find_skill(drive, "demo").content_hash == digest and not record.get("update_rejected")
+    else:
+        assert find_skill(drive, "demo").content_hash == old_digest
+        assert record["update_rejected"]["reason"] == "review_blockers" and record["update_rejected"]["digest"] == digest
+
+
 def test_startup_spares_repair_even_if_queued_review_never_resumes(release):  # noqa: F811
     drive, _, _, _ = release
     _pending(release)

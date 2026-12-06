@@ -234,11 +234,14 @@ def test_parent_selects_a_lost_child_start_from_its_own_addressed_refusal(tmp_pa
     parent.event_queue = SimpleNamespace(put_nowait=events.append)
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_: None)
     bridge = _bridge(tree, [])
+    requests = []
 
     def request(choices=None):
         reply = join_ledger._resume_child_task(parent, "child-run", reason=REASON, accept_unknown=choices)
         assert "Resume requested" in reply
-        _handle_budget_resume_child(events.pop(), bridge)
+        event = events.pop()
+        requests.append(event["request_id"])
+        _handle_budget_resume_child(event, bridge)
 
     request()
     message, = drain_owner_entries(private, parent.task_id, set(), parent.task_attempt)
@@ -257,6 +260,14 @@ def test_parent_selects_a_lost_child_start_from_its_own_addressed_refusal(tmp_pa
     assert [row["id"] for row in tree.workers.PENDING if row.get("_budget_pause_resume")] == ["child-run"]
     decision = custody.invocation_record(tmp_path, "lost")["resume_decisions"]["child-run"]
     assert (decision["by"]["task_id"], decision["choice_id"]) == (parent.task_id, choice)
+    from ouroboros.work_stop import read_child_resume_outcome, read_resume_attempt
+
+    assert read_resume_attempt(tmp_path, "child-run")["request_id"] == requests[-1]
+    first = read_child_resume_outcome(tmp_path, parent.task_id, "child-run", requests[0])
+    final = read_child_resume_outcome(tmp_path, parent.task_id, "child-run", requests[-1])
+    assert first["ok"] is False and first["answer"]["error"] == outcome["error"]
+    assert final["ok"] is True
+    assert not read_child_resume_outcome(tmp_path, "foreign", "child-run", requests[-1])
 
 
 def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(tmp_path, monkeypatch):
@@ -304,7 +315,7 @@ def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(t
     single = _wait_for_task(_root_ctx(tmp_path), "child-run", timeout_sec=0)
     assert single.startswith("Task wait returned to show a held dependency") and "[HELD_DEPENDENCY]" in single
     # The sibling advice no longer counts a held child among those that will finish.
-    assert "1 other child(ren) held by a current stop (child-new)" in single
+    assert "Other held children (1): child-new." in single and "current_stop or project_admission_hold" in single
     assert "still running/scheduled" not in single
     # Reading, waiting and being shown changed no saved point, source byte or task identity.
     assert budget_pause.budget_pause_row(tmp_path, "child-run") == before
@@ -314,14 +325,14 @@ def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(t
 def test_the_selected_child_loses_its_stop_and_the_same_id_dispatches_with_its_saved_work(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.cost_projection import cost_projection
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
 
     tree = _held_tree(tmp_path, monkeypatch)
     parked = budget_pause.budget_pause_row(tmp_path, "child-run")
     cost_before = cost_projection(_read(tmp_path, "child-run"))
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     reply = join_ledger._resume_child_task(_root_ctx(tmp_path), "child-run", reason="still needed")
     assert "A grant removes the child's current_stop" in reply and "from paused to scheduled" not in reply
@@ -352,9 +363,30 @@ def test_the_selected_child_loses_its_stop_and_the_same_id_dispatches_with_its_s
     assert cost_projection(running) == cost_before
 
 
+@pytest.mark.parametrize(("stamps", "reason", "still_paused"), [
+    ({}, "budget", False),
+    ({"task_attempt": 2}, "budget", True),
+    ({"pause_generation": 3}, "budget", True),
+    ({"grant_generation": 4}, "budget", True),
+    ({"grant_id": "another-grant"}, "budget", True),
+    ({"pause_id": "another-pause"}, "budget", True),
+    ({}, "sleep", True),
+])
+def test_roster_reads_a_legacy_resume_handoff(stamps, reason, still_paused):
+    from ouroboros.peer_roster import _roster_stop_record
+
+    pause = {"state": "resume_granted", "reason": reason, "task_attempt": 1, "pause_id": "p", "pause_generation": 1,
+             "grant": {"grant_id": "g", "generation": 1}}
+    stored = {"budget_pause": pause, "owner_pause": {"state": "requested"}}
+    task = {"_attempt": 1, "_budget_pause_resume": {"grant_id": "g", "pause_id": "p", **stamps}}
+    shown = _roster_stop_record(task, stored, 1)
+    assert ("budget_pause" in shown) is still_paused
+    assert shown["owner_pause"] == stored["owner_pause"]
+
+
 def test_a_new_pause_during_selection_holds_the_child_again_under_its_tree(tmp_path, monkeypatch):
     from ouroboros.model_sleep import unshown_holds
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
     from supervisor.owner_pause_control import request_owner_pause
 
@@ -363,7 +395,7 @@ def test_a_new_pause_during_selection_holds_the_child_again_under_its_tree(tmp_p
     root = _root_ctx(tmp_path)
     root._held_dependencies_seen = {"child-run": first["identity"]}
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "child-run")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
@@ -434,6 +466,68 @@ def test_ordinary_queue_unknown_authority_panic_and_stop_keep_their_own_words(tm
     assert "door" not in shown["held"][0], "unknown authority grants no action"
     _deliver(root, _published(root))
     assert json.loads(_await_messages(root, mode="warm", tasks=["child-run"]))["reason"] == "sleep_armed"
+    # A Project hold confirmed beside that unreadable control holds the row: two facts, neither in the other's place.
+    from ouroboros.project_admission import ASSIGNMENT_UNPROVEN
+
+    queued = next(task for task in tree.workers.PENDING if task["id"] == "child-run")
+    queued["_project_admission_restore_hold"] = {"reason": ASSIGNMENT_UNPROVEN, "detail": "saved"}
+    assert tree.queue.persist_queue_snapshot(reason="project-hold")
+    both = _read(tmp_path, "child-run")
+    assert both["current_stop"]["state"] == "unknown"  # the control stays unknown
+    assert both["project_admission_hold"]["reason"] == ASSIGNMENT_UNPROVEN
+    assert both["execution_observation"]["dispatch"] == "held", "a confirmed Project hold holds whatever the control"
+    # Every view of get_task_result says that hold as the full read does, also when read on the condition of the
+    # very result seen before (known_result_sha256), and drops it once the queue no longer does.
+    full = _outcome(_get_task_result(root, "child-run"))["project_admission_hold"]
+    known = json.loads(_get_task_result(root, "child-run", view="summary"))["child_result_sha256"]
+
+    def views(task_id, **condition):
+        return {view: json.loads(_get_task_result(root, task_id, view=view, **condition))
+                for view in ("answer", "summary", "evidence")}
+
+    held = views("child-run", known_result_sha256=known)
+    assert held["answer"]["result_unchanged"] is True and "answer" not in held["answer"]
+    assert held["summary"]["known_result_matches"] is held["evidence"]["known_result_matches"] is True
+    for view, said in held.items():
+        assert said["child_result_sha256"] == known and said["project_admission_hold"] == full, view
+    queued.pop("_project_admission_restore_hold")
+    assert tree.queue.persist_queue_snapshot(reason="project-hold-cleared")
+    cleared = views("child-run", known_result_sha256=known)
+    assert cleared["answer"]["result_unchanged"] is True, "the same result: only what holds it changed"
+    for view, said in cleared.items():
+        assert said["child_result_sha256"] == known and "project_admission_hold" not in said, view
+
+    # A Project hold alone, read from a stale snapshot: every view says how old it is, and neither they nor a wait
+    # ask for a stop or a new order (the row may have changed). Read fresh, the same hold is new to the wait and
+    # says how to go on.
+    from ouroboros.model_sleep import unshown_holds
+    from ouroboros.project_admission import HOLD_LABELS
+
+    label = HOLD_LABELS[ASSIGNMENT_UNPROVEN]
+    plain_row = next(task for task in tree.workers.PENDING if task["id"] == "plain")
+    plain_row["_project_admission_restore_hold"] = {"reason": ASSIGNMENT_UNPROVEN, "detail": "saved"}
+    assert tree.queue.persist_queue_snapshot(reason="plain-project-hold")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", -1.0)
+        old = _read(tmp_path, "plain")
+        assert old["current_stop"] == {} and old["project_admission_hold"]["queue_freshness"] == "stale"
+        assert "dispatch" not in old["execution_observation"]
+        for view, said in views("plain").items():
+            assert said["project_admission_hold"]["queue_freshness"] == "stale", view
+        waited, = unshown_holds(root, {"plain": old})
+        said = waited["project_admission_hold"]["explanation"]
+        assert said == f"{label}. This is an old queue reading: the row may have changed since, so read it again."
+        assert "stop" not in said and "give again" not in said and "state" not in waited
+        assert waited["observation_key"] == f"project:{ASSIGNMENT_UNPROVEN}:stale"
+        _deliver(root, json.dumps({"reason": "dependency_held", "held": [waited]}))
+        assert unshown_holds(root, {"plain": _read(tmp_path, "plain")}) == [], "the stale view was shown once"
+    current = _read(tmp_path, "plain")
+    assert "queue_freshness" not in current["project_admission_hold"]
+    assert current["execution_observation"]["dispatch"] == "held"
+    renewed, = unshown_holds(root, {"plain": current})
+    assert renewed["observation_key"] == f"project:{ASSIGNMENT_UNPROVEN}"
+    assert renewed["project_admission_hold"]["explanation"].endswith(
+        "To go on, stop it and give again only what it has not finished.")
 
 
 def test_a_shown_hold_lets_the_sleep_wait_for_its_external_release_and_a_newer_pause_shows_again(
@@ -502,7 +596,7 @@ def _money_cycle(tree, tmp_path, monkeypatch):
 def test_a_root_money_pause_cycle_shows_each_held_child_again_and_its_selection_still_grants(tmp_path, monkeypatch):
     from ouroboros import budget_pause
     from ouroboros.cost_projection import cost_projection
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from ouroboros.tools.control_task_results import _await_messages
     from supervisor.events_budget import _handle_budget_resume_child
 
@@ -532,7 +626,7 @@ def test_a_root_money_pause_cycle_shows_each_held_child_again_and_its_selection_
     assert budget_pause.budget_pause_row(tmp_path, "child-run") == parked, "the child's saved point is untouched"
 
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "child-run", reason="still needed")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
@@ -619,7 +713,7 @@ def test_helpers_held_since_an_app_stop_let_the_owner_pause_of_their_sleeping_ro
     admitted launch claim as dispatchable work, the root's Resume refused ``owner_pause_effects_unsettled`` and a
     helper's own Resume ``selection_owner_held``."""
     from ouroboros import budget_pause, owner_pause
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from ouroboros.tools.control_task_results import _wait_for_tasks
     from supervisor.events_budget import HOLD_SAVED_WORK, _handle_budget_resume_child, budget_hold_fact
     from supervisor.owner_pause_control import request_owner_pause
@@ -642,7 +736,7 @@ def test_helpers_held_since_an_app_stop_let_the_owner_pause_of_their_sleeping_ro
     assert {row["task_id"]: row["door"] for row in waited["early_return"]["held"]} == {
         task_id: "resume_child_task" for task_id in HELPERS}
     events, outcomes = [], []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     join_ledger._resume_child_task(root, "helper-a", reason="still needed")
     _handle_budget_resume_child(events[0], _bridge(tree, outcomes))
@@ -863,3 +957,37 @@ def test_the_absorption_reminder_names_a_door_only_where_the_parent_may_ask_and_
     assert [name for name, row in held.items() if '"door": "resume_child_task"' in row] == ["door"]
     assert '"state": "pausing"' in running["settling"] and "current_stop" not in running["plain"]
     assert "## child done (" in text and "the finished work" in text
+
+
+def test_a_child_only_a_project_hold_keeps_is_held_for_its_parent_beside_that_hold():
+    """A queued child no stop holds but a Project hold keeps (``project_admission_hold``) is listed held by the
+    reminder its parent absorbs from, with that hold, as a child a stop holds is; the compact wait projection and
+    get_task_result's summary carry the hold beside any current stop, never in its place. A child neither keeps
+    still runs and says nothing more."""
+    from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, project_hold_fact
+    from ouroboros.task_status import format_subagent_absorption_message
+    from ouroboros.tools.control_task_results import _compact_child_projection, _subtask_outcome_summary
+
+    hold = project_hold_fact({"_project_admission_restore_hold": {"reason": ASSIGNMENT_UNPROVEN, "detail": "saved"}})
+    stop = {"state": "held", "scope": "member", "release": "mind", "identity": "both", "cause": "pause"}
+
+    def child(task_id, status="scheduled", **facts):
+        return {"task_id": task_id, "parent_task_id": "P", "root_task_id": "P", "status": status, "result": "",
+                **facts}
+
+    project = child("project", project_admission_hold=hold)
+    both = child("both", project_admission_hold=hold, current_stop=stop)
+    text = format_subagent_absorption_message([project, both, child("plain", status="running")], parent_task_id="P")
+    held = {row.split(":", 1)[0][2:]: row for row in _section(text, _HELD_HEADER)}
+    running = {row.split(":", 1)[0][2:]: row for row in _section(text, _RUNNING_HEADER)}
+    assert list(held) == ["project", "both"] and list(running) == ["plain"]
+    assert "current_stop" not in held["project"] and "project_admission_hold" not in running["plain"]
+    shown = held["project"].split("project_admission_hold=", 1)[1].rsplit(", child_result_sha256=", 1)[0]
+    assert json.loads(shown) == hold
+    assert held["both"].index("current_stop=") < held["both"].index("project_admission_hold=")  # a fact apart
+    for data in (project, both):
+        compact, summary = _compact_child_projection(data["task_id"], data, None), json.loads(
+            _subtask_outcome_summary(data))
+        assert compact["project_admission_hold"] == summary["project_admission_hold"] == hold
+    assert _compact_child_projection("both", both, None)["current_stop"] == stop
+    assert "current_stop" not in json.loads(_subtask_outcome_summary(project))

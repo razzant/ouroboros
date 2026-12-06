@@ -58,9 +58,23 @@ def test_a_card_tree_indexes_its_commit_controls_with_their_drawn_labels():
     ])
     assert checked["actions"] == {
         "book": {"kind": "action", "once": False, "label": "Book it"},
-        "dates": {"kind": "form", "once": True, "label": "Submit", "form_title": "Dates", "bubble_label": "Dates", "fields": ["from", "to"]},
+        "dates": {"kind": "form", "once": True, "label": "Submit", "form_title": "Dates", "bubble_label": "Dates", "fields": ["from", "to"],
+                  "typed_fields": ["from", "to"]},
     }
     assert checked["components"][1]["components"][0] == ACTION
+
+
+def test_a_card_form_names_the_fields_it_draws_for_the_owners_typing():
+    """Choices, passwords and disabled controls are ineligible for a quote; their fields remain in the form."""
+    fields = [{"name": "brew", "type": "text"}, {"name": "note", "type": "textarea"}, {"name": "cups", "type": "number"},
+              {"name": "when"}, {"name": "kind", "type": "date"}, {"name": "size", "type": "select", "options": ["S", "L"]},
+              {"name": "ice", "type": "checkbox"}, {"name": "shop", "type": "text", "disabled": True},
+              {"name": "masked", "type": "password"}]
+    form = {"type": "form", "fields": fields, "submit": {"id": "order"}}
+    order = validate_card_components([form])["actions"]["order"]
+    assert order["fields"] == [field["name"] for field in fields]
+    assert order["typed_fields"] == ["brew", "note", "when", "kind"]
+    assert validate_card_components([{**form, "disabled": True}])["actions"]["order"]["typed_fields"] == []
 
 
 @pytest.mark.parametrize(("tree", "message"), [

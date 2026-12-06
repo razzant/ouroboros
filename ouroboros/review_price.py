@@ -188,7 +188,8 @@ def review_price_table(drive_root: Any, category: str = REVIEW_USAGE_CATEGORY, *
 
 def skill_review_progress(drive_root: Any, skill_name: str, wave_id: str, *, final: bool = False,
                           task_id: str = "", custody_root: Any = None, session_runs=()) -> dict:
-    """Reported usage so far. Final amounts also require receipts for the wave's delegated starts."""
+    """Reported usage so far: ``total_usd`` prices every counted call (the settled ones unless ``final``), ``None`` while
+    one is unknown, and ``priced_usd`` is the measured subtotal beside it. Final amounts also require receipts for the wave's delegated starts."""
     from ouroboros import usage_store
     from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, with_cost_coverage
 
@@ -205,7 +206,7 @@ def skill_review_progress(drive_root: Any, skill_name: str, wave_id: str, *, fin
                 "THEN SUM(prompt_tokens + completion_tokens) END AS total_tokens, "
                 "CASE WHEN MIN(state='settled')=1 AND COUNT(cost_usd)=COUNT(*) AND MIN(COALESCE(cost_final,0))=1 "
                 "AND MAX(COALESCE(json_extract(extra,'$.cost_partial'),0))=0 "
-                "THEN SUM(CAST(cost_usd AS REAL)) END AS cost_usd, "
+                "THEN SUM(CAST(cost_usd AS REAL)) END AS total_usd, "
                 "SUM(CASE WHEN state='settled' AND (cost_final=1 OR (json_extract(extra,'$.cost_partial')=1 "
                 "AND json_extract(extra,'$.cost_estimated')=0)) THEN CAST(cost_usd AS REAL) END) AS priced_usd "
                 "FROM attempts WHERE review_skill=? AND review_wave_id=? "
@@ -213,13 +214,13 @@ def skill_review_progress(drive_root: Any, skill_name: str, wave_id: str, *, fin
                 (skill_name, wave_id, final)).fetchone()
             if not row["finished"]:
                 return {}
-            amounts = {key: row[key] for key in ("rounds", "total_tokens", "cost_usd")}
+            amounts = {key: row[key] for key in ("rounds", "total_tokens", "total_usd")}
             if snapshot is not None:
                 joined = cost_coverage(snapshot, txn, drive_root, review_wave=(skill_name, wave_id))
                 coverage = with_cost_coverage({"cost_final": True}, joined, task_id=task_id)
                 if not coverage["cost_final"] or set(session_runs).difference(joined["runs"]):
                     amounts = dict.fromkeys(amounts)
-            if amounts["cost_usd"] is None and row["priced_usd"] is not None:
+            if amounts["total_usd"] is None and row["priced_usd"] is not None:
                 amounts["priced_usd"] = row["priced_usd"]
             return amounts
     except Exception:
@@ -238,8 +239,8 @@ def skill_result_usage(drive_root: Any, skill_name: str, result: dict, *, custod
         if result.get("dispatch_refusal") or (roster and len(roster) == len(rows)
                 and set(roster) == {row.get("seat_id") for row in rows}
                 and all(row.get("operation_state") == "not_dispatched" and not row.get("prior_operations") for row in rows)):
-            return {"rounds": 0, "total_tokens": 0, "cost_usd": 0.0}
-        return {}
+            return {"rounds": 0, "total_tokens": 0, "total_usd": 0.0}
+        # Otherwise the wave bought something before (an earlier operation, an answered additional seat): read it.
     wave = result.get("review_wave_id")
     if result.get("record_id") and result["record_id"] != wave:
         # The old billing key identifies a logical round. Seat receipts can omit its retries
@@ -259,14 +260,14 @@ def skill_result_usage(drive_root: Any, skill_name: str, result: dict, *, custod
     # purchase's retained bill in wave_cost, separate from the price of this read.
     bill = result.get("wave_cost") or {}
     if result.get("state") == "pending" or open_additional_seats(result):
-        subtotal = usage.get("priced_usd", usage.get("cost_usd"))
+        subtotal = usage.get("priced_usd", usage.get("total_usd"))
         if subtotal is None and not usage and wave and wave == result.get("record_id"):
             subtotal = bill.get("usd")
-        return {**(usage if not settled else {"total_tokens": None, "rounds": None}), "cost_usd": None,
+        return {**(usage if not settled else {"total_tokens": None, "rounds": None}), "total_usd": None,
                 **({"priced_usd": subtotal} if subtotal is not None else {})}
     if not usage and settled and wave and wave == result.get("record_id") and bill.get("usd") is not None:
         if bill.get("unknown") is False:
-            return {"cost_usd": bill["usd"]}
+            return {"total_usd": bill["usd"]}
         if bill.get("unknown") is True:
             return {"priced_usd": bill["usd"]}
     return usage
@@ -288,7 +289,7 @@ def skill_record_cost(drive_root: Any, record: dict, *, prior: dict | None = Non
                     else drive_root)
     skill = (record.get("subject") or {}).get("skill")
     usage = skill_result_usage(billing_root, skill, record, custody_root=drive_root)
-    usd = usage.get("cost_usd")
+    usd = usage.get("total_usd")
     return {"usd": usage.get("priced_usd") if usd is None else usd, "unknown": usd is None}
 
 

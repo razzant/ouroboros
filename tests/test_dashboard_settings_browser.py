@@ -239,6 +239,143 @@ def test_every_n_tasks_shows_its_count_and_saves_both_keys_in_one_body(ui):
     assert field.bounding_box()["width"] > solo.bounding_box()["width"] * 0.8
 
 
+def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_while_a_field_is_in_use(ui):
+    """Owner decision 27.11.2026: the stored 300 to 7200 s read 5 to 120 min; 1.5 minutes goes out as 90 s and, the range
+    left, a pair no longer in whole minutes reads in seconds; a read while a field of the range has the focus keeps the
+    unit that field reads in, so its number goes out as it read; Undo puts the exact seconds back. Real typing, Tab and
+    focus in both engines (a row is disabled while it saves, so Tab from a field leaves the range)."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shortest, longest = f"{row} input >> nth=0", f"{row} input >> nth=1"
+    shown = lambda: page.locator(row).evaluate(
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)")
+    said = lambda words: page.wait_for_function(
+        "([id, words]) => document.getElementById(id)?.textContent === words", arg=["setting-OUROBOROS_BG_WAKEUP-result", words])
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    assert shown() == ["5", "to", "120", "min"]
+    page.fill(shortest, "1.5")
+    page.keyboard.press("Tab")
+    said("Saved · applies from the next wake · was 5 to 120 min · Undo")
+    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert shown() == ["90", "to", "7200", "s"], "left, 90 s is not a whole minute: the range reads in seconds"
+    # The longest has the focus when another device makes the pair whole minutes: the read keeps seconds.
+    page.focus(longest)
+    ui["settings"]["OUROBOROS_BG_WAKEUP_MIN"] = 120
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert shown() == ["120", "to", "7200", "s"], "a read keeps the unit of the field in use"
+    page.fill(longest, "600")
+    page.keyboard.press("Tab")
+    said("Saved · applies from the next wake · was 2 to 120 min · Undo")
+    assert saves[-1] == {"OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 600}, "its 600 went out as the seconds it read"
+    assert shown() == ["2", "to", "10", "min"]
+    page.click(f"{row} [data-setting-undo]")
+    said("Saved · applies from the next wake · was 2 to 10 min · Undo")
+    assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {
+        "OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
+    assert shown() == ["2", "to", "120", "min"], "Undo put the exact seconds back"
+
+
+# Another language's overlay (i18n.js) for the wake range: its unit words and its fields' names.
+WAKE_RU = {"min": "мин", "s": "с", "Shortest wait, in minutes": "Самое короткое ожидание, в минутах",
+           "Longest wait, in minutes": "Самое долгое ожидание, в минутах",
+           "Shortest wait, in seconds": "Самое короткое ожидание, в секундах", "Longest wait, in seconds": "Самое долгое ожидание, в секундах"}
+# The overlay on, then a log of every English name or word the row writes (the overlay's own writes are translations,
+# and it changes a word's text node in place, never through the word's textContent).
+TRANSLATE_WAKE = """async ([row, words]) => {
+    const app = [...document.scripts].find((script) => /app\\.js/.test(script.src)).src;
+    const i18n = await import(new URL('modules/i18n.js', app).href);
+    i18n.applyPayload({ language: 'ru', english: false, revision: 1,
+        entries: Object.fromEntries(Object.entries(words).map(([english, text]) => [english, { text }])) });
+    const node = document.querySelector(row), word = node.querySelector('[data-setting-unit]');
+    window.wakeWrites = [];
+    node.querySelectorAll('[data-setting-control]').forEach((input) => {
+        const set = input.setAttribute;
+        input.setAttribute = function (key, value) { if (key === 'aria-label' && value in words) window.wakeWrites.push(value); return set.call(this, key, value); };
+    });
+    const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+    Object.defineProperty(word, 'textContent', { configurable: true, get() { return text.get.call(this); },
+        set(value) { window.wakeWrites.push(value); text.set.call(this, value); } });
+}"""
+WAKE_WORDS = """(row) => { const node = document.querySelector(row);
+    return [...node.querySelectorAll('[data-setting-control]')].map((input) => input.getAttribute('aria-label'))
+        .concat(node.querySelector('[data-setting-unit]').textContent); }"""
+
+
+def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_once_when_its_unit_changes(ui):
+    """Under another language's overlay the wake range's unit word and its fields' names stay translated while it is
+    typed in, refreshed and read again; a change of unit writes each once, in English, and the overlay translates them.
+    Review of 02.12.2026: every keystroke and every refresh wrote the English back, a one-frame flash of "min" and a
+    screen reader's announcement each time."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shortest = f"{row} input >> nth=0"
+    word_is = lambda word: page.wait_for_function(
+        "([row, word]) => document.querySelector(row + ' [data-setting-unit]')?.textContent === word", arg=[row, word])
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    page.evaluate(TRANSLATE_WAKE, [row, WAKE_RU])
+    word_is("мин")
+    in_minutes = [WAKE_RU["Shortest wait, in minutes"], WAKE_RU["Longest wait, in minutes"], "мин"]
+    assert page.evaluate(WAKE_WORDS, row) == in_minutes
+    # Typed in, refreshed by its tab and read again with its unit unchanged: nothing is written back.
+    page.locator(shortest).select_text()
+    page.keyboard.type("105")
+    with page.expect_response(_answers("/api/consciousness")) as refreshed:
+        page.clock.fast_forward(21_000)
+    _applied(page, refreshed)
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert page.evaluate("() => window.wakeWrites") == [], "typing, a refresh and a read write no name and no word"
+    assert page.evaluate(WAKE_WORDS, row) == in_minutes
+    # 1.5 minutes is 90 s, no whole minute: once saved and left the range reads in seconds, each word written once.
+    page.locator(shortest).select_text()
+    page.keyboard.type("1.5")
+    page.keyboard.press("Tab")
+    word_is("с")
+    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert sorted(page.evaluate("() => window.wakeWrites")) == ["Longest wait, in seconds", "Shortest wait, in seconds", "s"]
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert len(page.evaluate("() => window.wakeWrites")) == 3, "and nothing again"
+    assert page.evaluate(WAKE_WORDS, row) == [WAKE_RU["Shortest wait, in seconds"], WAKE_RU["Longest wait, in seconds"], "с"]
+
+
+def test_leaving_an_untouched_wake_range_after_a_read_shows_the_unit_its_values_call_for(ui):
+    """A field of the wake range has the focus and nothing is typed: another device makes the pair whole minutes and the
+    page reads it meanwhile, so the range keeps seconds; Tab to its other field keeps them, Tab out of the range shows
+    minutes with the minutes names, and nothing is saved. Review of 02.12.2026: this leave was pinned in node alone."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shown = lambda: page.locator(row).evaluate(
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)")
+    names = lambda: page.locator(row).evaluate("(el) => [...el.querySelectorAll('input')].map((input) => input.getAttribute('aria-label'))")
+    focus_at = lambda: page.evaluate("""(s) => { const inputs = [...document.querySelector(s).querySelectorAll('input')];
+        return inputs.includes(document.activeElement) ? inputs.indexOf(document.activeElement) : 'outside'; }""", row)
+
+    def read(shortest):
+        ui["settings"]["OUROBOROS_BG_WAKEUP_MIN"] = shortest
+        with page.expect_response(_answers("/api/settings")) as reread:
+            page.evaluate(NOW)
+        _applied(page, reread)
+
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    read(90)
+    assert shown() == ["90", "to", "7200", "s"], "another device's 90 s is no whole minute"
+    page.focus(f"{row} input >> nth=0")
+    read(120)
+    assert shown()[3] == "s", "a read keeps the unit while a field of the range has the focus"
+    page.keyboard.press("Tab")
+    assert [focus_at(), shown()[3]] == [1, "s"], "its other field is still the range"
+    page.keyboard.press("Tab")
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert focus_at() == "outside"
+    assert [shown(), names()] == [["2", "to", "120", "min"], ["Shortest wait, in minutes", "Longest wait, in minutes"]]
+    assert saves == [], "an untouched range saves nothing"
+
+
 def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(ui):
     # The Model door says the route the server publishes (an empty slot follows Main), never a guess from the slot.
     page, _ = _open(ui, tab="consciousness", consciousness={
@@ -250,8 +387,9 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     assert page.locator("#page-dashboard [data-cx-summary] :is([data-cx-act='settings'], [data-cx-act='costs'], [data-cx-act='circles'])").count() == 0
     assert page.locator(row("OUROBOROS_CONSCIOUSNESS_AUTONOMY") + " [data-row-caption]").inner_text().startswith("Also acts on its own")
     assert page.locator(row("OUROBOROS_BG_WAKEUP") + " [data-row-caption]").inner_text() == "It picks a moment between 5 minutes and 2 hours."
+    # Both bounds are whole minutes, so the range reads and is typed in minutes (owner decision 27.11.2026).
     assert page.locator(row("OUROBOROS_BG_WAKEUP")).evaluate(
-        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)") == ["300", "to", "7200", "s"]
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)") == ["5", "to", "120", "min"]
     # The model door opens its role in Models, whose Back names this tab and returns to it.
     _serve(page, "models")
     _serve(page, "permissions")
@@ -291,7 +429,7 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     around = page.locator('#page-dashboard [data-cx-settings] > section[aria-label="Around it"] [data-setting-door]')
     assert [" ".join(text.split()) for text in around.evaluate_all(
         "(doors) => doors.map((door) => [door.querySelector('.ui-row-title').textContent, door.querySelector('[data-row-value]')?.textContent ?? ''].join(' | '))")] == [
-        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
+        "Model | gpt-6-astra (Main model)", f"Safety checks | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
     # The Safety door opens its row's page in Settings, whose Back names this tab and returns to it.
     page.click(row("consciousness-safety"))
     page.locator('#page-settings [data-settings-page="permissions"]').wait_for(state="visible")
@@ -317,7 +455,9 @@ def test_costs_shows_subscriptions_from_the_passive_view_alone_and_its_doors_ope
     page, _ = _open(ui, tab="costs")
     door = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts/codex"]')
     door.wait_for()
-    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room ›"
+    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room"
+    # It leaves for Settings: its words end, and the drawn ↗ follows them, never read aloud (#4373 item 8).
+    assert door.locator('.ui-door-sign[data-out][aria-hidden="true"] > svg').count() == 1
     assert door.locator(".dashboard-settings-glyph svg").count() == 1
     assert page.quota_reads and all(urlparse(url).query == "view=quota" for url in page.quota_reads)
     assert not [url for url in ui["reads"] if "/api/claudexor/" in url and "view=quota" not in url], "no other account read from this tab"
@@ -617,7 +757,7 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
             return Object.fromEntries(ids.map((id) => {
                 const row = document.querySelector(`#page-dashboard [data-setting-row="${id}"]`);
                 const r = row.getBoundingClientRect();
-                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.settings-row-chevron']
+                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.ui-door-sign']
                     .map((s) => row.querySelector(s));
                 const [t, m, a, c] = [title, meta, actions, chevron].map((el) => el.getBoundingClientRect());
                 const v = value && value.getClientRects().length ? value.getBoundingClientRect() : null;
@@ -650,3 +790,13 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     assert model["titleLines"] == 1 and model["valueAlign"] == "end", model
     assert model["valueWidth"] > model["rowWidth"] * 0.55 and model["valueLines"] <= 3, model
     assert _sideways(page) == []
+
+    # The shared sign, a chevron or ↗ (Circles leaves), is drawn for left to right and turns with the reading direction.
+    turns = """() => [...document.querySelectorAll('#page-dashboard [data-setting-row] .ui-door-sign > svg')]
+        .map((glyph) => [glyph.parentElement.hasAttribute('data-out'), getComputedStyle(glyph).scale])"""
+    ltr = page.evaluate(turns)
+    page.evaluate("document.documentElement.dir = 'rtl'")
+    rtl = page.evaluate(turns)
+    page.evaluate("document.documentElement.removeAttribute('dir')")
+    assert {out for out, _ in ltr} == {True, False}, ltr
+    assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)

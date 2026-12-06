@@ -608,15 +608,16 @@ def spawn_turn_namer(
                     coined or not str(existing.get("suggested_name") or "").strip())
                 return fields if written["kept"] else None
 
-            write_task_result(drive_root, task_id, status, suggested_name=name, model_coined_name=coined or None,
-                              _field_projector=_unless_adopted)
+            stored = write_task_result(drive_root, task_id, status, suggested_name=name, model_coined_name=coined or None,
+                                       _field_projector=_unless_adopted)
             # A cosmetic namer may settle concurrently with or after the ordinary
             # post-task worker.  The shared refresh/checkpoint critical section
             # linearizes both cases without marking an unfinished phase complete.
             _refresh_root_cost_after_naming(drive_root, task_id)
-            if broadcast is not None and written["kept"]:
+            if broadcast is not None and written["kept"] and stored.get("suggested_name") == name:
                 try:
-                    broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+                    event = {"type": "task_named", "task_id": task_id, "suggested_name": name}
+                    broadcast({**event, "model_coined": True} if coined == stored.get("model_coined_name") == name else event)
                 except Exception:
                     log.debug("task_named broadcast failed for %s", task_id, exc_info=True)
         except Exception:
@@ -743,11 +744,22 @@ def without_continue(name: Any) -> str:
 def summary_stands_as_name(record: Dict[str, Any]) -> bool:
     """A run's display name is its own closing sentence and no author titled it: the equality the closing write
     leaves, its gist's first sentence (``task_finalization``), or the whole gist a one-sentence summary wrote before.
-    Every root once took its sentence as its name, so the current producer's narrower rule proves less."""
+    Every root once took its sentence as its name, so the current producer's narrower rule proves less. A name its
+    namer coined (``model_coined_name``, the same bytes) is that name, whatever the sentence says."""
     from ouroboros.text_sentences import first_sentence
 
     name, gist = str(record.get("suggested_name") or "").strip(), str(record.get("wake_summary") or "").strip()
-    return bool(name) and name in (gist, first_sentence(gist)) and not str(record.get("title") or "").strip()
+    coined = record.get("model_coined_name")
+    return (bool(name) and name in (gist, first_sentence(gist)) and not str(record.get("title") or "").strip()
+            and not (isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name")))
+
+
+def summary_name_word(record: Dict[str, Any]) -> Dict[str, bool]:
+    """``named_by_summary`` for a work's own carrier of its name and closing sentence: ``summary_stands_as_name``, read
+    from the whole record before a projection shortens the gist or leaves the coined name behind; {} without both."""
+    if not (str(record.get("suggested_name") or "").strip() and str(record.get("wake_summary") or "").strip()):
+        return {}
+    return {"named_by_summary": summary_stands_as_name(record)}
 
 
 def _host_subject(record: Dict[str, Any]) -> str:

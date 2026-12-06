@@ -114,11 +114,10 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
         content_hash=content_hash,
         findings=findings,
         reviewer_models=["owner_attestation"],
-        cost_usd=0.0,
         total_tokens=0,
         review_profile="owner_attested",
     )
-    review_state = SkillReviewState(timestamp=utc_now_iso(), **attestation)
+    review_state = SkillReviewState(timestamp=utc_now_iso(), cost_usd=0.0, **attestation)
     save_review_state(drive_root, skill.name, review_state)
     marker_path = skill_state_dir(drive_root, skill.name) / "owner_attestation.json"
     atomic_write_json(marker_path, with_schema_version(
@@ -126,7 +125,7 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
         SKILL_OWNER_STATE_SCHEMA_VERSION,
     ))
     skill.review = review_state
-    outcome = _sr.SkillReviewOutcome(skill_name=skill.name, **attestation)
+    outcome = _sr.SkillReviewOutcome(skill_name=skill.name, total_usd=0.0, **attestation)
     _sr._apply_auto_grant_outcome(outcome, skill, _sr.auto_grant_if_enabled(drive_root, skill))
     return outcome
 

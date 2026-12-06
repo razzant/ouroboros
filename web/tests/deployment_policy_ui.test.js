@@ -90,7 +90,7 @@ test('a row a deployment bounds offers only what is allowed and says whose limit
         assert.equal(managed[id].meta, 'Set by your organization: + Commands');
         // The chosen option's line is what the row shows: it carries the organization's sentence too.
         assert.equal(managed[id].control.options[0].note,
-            'Shell commands and scripts are read first too. File edits are not. Set by your organization: + Commands.');
+            'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access. Set by your organization: + Commands.');
     }
     const floor = policyRows({ deployment: { min_coverage: 'light' } });
     assert.deepEqual(offered(floor.OUROBOROS_SAFETY_MODE), ['light', 'full']);

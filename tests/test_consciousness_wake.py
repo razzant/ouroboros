@@ -612,7 +612,7 @@ _TYPED_REFUSAL = {"reason_code": "resource_refusal_no_resend", "outcome_axes": {
     ("delivered", "confirmed", {}, "Continue open (provider_unavailable)"),
     ("exhausted", "unconfirmed (automatic attempts given up)", {}, "Continue open (provider_unavailable)"),
     ("owed", "pending", {}, "Continue open (provider_unavailable)"),
-    ("wrong-answer", "unknown", _TYPED_REFUSAL, "Continue refused (interruption_cause_unrecorded)"),
+    ("wrong-answer", "unknown", _TYPED_REFUSAL, "Continue refused (resource_refusal_continue_unconfirmed)"),
     ("file-only", "unknown", {"continued_by": {"successor_task_id": "fixture-next", "state": "bound"}},
      "Continue admission unconfirmed (successor fixture-next)"),
     ("file-only", "unknown", {"continued_by": {"successor_task_id": "fixture-next", "state": "admitted"}},
@@ -646,22 +646,49 @@ def test_moved_failed_turn_names_the_answer_receipt_and_continue_separately(tmp_
     assert lines[0] not in _wake(tmp_path, observation.boundary, T0 + 25).full_text()
 
 
-@pytest.mark.parametrize(("origin", "expected"), [("model_final", "confirmed"), ("host_salvage", "unknown")])
-def test_recovered_project_receipt_only_confirms_a_model_final(tmp_path, origin, expected):
+@pytest.mark.parametrize(("origin", "legacy", "expected"), [
+    ("model_final", False, "confirmed"), ("host_salvage", False, "unknown"), ("model_final", True, "unknown"),
+], ids=["native-final", "host-salvage", "legacy-without-room-proof"])
+def test_recovered_project_receipt_only_confirms_a_model_final(tmp_path, monkeypatch, origin, legacy, expected):
     from ouroboros.consciousness_observation_views import interrupted_project_turn
     from ouroboros.task_finalization import prepare_terminal_send_event, register_final_answer_owed
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.terminal_time import source_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
-    from supervisor import terminal_delivery
+    from supervisor import events_chat_delivery, terminal_delivery
+    from tests._cancel_intents_shared import local_answer_host
 
     tid, text = "fixture-recovery", "Synthetic result before the crash."
-    row = _promoted_turn(tmp_path, tid, status="running", task_attempt=1)
+    host, sent = local_answer_host(tmp_path, monkeypatch)
+    owner = execution_owner_record(tmp_path, {"id": tid, "_attempt": 1}, "pooled")
+    row = _promoted_turn(tmp_path, tid, status="running", task_attempt=1, _execution_owner=owner)
+    assert row["terminal_origin"] == "host_notice"  # an earlier stamp must not label an unconfirmed send
     task = {**row, "id": tid, "type": "task", "_attempt": 1}
+    # The pipeline stamps the producing attempt on the base event before projecting the public words.
     event = prepare_terminal_send_event(tmp_path, task, text, {"terminal_origin": origin}, {
-        "type": "send_message", "task_id": tid, "chat_id": row["chat_id"], "text": text}, presence=False)
+        "type": "send_message", "task_id": tid, "chat_id": row["chat_id"], "text": text,
+        "task_attempt": source_task_attempt(task)}, presence=False)
     assert register_final_answer_owed(task, event, env_drive_root=tmp_path) == "registered"
-    assert terminal_delivery.register_delivery(tmp_path, event["delivery_id"], emitted=event)
+    if legacy:
+        send = host.send_with_budget
+
+        def sent_without_receipt(*args, **kwargs):
+            send(*args, **kwargs)  # an older adapter does not return the room it persisted
+
+        host.send_with_budget = sent_without_receipt
+    assert events_chat_delivery._handle_send_message(event, host)
+    # A salvage publishes the host's notice in the room; only a model final publishes its original text.
+    assert (event["text"] == text) is (origin == "model_final")
+    assert [frame["chat_id"] for frame in sent if frame.get("content") == event["text"]] == [row["chat_id"]]
+    (receipt,) = terminal_delivery.terminal_answer_receipts(tmp_path, tid)["delivered"]
+    assert receipt.get("resolved_chat_id") == (None if legacy else row["chat_id"])
     stored = adopt_registered_answer(tmp_path, task, tid, attempt=1, cause="worker_crash")
-    assert stored["finalization_recovery"]["answer"] == "delivered" and stored["terminal_origin"] == origin
+    assert stored["finalization_recovery"]["answer"] == "delivered"
+    if legacy:
+        assert not stored.get("terminal_origin") and stored["result"] == stored["terminal_host_notice"]
+        assert stored["finalization_recovery"]["delivery_bound"] is False
+    else:
+        assert stored["terminal_origin"] == origin
     assert (event.get("role") == "system") is (origin == "host_salvage")
     assert f"; project room answer {expected}; " in interrupted_project_turn(tmp_path, tid, stored, {}, "just now")
 
@@ -870,7 +897,7 @@ def test_a_moved_place_focus_turn_that_ended_technically_is_named_once_after_the
     assert line.startswith("- Interrupted project work ") and f"({tid}) in \"Fixture moved work\"" in line
     assert (": resource_refusal_no_resend; project room answer unknown; place reply outcome not recorded; "
             "final words unknown; ") in line
-    assert line.endswith(f"Continue refused (interruption_cause_unrecorded); get_task_result(task_id={tid!r})")
+    assert line.endswith(f"Continue refused (resource_refusal_continue_unconfirmed); get_task_result(task_id={tid!r})")
     assert not any(private in line for private in ("fixture-account", "fixture-room", "fixture-person", "Synthetic"))
     forms = observation.full_text(), observation.overview_text({}), observation.overview_text({}, mine=False)
     assert [form.count(line) for form in forms] == [1, 1, 1]
@@ -1752,6 +1779,7 @@ def describe(monkeypatch):
     holder = {}
     monkeypatch.setattr(consciousness_view, "time", SimpleNamespace(time=lambda: wake._parse_iso("2027-01-15T12:00:00Z")))
     monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda: dict(holder)))
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     return lambda snapshot, enabled=True: (holder.clear(), holder.update(snapshot), server._describe_bg_consciousness_state(enabled))[2]
 
 
@@ -1768,11 +1796,8 @@ def test_projection_names_every_honest_status(describe):
     assert describe(BASE, enabled=False)["enabled"] is False  # the caller's flag, not the snapshot's
     sleeping = describe(BASE)
     # The time is the server's, and the sentence names that zone (a UTC server is not the reader's morning).
-    from datetime import datetime
-
-    zone = datetime.fromisoformat(BASE["next_wake_at"]).astimezone().strftime("%z")
     assert sleeping["status"] == "sleeping" and sleeping["detail"] == (
-        f"Sleeping until {server._clock_of(BASE['next_wake_at'])} (UTC{zone[:3]}:{zone[3:]}).")
+        f"Sleeping until {server._clock_of(BASE['next_wake_at'])}.")
     assert sleeping["next_wake_at"] == BASE["next_wake_at"] and sleeping["enabled"] is True
     # #1603: no early wake exists, so even a stale snapshot key is never rendered as one.
     stale = describe({**BASE, "pending_reason": "task_finished:a:completed"})
@@ -1809,9 +1834,11 @@ def test_projection_without_a_constructed_clock_says_why_and_is_never_running(mo
     monkeypatch.setattr(server, "_supervisor_error", None)
     starting = server._describe_bg_consciousness_state(True)
     assert starting["status"] == "starting" and starting["detail"] == "Waits for Ouroboros to finish starting."
+    assert starting["enabled"] is None and starting["saved_enabled"] is True
     monkeypatch.setattr(server, "_supervisor_error", "Supervisor init failed: boom")
     failed = server._describe_bg_consciousness_state(True)
     assert failed["status"] == "stopped" and failed["detail"].endswith("Restart Ouroboros.")
+    assert failed["enabled"] is None and failed["saved_enabled"] is True
     assert server._describe_bg_consciousness_state(False)["status"] == "disabled"
 
 
@@ -2190,3 +2217,68 @@ def test_the_export_for_an_older_body_writes_the_previous_form_it_reads_with_the
     _write(tmp_path, "late", status="completed", ts=_iso(T0 - 86400), updated_at=_iso(T0 - 86400))
     through_source, through_chain = _wake(tmp_path, older, T0 + 1200), _wake(tmp_path, accepted, T0 + 1200)
     assert through_source.full_text() == through_chain.full_text() and "- task late Done" in _lines(through_source)[0]
+
+
+def test_wake_observes_standalone_host_notices_coalesces_machine_repeats_and_keeps_source_lossless(tmp_path):
+    """Background Consciousness wakes observe standalone System rows (without requiring 'role' or a
+    hardcoded allowlist), coalesce identical machine repeats in full_text(), keep signed/distinct
+    rows individual, preserve every raw occurrence in source_bytes(), and never replay pre-boundary rows."""
+    from ouroboros import host_notice
+    from ouroboros.dialogue_store import append as ds_append
+
+    drift_1 = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline 6fbb, observed cc93")
+    drift_2 = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline 7f60, observed cc93")
+    # Pre-boundary notice must never replay after upgrade:
+    ds_append(tmp_path, "chat", {"ts": _iso(T0 - 300), "direction": "system", "chat_id": 1,
+                                 "type": "worker_readiness_notice", "task_id": "", "text": "Pre-boundary drift.",
+                                 "notice": drift_1})
+    first_obs = _wake(tmp_path, None, T0)
+    accepted, _task = _bind(tmp_path, first_obs, "wake-0")
+
+    # Post-boundary rows: 3 interleaved identical drift_1, 1 distinct drift_2, 2 identical reminders,
+    # 1 unknown future standalone host notice, and 1 card_row=True (excluded):
+    post_rows = [
+        {"ts": _iso(T0 + 10), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 20), "direction": "in", "chat_id": 1, "text": "owner hello"},
+        {"ts": _iso(T0 + 30), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 40), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_2},
+        {"ts": _iso(T0 + 50), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 60), "direction": "system", "role": "system", "chat_id": 1, "type": "reminder",
+         "task_id": "", "text": "Reminder · Ouroboros · check status"},
+        {"ts": _iso(T0 + 70), "direction": "system", "role": "system", "chat_id": 1, "type": "reminder",
+         "task_id": "", "text": "Reminder · Ouroboros · check status"},
+        {"ts": _iso(T0 + 80), "direction": "system", "chat_id": 1, "type": "future_standalone_notice",
+         "task_id": "", "text": "Future host event visible automatically"},
+        {"ts": _iso(T0 + 85), "direction": "system", "chat_id": 1, "type": "steer_not_delivered",
+         "task_id": "t-steer", "text": "Your steering message could not be delivered"},
+        {"ts": _iso(T0 + 88), "direction": "system", "chat_id": 1, "type": "task_not_started",
+         "task_id": "t-unstarted", "text": "Budget exhausted so this task did not start"},
+        {"ts": _iso(T0 + 90), "direction": "system", "chat_id": 1, "type": "task_pause_notice",
+         "task_id": "t-card", "card_row": "timeline", "text": "Card row should stay out of host_notice"},
+    ]
+    for row in post_rows:
+        ds_append(tmp_path, "chat", row)
+
+    obs = _wake(tmp_path, accepted, T0 + 120)
+    full = obs.full_text()
+    assert "Pre-boundary drift." not in full
+    assert "Repeated ×3 in this wake window" in full
+    assert "state baseline 6fbb, observed cc93" in full
+    assert "state baseline 7f60, observed cc93" in full
+    assert full.count("Reminder · Ouroboros · check status") == 2
+    assert "Future host event visible automatically" in full
+    assert "Your steering message could not be delivered" in full
+    assert "Budget exhausted so this task did not start" in full
+    assert "Card row should stay out of host_notice" not in full
+    assert obs.counts()["host_notice"] == 9  # 3 drift_1 + 1 drift_2 + 2 reminders + 1 future + steer + not_started
+
+    # Lossless source_bytes preserves all 9 raw host_notice occurrences individually:
+    source_rows = [json.loads(line) for line in obs.source_bytes().decode("utf-8").splitlines()]
+    host_source = [r for r in source_rows[1:] if r.get("kind") == "host_notice"]
+    assert len(host_source) == 9
+    assert all(isinstance(r.get("row"), dict) and isinstance(r.get("chat_offset"), int) for r in host_source)
+

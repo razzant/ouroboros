@@ -64,7 +64,8 @@ export class NodeStub {
                 node.dataset[key] = data[2] ?? '';
             }
             stack.at(-1).appendChild(node);
-            if (!/\/$/.test(source) && !['IMG', 'INPUT', 'SOURCE'].includes(node.tagName)) stack.push(node);
+            // A self-closing tag (`<path d="…"/>`, the set's glyphs) holds nothing: what follows is its sibling.
+            if (!/\/\s*>$/.test(source) && !['IMG', 'INPUT', 'SOURCE'].includes(node.tagName)) stack.push(node);
         }
     }
     get innerHTML() { return this._html || ''; }

@@ -64,7 +64,11 @@ class InstalledSkill(TypedDict, total=False):
     health_regressed: bool
     last_known_good: Optional[Dict[str, Any]]
     health_observations: Dict[str, Any]
+    tool_count: int  # live registered extension tools for this skill (0 when none or not live)
     dispatch_live: bool
+    schemas_at_start: bool  # extension skills only: whether OUROBOROS_STANDING_TOOLS pins its schemas from task start (Low/Max)
+    standing_pin_token: str  # extension skills only: canonical unambiguous ext_<slug> pin token for OUROBOROS_STANDING_TOOLS
+    standing_name_collides: bool  # extension skills only: true when skill name matches a built-in tool or reserved namespace
     review_findings: List[Dict[str, Any]]
     skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}; history_omitted counts unprojected records
     # Declared secret fields (manifest ``secret_fields``) and whether each holds a value now, never the value:
@@ -297,8 +301,8 @@ class SkillReviewResponse(TypedDict, total=False):
     code: str
     awaiting_checkpoint: bool
     started_at: str
-    progress: Dict[str, Any]
-    cost_usd: Optional[float]
+    progress: Dict[str, Any]  # running: rounds, total_tokens and total_usd of the calls settled so far; priced_usd beside a null total_usd
+    total_usd: Optional[float]  # finished: the wave's complete bill; running: progress.total_usd; null when unknown, never the upper bound
     total_tokens: Optional[int]
     other_author: bool
     rejoin_record: bool
@@ -333,6 +337,7 @@ class SkillReviewResponse(TypedDict, total=False):
     seats: List[Dict[str, Any]]
     governance: Dict[str, Any]
     continuable_seats: List[Dict[str, Any]]  # this review's stopped seats its own author may continue
+    continuation_unavailable: List[Dict[str, Any]]  # checked gaps (seat, operation, run, reason, message)
     job_id: str
     job_status: str
     group_id: str
@@ -1022,60 +1027,6 @@ class OpenAICompatibleModelsResponse(TypedDict):
     error: NotRequired[str]
 
 
-class LocalModelStartRequest(TypedDict):
-    """``POST /api/local-model/start``: the request stays open while the model downloads; then poll
-    ``GET /api/local-model/status`` (downloading, loading, ready or error). Not idempotent."""
-
-    source: str  # a local path or a Hugging Face repo
-    filename: NotRequired[str]  # required for a repo
-    port: NotRequired[int]  # default 8766
-    n_gpu_layers: NotRequired[int]  # default -1
-    n_ctx: NotRequired[int]  # 0 means the factory LOCAL_MODEL_CONTEXT_LENGTH
-    chat_format: NotRequired[str]
-
-
-class LocalModelStartResponse(TypedDict):
-    status: Literal["starting"]
-    model_path: str
-
-
-class LocalModelRuntimeMissingResponse(TypedDict):
-    """412: the local runtime is not installed; ``POST /api/local-model/install-runtime`` installs it."""
-
-    error: Literal["runtime_missing"]
-    message: str
-    hint: str
-
-
-class LocalModelStatusResponse(TypedDict, total=False):
-    """``GET /api/local-model/status``. ``status``: offline, downloading, loading, ready or error
-    (an internal failure answers 200 with only ``status`` and ``error``). ``runtime_status``:
-    unknown, ok, missing, installing, install_ok or install_error. ``settings_application`` says
-    whether the saved local-model settings are the ones running."""
-
-    status: Required[str]
-    error: Optional[str]
-    model_path: Optional[str]
-    model_name: Any
-    context_length: Any
-    port: Any
-    download_progress: Any
-    gpu: Dict[str, Any]  # {"layers": the launch's --n_gpu_layers (-1 all, 0 CPU; null: CONFIG_FILE's), "note": why}
-    runtime_status: str
-    runtime_install_log: str  # the last 500 characters
-    settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}
-
-
-class LocalModelTestResponse(TypedDict):
-    """``POST /api/local-model/test``: two real completions; a failed probe is still 200."""
-
-    success: bool
-    chat_ok: bool
-    tool_call_ok: bool
-    details: Any
-    tokens_per_sec: Any
-
-
 class McpListingAttempt(TypedDict):
     """The latest listing attempt, independent of any retained successful listing."""
 
@@ -1113,7 +1064,7 @@ class McpServerStatus(TypedDict, total=False):
     cwd: str
     env_from_settings: Any
     configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: call schemas in every request from task start
+    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
     task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
     browser_policy: bool  # that session's process may ask the host's browser policy per request
     skill: str  # owning skill name, or "" for a server configured directly
@@ -1269,7 +1220,7 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     saved yet (still projected for a checked range, retained material or the owner's request)."""
 
     state: str  # ready | failed (old records only) | none
-    relation: str  # pending: offered now; applied: in the running source; superseded: a newer target appeared; other: the source moved elsewhere
+    relation: str  # pending: offered now; applied: in the running source; superseded: same base, different target (not ancestry); other: source moved
     text: str  # markdown; empty when nothing is saved.
     author_version: str  # the Ouroboros version that wrote it.
     target_version: str  # the version it describes.
@@ -1279,6 +1230,7 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     key: Dict[str, Any]  # {base_sha, target_sha, update_channel, target_ref}; the exact range the text describes ({} without text).
     has_last_good: bool  # `text` is an old previous good letter kept through a failed rewrite; `relation`, `key` and the provenance describe THAT letter.
     description_current: bool  # the shown text covers exactly the running-source to checked-target range; a newer post-merge run never clears it.
+    target_in_offer: bool  # a superseded text's target lies inside that checked range, by recorded whole-range membership or first-parent qualification.
     failed_at: str  # ISO 8601 of the retained failure or the check's material error.
     latest_failed_key: Optional[Dict[str, Any]]  # that failure's range, never the provenance of retained text.
     # Exact-range receipts and observed CI, with gaps. ``landed_over_review`` lists this install's recorded
@@ -1286,11 +1238,10 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     qualification: NotRequired[Optional[Dict[str, Any]]]  # Only ``qualification_summary`` reduces that list to a count.
     revision: int  # compared by every writer; 0 before the first save.
     author: Dict[str, Any]  # {task_id, model, requested} — host-derived
-    checked_key: Optional[Dict[str, Any]]  # the range the last fetching check offered.
-    # text_bytes is the max_bytes for reading the whole update_material text.
-    material: Optional[Dict[str, Any]]  # {key, collected_at, text_bytes (query_data's count), commits, bodies_read, bodies_omitted}
-    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, status (retry/Continue), saved,
-    #                                    cancel_state "pending" while a Stop is carried out (status stays as read)}
+    checked_key: Optional[Dict[str, Any]]  # the last offer whose check facts were recorded.
+    material: Optional[Dict[str, Any]]  # {key, collected_at, text_bytes (the max_bytes reading the whole text), commits, bodies_read, bodies_omitted}
+    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, revision_at_request (save CAS),
+    #                                    replaces_revision? (proven partial text), saved, status, execution_observation: unknown, stop_state: held/pausing/unknown, cancel_state: pending}
 
 
 class UpdateTransactionState(TypedDict, total=False):
@@ -1323,6 +1274,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
     letter_unavailable: bool  # projection failed; a null letter alone is an observed absence; the other update facts stay usable
+    boot_deferred: bool  # only true: this serving generation's boot left Update undecided (e.g. store unpublished, smoke unable to run); its transaction stays
     after_update: Optional[Dict[str, Any]]  # Retained before/after process samples; missing observations stay null.
     managed: bool
     remote: str
@@ -1535,11 +1487,14 @@ class CostBreakdownResponse(TypedDict, total=False):
     # ``?period=24h|7d|30d`` only (``gateway/cost_period.cost_period``): ``{available, period, since, until,
     # tariff_observed_at, models: [{model, calls, cost (null: no recorded price), priced_rows, open_rows, unpriced_rows,
     # unshared_cost, unshared_calls, uncounted_calls, uncounted_input_tokens, tokens (all calls), tokens_shared (the
-    # calls in by_class: a money line's tokens), by_class, write_price_in_reads, write_price_lifetime}], cache_writes:
-    # [{class, detail, calls, write_tokens, write_cost, unshared_calls, shared_write_tokens (the tokens write_cost is
-    # of)}]}``, or ``{available: false, period, error_code}`` (``unknown_period`` adds ``periods``).
+    # calls in by_class: a money line's tokens), by_class, by_upstream (emitted when >1 upstream served: [{provider,
+    # calls, cost, prompt_tokens, cached_tokens, completion_tokens, effective_usd_per_m (all-in per M priced prompt
+    # tokens), cache_hit_rate (0..1)}]), write_price_in_reads, write_price_lifetime}], cache_writes: [...],
+    # uncached_input: [{class, detail, calls, uncached_tokens}]}``, or ``{available: false, period, error_code}``
+    # (``unknown_period`` adds ``periods``).
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
+    route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1562,7 +1517,32 @@ class CostBreakdownUnavailableResponse(TypedDict):
 
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
+    route_preferences: NotRequired[List[Dict[str, Any]]]
     project_days: NotRequired[ProjectDaysUnavailable]
+
+
+class RouteObservationResponse(TypedDict, total=False):
+    """``GET /api/route-observation``: bounded cross-lane route awareness snapshot (same backend as ``inspect_route``)."""
+
+    ok: Required[bool]
+    inspected_at: str
+    target: Dict[str, Any]
+    controls: Dict[str, Any]
+    catalog_claims: Dict[str, Any]
+    empirical: Dict[str, Any]
+    configured: Dict[str, Any]
+    start: Dict[str, Any]
+    measurements: Dict[str, Any]
+
+
+class RoutePreferencesClearResponse(TypedDict):
+    """``DELETE /api/route-preferences``: clears Ouroboros's saved per-route serving preferences without touching Settings."""
+
+    ok: bool
+    cleared: bool
+    route: str
+    route_preferences: List[Dict[str, Any]]
+    note: str
 
 
 __all__ = [
@@ -1586,9 +1566,8 @@ __all__ = [
     "ClaudexorProfileEnabledResponse", "ReviewPoolResponse",
     "ModelPriceTier", "ModelPrice",
     "ModelCatalogItem", "ModelCatalogApiSource", "ModelCatalogResponse", "ModelProcessingEndpoint", "ModelProcessing",
-    "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse", "LocalModelStartRequest",
-    "LocalModelStartResponse", "LocalModelRuntimeMissingResponse", "LocalModelStatusResponse",
-    "LocalModelTestResponse", "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
+    "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse",
+    "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
     "McpRefreshRequest", "McpRefreshResponse", "McpSignInRequest", "McpSignInResponse", "McpTestRequest",
     "McpTestResponse",
     "UpdateProgress", "UpdateLetter", "UpdateTransactionState", "UpdateStatusResponse",
@@ -1596,4 +1575,5 @@ __all__ = [
     "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
     "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
     "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
+    "RouteObservationResponse", "RoutePreferencesClearResponse",
 ]

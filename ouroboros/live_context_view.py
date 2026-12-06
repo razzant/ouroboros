@@ -24,7 +24,8 @@ def record_session_view(host, evidence, manifest_ref):
         host.ctx.emit_progress_fn(evidence['work_room']['detail'])
     receipt = getattr(host.ctx, '_context_view_receipt', None)
     if receipt and receipt.get('status') == 'applied':
-        receipt['sent_fit'] = {**evidence['fit']['measurement'], 'wire_sha256': evidence['wire_sha256']}
+        opening = evidence.get('opening_fit') or evidence['fit']  # the sealed wire's own measurement, beside its hash
+        receipt['sent_fit'] = {**opening['measurement'], 'wire_sha256': evidence['wire_sha256']}
     if not host._session_opened:
         from ouroboros.loop import _note_low_start
         _note_low_start(host.ctx, host.plan, host.ctx.active_context_mode, host.ctx.task_id, host.event_queue)
@@ -90,9 +91,14 @@ def serving_frame(host):
     opts into serving at its host boundary (``state["serving_policy"]``, the bundled call) plans a serving connection
     against the window itself on provider-token routes: the declared total, or once an acceptance superseded it, that
     accepted input plus the route's working reserve (scheduling only: never saved as an admission, never added to a
-    refusal). The estimator route keeps its admission line, the window less its working reserve.
+    refusal). The estimator route keeps its admission line, the window less its working reserve. Checked first: under
+    that policy a serving connection whose session declares ``serves_past_window`` (Grok), on any route, has no host
+    size line, (None, 0); its declared window is a planning figure, not an enforced serving limit, and the engine's own
+    refusal or close still acts.
     """
     facts = host.model.facts
+    if host.state.get('serving_policy') and serves_past_window(host):
+        return None, 0
     window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
     record = host._renewal_window if host._renewal_window is not None and host._renewal_facts == facts else None
     if not (host.state.get('serving_policy') and facts.basis == 'provider'):
@@ -103,6 +109,12 @@ def serving_frame(host):
             limits.append(record.input.tokens + (reserve if record.input.source == 'accepted' else 0))
         window = min(limits, default=window)
     return window, 0
+
+
+def serves_past_window(host):
+    """The serving connection's adapter declares that past its window the engine keeps serving (additive, default off)."""
+    view = getattr(host, '_connection_view', None) or host
+    return bool(getattr(getattr(view, '_context_session', None), 'serves_past_window', False))
 
 
 def renewal_due(host):
@@ -155,10 +167,10 @@ def beyond_window_fact(host):
     # (Gemini's own compression starts at its trigger), and the host is not told which.
     # It names the receipt it measured: the room records it at once, the wire may carry it after later receipts.
     return (f"A host fact for my own planning: this call's connection held {held:,} {unit} on {answer} that first "
-            f"crossed this engine's declared window of {window:,}. The host has cut none of its history to fit that "
-            f"window; whether the engine still keeps the earliest words past its window, or compresses them, it does "
-            f"not report.{known} This room's record keeps every word and memory_read reads it. Folding my memory into "
-            "my own shorter tellings lets a fresh connection fit.")
+            f"crossed this engine's declared window of {window:,}. Since this connection opened, the host has cut none "
+            f"of its history to fit that window; whether the engine still keeps the earliest words past its window, or "
+            f"compresses them, it does not report.{known} This room's record keeps every recorded word and memory_read "
+            "reads it. Folding my memory into my own shorter tellings can help a fresh connection fit.")
 
 
 def serving_delivery_fits(host, rows, schemas):
@@ -180,7 +192,7 @@ def serving_delivery_room(host, rows, schemas):
     facts = host.model.facts
     window, reserve = serving_frame(host)
     if not window:
-        return None  # no measured window has been declared
+        return None  # no window declared, or none enforced: a route serving past its window (serves_past_window)
     density = getattr(host._physical_context, 'measurement_density', 1.0) if facts.basis == 'provider' else 1.0
     held = host._held_input or math.ceil(host._selected_raw_estimate * density)
     current = list(host.messages)

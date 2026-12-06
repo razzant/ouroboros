@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import openrouter_catalog_price
 from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
-from ouroboros.gateway._helpers import json_error, json_exception, run_sync_to_completion
+from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
@@ -793,42 +793,79 @@ async def _api_catalog(settings, provider_id, refused):
     return {**result, "items": items, "errors": errors, "api_sources": [source for source, _ in specs]}
 
 
+def _local_start_fields(body: dict) -> dict:
+    if not isinstance(body, dict) or "source" not in body:
+        raise ValueError("source is required")
+
+    def text(key: str) -> str:
+        value = body.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be text")
+        return value.strip()
+
+    def number(key: str, default: int, *, plain: bool = False) -> int:
+        value = body.get(key)
+        if value in (None, ""):
+            return default
+        if type(value) not in (int, str):
+            raise ValueError(f"{key} must be a whole number")
+        # ``plain`` text is ASCII digits after a sign, never what only Python's int() reads (``8_888``, other scripts'
+        # digits): the Port row sends each number it accepts as a JSON number, other text for this 400 (``launchPort``).
+        digits = value.strip().removeprefix("+").removeprefix("-") if plain and isinstance(value, str) else "0"
+        if not (digits.isascii() and digits.isdigit()):
+            raise ValueError(f"{key} must be a whole number")
+        try:
+            return int(value)
+        except ValueError:
+            raise ValueError(f"{key} must be a whole number") from None
+
+    port = number("port", 8766, plain=True)
+    if not 1 <= port <= 65535:  # as Settings' row allows: no installer or start runs for a port nothing can bind
+        raise ValueError("port must be between 1 and 65535")
+    return {
+        "source": text("source"), "filename": text("filename"), "chat_format": text("chat_format"),
+        "port": port, "n_gpu_layers": number("n_gpu_layers", -1), "n_ctx": number("n_ctx", 0),
+    }
+
+
 async def api_local_model_start(request: Request) -> JSONResponse:
     try:
-        body = await request.json()
-        source = body.get("source", "").strip()
-        filename = body.get("filename", "").strip()
-        port = int(body.get("port", 8766))
-        n_gpu_layers = -1 if body.get("n_gpu_layers") in (None, "") else int(body["n_gpu_layers"])  # blank: Auto
-        n_ctx = int(body.get("n_ctx", 0))
-        chat_format = body.get("chat_format", "").strip()
-
-        if not source:
+        try:
+            fields = _local_start_fields(await request.json())
+        except ValueError as exc:
+            return json_error(f"Invalid local model settings: {exc}", 400)
+        if not fields["source"]:
             return JSONResponse({"error": "source is required"}, status_code=400)
+        from ouroboros.local_model_launch import launch_checked_model
         from ouroboros.deployment_policy import local_launch_refusal
         from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
 
         # The deployment judges the launch before any probe, download or start; Stop stays free.
-        if refusal := local_launch_refusal(source=source, filename=filename, port=port, chat_format=chat_format):
+        if refusal := local_launch_refusal(**{k: fields[k] for k in ("source", "filename", "port", "chat_format")}):
             return json_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
 
-        from ouroboros.local_model import get_manager, _get_runtime_hint
+        from ouroboros.local_model import get_manager
         mgr = get_manager()
 
         # One launch at a time, from here until its start has returned: also while it checks the runtime and lists or
         # downloads its files, before its status says so (Astra r6/r7 A5).
         if not mgr.claim_launch():
-            refusal = ("Local model server is already running" if mgr.get_status() == "ready"
+            status = mgr.get_status()
+            refusal = ("The local runtime is being installed. Start the model when it ends."
+                       if mgr._runtime_status == "installing"
+                       else "Local model server is already running" if status == "ready"
+                       else "The local model is stopping. Start it when it has stopped." if status == "stopping"
                        else "The local model is already starting. Wait for it, or Stop it first.")
             return JSONResponse({"error": refusal}, status_code=409)
 
         # The claim is the worker's once it runs. A worker never handed over (a thread that could not start) leaves it
         # to this handler, and the pool's late run of that work then launches nothing (Astra r8 A5).
-        handover, phase = threading.Lock(), ["queued"]
+        handover, phase, unusable = threading.Lock(), ["queued"], [{}]
 
         def launch() -> str | None:
             """The claimed launch in one worker, which frees the claim when it ends: a request that goes away neither
-            stops it nor frees its claim early (Astra r5 C4). None: llama-cpp-python is missing."""
+            stops it nor frees its claim early. None: llama-cpp-python is missing, does not load or could
+            not be checked."""
             with handover:
                 if phase[0] == "given back":
                     return None  # its Start already answered an error and gave the claim back
@@ -837,12 +874,10 @@ async def api_local_model_start(request: Request) -> JSONResponse:
                 # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
                 # This prevents users from waiting through a large download only to hit an
                 # install error at the end.
-                if not mgr.check_runtime():
+                if not mgr.check_runtime():  # the manager's one record, as autostart's: none of the last start's stays
+                    unusable[0] = mgr.runtime_unusable()
                     return None
-                model_path = mgr.download_model(source, filename)
-                mgr.start_server(model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
-                                 chat_format=chat_format, source=source, filename=filename, runtime_checked=True)
-                return model_path
+                return launch_checked_model(mgr, fields)
             finally:
                 mgr.release_launch()
 
@@ -856,18 +891,14 @@ async def api_local_model_start(request: Request) -> JSONResponse:
                     phase[0] = "given back"
                     mgr.release_launch()
             raise
-        if model_path is None:
-            return JSONResponse(
-                {
-                    "error": "runtime_missing",
-                    "message": (
-                        "llama-cpp-python is not installed. "
-                        "Use the 'Install Local Runtime' button to install it first."
-                    ),
-                    "hint": _get_runtime_hint(),
-                },
-                status_code=412,
-            )
+        if model_path is None:  # the manager's record, as Settings and setup say it (``runtime_unusable``)
+            facts = unusable[0]
+            answer = {"error": "runtime_missing", "message": facts.get("message", ""), "hint": facts.get("hint", "")}
+            # Who installs it ("" while the policy cannot be read), and for Details what a failed import said or why
+            # the check did not run or finish: each only when there is one.
+            answer.update({key: facts[key] for key in ("runtime_install", "runtime_load_error", "runtime_check_error")
+                           if facts.get(key)})
+            return JSONResponse(answer, status_code=412)
         return JSONResponse({"status": "starting", "model_path": model_path})
     except Exception as e:
         return json_exception(e)
@@ -887,13 +918,16 @@ async def api_local_model_stop(request: Request) -> JSONResponse:
 async def api_local_model_status(request: Request) -> JSONResponse:
     try:
         from ouroboros.local_model import get_manager
+        from ouroboros.local_model_launch import runtime_install_offer
         mgr = get_manager()
         # If runtime status is still unknown and no operation is running,
         # run a quick probe so the Settings page can surface the Install button
         # on the very first poll — before the user clicks Start.
         if mgr._runtime_status == "unknown" and mgr.get_status() == "offline":
-            await asyncio.to_thread(mgr.check_runtime)
-        return JSONResponse({**mgr.status_dict(), "settings_application": mgr.settings_application(load_settings())})
+            await asyncio.to_thread(mgr.check_runtime, only_if_unknown=True)
+        offer = runtime_install_offer()  # absent while the policy cannot be read
+        return JSONResponse({**mgr.status_dict(), **({"runtime_install": offer} if offer else {}),
+                             "settings_application": mgr.settings_application(load_settings())})
     except Exception as e:
         return JSONResponse({"status": "error", "error": str(e)})
 
@@ -1282,30 +1316,31 @@ async def api_provider_test(request: Request) -> JSONResponse:
 
 
 async def api_local_model_install_runtime(request: Request) -> JSONResponse:
-    """Start an async install of llama-cpp-python into the app-managed interpreter.
-
-    The install runs in a background thread tracked on the manager.  Callers
-    should poll ``/api/local-model/status`` and watch ``runtime_status``:
-
-    - ``"installing"``   — install in progress
-    - ``"install_ok"``   — install succeeded; caller may now start the model
-    - ``"install_error"``— install failed; ``runtime_install_log`` has details
-    """
+    """Install in the background, optionally starting the model this request named after a verified install."""
     try:
         from ouroboros.deployment_policy import body_replacement_refusal
         from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
-        from ouroboros.local_model import get_manager
+        from ouroboros.local_model import LaunchUnderway, get_manager, missing_repo_filename
 
         # pip writes into the interpreter this server runs: a managed deployment's administrator provisions it.
         if refusal := body_replacement_refusal():
             return json_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
-        mgr = get_manager()
-
-        current = mgr._runtime_status
-        if current == "installing":
-            return JSONResponse({"status": "already_installing"})
-
-        mgr.install_runtime()
-        return JSONResponse({"status": "installing"})
+        body = await request_json_or(request, {})  # an empty body installs only
+        if body is None:
+            return json_error("Invalid local model settings: expected an object", 400)
+        try:
+            launch = _local_start_fields(body["start_after_install"]) if "start_after_install" in body else None
+        except ValueError as exc:
+            return json_error(f"Invalid local model settings: {exc}", 400)
+        if launch and not launch["source"]:
+            launch = None
+        # A start it could never make is refused before pip runs, as its own Start would refuse it after.
+        if launch and (refusal := missing_repo_filename(launch["source"], launch["filename"])):
+            return json_error(f"Invalid local model settings: {refusal}", 400)
+        try:
+            taken = get_manager().install_runtime(launch)
+        except LaunchUnderway as underway:
+            return json_error(str(underway), 409)
+        return JSONResponse({"status": "installing" if taken else "already_installing"})
     except Exception as e:
         return json_exception(e)

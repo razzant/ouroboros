@@ -71,11 +71,11 @@ class _ExecutorService:
     backend_pid: str = ""
     backend_log_path: str = ""
     readiness: dict[str, Any] = field(default_factory=dict)
-    ready: bool = False
     ready_observed_at: str = ""
     readiness_log_offset: int = 0
     readiness_log_carry: bytes = b""
     readiness_log_identity: tuple[int, int] | None = None
+    readiness_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
     durable_record_path: pathlib.Path | None = None
     env: dict[str, str] = field(default_factory=dict, repr=False)
     secret_values: tuple[str, ...] = field(default=(), repr=False)
@@ -96,6 +96,7 @@ _READINESS_SCAN_CHUNK_BYTES = 64 * 1024
 _PROCESS_STATE_DIR = "workspace_executor_processes"
 _PROCESS_RECORD_OWNER = "ouroboros_workspace_executor"
 _PROCESS_RECORD_SCHEMA_VERSION = 1
+
 
 def executor_ref_from_ctx(ctx: Any) -> ExecutorRef | None:
     """A managed deployment's pinned executor (``execution_domain``), else the ToolContext/task metadata's ref."""
@@ -985,7 +986,7 @@ def start_service(
     record.durable_record_path = _register_service_process(drive_root, record)
     if executor.kind != "local" and record.durable_record_path is not None:
         proc._invocation_confirm()
-    _wait_readiness(record, readiness)
+    _wait_readiness(record)
     return _service_payload(record)
 
 
@@ -1389,15 +1390,14 @@ def _service_payload(record: _ExecutorService, *, state: str | None = None, note
         # process can settle during the scan, so re-poll before serializing a
         # running+ready claim (for both local and Docker backends).
         actual_state = _safe_service_state(record)
-    if actual_state != "running":
-        record.ready = False
+    observed_at = record.ready_observed_at
     payload = {
         "service_id": record.service_id,
         "name": record.name,
         "task_id": record.task_id,
         "state": actual_state,
-        "ready": bool(record.ready),
-        "ready_observed_at": getattr(record, "ready_observed_at", "") or None,
+        "ready": actual_state == "running" and bool(observed_at),
+        "ready_observed_at": observed_at or None,
         "executor": {
             "id": record.executor.executor_id,
             "type": record.executor.kind,
@@ -1468,43 +1468,27 @@ def _read_service_tail(record: _ExecutorService, chars: int) -> str:
     return proc.stdout or ""
 
 
-def _wait_readiness(record: _ExecutorService, readiness: dict[str, Any]) -> None:
-    contains = str(readiness.get("log_contains") or readiness.get("stdout_contains") or "").strip()
-    timeout = min(max(float(readiness.get("timeout_sec") or 0), 0.0), 25.0)
-    if not contains:
-        record.ready = True
-        record.ready_observed_at = getattr(record, "ready_observed_at", "") or utc_now_iso()
-        return
-    deadline = time.time() + timeout
-    while time.time() <= deadline:
-        if _executor_readiness_marker_observed(record, contains):
-            record.ready = True
-            record.ready_observed_at = getattr(record, "ready_observed_at", "") or utc_now_iso()
-            return
-        if _service_state(record) != "running":
+def _wait_readiness(record: _ExecutorService) -> None:
+    timeout = min(max(float(record.readiness.get("timeout_sec") or 0), 0.0), 25.0)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _refresh_executor_service_readiness(record) or _safe_service_state(record) != "running":
             return
         time.sleep(0.2)
 
 
-def _executor_readiness_marker_observed(record: _ExecutorService, marker: str) -> bool:
-    if record.executor.kind == "local":
-        return _read_local_service_marker(record, pathlib.Path(record.backend_log_path), marker)
-    return _read_docker_service_marker(record, marker)
-
-
-def _refresh_executor_service_readiness(record: _ExecutorService) -> None:
-    """Refresh a pending readiness probe without rereading the display tail."""
-
-    if record.ready:
-        return
-    contains = str(record.readiness.get("log_contains") or record.readiness.get("stdout_contains") or "").strip()
-    if not contains:
-        record.ready = True
-        record.ready_observed_at = record.ready_observed_at or utc_now_iso()
-        return
-    if _executor_readiness_marker_observed(record, contains):
-        record.ready = True
-        record.ready_observed_at = record.ready_observed_at or utc_now_iso()
+def _refresh_executor_service_readiness(record: _ExecutorService) -> str:
+    """The first observer advances the cursor and latches its timestamp in the same critical section."""
+    with record.readiness_lock:
+        if not record.ready_observed_at:
+            rule = record.readiness
+            marker = str(rule.get("log_contains") or rule.get("stdout_contains") or "").strip()
+            if not marker or (
+                _read_local_service_marker(record, pathlib.Path(record.backend_log_path), marker)
+                if record.executor.kind == "local" else _read_docker_service_marker(record, marker)
+            ):
+                record.ready_observed_at = utc_now_iso()
+        return record.ready_observed_at
 
 
 def _read_docker_service_marker(record: _ExecutorService, marker: str) -> bool:
@@ -1580,14 +1564,16 @@ def _read_local_service_marker(record: Any, path: pathlib.Path, marker: str) -> 
             record.readiness_log_offset = 0
             record.readiness_log_carry = b""
         with path.open("rb") as fh:
-            fh.seek(int(getattr(record, "readiness_log_offset", 0) or 0))
+            position = int(getattr(record, "readiness_log_offset", 0) or 0)
+            fh.seek(position)
             carry = bytes(getattr(record, "readiness_log_carry", b"") or b"")
             carry_size = max(0, len(needle) - 1)
-            while True:
-                chunk = fh.read(64 * 1024)
+            while position < file_stat.st_size:
+                chunk = fh.read(min(64 * 1024, file_stat.st_size - position))
                 if not chunk:
                     break
-                record.readiness_log_offset = int(getattr(record, "readiness_log_offset", 0) or 0) + len(chunk)
+                position += len(chunk)
+                record.readiness_log_offset = position
                 window = carry + chunk
                 if needle in window:
                     record.readiness_log_carry = window[-carry_size:] if carry_size else b""

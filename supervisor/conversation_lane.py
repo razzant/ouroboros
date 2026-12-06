@@ -41,12 +41,15 @@ pool's own growth.
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
+import threading
 import time
 import uuid
 from contextlib import nullcontext
 from typing import Any, Dict, List
 
+from ouroboros.platform_layer import IS_MACOS
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
 from supervisor.queue import _queue_lock
 
@@ -131,11 +134,76 @@ def carrier_rss() -> Dict[str, Any]:
     return {"rss_bytes": int(rss), "rss_measure": measure} if rss is not None else {}
 
 
-def note_carrier_rss(slot: Any, sample: Any) -> None:
-    """In the server: a worker's own report (``carrier_rss``, riding every task's heartbeat, both lanes) stays on its
-    slot: the lane's vitals read it, and memory admission's typical worker size (``pool_admission.typical_size``)."""
-    if slot is not None and isinstance(sample, dict) and type(sample.get("rss_bytes")) is int:
-        slot.rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or "")}
+_READING_LOCK = threading.Lock()  # a worker's own size readings, one at a time (``_reading``)
+
+
+def _reading(**facts: Any) -> Dict[str, Any]:
+    """In a worker on macOS: its own size read now (``carrier_rss``) with ``facts``, named for this process and marked
+    with the moment of its read (``at``), taken just before it under one short lock of this process: its beat thread
+    and its task thread mark their readings in the order they read, so neither a thread switched out between mark and
+    read or after the read, nor a late delivery, puts an earlier reading after a later one. {} when unobserved."""
+    with _READING_LOCK:
+        at, sample = time.monotonic(), carrier_rss()  # monotonic, not the wall clock: compared within one process only
+    return {**sample, **facts, "pid": os.getpid(), "at": at} if sample else {}
+
+
+def loaded_rss(phase: str) -> Dict[str, Any]:
+    """In a worker on macOS (the only admission that reads it, ``pool_admission.loaded_size``): its own size measured
+    now, once its task's working context is in it (``phase`` a Main call's, ``requested`` on, or a review lease's jump
+    there; read by the caller before this measures: ``worker_chat_lane.TurnPhaseFrames``), marked ``loaded``, named
+    for this process and with the moment of its read (``_reading``). ``context_built`` is too early: a cold resume
+    passes it on its rebuilt opening, before the loop restores the saved transcript. {} before that and on other
+    platforms, which keep their heartbeat sizes alone."""
+    from supervisor.active_activity import CALL_PHASES
+
+    return _reading(loaded=True) if IS_MACOS and phase in CALL_PHASES else {}
+
+
+def beat_rss(phase_generation: str) -> Dict[str, Any]:
+    """In a worker: the size riding its task's heartbeat (``log_addressing.TurnEventQueue.stamp``). On macOS it also
+    names this process, the physical handoff its endpoint was made for (the dispatcher's ``phase_generation``, by
+    value) and the moment of its read (``_reading``), so the server never credits it to another process, task or
+    handoff, nor orders it by delivery or the wall clock (``note_carrier_rss``). Other platforms keep the plain size."""
+    return _reading(phase_generation=str(phase_generation or "")) if IS_MACOS else carrier_rss()
+
+
+def _holds(slot: Any, sample: Dict[str, Any], task_id: str) -> bool:
+    """Whether a report names the process in ``slot`` and that slot holds its task now (held slot identity)."""
+    return (type(sample.get("pid")) is int and sample["pid"] == getattr(getattr(slot, "proc", None), "pid", None)
+            and bool(task_id) and getattr(slot, "busy_task_id", None) == task_id)
+
+
+def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, generation: Any = "") -> None:
+    """Record a worker heartbeat for vitals. A macOS report also reaches admission under Q
+    after the caller resolves its current RUNNING row and its process and handoff match."""
+    if slot is None or not isinstance(sample, dict) or type(sample.get("rss_bytes")) is not int:
+        return
+    report = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
+              "task_id": str(task_id or ""), "at": at if type(at) in (int, float) else None}
+    if "pid" not in sample:
+        slot.rss = report
+        return
+    from supervisor.pool_admission import note_beat
+
+    generation = str(generation or "")
+    if (_holds(slot, sample, report["task_id"]) and sample.get("phase_generation") == generation
+            and type(sample.get("at")) in (int, float)):
+        note_beat(slot, {**report, "pid": sample["pid"], "phase_generation": generation, "at": sample["at"]})
+
+
+def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any = "") -> None:
+    """Under Q: retain this process's latest genuine first-call reading, even when it is smaller.
+    The phase handler has already matched the execution. Compare read times across its handoffs."""
+    if not (slot is not None and isinstance(sample, dict) and _holds(slot, sample, str(task_id or ""))
+            and sample.get("loaded") is True and type(sample.get("rss_bytes")) is int
+            and type(sample.get("at")) in (int, float)):
+        return
+    prior = getattr(slot, "loaded_rss", None)
+    if prior and prior["pid"] == sample["pid"] and sample["at"] <= prior["at"]:
+        return
+    slot.loaded_rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
+                       "pid": sample["pid"], "task_id": str(task_id or ""), "phase_generation": str(generation or ""),
+                       "at": sample["at"]}
 
 
 def carrier_vitals() -> Dict[str, Any]:
@@ -221,13 +289,11 @@ def _unpublished(rows: List[Dict[str, Any]]) -> set:
     return {str(meta["task"].get("id") or "") for meta in rows if meta.get("_unpublished")}
 
 
-def publish_awaiting_rows() -> bool:
-    """Outside Q: one admission barrier for every lane row not on disk yet (a carrier awaited, or its own
-    executor's bind); True when none stays unpublished.
+def publish_awaiting_rows() -> bool | None:
+    """Outside Q: publish the lane rows awaiting their first carrier.
 
-    The capture happens under Q inside the barrier and covers every row marked before it, so only the rows
-    collected before the barrier lose their mark; a row admitted meanwhile keeps it for the next pass.
-    A failed barrier (False: the documents on disk are the previous generation's) keeps them all held.
+    Only True clears their marks. False means a failed write; None preserves a prior queue or names no queue.
+    The capture covers rows collected before the barrier, never a row admitted meanwhile.
     """
     from supervisor import queue
 
@@ -235,14 +301,22 @@ def publish_awaiting_rows() -> bool:
         pending = [meta for meta in _pool().RUNNING.values() if conversation_row(meta) and meta.get("_unpublished")]
     if not pending:
         return True
-    if queue.publish_queue_snapshot(reason="conversation_turn_admitted") is False:
-        log.warning("Conversation turns %s admitted but their rows are not on disk yet: no carrier holds them",
+    published = queue.publish_queue_snapshot(reason="conversation_turn_admitted")
+    if published is not True:
+        log.warning("Conversation turns %s have no confirmed queue publication: no carrier holds them",
                     [str(meta["task"].get("id") or "") for meta in pending])
-        return False
+        return published
     with _queue_lock:
         for meta in pending:
             meta.pop("_unpublished", None)
     return True
+
+
+class ConversationAdmissionUnconfirmed(RuntimeError):
+    """An unpublished first intake was retired without dispatch."""
+
+    def __init__(self, message: str = "The queue write could not be confirmed; the turn did not start."):
+        super().__init__(message)
 
 
 def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
@@ -251,16 +325,23 @@ def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
     Under Q again the row takes a ready idle carrier, else the disclosed degraded executor on a physical
     fact (``worker_chat_lane._degrade_if_no_carrier_can_start``; ``InlineExecutorUnavailable`` propagates
     to the caller when its thread cannot start); a row a Stop took meanwhile, one already held or reserved for
-    its own executor, or one whose barrier failed is left as it is (the lane's next pass looks again).
+    its own executor is left in place. An armed lane retries a failed write; first intake reports a refusal
+    when the saved queue must be kept or no lane can retry. An already owned crash retry is retained.
     """
+    from supervisor.queue_publication import mark_dirty_locked
     from supervisor.worker_chat_lane import _degrade_if_no_carrier_can_start
 
-    publish_awaiting_rows()
+    published = publish_awaiting_rows()
     task_id = str(meta["task"].get("id") or "")
     with _queue_lock:
-        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None
-                or meta.get("_unpublished") or meta.get("_inline_bind")):
+        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None or meta.get("_inline_bind")):
             return
+        if meta.get("_unpublished"):
+            if int(meta.get("attempt") or 1) > 1 or (armed() and published is not None):
+                return
+            _pool().RUNNING.pop(task_id)
+            mark_dirty_locked("conversation_turn_unpublished")
+            raise ConversationAdmissionUnconfirmed()
         slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
         if slot is not None and hand_to_carrier(meta, slot):
             return
@@ -297,7 +378,7 @@ def live_turn_count() -> int:
 # ---------------------------------------------------------------------------
 
 def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "", quiet: bool = False,
-               reply_expected: bool = False, reserved: bool = False) -> Dict[str, Any]:
+               reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False) -> Dict[str, Any]:
     """Under Q and the repo-writer gate lock (the caller's): the RUNNING row, marked, awaiting its barrier.
 
     Durable intent before effects: the row is written here and published by ``dispatch_admitted_turn``
@@ -309,9 +390,10 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     ``reserved``: the caller binds the turn to its own inline executor (``inline_carrier.start_inline_turn``,
     which clears the mark); until then the row is ``_inline_bind``, awaiting no carrier, so the tick's lane
     pass in the barrier window hands it to none.
+    A standalone Host keeps source custody in its own store, not a supervisor snapshot.
     """
     from ouroboros.task_status import execution_owner_record
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     pool = _pool()
     now = time.time()
@@ -329,11 +411,13 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     row_task = {key: value for key, value in task.items() if key != "_fresh_identity"}
     meta = _awaiting_row(row_task, attempt=1, client_message_id=client_message_id, reply_expected=reply_expected,
                          fresh_identity=task.get("_fresh_identity"))
-    meta["_unpublished"] = True  # on disk only once its barrier lands (``dispatch_admitted_turn``, outside Q)
+    if not standalone_host:
+        meta["_unpublished"] = True
     if reserved:
         meta["_inline_bind"] = True
     pool.RUNNING[task_id] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_admitted")  # a mark under Q; the barrier follows outside it
+    if not standalone_host:
+        mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
     return meta
 
 
@@ -360,7 +444,7 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     the dead slot's replacement among them). Until that barrier lands the retry is visibly unstarted, held
     from every carrier, as an admission's (``admit_turn``).
     """
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     # The retry is the attempt its owner names from here, as every assignment binds it: its first frame
     # (``task_started``), its addressed frames and a host terminal never claim the dead attempt's number.
@@ -370,7 +454,7 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
                          reply_expected=prior.get("reply_expected"), fresh_identity=prior.get("fresh_identity"))
     meta["_unpublished"] = True
     _pool().RUNNING[str(task["id"])] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_retried")
+    mark_dirty_locked("conversation_turn_retried")
     return meta
 
 
@@ -606,15 +690,12 @@ def replenish_after_claim() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
-def reconcile_under_project_fence() -> None:
-    """Reconcile the lane while the project pool is fenced: the crash fuse that fences project slots does
-    not fence the conversation lane, and the fenced ``assign_tasks`` returns before ``reconcile_worker_capacity``,
-    the lane's other caller. A waiting turn is dispatched, a refused spawn noticed, the degraded executor
-    started. Lifecycle serializer held by the caller."""
+def reconcile_without_project_assignment() -> None:
+    """Reconcile the conversation on a project-only fence; an indeterminate tick runs neither lane."""
     try:
         reconcile_conversation_lane()
     except Exception:
-        log.exception("Conversation lane reconcile under the project fence failed")
+        log.exception("Conversation lane reconcile without project assignment failed")
 
 
 def lane_turn_rows(*, queue_held: bool = False) -> List[Dict[str, Any]]:
@@ -666,7 +747,8 @@ def handle_direct_turn_phase(evt: Dict[str, Any], ctx: Any) -> None:
     census, in either lane. A row is fresh for each dispatch and names the slot holding it (``worker_id``): a frame
     of another slot moves nothing, and on the slot the first execution of its attempt to report owns it
     (``turn_execution``, a pooled task's own first frame), so a late frame of another execution (a Resume that kept
-    the attempt) moves nothing either."""
+    the attempt) moves nothing either. A frame that passed these checks with a loaded size (``loaded_rss``) leaves it
+    on that slot; this control frame is served before its task's ``task_done``, a telemetry beat may not be."""
     from supervisor.active_activity import TURN_PHASES
 
     task_id, phase = str(evt.get("task_id") or ""), str(evt.get("phase") or "")
@@ -697,6 +779,9 @@ def handle_direct_turn_phase(evt: Dict[str, Any], ctx: Any) -> None:
         current = str(meta.get("turn_phase") or TURN_PHASES[0])
         if TURN_PHASES.index(phase) >= TURN_PHASES.index(current):  # facts only move forward
             meta["turn_phase"] = phase
+        if evt.get("_carrier_rss"):  # its process's size with the task's context in it
+            note_loaded_rss(getattr(ctx, "WORKERS", {}).get(meta.get("worker_id")), evt["_carrier_rss"], task_id,
+                            current_generation)
 
 
 BOUND_FACTS = ("_project_admission", "project_id")  # the carrier's first-step facts a row rebuilds from
@@ -771,6 +856,7 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
     task_id, name = str(evt.get("task_id") or ""), str(evt.get("suggested_name") or "")
     if not task_id or not name:
         return
+    announced, coined = name, evt.get("model_coined") is True
     with _queue_lock:
         row = _queue_row(ctx, task_id)
         named = isinstance(row, dict) and bool(row.get("suggested_name"))
@@ -784,8 +870,9 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                 if execution != canonical and "suggested_name" not in canonical_name_fields(record):
                     record = load_task_result(execution, task_id, strict=True) or {}
                 chosen = str(record.get("suggested_name") or "") or name
+                coined = coined and chosen == record.get("suggested_name") == record.get("model_coined_name")
         except Exception as exc:
-            chosen = ""
+            chosen, coined = "", False
             log.warning("task_named %r for %s not applied: its result could not be read (%r); "
                         "the queue row keeps its name", name, task_id, exc)
         with _queue_lock:
@@ -796,7 +883,10 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                     persist_queue_snapshot(reason="conversation_turn_named")
                 chosen = row["suggested_name"]
         name = chosen or name
+    title = str(evt.get("title") or "")  # a Continue's adoption: the name is the work's authored title
     try:
-        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name,
+                              **({"model_coined": True} if coined and name == announced else {}),
+                              **({"title": title} if title and title == name else {})})
     except Exception:
         log.debug("task_named broadcast failed for %s", task_id, exc_info=True)

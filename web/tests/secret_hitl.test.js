@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NodeStub, turn } from './chat_decision_fixture.js';
 import { allowLines, createSecretRequestForms, readerLine, secretRequestOf } from '../modules/secret_hitl.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const CANARY = 'zq7-CANARY-Ωlj3~p0+kx/2';
 const REQUEST = { plugin_name: 'telegram', fields: [{ id: 'botToken', setting_key: 'TELEGRAM_BOT_TOKEN' }] };
@@ -230,6 +231,8 @@ test('Close and Escape only hide the form; Cancel request is the recorded cancel
     const fx = setup();
     try {
         await opened(fx);
+        // The head's way out is the shared × alone, its name (also its tooltip) saying the request stays open (#4373 item 7).
+        assert.deepEqual(wayOut(q(fx.host, 'secret-request-close')), sharedClose('Close the form; the request stays open'));
         type(input(fx), CANARY);
         q(fx.host, 'secret-request-cancel').click();
         assert.equal(fx.host.children.length, 0);

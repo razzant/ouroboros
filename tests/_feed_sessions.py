@@ -8,12 +8,16 @@ value: ``open``, ``arrive`` (``words``, ``role``), ``wheel`` / ``swipe`` (px, + 
 ``viewport`` ([w, h]), ``drag`` (a handle, px), ``keyboard`` (visible height, null: down), ``older``, ``quote``,
 ``hold`` (``latest`` | ``older`` | ``after``), ``release``, ``latest`` (↓), ``pause`` (ms); ``expect`` (``following`` |
 ``reading``) names what the reader is doing after it when the rules alone do not say.
+On a Project opening, ``hold_open_history`` delays the history response to test what the page marks before it lands.
+``reply_in_view`` says whether an entire line of the newest reply should be readable after the step; ``buried_unread``
+requires its row to be outside the read band and that Project revision to remain uncredited, including late receipts.
 
 The stand serves the production page (``web/index.html``, no runtime) and answers each ``/api/chat/history`` read with
 the real endpoint over a dialogue store built from the session, so cursors, coverage and the newest arrival are the
 server's own; the shell's other reads get quiet answers, the socket is a stand-in the player pushes frames into, and a
-photo's bytes wait for the session's ``image`` event. Every read receipt is recorded as it arrives, with the room shown
-then. Time is real: no fake clock, no replaced animation frames.
+photo's bytes wait for the session's ``image`` event. The page samples a Project's view when it dispatches a read
+write; the stand keeps that sample when delivery advances the room's cursor. A room can change between dispatch,
+delivery and the settled frame. Time is real: no fake clock, no replaced animation frames.
 
 After every event the player reads the feed (``FACTS``) and ``Reader`` checks the rules of docs/DESIGN.md the event
 touches: a room first opens at its newest message, an unread one on its newest arrival, and is read once its newest
@@ -47,6 +51,7 @@ WORDS = ('the', 'reply', 'reads', 'history', 'passage', 'owner', 'room', 'feed',
 TOLERANCE = 2  # px: a passage that stays may move by subpixel rounding, never by a line
 LIVE_EDGE = 48  # px: a gesture toward the end that stops this close to it follows (chat_reading_position.js nearBottom)
 PHOTO_HOLD = 120  # s: a held photo's bytes wait at most this long for its event (its picture is checked to wait)
+RECEIPT_VIEW_HEADER = 'X-Feed-Receipt-View'
 
 
 def sessions() -> list[str]:
@@ -80,6 +85,12 @@ def photo_url(key: str) -> str:
     return f'/api/tasks/feed-photos/artifacts/chat-media-{hashlib.sha256(key.encode()).hexdigest()}.png'
 
 
+class _FeedServer(ThreadingHTTPServer):
+    # server_close joins admitted requests, including a preferences POST that
+    # was still being handled when the browser closed.
+    daemon_threads = False
+
+
 class Stand:
     """One session's server: the page, the real history endpoint over the session's store, held reads and photos."""
 
@@ -95,8 +106,6 @@ class Stand:
         self.minute = 0
         self.main_revision = 1
         self.seen: dict[str, int] = {}
-        self.shown = ''  # the Project room the page shows or is opening ('' while it shows Main)
-        self.allowed: dict[str, int] = {}  # a Project room not shown -> the receipt it may still reach
         self.receipts: list[dict] = []  # every receipt that reads a Project room further, as it arrives
         self.photos: dict[str, threading.Event] = {}  # photo -> set once its bytes may be served
         self.stored: dict[str, list[dict]] = {}  # room -> its rows as stored, oldest first
@@ -107,7 +116,7 @@ class Stand:
         self.lock = threading.Lock()
         self._seed()
         self.history = TestClient(Starlette(routes=[Route('/api/chat/history', make_chat_history_endpoint(data_dir))]))
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), partial(_Handler, stand=self, directory=str(WEB)))
+        self.server = _FeedServer(('127.0.0.1', 0), partial(_Handler, stand=self, directory=str(WEB)))
         self.url = f'http://127.0.0.1:{self.server.server_port}'
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -128,8 +137,6 @@ class Stand:
             revision = self.revise(key)
             # A read room was read to its newest message; an unread one was read before its last arrival.
             self.seen[key] = revision - (1 if room.get('unread') else 0)
-            if key != 'main':  # not shown yet: no receipt may read it further
-                self.allowed[key] = self.seen[key]
 
     def rows(self, key: str, spec: dict) -> list[dict]:
         """A row spec's rows: ``count`` replies (or the owner's, ``role``) of ``words`` [low, high]; a ``photo`` of
@@ -152,20 +159,28 @@ class Stand:
         return [{'direction': direction, 'text': words(self.minute + index, low + (index * 37) % (high - low + 1))}
                 for index in range(spec.get('count', 1))]
 
+    def _next_timestamp(self) -> str:
+        return (START + timedelta(minutes=self.minute + 1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
     def append(self, key: str, row: dict) -> dict:
         from ouroboros import dialogue_store
 
+        stored = {'ts': self._next_timestamp(), 'chat_id': self.rooms[key]['chat_id'], **row}
         self.minute += 1
-        stored = {'ts': (START + timedelta(minutes=self.minute)).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                  'chat_id': self.rooms[key]['chat_id'], **row}
         dialogue_store.append(self.data, 'chat', stored)
         self.stored.setdefault(key, []).append(stored)
         return stored
 
+    def _newest_reply_row(self, key: str) -> dict:
+        return next((row for row in reversed(self.stored.get(key, []))
+                     if row['direction'] == 'out' and row.get('type') != 'photo'), {})
+
     def newest_reply(self, key: str) -> str:
         """The room's newest arrival that is not the owner's: what reading the room means (DESIGN "Unread")."""
-        return next((row['text'] for row in reversed(self.stored.get(key, []))
-                     if row['direction'] == 'out' and row.get('type') != 'photo'), '')
+        return self._newest_reply_row(key).get('text', '')
+
+    def receipt_target(self, key: str) -> tuple[str, int, str]:
+        return (self.rooms[key]['project_id'], self.revision(key), self._newest_reply_row(key).get('ts', ''))
 
     def revision(self, key: str) -> int:
         """The room's visible revision now: what its read receipt (``seen``, written by the page) has to reach."""
@@ -184,15 +199,23 @@ class Stand:
             return self.main_revision
         return int(advance_room_revision(self.data, project_id=self.rooms[key]['project_id'])['visible_revision'])
 
-    def arrive(self, key: str, *, count: int = 40, role: str = 'assistant') -> dict:
+    def arrive(self, key: str, *, count: int = 40, role: str = 'assistant', before_publish=None) -> dict:
         """A reply stored in the room and its live frame, as the bus stores and broadcasts it: a reply carries no
         client id (the row and the frame share role, words and time); an owner's message from another tab does."""
         owner = role == 'owner'
         identity = {'client_message_id': f'feed-owner-{self.minute + 1}'} if owner else {}
+        target = None
+        if not owner and key != 'main' and before_publish is not None:
+            # The regular HTTP poll may deliver this reply before the synthetic socket does.
+            # Tell the page which row to witness before either history or state can expose it.
+            target = (self.rooms[key]['project_id'], self.revision(key) + 1, self._next_timestamp())
+            before_publish(target)
         row = self.append(key, {'direction': 'in' if owner else 'out', 'text': words(10_000 + self.minute, count),
                                 **identity})
         if not owner:  # the owner's own message is nothing unread (DESIGN "Unread")
-            self.revise(key)
+            revision = self.revise(key)
+            if target is not None:
+                assert (revision, row['ts']) == target[1:], 'receipt target differs from the published reply'
         return {'type': 'chat', 'role': 'user' if owner else 'assistant', 'content': row['text'], 'markdown': False,
                 'is_progress': False, 'ts': row['ts'], 'task_id': '', 'chat_id': row['chat_id'], **identity,
                 **({'sender_session_id': 'another-tab'} if owner else {})}
@@ -208,21 +231,12 @@ class Stand:
         return {'supervisor_ready': True, 'active_chat_activities': [], 'active_direct_turns': [], 'projects': rows,
                 'project_chat_ids': [row['chat_id'] for row in rows], 'main_visible_revision': self.main_revision}
 
-    def show(self, key: str, keeps: int = 0):
-        """The page shows (or starts to open) room ``key`` from now on. The Project room it leaves may still be read as
-        far as ``keeps`` (the revision of a newest reply it showed: a receipt in flight), never by what comes after."""
-        with self.lock:
-            if self.shown and self.shown != key:
-                self.allowed[self.shown] = max(self.seen.get(self.shown, 0), keeps)
-            self.shown = '' if key == 'main' else key
-
-    def preferences(self, written: dict | None = None) -> dict:
+    def preferences(self, written: dict | None = None, view: dict | None = None) -> dict:
         with self.lock:
             for project_id, value in ((written or {}).get('project_seen_revision') or {}).items():
                 key = next((k for k, room in self.rooms.items() if room['project_id'] == project_id), None)
-                if key and int(value) > self.seen.get(key, 0):  # with the room shown as it arrives
-                    self.receipts.append({'room': key, 'seen': int(value), 'shown': self.shown or 'main',
-                                          'allowed': self.allowed.get(key, 0)})
+                if key and int(value) > self.seen.get(key, 0):
+                    self.receipts.append({'room': key, 'seen': int(value), 'view': (view or {}).get(project_id)})
                 if key:
                     self.seen[key] = max(self.seen.get(key, 0), int(value))
             if isinstance((written or {}).get('main_seen_revision'), int) and 'main' in self.rooms:
@@ -231,6 +245,10 @@ class Stand:
                                               for key, room in self.rooms.items() if room['project_id']},
                     'main_seen_revision': self.seen.get('main', self.main_revision)}
 
+    def receipts_since(self, start: int) -> list[dict]:
+        with self.lock:
+            return self.receipts[start:]
+
     def read_history(self, query: str) -> tuple[int, bytes]:
         params = parse_qs(query)
         cursor = (params.get('cursor') or [''])[0]
@@ -238,17 +256,20 @@ class Stand:
         read = {'kind': kind, 'chat_id': int((params.get('chat_id') or ['1'])[0]), 'cursor': cursor}
         with self.lock:
             self.reads.append(read)
-            hold = next((h for h in self.holds if not h['caught'] and h['kind'] in (kind, 'any')), None)
+            hold = next((h for h in self.holds if not h['caught'] and h['kind'] in (kind, 'any')
+                         and h['chat_id'] in (None, read['chat_id'])), None)
             if hold:
                 hold['caught'] = read
+                hold['started'].set()
         if hold:
             hold['event'].wait(30)
         with self.lock:
             response = self.history.get(f'/api/chat/history?{query}')
         return response.status_code, response.content
 
-    def hold(self, kind: str) -> dict:
-        hold = {'kind': kind, 'caught': None, 'event': threading.Event()}
+    def hold(self, kind: str, room: str | None = None) -> dict:
+        hold = {'kind': kind, 'chat_id': self.rooms[room]['chat_id'] if room else None,
+                'caught': None, 'started': threading.Event(), 'event': threading.Event()}
         with self.lock:
             self.holds.append(hold)
         return hold
@@ -289,6 +310,8 @@ def _cursor_kind(cursor: str) -> str:
 
 
 class _Handler(SimpleHTTPRequestHandler):
+    timeout = 5  # bounded socket I/O for this stand; held fixture data have their own events
+
     def __init__(self, *args, stand: Stand, **kwargs):
         self.stand = stand
         super().__init__(*args, **kwargs)
@@ -344,13 +367,66 @@ class _Handler(SimpleHTTPRequestHandler):
         except ValueError:
             body = {}
         if url.path == '/api/ui/preferences':
-            return self._json(self.stand.preferences(body if isinstance(body, dict) else {}))
+            try:
+                view = json.loads(self.headers.get(RECEIPT_VIEW_HEADER, '{}'))
+            except ValueError:
+                view = {}
+            return self._json(self.stand.preferences(body if isinstance(body, dict) else {},
+                                                     view if isinstance(view, dict) else {}))
         return self._json({'ok': True})
 
 
+# Measure what the reader sees from the stand's own DOM observations. The frosted edge and the composer can
+# cover the feed; Main uses an id for its composer, a Project uses a class. Do not call the product's readBand.
+READ_BAND = """feed => {
+    const root = feed.parentElement, box = feed.getBoundingClientRect();
+    const header = root.querySelector('.chat-page-header')
+        || root.closest('.project-panel')?.querySelector('.project-panel-bar');
+    const composer = root.querySelector('#chat-input-area, .chat-input-area');
+    let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+    if (header?.getClientRects().length) {
+        const bounds = header.getBoundingClientRect();
+        const tint = header.querySelector(':scope > .room-edge[data-edge="tint"]');
+        const drawnBottom = tint?.getClientRects().length ? tint.getBoundingClientRect().bottom : NaN;
+        const scale = header.offsetHeight > 0 && bounds.height > 0 ? bounds.height / header.offsetHeight : 1;
+        const edgeBottom = Number.isFinite(drawnBottom) ? drawnBottom : bounds.bottom
+            + (parseFloat(getComputedStyle(header).getPropertyValue('--edge-reach')) || 0) * scale;
+        top = Math.max(top, bounds.bottom, edgeBottom);
+    }
+    if (composer?.getClientRects().length) bottom = Math.min(bottom, composer.getBoundingClientRect().top);
+    return {top, bottom, height: bottom - top, left: Math.max(0, box.left), right: Math.min(innerWidth, box.right)};
+}"""
+
+# A standalone reply can earn credit as soon as its row intersects the band, before a full line fits. Full text
+# fragments remain a separate witness of readability; dispatch geometry is not a compositor timestamp.
+TEXT_VIEW = """(feed, row, band) => {
+    if (!feed || !row) return {shown: false, lines: 0, readable: 0, startsInBand: false};
+    band ??= window.__feedBand(feed);
+    const box = row.getBoundingClientRect();
+    const shown = band.bottom > band.top && row.isConnected && !!row.getClientRects().length
+        && box.bottom > band.top && box.top < band.bottom;
+    const message = row.querySelector('.message') || row;
+    const walker = document.createTreeWalker(message, NodeFilter.SHOW_TEXT);
+    const range = document.createRange(), rows = [];
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+        if (!text.data.trim()) continue;
+        range.selectNodeContents(text);
+        rows.push(...[...range.getClientRects()].filter(r => r.width > 0 && r.height > 0));
+    }
+    const inBand = r => !!r && r.top >= band.top - 1 && r.bottom <= band.bottom + 1
+        && r.left >= band.left - 1 && r.right <= band.right + 1;
+    return {shown, lines: rows.length, readable: rows.filter(inBand).length, startsInBand: inBand(rows[0]), band,
+        textTop: rows[0]?.top ?? null, textBottom: rows.at(-1)?.bottom ?? null};
+}"""
+
 # The page's socket is this stand-in: it opens, beats like the server's socket, and delivers the frames the player
 # pushes (``__feedPush``). History reads in flight are counted for the rest check (``__feedReads``).
-INIT = """(() => {
+INIT = """((targets) => {
+    window.__feedBand = (READ_BAND);
+    window.__feedTextView = (TEXT_VIEW);
+    window.__feedExpect = ([project, revision, ts]) => {
+        (targets[project] ??= {})[revision] = ts;
+    };
     const sockets = [];
     class FeedSocket extends EventTarget {
         constructor(url) {
@@ -377,6 +453,30 @@ INIT = """(() => {
     const nativeFetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
         const url = new URL(typeof input === 'string' ? input : input?.url || '', location.href);
+        if (url.pathname === '/api/ui/preferences' && init?.method === 'POST') {
+            const revisions = JSON.parse(init.body || '{}').project_seen_revision;
+            if (revisions) {
+                const views = {};
+                const current = document.querySelector('.nav-project-row[aria-current="page"]')?.dataset.projectId;
+                const drawer = document.body?.classList.contains('nav-drawer-open') ?? false;
+                for (const [project, revision] of Object.entries(revisions)) {
+                    const ts = targets[project]?.[revision];
+                    // The room's product DOM, not the next scripted destination or its inert status.
+                    const room = document.getElementById(`panel-pchat-${project}`);
+                    const active = current === project && !!room?.closest('#project-panel.open:not([hidden])')
+                        && !room.hidden && !room.hasAttribute('data-leaving') && !document.hidden;
+                    const feed = room?.querySelector('.chat-messages');
+                    const node = ts ? feed?.querySelector(`.chat-bubble.assistant[data-ts="${Date.parse(ts)}"]`) : null;
+                    views[project] = {revision, ts: ts ?? null, current: current ?? null, drawer, active,
+                        historyId: node?.dataset.historyId ?? null,
+                        ...window.__feedTextView(feed, node)};
+                }
+                // Keep this observation on its own request even if delivery crosses a navigation or snapshot.
+                const headers = new Headers(init.headers);
+                headers.set('RECEIPT_VIEW_HEADER', JSON.stringify(views));
+                return nativeFetch(input, {...init, headers});
+            }
+        }
         if (url.pathname !== '/api/chat/history') return nativeFetch(input, init);
         window.__feedReads.inflight += 1;
         const settle = () => { window.__feedReads.inflight -= 1; window.__feedReads.done += 1; };
@@ -386,7 +486,7 @@ INIT = """(() => {
             return response;
         }, error => { settle(); throw error; });
     };
-})()"""
+})""".replace('READ_BAND', READ_BAND).replace('TEXT_VIEW', TEXT_VIEW).replace('RECEIPT_VIEW_HEADER', RECEIPT_VIEW_HEADER)
 
 # The macOS window's WebKit (WKWebView, macOS 26) has no scroll anchoring: this engine mode removes it from the feeds.
 NO_ANCHOR = """(() => {
@@ -398,22 +498,14 @@ NO_ANCHOR = """(() => {
 # The room's feed as the reader sees it, in the page's coordinates: the read band between the bar's reach and the
 # composer (project_read_state.js readBand), the row at its top, the row read before (``place``, by its identity), a
 # message named by its words (``named``: an unread room's newest arrival, a quote's target), a photo's picture named
-# by its caption (``picture``: whether it still loads, its row and the row after it), whether the newest reply starts
-# in the band, the live edge, the newest row, ↓ and the rows shown twice (a defect). A row is a keyed bubble, or the
+# by its caption (``picture``: whether it still loads, its row and the row after it), whether the newest reply's row
+# intersects the band and which lines are readable, the live edge, the newest row, ↓ and duplicated rows. A row is a keyed bubble, or the
 # keyed item inside an unkeyed one (a photo's).
 FACTS = """([sel, place, words, reply, photo]) => {
     const feed = document.querySelector(sel);
     if (!feed || !feed.getClientRects().length) return null;
-    const page = feed.parentElement, rect = feed.getBoundingClientRect();
-    const header = page.querySelector('.chat-page-header')
-        || page.closest('.project-panel')?.querySelector('.project-panel-bar');
-    const composer = page.querySelector('.chat-input-area');
-    let top = rect.top, bottom = rect.bottom;
-    if (header?.getClientRects().length) {
-        const box = header.getBoundingClientRect();
-        top = Math.max(top, box.bottom + (parseFloat(getComputedStyle(header).getPropertyValue('--edge-reach')) || 0));
-    }
-    if (composer?.getClientRects().length) bottom = Math.min(bottom, composer.getBoundingClientRect().top);
+    const page = feed.parentElement, band = window.__feedBand(feed);
+    const {top, bottom} = band;
     const keyed = '[data-history-id], [data-client-message-id]';
     const rows = [...feed.querySelectorAll(keyed)]
         .filter(node => { const bubble = node.closest('.chat-bubble'); return !bubble || bubble === node || !bubble.matches(keyed); })
@@ -436,8 +528,7 @@ FACTS = """([sel, place, words, reply, photo]) => {
     // The picture's own row and the row after it: the passage that follows a picture growing up out of view.
     const own = item && rows.find(node => node === item || node.contains(item));
     const after = own && rows[rows.indexOf(own) + 1];
-    const shown = node => Boolean(node) && node.getBoundingClientRect().top >= top - 1
-        && node.getBoundingClientRect().top < bottom;
+    const replyView = window.__feedTextView(feed, newestReply, band);
     const newest = rows.at(-1), button = page.querySelector('.chat-scroll-bottom-btn');
     const count = (keys, map = new Map()) => { for (const key of keys) map.set(key, (map.get(key) || 0) + 1); return map; };
     // A reply drawn twice shows its words twice (a photo's menu repeats by design: media bubbles are not compared).
@@ -445,11 +536,11 @@ FACTS = """([sel, place, words, reply, photo]) => {
         .map(node => node.textContent.trim().slice(0, 60)).filter(Boolean);
     const twice = [...count(rows.map(id)), ...count(texts)].filter(([, n]) => n > 1).map(([key]) => key);
     return {scrollTop: feed.scrollTop, scrollHeight: feed.scrollHeight, clientHeight: feed.clientHeight,
-        gap: feed.scrollHeight - feed.scrollTop - feed.clientHeight, band: {top, bottom, height: bottom - top},
+        gap: feed.scrollHeight - feed.scrollTop - feed.clientHeight, band,
         first: first ? at(first) : null, place: held ? at(held) : null, named: named ? at(named) : null,
         picture: img ? {top: img.top - top, bottom: img.bottom - top, height: img.height, loading: !image.complete,
             row: own ? id(own) : null, next: after ? at(after) : null} : null,
-        replyShown: shown(newestReply),
+        replyShown: replyView.shown, replyView,
         newest: newest ? {...at(newest), shown: newest.getBoundingClientRect().bottom <= bottom + 1} : null,
         rows: rows.length, resizing: feed.hasAttribute('data-resizing'), twice,
         latest: {shown: Boolean(button?.classList.contains('visible')), busy: button?.getAttribute('aria-busy') === 'true'},
@@ -489,6 +580,7 @@ class Reader:
         self.place: dict[str, dict] = {}  # room -> the row at the band's top when last at rest
         self.room = ''
         self.problems: list[str] = []
+        self.buried_revisions: set[tuple[str, int]] = set()
 
     def note(self, rule: str, ok: bool, facts: dict, detail: str = ''):
         if not ok:
@@ -531,13 +623,14 @@ class Reader:
                   abs(moved) <= TOLERANCE, after, f'its {"bottom" if above else "top"} moved {moved:+.1f}px')
 
     def receipts(self, receipts: list[dict], facts: dict | None):
-        """A Project room not shown is never read while another room is: its receipt reaches no further than the room
-        left it (a receipt in flight for the newest reply it showed then), so a reply there leaves it unread."""
+        """A POST earned in the shown room may arrive late. Its reply must intersect the band at dispatch."""
         for receipt in receipts:
-            self.note('a reply in a room not shown leaves it unread', receipt['room'] == receipt['shown']
-                      or receipt['seen'] <= receipt['allowed'], facts or {},
-                      f'{receipt["room"]}: its read receipt reached {receipt["seen"]} while {receipt["shown"]} was '
-                      f'shown (it was left at {receipt["allowed"]})')
+            view = receipt.get('view') or {}
+            self.note('a read receipt needs its own visible reply', bool(view.get('active') and view.get('historyId')
+                      and view.get('shown') and view.get('revision') == receipt['seen']), facts or {},
+                      json.dumps(receipt))
+            self.note('a buried revision earns no receipt, even when delivery is late',
+                      (receipt['room'], receipt['seen']) not in self.buried_revisions, facts or {}, json.dumps(receipt))
 
     def landed(self, after: dict) -> bool:
         """The named message shows its start in the read band, clear of the bar and of the composer."""
@@ -557,6 +650,17 @@ class Reader:
             self.problems.append(f'{kind}: the room {room!r} shows no feed')
             return
         self.note('a row shows once', not after['twice'], after, f'rows shown twice: {after["twice"]}')
+        if event.get('buried_unread'):
+            # No entire line is weaker than no overlap. Watch the server revision as well, since the next
+            # arrival can make the room unread again even if this one was already credited.
+            revision = (extra or {}).get('buried_revision')
+            named = bool(room and room != 'main' and type(revision) is int and revision > 0)
+            self.note('a buried revision is observed in a Project', named, after, f'{room}: {revision}')
+            if named:
+                self.buried_revisions.add((room, revision))
+            self.note('the buried reply does not overlap the read band', not after['replyShown'], after)
+            self.note('the buried revision stays unread at the jump', (extra or {}).get('read') is False,
+                      after, f'{room}: {revision}')
         self.receipts((extra or {}).get('receipts', []), after)
         if kind == 'image':  # its bytes come with this event: a picture loaded before (a hold run out) compares nothing
             was = (before or {}).get('picture')
@@ -569,10 +673,23 @@ class Reader:
             self.note('a room read loses its unread mark in the list, one still unread keeps it', extra['marked'], after,
                       f'read receipt {extra["read"]}')
         if 'read' in (extra or {}):
-            # Read only once its newest reply shows in the band, clear of the bar and the composer; never before.
-            self.note('the room is read once its newest reply is shown, and only then',
-                      extra['read'] == after['replyShown'], after,
-                      f'read receipt {extra["read"]}, newest reply shown {after["replyShown"]}')
+            credited, visible = extra['read'], after['replyShown']
+            detail = f'read receipt {credited}, newest reply shown {visible}'
+            if room == 'main':  # the stand does not capture a dispatch view for Main
+                self.note('Main is read once its newest reply is shown, and only then', credited == visible,
+                          after, detail)
+            else:
+                self.note('a newest reply still visible at settle earns credit', not visible or credited,
+                          after, detail)
+                # Player checks only a new advance here. Reader.receipts checks each witness;
+                # an older scroll position at settle does not undo a valid dispatch view.
+                if credited:
+                    self.note('a new Project credit has its own receipt',
+                              any(r['room'] == room for r in extra.get('receipts', [])), after, detail)
+        if 'reply_in_view' in event:
+            readable = after['replyView']['readable'] > 0
+            self.note('the fixture puts the newest reply where intended', event['reply_in_view'] == readable,
+                      after, f'reply lines {after["replyView"]}')
         toward_end = (kind in ('wheel', 'swipe') and event[kind] > 0
                       or kind == 'key' and event['key'] in ('PageDown', 'End'))
         edge = LIVE_EDGE if toward_end else TOLERANCE
@@ -589,8 +706,8 @@ class Reader:
                     self.note('a return to older history keeps that place', ok, after, detail)
                     self.note('a return to older history keeps ↓ shown', after['latest']['shown'], after)
             elif self.session['rooms'][target].get('unread'):
-                self.note('an unread room opens on its newest arrival', self.landed(after), after,
-                          f'its newest arrival at {after.get("named")}')
+                self.note('an unread room opens on its newest arrival', after['replyView']['startsInBand'], after,
+                          f'its newest arrival at {after.get("replyView")}')
             else:
                 self.note('a room first opens at its newest message', self.following(after), after)
         elif kind in ('arrive', 'image', 'viewport', 'drag', 'keyboard', 'older', 'release', 'pause'):

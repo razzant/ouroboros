@@ -14,7 +14,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/health` | 200 during boot; `boot` doc: §2 |
 | GET | `/api/contract` | |
 | GET | `/api/state` | |
-| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes |
+| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes; `switch` previews a turn (`localized=1`: install language) |
 | GET | `/api/extensions` | installed-skill projection; no fetch |
 | POST | `/api/skills/{skill}/publish-preflight` | |
 | GET | `/api/extensions/{skill}/manifest` | |
@@ -81,6 +81,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/settings` | effects, tokens (§7) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
+| GET | `/api/settings/github-origin` | Current local code copy and saved choice; HEAD gives the same status without a body. No GitHub request. |
+| POST | `/api/settings/github-origin` | Preview a destination, confirm it or keep code local. A timed-out write has unknown outcome (§7). |
 | GET | `/api/review-pool` | |
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |
@@ -176,9 +178,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/pause` | (§6) |
 | POST | `/api/tasks/{task_id}/owner-keep` | `OwnerKeepRequest`; keep/release materials |
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
-| POST | `/api/tasks/{task_id}/resume` | |
+| POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | |
+| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |
@@ -186,7 +188,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/cards/{card_id}/pin` | |
 | GET | `/api/schedules` | |
 | POST | `/api/schedules` | |
-| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason (§5) |
+| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason; `make_owner` only at this owner door (§5) |
 | DELETE | `/api/schedules/{schedule_id}` | |
 | POST | `/api/command` | |
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
@@ -200,7 +202,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
-| GET | `/api/cost-breakdown` | |
+| GET | `/api/cost-breakdown` | includes `route_preferences` (even on zero-spend/503), `period.models[].by_upstream`, `period.uncached_input` |
+| GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
+| DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
 | POST | `/api/storage/measure` | start/join child count |
 | POST | `/api/storage/measure/cancel` | stop child; saved count stays |
@@ -290,7 +294,7 @@ Offline frames queue in memory (`ws.js`; overflow drops the oldest, reload clear
 
 Outbound types follow `gateway.contracts.WS_MESSAGE_TYPES` minus `command`. `update_progress_changed` invalidates update observations without proving boot completion; progress carries additive `ChatOutbound` (`GET /api/contract`) where absent optional fields never mean no receipt, cost or result.
 
-Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); conversation turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` updates existing cards only.
+Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` names but never mounts a card (wire meanings: CLIENT_CONTRACT §5).
 
 Extension WS traffic namespaces via `extension_loader.extension_surface_name()` so extensions cannot shadow built-ins. Each inbound frame resolves its skill and rechecks desired/reviewed/granted/enabled/live state; out-of-process handlers run in their extension child off the event loop, in-process synchronous ones off the ASGI loop, trusted in-process async ones on it; handler failure never ends the socket loop.
 

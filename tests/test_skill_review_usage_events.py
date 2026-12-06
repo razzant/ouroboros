@@ -339,7 +339,7 @@ def test_a_skills_page_review_names_its_skill_on_every_row_and_attempt_of_the_sh
     rows = _usage_rows(door.drive)
     seats = sorted(str(seat.get("seat_id") or "") for seat in record.get("rows") or [])
     assert seats == ["review-1", "review-2"] and len(spent) == len(rows) == 2, (seats, spent, rows)
-    assert payload["total_tokens"] == 30 and payload["cost_usd"] == 0.04
+    assert payload["total_tokens"] == 30 and payload["total_usd"] == 0.04
     assert {attempt["category"] for attempt in spent} == {"skill_review_review"}
     assert sorted(a for row in rows for a in row["ledger_attempt_ids"]) == sorted(door.transport.attempts) == sorted(
         attempt["attempt_id"] for attempt in spent), "one row per physical send, 1:1 with the ledger"

@@ -24,10 +24,7 @@ survives independently of the response's completeness or cancellation.
 
 from __future__ import annotations
 
-import base64
-import copy
-import json
-import re
+import base64, copy, json, re, time
 from typing import Any, Callable
 
 from ouroboros._usage_response import (
@@ -60,6 +57,15 @@ class RejectedProviderStream(RuntimeError):
         self.anomalies = list(anomalies or [])
 
 
+STREAM_403_WORDS = {
+    "content_filter": "The provider's content filter stopped this request.",
+    "access_refused": "The provider refused access to this request.",
+    "unattributed_403": "The provider reported HTTP 403 on a stream that could not be tied to this request.",
+}
+
+STREAM_403_TIMEOUT_WORDS = "The provider reported HTTP 403 in a stream timeout."
+
+
 class ProviderStreamError(IncompleteProviderStream):
     """An explicit SSE error, distinct from an EOF or a socket failure.
 
@@ -83,6 +89,12 @@ class ProviderStreamError(IncompleteProviderStream):
         metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
         self.explicit_timeout = ((numeric and code in (408, 504)) or metadata.get("error_type") == "timeout"
                                  or error.get("type") == "timeout_error")
+        # #4284 recorded this exact error.metadata.error_type beside a numeric error.code on a Chat stream.
+        # It refines the displayed 403 only; an absent or unfamiliar type supplies no more specific cause.
+        self._frame_403_kind = (
+            ("content_filter" if metadata.get("error_type") == "content_policy_violation" else "access_refused")
+            if numeric and code == 403 and not self.explicit_timeout else ""
+        )
         # Without an HTTP-shaped code the frame is the provider's own terminal
         # verdict on this stream (an overload/api_error shape, a finish_reason of
         # "error"): filed like a rejected body — provider_error, no same-request
@@ -101,6 +113,22 @@ class ProviderStreamError(IncompleteProviderStream):
         # Keep producer facts in body/private evidence. Text-only pre-routing
         # classifiers must not turn an HTTP-200 SSE failure into a free rejection.
         super().__init__("Provider reported an SSE error after stream dispatch")
+
+    @property
+    def stream_403_display_kind(self) -> str:
+        if self._frame_403_kind and (getattr(self, "stream_receipt", None) or {}).get("generation_conflict"):
+            return "unattributed_403"
+        return self._frame_403_kind
+
+    @property
+    def numeric_stream_403(self) -> bool:
+        """Privacy applies to the frame's status, independently of diagnosis and timeout."""
+        return self.status_code == 403
+
+    @property
+    def display_message(self) -> str:
+        return (STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
+                if self.numeric_stream_403 else "")
 
 
 # The usage key under which the Chat adapter states its selected choice's label from the receipt's
@@ -700,7 +728,7 @@ class _SSEFrames:
 
 class _StreamAssembly:
     def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False,
-                 responses: bool = False, opencode_go: bool = False):
+                 responses: bool = False, opencode_go: bool = False, started_mono: float | None = None):
         from ouroboros.usage_accounting import (
             AttemptReservation, current_physical_attempt_drive_root, last_physical_attempt_capture,
         )
@@ -722,6 +750,7 @@ class _StreamAssembly:
                             ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
+        self._started_mono, self._ttft_ms = (time.monotonic() if started_mono is None else started_mono), None
         headers = getattr(response, "headers", {})
         self.observe_generation(headers.get("x-generation-id"))
 
@@ -822,6 +851,8 @@ class _StreamAssembly:
         # watchdog abandons an in-flight stream to return its wrapper sooner.
         for event, data in self.frames.feed(chunk):
             self.accumulator.accept(event, data)
+            if self._ttft_ms is None and self.accumulator.output_received():
+                self._ttft_ms = round(max(0.0, time.monotonic() - self._started_mono) * 1000)
         return self.accumulator.done
 
     def retain(self, *, complete: bool, error: BaseException | None = None) -> dict:
@@ -833,6 +864,8 @@ class _StreamAssembly:
         attempt_id = str(getattr(capture, "attempt_id", "") or "")
         facts = {"attempt_id": attempt_id, "complete": complete,
                  "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
+                 "duration_ms": round(max(0.0, time.monotonic() - self._started_mono) * 1000),
+                 **({"ttft_ms": self._ttft_ms} if self._ttft_ms is not None else {}),
                  "anomalies": self.accumulator.anomaly_facts()}
         if limits := getattr(self.accumulator, "later_output_limits", None):  # Chat: per choice of this attempt
             facts["later_output_limits"] = {str(index): label for index, label in limits.items()}
@@ -897,12 +930,12 @@ def retain_stream(raw, partial, facts, error=None):
 
 
 def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1,
-                   responses: bool = False, opencode_go: bool = False) -> AssembledResponse:
+                   responses: bool = False, opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
     from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
     response = stream if native else getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go)
+    assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go, started_mono=started_mono)
     interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
     try:
         if reason:
@@ -932,13 +965,13 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
 
 
 async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
-                               opencode_go: bool = False) -> AssembledResponse:
+                               opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
     from ouroboros._usage_wait import presend_off_loop
     from ouroboros.deadline_utils import next_stream_chunk_async
 
     response = getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
-                               opencode_go=opencode_go)
+                               opencode_go=opencode_go, started_mono=started_mono)
     try:
         if assembly.pending_generations:
             await presend_off_loop(assembly.bind_pending_generations)

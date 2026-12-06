@@ -123,7 +123,8 @@ test('the card draws in place: data fills path fields, local tabs never post, pr
         form.elements = { namedItem: (name) => (name === 'text' ? { value: 'Call me' } : null) };
         form.dispatch('submit');
         await tick();
-        assert.deepEqual(r.sent[1], { request_id: 'req-2', decision_id: 'card:card_d:note', revision: 1, values: { text: 'Call me' } });
+        assert.deepEqual(r.sent[1], { request_id: 'req-2', decision_id: 'card:card_d:note', revision: 1, values: { text: 'Call me' },
+            entered: [] }, 'a form\'s press says which values were typed: here none (nothing was typed into the field)');
         mounted.dispose();
         mount.querySelector('[data-widget-action]').click();
         assert.equal(r.sent.length, 2, 'a disposed card listens to nothing');
@@ -298,4 +299,245 @@ test('a once control has one press: after an unanswered press, an edited form re
     await ordinary.press('note', { values: { text: 'a' } });
     await ordinary.press('note', { values: { text: 'b' } });
     assert.deepEqual(other.sent.map((body) => body.request_id), ['req-1', 'req-2'], 'an ordinary form with new values is a new press');
+});
+test('only a text field the owner edits is named as entered; a checkbox or select choice is not', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder();
+        const mount = document.createElement('div');
+        const components = [{ type: 'form', title: 'Tea', submit: { id: 'brew' },
+            fields: [{ name: 'note', type: 'text' }, { name: 'ice', type: 'checkbox' },
+                { name: 'size', type: 'select', options: ['small', 'large'] }] }];
+        mountCardComponents(mount, { card_id: 'card_t', revision: 1, components, data: {} },
+            { presses: createCardPresses({ cardId: 'card_t', post: r.post, newId: r.newId }) });
+        const form = mount.querySelector('[data-widget-form]');
+        const note = form.querySelector('input[name="note"]');
+        note.name = 'note'; note.value = 'no ice please';
+        note.dispatch('input');
+        const ice = form.querySelector('input[name="ice"]');
+        ice.name = 'ice'; ice.checked = true;
+        ice.dispatch('change');
+        const size = form.querySelector('select[name="size"]');
+        size.name = 'size'; size.value = 'large';
+        size.dispatch('change');
+        form.elements = { namedItem: (name) => ({ note: { value: 'no ice please' }, ice: { checked: true }, size: { value: 'large' } }[name] || null) };
+        form.dispatch('submit');
+        await tick();
+        assert.deepEqual(r.sent[0].entered, ['note'], 'a typed note is the owner\'s words; a choice is not');
+        assert.deepEqual(r.sent[0].values, { note: 'no ice please', ice: true, size: 'large' }, 'every value still submits as data');
+    } finally {
+        dom.restore();
+    }
+});
+
+test('a tea or juice order keeps its typed request through redraws and a neighbouring revision, and a request field that left and returned starts clean', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder();  // the local receiver of every press: nothing leaves this process
+        const mount = document.createElement('div');
+        const drink = { name: 'drink', label: 'Напиток', type: 'select', options: ['Чай', 'Сок'], default: 'Чай' };
+        const size = (proposal) => ({ name: 'size', label: 'Размер', type: 'text', default: proposal });
+        const request = (prefill) => ({ name: 'note', label: 'Просьба', type: 'text', ...(prefill ? { default: prefill } : {}) });
+        const order = (revision, fields) => ({ card_id: 'card_tea', revision, data: {},
+            components: [{ type: 'form', title: 'Чай или сок', submit: { id: 'order' }, fields }] });
+        const mounted = mountCardComponents(mount, order(1, [drink, size('Средний'), request()]),
+            { presses: createCardPresses({ cardId: 'card_tea', post: r.post, newId: r.newId }) });
+        const control = (name) => [...mount.querySelectorAll('input, select')].find((node) => node.getAttribute('name') === name);
+        const press = async (values) => {
+            const form = mount.querySelector('[data-widget-form]');
+            form.elements = { namedItem: (name) => (name in values ? { value: values[name] } : null) };
+            form.dispatch('submit');
+            await tick();
+            return r.sent.at(-1);
+        };
+        // The owner picks juice, keeps the proposed size and types a request of their own.
+        const choice = control('drink');
+        choice.value = 'Сок';
+        choice.dispatch('change');
+        const typed = control('note');
+        typed.value = 'без льда';
+        typed.dispatch('input');
+        mounted.update(order(1, [drink, size('Средний'), request()]));  // an ordinary redraw of the same revision
+        assert.equal(control('note'), typed, 'the same control, drawn without a break');
+        assert.deepEqual((await press({ drink: 'Сок', size: 'Средний', note: 'без льда' })).entered, ['note']);
+        // A neighbouring revision proposes another size: the request typed into that field is still theirs.
+        mounted.update(order(2, [drink, size('Большой'), request()]));
+        assert.deepEqual((await press({ drink: 'Сок', size: 'Средний', note: 'без льда' })).entered, ['note']);
+        // An ordinary change of the form drops the request field, and its mark goes with it.
+        mounted.update(order(3, [drink, size('Большой')]));
+        assert.deepEqual((await press({ drink: 'Сок', size: 'Большой' })).entered, []);
+        // The field returns prefilled with the same words: a new control, the task's proposal until the owner types in it.
+        mounted.update(order(4, [drink, size('Большой'), request('без льда')]));
+        const returned = control('note');
+        assert.notEqual(returned, typed, 'a new control, not the one typed into');
+        const clean = await press({ drink: 'Сок', size: 'Большой', note: 'без льда' });
+        assert.deepEqual(clean.entered, [], 'equal text alone does not bring the mark back');
+        assert.deepEqual(clean.values, { drink: 'Сок', size: 'Большой', note: 'без льда' }, 'the whole order still submits as data');
+        mounted.update(order(5, [drink, size('Большой')]));
+        mounted.update(order(6, [drink, size('Большой'), request()]));
+        const blank = control('note');
+        blank.value = 'с лимоном';
+        blank.dispatch('input');
+        assert.deepEqual((await press({ drink: 'Сок', size: 'Большой', note: 'с лимоном' })).entered, ['note']);
+        assert.deepEqual(r.sent.map((body) => body.revision), [1, 2, 3, 4, 6]);
+    } finally {
+        dom.restore();
+    }
+});
+
+test('an initially blank read-only tea note can record independent entry once enabled', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder();
+        const mount = document.createElement('div');
+        const order = (revision, disabled) => ({ card_id: 'card_tea', revision,
+            components: [{ type: 'form', id: 'tea', title: 'Tea order', submit: { id: 'order' },
+                fields: [{ type: 'textarea', name: 'note', label: 'Note', disabled }] }] });
+        const mounted = mountCardComponents(mount, order(1, true),
+            { presses: createCardPresses({ cardId: 'card_tea', post: r.post, newId: r.newId }) });
+        const form = mount.querySelector('[data-widget-form]');
+        // The DOM double does not implement form.elements; resolve the actual rendered control each time.
+        form.elements = { namedItem: (name) => form.querySelector(`[name="${name}"]`) };
+        const output = form.querySelector('output[name="note"]');
+        assert.ok(output);
+        assert.equal(output.value, '');
+        mounted.update(order(2, false));
+        assert.equal(mount.querySelector('[data-widget-form]'), form);
+        const note = form.querySelector('textarea[name="note"]');
+        assert.ok(note && !note.disabled);
+        assert.equal(note.value, '');
+        note.value = 'with lemon';
+        note.dispatch('input');
+        form.dispatch('submit');
+        await tick();
+        assert.deepEqual(r.sent, [{ request_id: 'req-1', decision_id: 'card:card_tea:order', revision: 2,
+            values: { note: 'with lemon' }, entered: ['note'] }]);
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
+
+test('late receipts update only the matching repeatable form press after HTTP settles', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder({ status: 503, body: { error: 'first' } }, { status: 503, body: { error: 'second' } });
+        const mount = document.createElement('div');
+        const presses = createCardPresses({ cardId: CARD.card_id, post: r.post, newId: r.newId });
+        const mounted = mountCardComponents(mount, CARD, { presses });
+        const send = async (text) => {
+            const form = mount.querySelector('[data-widget-form]');
+            form.elements = { namedItem: () => ({ value: text }) };
+            form.dispatch('submit');
+            await tick();
+            return r.sent.at(-1).request_id;
+        };
+        const show = (...rows) => mounted.update({ ...CARD, submissions_summary: rows });
+        const status = () => mount.querySelector('[data-widget-feedback]').textContent;
+        const first = { action_id: 'note', request_id: await send('mint'), delivery: 'delivered' };
+        const second = { action_id: 'note', request_id: await send('lemon'), delivery: 'delivered' };
+        assert.notEqual(first.request_id, second.request_id);
+        assert.match(status(), /Not sent: second/);
+        show(first);
+        assert.match(status(), /Not sent: second/, 'the older receipt cannot settle the new press');
+        show({ ...second, reason_code: 'awaiting_recipient_read' }, first);
+        assert.equal(status(), 'Saved · the task reads it when it continues');
+        show(first);
+        assert.equal(status(), 'Saved · the task reads it when it continues');
+        show(second);
+        assert.equal(status(), 'Sent ✓');
+        assert.notEqual(await send('lemon'), second.request_id, 'a confirmed submission is not retried');
+        mounted.dispose();
+    } finally { dom.restore(); }
+});
+
+test('a tea action replacement ignores the previous action’s pending state and result', async () => {
+    const dom = installCardDom();
+    try {
+        const mount = document.createElement('div');
+        const pending = new Map();
+        const cardId = 'card_tea';
+        const presses = createCardPresses({ cardId, post: (body) => new Promise((resolve) => {
+            pending.set(body.decision_id, resolve);
+        }) });
+        const tea = (revision, id) => ({ card_id: cardId, revision, components: [
+            { id: 'tea', type: 'action', label: id, submit: { id } },
+        ] });
+        const mounted = mountCardComponents(mount, tea(1, 'green'), { presses });
+        const button = () => mount.querySelector('[data-widget-action]');
+        button().click();
+        assert.equal(button().disabled, true);
+        mounted.update(tea(2, 'oolong'));
+        assert.equal(button().disabled, false, 'the new action has not been sent');
+        button().click();
+        assert.equal(button().disabled, true);
+        pending.get('card:card_tea:green')({ status: 200, body: { ok: true } });
+        await tick();
+        assert.equal(button().disabled, true, 'the second action is still pending');
+        assert.doesNotMatch(mount.textContent, /Sent ✓/);
+        pending.get('card:card_tea:oolong')({ status: 200, body: { ok: true } });
+        await tick();
+        assert.match(mount.textContent, /Sent ✓/);
+        mounted.update(tea(3, 'mint'));
+        assert.doesNotMatch(mount.textContent, /Sent ✓/, 'a settled result also stays with its own action');
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
+
+test('a tea note retains its leading newline and exact entered value after a tab remount', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder();
+        const mount = document.createElement('div');
+        const cardId = 'card_tea';
+        const presses = createCardPresses({ cardId, post: r.post, newId: r.newId });
+        const mounted = mountCardComponents(mount, { card_id: cardId, revision: 1, components: [{ type: 'tabs', tabs: [
+            { label: 'Order', components: [{ type: 'form', title: 'Tea order', submit: { id: 'order' },
+                fields: [{ type: 'textarea', name: 'note', label: 'Note' }] }] },
+            { label: 'Menu', components: [{ type: 'markdown', text: 'Green tea' }] },
+        ] }] }, { presses });
+        const tab = (index) => mount.querySelectorAll('[data-widget-tab-key]')[index];
+        const form = () => {
+            const node = mount.querySelector('[data-widget-form]');
+            node.elements = { namedItem: (name) => node.querySelector(`[name="${name}"]`) };
+            return node;
+        };
+        const first = form().querySelector('textarea[name="note"]');
+        const draft = '\nWith lemon\nNo ice';
+        first.value = draft;
+        first.dispatch('input');
+        tab(1).click();
+        assert.equal(mount.querySelector('textarea[name="note"]'), null);
+        tab(0).click();
+        const returned = form().querySelector('textarea[name="note"]');
+        assert.notEqual(returned, first);
+        assert.equal(returned.value, draft);
+        form().dispatch('submit');
+        await tick();
+        assert.deepEqual(r.sent[0].values, { note: draft });
+        assert.deepEqual(r.sent[0].entered, ['note']);
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
+
+test('one ordinary tea order keeps its first request body when an owed receipt arrives', async () => {
+    const r = recorder({ status: 202, body: { ok: true, delivery: 'owed' } },
+        { status: 200, body: { ok: true, delivery: 'delivered', duplicate: true } });
+    const presses = createCardPresses({ cardId: 'card_0123456789abcdef', post: r.post, newId: r.newId });
+    const order = { values: { tea: 'oolong', note: 'no ice' }, entered: [], once: true };
+    await presses.press('order', { ...order, revision: 1 });
+    presses.adopt([{ action_id: 'order', request_id: 'req-1', delivery: 'owed' }], new Set(['order']));
+    await presses.press('order', { ...order, revision: 2 });
+    assert.deepEqual(r.sent[0], {
+        request_id: 'req-1', decision_id: 'card:card_0123456789abcdef:order', revision: 1,
+        values: { tea: 'oolong', note: 'no ice' }, entered: [],
+    });
+    // Recover the accepted record rather than submitting this revision's form again.
+    assert.deepEqual(r.sent[1], { request_id: r.sent[0].request_id, decision_id: r.sent[0].decision_id, recover: true });
+    await presses.press('order', { ...order, revision: 2 });
+    assert.equal(r.sent.length, 2, 'the counted once press cannot send again');
 });

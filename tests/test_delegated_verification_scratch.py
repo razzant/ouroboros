@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -604,6 +605,187 @@ def test_a_baseline_root_link_is_never_walked_for_evidence_or_its_witness(tmp_pa
     # The same root, not the baseline's: a recorded gap, still never walked.
     assert named.retain_named_evidence(area, tmp_path / "kept", gaps) == []
     assert gaps == [{"path": ".review-evidence", "reason": "evidence_symlink"}] and not (tmp_path / "kept").exists()
+
+
+class _OwnReparsePoint:
+    """A junction's own lstat on Windows: a folder carrying FILE_ATTRIBUTE_REPARSE_POINT and its name-surrogate tag,
+    whose own times do not move when its target's contents change."""
+    st_file_attributes = stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT
+    st_reparse_tag = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT, which ``stat`` names on Windows only
+
+    def __init__(self, own):
+        self._own = own
+
+    def __getattr__(self, name):
+        return getattr(self._own, name)
+
+
+class _Junctions:
+    """Junctions made and taken away as on Windows, where they are real ones. Elsewhere a junction is a folder
+    holding its target's tree, which ``os.walk`` lists and enters and ``shutil.copytree`` copies as they do a
+    junction; its own lstat (pathlib's too) is a reparse point's, frozen at creation, and ``os.readlink`` names its
+    target. Both go by the folder's identity, never its path: a folder made again in its place is an ordinary one."""
+
+    def __init__(self, monkeypatch):
+        self.made = {}  # (st_dev, st_ino): (its own lstat, its target)
+        if os.name == "nt":
+            return
+        real, real_path, real_readlink = os.lstat, pathlib.Path.lstat, os.readlink
+
+        def own(info):
+            return self.made.get((info.st_dev, info.st_ino), (info,))[0]
+
+        def readlink(path, **kwargs):
+            info = None if kwargs else real(path)
+            made = info and self.made.get((info.st_dev, info.st_ino))
+            return made[1] if made else real_readlink(path, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lambda path, **kwargs: own(real(path, **kwargs)))
+        monkeypatch.setattr(pathlib.Path, "lstat", lambda path: own(real_path(path)))
+        monkeypatch.setattr(os, "readlink", readlink)
+
+    def make(self, target, link):
+        """The junction at ``link`` showing ``target``; returns the folder where the target's contents change."""
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return pathlib.Path(target)
+        shutil.copytree(target, link)
+        info = os.stat(link, follow_symlinks=False)
+        self.made[info.st_dev, info.st_ino] = (_OwnReparsePoint(info), str(target))
+        return pathlib.Path(link)
+
+    def drop(self, link):
+        """The junction gone, as a checkout's release takes it; its target stays."""
+        if os.name == "nt":
+            os.rmdir(link)
+            return
+        info = os.stat(link, follow_symlinks=False)
+        del self.made[info.st_dev, info.st_ino]
+        shutil.rmtree(link)
+
+
+def _junction(monkeypatch, target, link):
+    """A junction at ``link`` showing ``target`` (``_Junctions``); returns where the target's contents change."""
+    return _Junctions(monkeypatch).make(target, link)
+
+
+def _listed(monkeypatch):
+    """Each folder listed by its path (``os.scandir``, which ``os.walk`` and ``shutil.copytree`` list through, and
+    ``os.listdir``): a junction's target listed through it is a path at or below the junction, here and on Windows."""
+    listed = []
+    for name in ("scandir", "listdir"):
+        def record(*args, _real=getattr(os, name)):
+            if args and isinstance(args[0], (str, bytes, os.PathLike)):
+                listed.append(pathlib.Path(os.path.abspath(os.fsdecode(args[0]))))
+            return _real(*args)
+
+        monkeypatch.setattr(os, name, record)
+    return listed
+
+
+def _through(listed, link):
+    """The listings that entered ``link``."""
+    return [path for path in listed if path == link or link in path.parents]
+
+
+@pytest.mark.parametrize("where", ["root", "entry"])
+def test_a_junction_is_a_recorded_link_never_walked_copied_or_witnessed_through(tmp_path, monkeypatch, where):
+    """Windows lists a junction as a folder: ``Path.is_symlink`` and ``os.walk(followlinks=False)`` miss it on
+    every Python, and ``os.path.isjunction`` exists only from 3.12. Its own name-surrogate reparse point makes it
+    a link (``_linked_stat``): an ``evidence_symlink`` gap, never walked or copied, the witness blind to its target,
+    while a folder beside it is still retained and a baseline's root junction stays product."""
+    from ouroboros import delegate_named_evidence as named
+
+    area, outside, kept = tmp_path / "area", tmp_path / "outside", tmp_path / "kept"
+    evidence = area / ".review-evidence"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "nested" / "marker.log").write_text("not this copy's\n", encoding="utf-8")
+    if where == "root":
+        area.mkdir()
+        link, gap, expected = evidence, ".review-evidence", {}
+    else:
+        (evidence / "run-1").mkdir(parents=True)
+        (evidence / "run-1" / "check.log").write_bytes(b"ran the checks\r\n")
+        link, gap = evidence / "linked-dir", ".review-evidence/linked-dir"
+        expected = {".review-evidence/run-1/check.log": b"ran the checks\r\n"}
+    changes = _junction(monkeypatch, outside, link)
+    witness, gaps = named.named_evidence_witness(area), []
+    files = named.retain_named_evidence(area, kept, gaps)
+    copied = {path.relative_to(kept).as_posix(): path.read_bytes()
+              for path in (kept.rglob("*") if kept.exists() else ()) if path.is_file()}
+    assert gaps == [{"path": gap, "reason": "evidence_symlink"}] and copied == expected
+    assert [row["path"] for row in files] == sorted(expected)
+    (changes / "nested" / "marker.log").write_text("changed outside\n", encoding="utf-8")
+    (changes / "added.log").write_text("new outside\n", encoding="utf-8")
+    assert witness and named.named_evidence_witness(area) == witness, "the target is no part of the witness"
+    if where == "root":
+        product = []
+        assert named.retain_named_evidence(area, tmp_path / "kept-product", product, product_paths={gap}) == []
+        assert product == [] and not (tmp_path / "kept-product").exists()
+    else:
+        (evidence / "run-1" / "check.log").write_bytes(b"ran again\n")
+        assert named.named_evidence_witness(area) != witness, "an ordinary file beside it is"
+
+
+@pytest.mark.parametrize("where", ["root", "entry"])
+def test_a_summary_retained_while_a_junction_was_walked_never_stands_for_its_gap(tmp_path, monkeypatch, where):
+    """Before #4923 a junction was walked as the folder its mode says it is. An empty one listed nothing, so its stat
+    rows were today's: its own link mark keeps that summary, retained without the gap, from being reused for the
+    folder that now records it, while a folder of ordinary files keeps its witness and its summary still stands."""
+    from ouroboros import delegate_named_evidence as named
+
+    area, plain, empty = tmp_path / "area", tmp_path / "plain", tmp_path / "empty"
+    empty.mkdir()
+    for folder in (area, plain):
+        (folder / ".review-evidence" / "run-1").mkdir(parents=True)
+        (folder / ".review-evidence" / "run-1" / "check.log").write_bytes(b"ran the checks\r\n")
+    if where == "root":
+        shutil.rmtree(area / ".review-evidence")
+        link, files = area / ".review-evidence", []
+    else:
+        link, files = area / ".review-evidence" / "linked-empty", [".review-evidence/run-1/check.log"]
+    _junction(monkeypatch, empty, link)
+    with monkeypatch.context() as walked:  # the rule before #4923: only a symlink is a link
+        walked.setattr(named, "_linked_stat", lambda info: stat.S_ISLNK(info.st_mode))
+        old = named.retain_workspace_evidence(area, tmp_path / "old")
+        ordinary = named.retain_workspace_evidence(plain, tmp_path / "ordinary")
+    assert (old["status"], old["gaps"], [row["path"] for row in old["files"]]) == ("retained", [], files)
+    new = named.retain_workspace_evidence(area, tmp_path / "new", previous=old)
+    assert new["evidence_dir"] == str(tmp_path / "new") and new["witness"] != old["witness"]
+    gap = {"path": link.relative_to(area).as_posix(), "reason": "evidence_symlink"}
+    assert (new["gaps"], [row["path"] for row in new["files"]]) == ([gap], files)
+    again = named.retain_workspace_evidence(plain, tmp_path / "ordinary-again", previous=ordinary)
+    assert again == ordinary and not (tmp_path / "ordinary-again").exists(), "an ordinary summary still stands"
+
+
+@pytest.mark.parametrize("tag", [0, 0x80000013])  # none, as lstat reports a resolved one; IO_REPARSE_TAG_DEDUP
+def test_a_reparse_point_naming_nothing_else_is_the_file_it_is(tmp_path, monkeypatch, tag):
+    """Since 3.8 lstat opens a reparse point as itself only when it names another entry (a junction, a symlink: the
+    name-surrogate bit); a deduplicated or cloud file it resolves as stat does, which may keep the reparse attribute.
+    That file stays evidence as before #4923, witnessed as one, while a destination parent (``linked``) still
+    refuses every reparse point."""
+    from ouroboros import delegate_named_evidence as named
+
+    area = tmp_path / "area"
+    log = area / ".review-evidence" / "run-1" / "check.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"ran the checks\r\n")
+    witness, real, real_path = named.named_evidence_witness(area), os.lstat, pathlib.Path.lstat
+    resolved = type("Resolved", (_OwnReparsePoint,), {
+        "st_file_attributes": stat.FILE_ATTRIBUTE_ARCHIVE | stat.FILE_ATTRIBUTE_REPARSE_POINT, "st_reparse_tag": tag})
+
+    def own(path, info):
+        return resolved(info) if os.fsdecode(path) == str(log) else info
+
+    monkeypatch.setattr(os, "lstat", lambda path, **kwargs: own(path, real(path, **kwargs)))
+    monkeypatch.setattr(pathlib.Path, "lstat", lambda path: own(path, real_path(path)))
+    gaps = []
+    files = named.retain_named_evidence(area, tmp_path / "kept", gaps)
+    assert gaps == [] and [row["path"] for row in files] == [".review-evidence/run-1/check.log"]
+    assert (tmp_path / "kept" / ".review-evidence" / "run-1" / "check.log").read_bytes() == b"ran the checks\r\n"
+    assert named.named_evidence_witness(area) == witness and named.linked(log)
 
 
 def test_a_run_that_named_no_evidence_records_empty_retention(tmp_path, monkeypatch):

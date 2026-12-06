@@ -54,7 +54,7 @@ from ouroboros.task_results import (
     validate_task_id,
 )
 from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC, load_queue_document, queue_stamp
-from ouroboros.utils import iter_jsonl_objects, path_for_prose
+from ouroboros.utils import iter_jsonl_objects, json_dumps_utf8, path_for_prose
 
 log = logging.getLogger(__name__)
 
@@ -1096,9 +1096,7 @@ def effective_task_result(
         for key, value in child_overlay.items():
             if key in {"task_id", "parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role"}:
                 continue  # never from a replica: ``task_store.stated_roots`` relies on the stated root
-            if key in parent_authoritative_fields:
-                continue
-            if key == "artifacts":
+            if key in parent_authoritative_fields or key == "artifacts":
                 continue
             merged[key] = value
         merged.setdefault("child_drive_root", child_text)
@@ -1126,7 +1124,9 @@ def effective_task_result(
             from ouroboros.project_admission import project_hold_fact
             from ouroboros.work_stop import task_current_stop
 
-            merged["project_admission_hold"] = project_hold_fact(queue_task)
+            merged["project_admission_hold"] = hold = project_hold_fact(queue_task)
+            if hold and (freshness := queue_snapshot_observation(queue_snapshot)["freshness"]) != "fresh":
+                hold["queue_freshness"] = freshness
             # The census's reading of the same row: a held row stays ``scheduled`` in its queue.
             merged["current_stop"] = task_current_stop(drive_root, queue_snapshot, task_id)
             for key in (
@@ -1186,13 +1186,12 @@ def effective_task_result(
         drive_root, merged, queue_snapshot=None if reads is not None else queue_snapshot, reads=reads)
     observed = merged["execution_observation"]
     if observed.get("reason") == "queue_ownership" and observed.get("status") == STATUS_SCHEDULED:
-        held = (merged.get("current_stop") or {}).get("state")
-        observed["dispatch"] = "unknown" if held == "unknown" else "held" if held else "queued"
+        stop, project = (merged.get("current_stop") or {}).get("state"), merged.get("project_admission_hold")
+        observed["dispatch"] = "held" if project or stop and stop != "unknown" else "unknown" if stop else "queued"
     if terminal_projection:
         # This read inferred a terminal; a later persisted terminal is a recorded
         # fact even when its historical status_reconciled_from marker survives.
-        merged["execution_observation"].update(
-            source="effective_task_result", reason="projected_terminal", basis=terminal_projection)
+        observed.update(source="effective_task_result", reason="projected_terminal", basis=terminal_projection)
 
     merged.pop("workspace_capture", None)  # A published capture view belongs to this read.
     if not materialize_artifacts:
@@ -1253,7 +1252,7 @@ def wait_for_effective_tasks(
     intent to a real terminal shortly after. The wait stays bounded by
     ``timeout_sec`` either way, and ``live_child_status`` reports a pending
     cancellation honestly (``cancel_pending``) instead of collapsing it to
-    terminal/unknown, and a row its ``current_stop`` holds as ``held``."""
+    terminal/unknown, and a row its ``current_stop`` or a Project hold holds as ``held``."""
     ids = []
     for item in task_ids:
         try:
@@ -1317,21 +1316,22 @@ def wait_for_effective_tasks(
     # Terminal result and worker ownership can differ during post-task work;
     # a stale snapshot cannot establish what is still running now.
     try:
+        from ouroboros.project_admission import project_hold_fact
+
         _snap = _load_queue_snapshot(pathlib.Path(drive_root))
         out["queue_snapshot_observation"] = queue_snapshot_observation(_snap)
         live: Dict[str, str] = {}
         for tid in ids:
-            _st, _ = _queue_task_status(_snap, tid)
+            _st, queued = _queue_task_status(_snap, tid)
             row = results.get(tid) or {}
             eff_status = str(row.get("status") or "").strip().lower()
             if str(row.get("cancel_state") or "") == "pending" and eff_status not in SETTLED_STATUSES:
-                # A durable cancel intent is a real, known state — report it as a
-                # typed pending cancellation, never as terminal (the settle is
-                # pending) or unknown. Covers the legacy latch too (the effective
-                # read projects it as cancel_state=pending).
+                # A durable cancel intent is a real, known state: a typed pending cancellation, never terminal (the
+                # settle is pending) or unknown. Covers the legacy latch too (projected as cancel_state=pending).
                 _st = "cancel_pending"
-            elif (row.get("current_stop") or {}).get("state") == "held" and eff_status not in SETTLED_STATUSES:
-                _st = "held"  # in the queue, but a current stop keeps it from running
+            elif eff_status not in SETTLED_STATUSES and ((row.get("current_stop") or {}).get("state") == "held"
+                                                         or _st == STATUS_SCHEDULED and project_hold_fact(queued)):
+                _st = "held"  # a current stop, or a Project hold on this snapshot's own pending row, keeps it queued
             live[tid] = _st or ("terminal" if eff_status in SETTLED_STATUSES else "unknown")
         out["live_child_status"] = live
     except Exception:
@@ -1432,16 +1432,10 @@ def find_child_tasks(
 
 
 def _artifact_stat_marker(path: str) -> str:
-    """GROUND-TRUTH existence fact for a child's claimed artifact path. An ABSOLUTE path
-    that does not exist is flagged ⚠ MISSING (a child can report a deliverable it never
-    actually wrote — the cyber-racing failure); a relative pointer is not resolvable here
-    so it is marked unresolved rather than falsely missing."""
+    """Flag a missing registered absolute path; a relative path is unresolved from the parent."""
     try:
         p = pathlib.Path(path)
-        # A relative pointer is unresolved here REGARDLESS of whether it happens to exist
-        # under the current cwd (the absorbing parent's cwd is not the child's), so check
-        # absoluteness FIRST — never let a stray cwd match read as a confirmed deliverable.
-        if not p.is_absolute():
+        if not p.is_absolute():  # the parent's cwd is not necessarily the child's
             return "[? unresolved path]"
         if p.is_file():
             try:
@@ -1453,25 +1447,21 @@ def _artifact_stat_marker(path: str) -> str:
         return ""
 
 
-def _child_artifact_pointers(child: Dict[str, Any]) -> List[str]:
-    """Artifact name+path pointers for a child (IDENTIFIERS, not content dumps), each STAT'd
-    as a GROUND-TRUTH fact (✓ present / ⚠ MISSING) so the parent absorbs whether a claimed
-    deliverable actually exists: a structural fact for the agent to react to, never a status change
-    or review (I, v6.39). The stat reads the registered path exactly; ``path_for_prose`` only spells it for UTF-8 text."""
-    out: List[str] = []
+def _child_artifact_pointers(child: dict) -> list[str]:
+    """Render registered artifact addresses with local existence facts, not an artifact verdict."""
     bundle = child.get("artifact_bundle") if isinstance(child.get("artifact_bundle"), dict) else {}
-    arts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), list) else (
-        child.get("artifacts") if isinstance(child.get("artifacts"), list) else []
-    )
-    for art in arts or []:
-        if isinstance(art, dict):
-            name = str(art.get("name") or "")
-            path = str(art.get("abs_path") or art.get("path") or "")
-            if path:
-                label = f"{path_for_prose(name)} -> {path_for_prose(path)}" if name else path_for_prose(path)
-                out.append(f"{label} {marker}" if (marker := _artifact_stat_marker(path)) else label)
-            elif name:
-                out.append(path_for_prose(name))
+    arts = bundle.get("artifacts") if isinstance(bundle.get("artifacts"), list) else child.get("artifacts")
+    out = []
+    for art in arts if isinstance(arts, list) else ():
+        if not isinstance(art, dict):
+            continue
+        name = str(art.get("name") or "")
+        path = str(art.get("abs_path") or art.get("path") or "")
+        if path:
+            label = f"{path_for_prose(name)} -> {path_for_prose(path)}" if name else path_for_prose(path)
+            out.append(f"{label} {marker}" if (marker := _artifact_stat_marker(path)) else label)
+        elif name:
+            out.append(path_for_prose(name))
     return out[:20]
 
 
@@ -1480,6 +1470,7 @@ def format_subagent_absorption_message(
     *,
     parent_task_id: str,
     budget_chars: int = 160_000,
+    shown_whole: Optional[Dict[str, str]] = None,
 ) -> str:
     """Inject completed DIRECT children's FULL authored result before finalization so
     the parent absorbs their work (the cyber-racing parent finalized without ever
@@ -1489,9 +1480,11 @@ def format_subagent_absorption_message(
     result plus its separately labelled host notice is NEVER mid-truncated, and
     the full output is always durable + pullable (P1). Grandchildren roll up to
     their direct parent: the root sees their STATUS
-    only, not their raw output (avoids deep-tree context explosion)."""
+    only, not their raw output (avoids deep-tree context explosion). An exact
+    ``shown_whole`` pair names who saw it and keeps the decision obligation without the body."""
+    from ouroboros.child_result_handoff import ChildHandoff
     from ouroboros.tools.join_ledger import _child_result_sha256
-    from ouroboros.task_finalization import provider_terminal_body
+    from ouroboros.task_finalization import displaced_answer_note, provider_terminal_body, terminal_host_notice_text
 
     parent = str(parent_task_id or "").strip()
     direct = [c for c in children if str(c.get("parent_task_id") or "") == parent]
@@ -1505,15 +1498,15 @@ def format_subagent_absorption_message(
     ]
     spent = 0
     omitted = 0
+    complete = []
     from ouroboros.cost_projection import cost_display
-
-    from ouroboros.task_finalization import displaced_answer_note, terminal_host_notice_text
 
     for child in terminal:
         cid = str(child.get("task_id") or child.get("id") or "")
+        child_sha = _child_result_sha256(child)
         role = str(child.get("role") or "")
         result = provider_terminal_body(
-            str(child.get("result") or "").strip(),
+            str(child.get("result") or ""),
             terminal_host_notice_text(child),
         )
         terminal_status = str(child.get("child_status") or "")
@@ -1535,11 +1528,17 @@ def format_subagent_absorption_message(
             f"\n## child {cid} ({role}) — status={child.get('status')}{status_suffix}"
             f"{debt_suffix}, "
             # SSOT cost projection (C2): unknown says unknown, never $0.0000.
-            f"cost={cost_display(child, decimals=4)}, child_result_sha256={_child_result_sha256(child)}"
+            f"cost={cost_display(child, decimals=4)}, child_result_sha256={child_sha}"
         )
-        if result and spent + len(result) <= budget_chars:
+        if result and shown_whole and (reader := shown_whole.get(f"{cid}:{child_sha}")):
+            lines.append(f'[FULL RESULT ALREADY SHOWN WHOLE to {reader} earlier — decide on this child; '
+                         f'open the current result with get_task_result(task_id="{cid}")]')
+        elif result and spent + len(result) <= budget_chars:
             lines.append(result)
             spent += len(result)
+            raw = child.get("result")
+            if cid and isinstance(raw, str) and raw and raw in result:
+                complete.append(f"{cid}:{child_sha}")
         elif result:
             omitted += 1
             lines.append(
@@ -1558,20 +1557,20 @@ def format_subagent_absorption_message(
             f"\n[NOTE] {omitted} child result(s) omitted for the context budget — "
             "pull them explicitly with get_task_result if you need them."
         )
-    import json
+    from ouroboros.project_admission import holds_for_reader
 
-    from ouroboros.work_stop import stop_for_reader
-
-    # A queued status is no permission to run: a child its current stop holds is listed apart, beside that stop
-    # as this parent may act on it (``stop_for_reader``: the request door when it is this parent's to ask for).
-    stops = [stop_for_reader(child.get("current_stop") or {}, child, parent) for child in pending]
+    # A queued status is no permission to run: a child a current stop or a Project hold keeps is listed apart, beside
+    # what holds it as this parent may act on it (``holds_for_reader``: a stop's request door when it is this parent's).
+    holds = [holds_for_reader(child, parent) for child in pending]
     for held, header in ((False, "[STILL RUNNING — not yet absorbable]"),
-                         (True, "[HELD BY A CURRENT STOP — not yet absorbable: each reaches no terminal state until "
-                                "its stop is released; a door named here is a request the supervisor still checks]")):
-        group = [(child, stop) for child, stop in zip(pending, stops) if (stop.get("state") == "held") is held]
+                         (True, "[HELD BY A CURRENT STOP OR A PROJECT HOLD — not yet absorbable: each reaches no "
+                                "terminal state until its stop is released or its hold ends; a door named here is a "
+                                "request the supervisor still checks]")):
+        group = [(child, hold) for child, hold in zip(pending, holds)
+                 if ("project_admission_hold" in hold or hold.get("current_stop", {}).get("state") == "held") is held]
         if group:
             lines.append("\n" + header)
-        for child, stop in group:
+        for child, hold in group:
             cancel_note = (
                 " (cancel pending — supervisor teardown in progress)"
                 if str(child.get("cancel_state") or "") == "pending"
@@ -1579,7 +1578,7 @@ def format_subagent_absorption_message(
             )
             lines.append(
                 f"- {child.get('task_id') or child.get('id')}: {child.get('status')}{cancel_note}, "
-                + (f"current_stop={json.dumps(stop, ensure_ascii=False, sort_keys=True)}, " if stop else "")
+                + "".join(f"{k}={json_dumps_utf8(v, ensure_ascii=False, sort_keys=True)}, " for k, v in hold.items())
                 + f"child_result_sha256={_child_result_sha256(child)}"
             )
     if descendants:
@@ -1597,4 +1596,4 @@ def format_subagent_absorption_message(
                 f"- ⚠️ OMISSION NOTE: {len(descendants) - 40} additional descendants omitted "
                 f"(full status via get_task_result on each root/child id)"
             )
-    return "\n".join(lines)
+    return ChildHandoff("\n".join(lines), complete)

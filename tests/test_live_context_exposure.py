@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import copy
+import json
 import threading
 from types import SimpleNamespace
 
@@ -36,6 +37,48 @@ def test_exposure_hashing_is_off_loop_and_snapshot_owned(host_world, monkeypatch
         assert host.ctx._last_context_observation['messages'] == host.messages[:-1]
         assert host.ctx._last_context_observation['exposed_units']
     asyncio.run(run())
+
+
+def test_restored_live_delivery_keeps_the_rows_exposed_after_connection_open(host_world):
+    from ouroboros.context_compaction import context_units, unit_kind
+    from ouroboros.live_context_view import drain_exposure, record_live_exposure
+    from ouroboros.model_send_seal import persist_physical_candidate
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.tools.compact_context import record_context_view
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._context_source_fixtures import _tool
+
+    host = host_world.host
+    root, task_id = host.ctx.drive_root, host.ctx.task_id
+    opened = persist_physical_candidate(root, task_id=task_id, attempt_id="opened-setup",
+        candidate={"messages": host.messages}, candidate_facts={})
+    # Setup records the inspected view and can carry physical custody, but the
+    # ordinary response producer is what will prove a tool result delivered later.
+    record_context_view(host.ctx, host.messages, host.schemas)
+    host.ctx._last_context_observation["physical_source_ref"] = opened["manifest_ref"]
+    view = copy.copy(host)
+    view._connection_owner = host
+    host._connection_view = view
+    host.messages.extend(_tool("held", invocation="later-live-result"))
+    view._context_session = SimpleNamespace(response_context_rows={"later": copy.deepcopy(host.messages)})
+
+    async def delivered():
+        record_live_exposure(view, "later")
+        await drain_exposure(host)
+    asyncio.run(delivered())
+
+    observed = host.ctx._last_context_observation
+    assert observed["exposure_basis"] == "live_delivered_rows"
+    later = next(unit for unit in reversed(context_units(host.messages)) if unit_kind(host.messages, unit) == "tool")
+    assert {"unit_id": later.unit_id, "raw_sha256": later.raw_sha256} in observed["exposed_units"]
+    state = json.loads(json.dumps(continuation_state(host.ctx, host.messages, {}, {}, 3, host.schemas, set())))
+    restored = ToolContext(repo_dir=host.ctx.repo_dir, drive_root=root, task_id=task_id,
+                           current_chat_id=host.ctx.current_chat_id)
+    restore_continuation_state(SimpleNamespace(_ctx=restored), state, [], {}, {}, set())
+    restored_view = restored._last_context_observation
+    assert restored_view["exposure_basis"] == "live_delivered_rows"
+    assert restored_view["exposed_units"] == observed["exposed_units"]
+    assert restored_view["physical_source_ref"] == opened["manifest_ref"]
 
 
 @pytest.mark.parametrize('carried', [True, False])

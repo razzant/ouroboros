@@ -16,6 +16,7 @@ from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_f
 from ouroboros.review_owner_custody import stamp_paid_review_owner
 from ouroboros.review_state import (
     _attempt_has_active_review_custody,
+    review_participation,
     infer_review_phase,
 )
 from ouroboros.tools.registry import ToolContext
@@ -615,9 +616,11 @@ def _invalidate_advisory(
     source_tool: str = "",
 ) -> None:
     try:
+        from ouroboros.review_ledger import ledger_root
         from ouroboros.review_state import invalidate_advisory_after_mutation
         invalidate_advisory_after_mutation(
             pathlib.Path(ctx.drive_root),
+            ledger_root=ledger_root(ctx),
             mutation_root=mutation_root or pathlib.Path(ctx.repo_dir),
             changed_paths=changed_paths,
             source_tool=source_tool or _current_review_tool_name(ctx),
@@ -779,7 +782,7 @@ def review_failure_is_technical(facts: Dict[str, Any]) -> bool:
     )
 
 
-PREFLIGHT_STATUSES = ("performed", "not_performed", "skipped")
+PREFLIGHT_STATUSES = ("performed", "not_performed", "dispatch_unknown", "skipped")
 
 
 def preflight_reviewer_error(selector: str) -> str:
@@ -888,15 +891,19 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
                          review_rebuttal: str) -> Dict[str, Any]:
     """The author's preflight (decision 3A): ``review_change(subject=worktree, surface=preflight,
     reviewers=[reviewer])`` over the system repository. It informs and never gates (the commit
-    panel holds the gate); a refused or crashed call is still ``performed`` with its cause. The look
-    and the panel spend one allowance: while this call's panel is about to buy a wave
-    (``ctx._commit_panel_buys_wave``) a NEW look leaves that wave to it, and a look the allowance
-    cannot cover is ``not_performed`` with its reason and refusal record, said to the author."""
+    panel holds the gate). The fact follows the record, as the checkout's look does
+    (``review_state.completed_preflight_look``): ``performed`` is a sent look, ``answered`` whether a
+    readable answer came back, ``reused`` that it is an earlier look's record and this call sent nothing;
+    every refusal before sending is ``not_performed`` with its reason and refusal record (a typed argument refusal,
+    raised before any reviewer is paid, with its own code and no record). A call without evidence of
+    sending records ``dispatch_unknown``. The look and the panel spend one allowance: while this call's panel is
+    about to buy a wave (``ctx._commit_panel_buys_wave``) a NEW look leaves that wave to it, refused as
+    ``review_cycles_exhausted``."""
     from ouroboros.budget_pause import BudgetPauseRequested
     from ouroboros.tools import review_change as rc
     from ouroboros.usage_accounting import BudgetExceeded
 
-    ctx.emit_progress_fn(f"Preflight: {reviewer} reads the worktree before the panel...")
+    ctx.emit_progress_fn(f"Preparing worktree preflight for {reviewer}...")
     try:
         result = rc.run_review_change(ctx, root="system_repo", subject="worktree", surface="preflight",
                                       reviewers=[reviewer], goal=goal or commit_message, scope=scope,
@@ -905,24 +912,36 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
                                       _cycles_held=int(bool(getattr(ctx, "_commit_panel_buys_wave", False))))
     except (BudgetExceeded, BudgetPauseRequested):
         raise
+    except rc.ReviewChangeArgumentError as exc:  # e.g. the row was disabled while tests ran: REVIEWER_UNKNOWN
+        code = str(exc).partition(":")[0]
+        result = {"dispatch_refusal": {"message": str(exc), "kind": (
+            code if code.isupper() and code.replace("_", "").isalpha() else "TOOL_ARG_ERROR").lower()}}
     except Exception as exc:
         log.warning("commit preflight did not complete", exc_info=True)
-        return {"status": "performed", "record_id": "", "reviewer": reviewer, "aggregate": "",
+        return {"status": "dispatch_unknown", "record_id": "", "reviewer": reviewer, "reason": "failed",
                 "error": f"{type(exc).__name__}: {exc}"}
     refusal = result.get("dispatch_refusal") if isinstance(result.get("dispatch_refusal"), dict) else {}
-    if refusal.get("kind") == REASON_REVIEW_CYCLES_EXHAUSTED:
-        note = f"Preflight by {reviewer} was not performed: {refusal.get('message') or REASON_REVIEW_CYCLES_EXHAUSTED}"
+    record_id = str(result.get("record_id") or "")
+    participation = review_participation(result)
+    if participation == "unknown":
+        ctx.emit_progress_fn(f"Preflight dispatch unconfirmed (record {record_id or 'unwritten'}).")
+        return {"status": "dispatch_unknown", "record_id": record_id, "reviewer": reviewer}
+    if participation in {"refused", "paused", "prepared"}:
+        reasons = {"paused": "paused_before_send", "prepared": "prepared_but_unsent", "refused": "not_dispatched"}
+        reason = str(refusal.get("kind") or reasons[participation])
+        note = f"Preflight by {reviewer} was not performed: {refusal.get('message') or reason}"
         ctx.emit_progress_fn(note)
         if isinstance(getattr(ctx, "_review_advisory", None), list):
             ctx._review_advisory.append(note)
-        return {"status": "not_performed", "record_id": str(result.get("record_id") or ""), "reviewer": reviewer,
-                "reason": REASON_REVIEW_CYCLES_EXHAUSTED}
+        return {"status": "not_performed", "record_id": record_id, "reviewer": reviewer, "reason": reason}
     findings = dict(result.get("findings") or {})
-    fact = {"status": "performed", "record_id": str(result.get("record_id") or ""), "reviewer": reviewer,
-            "aggregate": str(result.get("aggregate") or "")}
+    fact = {"status": "performed", "record_id": record_id, "reviewer": reviewer, "aggregate": str(result.get("aggregate") or ""),
+            "answered": participation == "answered", **({"reused": True} if result.get("reused") is True else {})}
     critical = list(findings.get("critical_findings") or [])
-    ctx.emit_progress_fn(f"Preflight {fact['aggregate'] or 'recorded'} (record {fact['record_id'] or 'unwritten'}); "
-                         f"{len(critical)} critical finding(s) for the author to weigh before the panel.")
+    origin = "earlier look reused, nothing sent, " if fact.get("reused") else ""
+    ctx.emit_progress_fn(f"Preflight {fact['aggregate'] or 'recorded'} ({origin}record {record_id or 'unwritten'}); " + (
+        f"{len(critical)} critical finding(s) for the author to weigh before the panel." if fact["answered"]
+        else "no readable answer has come back, so the checkout's last answered look still stands."))
     return fact
 
 
@@ -932,6 +951,11 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
     select_helpers(ctx, wake_on)
     if panel is not None:
         bind_panel(ctx, panel)
+
+
+COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "
+                      "commit tool and omit author_disposition. The reviewer continues on its frozen subject in the "
+                      "same paid gate if the reviewed bytes are staged, otherwise read-only.")
 
 
 def _return_commit_feedback(ctx: ToolContext, message: str, started: float, before: dict, after: dict,
@@ -958,9 +982,11 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.tools.review_collection import shown_field
+    from ouroboros.review_continuation import record_with_continuation_candidates
+    from ouroboros.tools.review_collection import offered_now, shown_field
 
-    state = load_state(pathlib.Path(ctx.drive_root))
+    root = pathlib.Path(ctx.drive_root)
+    state = load_state(root)
     row = state.latest_attempt_for(repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
         task_id=str(getattr(ctx, "task_id", "") or ""), tool_name="commit_reviewed", attempt=ctx._current_review_attempt_number)
     reference = {"surface": "commit", **{key: getattr(row, key) for key in ("repo_key", "task_id", "tool_name", "attempt", "pre_review_fingerprint")},
@@ -992,17 +1018,15 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                     + left_wave_terms(commit=True) + " " + note)
     if not pending:
         git_mod._unstage_candidate(ctx)
-    from ouroboros.review_continuation import offers_for
-
-    offers = offers_for(ctx, reference.get("review_record_id"))
-    if offers:  # a stopped session seat continues only by the author's explicit choice, in the same wave
-        choice += ("A reviewer in continuable_seats stopped with work its engine can continue: the same commit tool with "
-                   "review_reference and continue_seats (no author_disposition) continues it over its frozen subject. ")
+    record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
+    offers = offered_now(ctx, root, row, record) if record else {}
+    if offers.get("continuable_seats"):
+        choice += COMMIT_SEAT_CHOICE + " "
     seats = _recorded_seat_verdicts(ctx, reference.get("review_record_id"))
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **({"seat_verdicts": seats} if seats else {}),
-            "review_outcome": asdict(row) if row is not None else {}, **({"continuable_seats": offers} if offers else {}),
+            "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
     return {"status": "reviewed", "message": text, "review_reference": reference,
@@ -1138,9 +1162,15 @@ def record_bound_commit_success(ctx: ToolContext, commit_message: str, started_a
                                              cwd=ctx.repo_dir).split() if commit_sha else [""]
         except Exception:
             tree, parents = "", []
+        from ouroboros import body_candidate
+        from ouroboros.review_history_view import queue_review_history_context
+
         ledger.note_commit_landing(ledger.ledger_root(ctx), record_id, landing if authored else None, {
             "commit_sha": commit_sha, "tree_sha": tree, "parent_sha": (parents or [""])[0],
-            "author_subject": subject if authored else ""} if commit_sha else None)
+            "author_subject": subject if authored else "",  # a private candidate's: it ends nothing until adopted
+            "candidate_branch": str(body_candidate.descriptor(ctx).get("branch") or "") if body_candidate.is_bound(ctx)
+            else ""} if commit_sha else None)
+        queue_review_history_context(ctx, family="commit")  # the accounts read the landing; no body is news
 
 
 def _read_only_why(ctx, attempt, record, staged):
@@ -1225,10 +1255,11 @@ def prepare_author_commit_request(ctx: ToolContext, review_reference: Any, autho
 # ---- Review ledger hook (ARCHITECTURE §6 "Review ledger record") ------------
 
 def _review_preflight_facts(ctx: ToolContext) -> Dict[str, Any]:
-    """THIS attempt's preflight: ``performed`` names the row the author chose and its ``surface=preflight``
-    record ("" when the look failed before one was written), ``skipped`` is an explicit ``skip_advisory_review``, and ``not_performed``
-    is the plain fact that none was asked for, or that the allowance left the named row no wave
-    (its ``reason``); never an audited bypass."""
+    """THIS attempt's preflight (``run_commit_preflight``): ``performed`` names the row the author chose, its sent
+    ``surface=preflight`` record, whether it ``answered`` and whether that look was ``reused``; ``skipped`` is an
+    explicit ``skip_advisory_review``; and ``not_performed`` is the plain fact that none was asked for, or, with its
+    ``reason``, that the look was refused before sending. A call without send evidence keeps ``dispatch_unknown`` and
+    its record id when known."""
     fact = getattr(ctx, "_commit_preflight", None)
     if isinstance(fact, dict) and fact.get("status") in PREFLIGHT_STATUSES:
         return dict(fact)

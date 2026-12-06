@@ -12,6 +12,19 @@ from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 _UNREAD_PAYLOAD = object()
+_RESPONSE_METADATA_LABEL_MAX_CHARS = 160
+
+
+def _bounded_response_metadata_label(value: Any) -> Optional[str]:
+    """Return a small printable response label for usage, or omit an unsafe/unknown value."""
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    if not label or len(label) > _RESPONSE_METADATA_LABEL_MAX_CHARS or not label.isprintable():
+        return None
+    return label if sanitize_tool_result_for_log(label) == label else None
 
 
 def _first_chat_choice(body: dict) -> dict:
@@ -226,6 +239,49 @@ TOOL_CALL_FINISH_REASONS = frozenset({"tool_calls", "function_call", "tool_use"}
 # A completed reply its provider marked as intermediate progress, not an answer: Responses' last assistant
 # ``phase`` ``commentary`` (the adapter's label). Healthy: its owner continues it as an ordinary round.
 INTERMEDIATE_FINISH_REASONS = frozenset({"commentary"})
+# Round telemetry uses exact labels only; the admission readers own their own normalization.
+KNOWN_FINISH_REASONS = (OUTPUT_LIMIT_FINISH_REASONS | CONTENT_REFUSAL_FINISH_REASONS | TOOL_CALL_FINISH_REASONS
+                        | INTERMEDIATE_FINISH_REASONS
+                        | frozenset({"stop", "end_turn", "stop_sequence", "pause_turn", "error"}))
+_ROUND_FINISH_OBSERVATION_KEY = "_round_finish_observation"
+
+
+def _project_round_finish(present: bool, value: Any) -> dict:
+    if not present:
+        return {}
+    if value is None or (isinstance(value, str) and value in KNOWN_FINISH_REASONS):
+        return {"finish_reason": value}
+    return {"finish_reason_unrecognized": True}
+
+
+def sdk_choice_has_finish_reason(completion: Any, value: Any) -> bool:
+    """An SDK default is not a report. Without field provenance, a null proves nothing."""
+    choices = getattr(completion, "choices", None) or ()
+    first = choices[0] if choices else None
+    if isinstance(first, Mapping):
+        return "finish_reason" in first
+    fields = getattr(first, "model_fields_set", None)
+    if fields is None:
+        fields = getattr(first, "__fields_set__", None)
+    return "finish_reason" in fields if isinstance(fields, (set, frozenset)) else value is not None
+
+
+def preserve_round_finish(usage: dict, msg: dict, *, present: bool, value: Any) -> None:
+    """Keep only the safe round fact lost by the existing reply projection."""
+    usage.pop(_ROUND_FINISH_OBSERVATION_KEY, None)  # never trust a provider usage extension
+    observed = _project_round_finish(present, value)
+    if observed != _project_round_finish(*response_finish_reason(usage, msg)):
+        usage[_ROUND_FINISH_OBSERVATION_KEY] = observed
+
+
+def finish_reason_field(usage: Any, msg: Any) -> dict:
+    """Project only the bounded observation into llm_round, never into admission."""
+    observed = usage.get(_ROUND_FINISH_OBSERVATION_KEY) if isinstance(usage, dict) else None
+    if isinstance(observed, dict):  # even {} is evidence that no field was observed
+        if observed.get("finish_reason_unrecognized") is True:
+            return {"finish_reason_unrecognized": True}
+        return _project_round_finish("finish_reason" in observed, observed.get("finish_reason"))
+    return _project_round_finish(*response_finish_reason(usage, msg))
 
 
 def reply_usability(finish: Any, status: Any, msg: Any) -> str:
@@ -688,19 +744,39 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     normalized.pop("effort", None)
     normalized.pop("effort_resolution", None)
     normalized.pop("response_provider", None)  # the response's own outer label below, never a nested claim
+    normalized.pop("duration_ms", None)  # host-measured physical timings only, never provider usage extensions
+    normalized.pop("ttft_ms", None)
     normalized.pop("processing", None)  # Native session receipts enter through model_operation_usage.
     normalized.pop("provider_reported_cost_only", None)
     # Messages reports capacity in usage and speed separately. Chat/Responses report tier on the envelope.
     if provider != "anthropic":
         normalized.pop("service_tier", None)
     if isinstance(payload, dict):
-        from ouroboros.llm_openai_compatible import _bounded_response_metadata_label
-
         upstream = _bounded_response_metadata_label(payload.get("provider"))
         if upstream is not None:  # the upstream that served the call; the accounting provider stays the route's
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
             normalized["service_tier"] = payload["service_tier"]
+        # Host-owned physical timings: stream assembly receipt (AssembledResponse / dict) or dispatch timer.
+        stream_rcpt = (
+            payload.get("_stream_receipt")
+            if isinstance(payload.get("_stream_receipt"), dict)
+            and (isinstance(response, dict) or type(response).__name__ == "AssembledResponse")
+            else None
+        )
+        if stream_rcpt is not None:
+            for timing_key in ("duration_ms", "ttft_ms"):
+                if isinstance(stream_rcpt.get(timing_key), (int, float)) and not isinstance(stream_rcpt.get(timing_key), bool):
+                    normalized[timing_key] = int(stream_rcpt[timing_key])
+    phys_timing = (
+        response.get("_physical_timing")
+        if isinstance(response, dict)
+        else getattr(response, "_physical_timing", None)
+    )
+    if isinstance(phys_timing, dict) and "duration_ms" not in normalized:
+        raw_dur = phys_timing.get("duration_ms")
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+            normalized["duration_ms"] = int(raw_dur)
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
         split = {

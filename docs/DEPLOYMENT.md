@@ -54,17 +54,28 @@ access in its environment (a provider key, a subscription Main or a local route)
 starts working at once and does not open it; the wizard stays reachable at
 `/onboarding`. The check is that access is configured, not that it works: a wrong
 key shows at the first request. That is the usual first run of a container or a
-service unit configured by variables alone, and of a Colab notebook, whose launch
-writes the whole factory settings document with the budget and the Access level it
-was given. No wizard choice is saved then, and what the wizard would have asked
-keeps its factory value:
+service unit configured by variables alone, and of a Colab launch, which saves the
+budget and Access level with the code of the final checkout. With an update or
+version switch pending, the notebook continues it with the saved settings, without Telegram setup.
+If a version it may start could create a GitHub fork or push code you keep here, the cell stops
+first; confirming an existing repository saves it and continues. If you keep code here and an allowed launch without
+`origin` may run a version that does not honor that choice, the cell warns each time. Leave `origin` unset until a
+compatible version is running. Every launch reads the settings file anew after the secrets prompt, so rerunning the
+cell keeps what Settings saved
+since, beside any launch variable set explicitly. A file it cannot read, an update channel saved
+after the checkout was chosen, or a change to the file after that final read (proved under the
+lock Settings' own Save takes, immediately before the write) stops the launch and leaves the file
+as it is. An ordinary launch
+does not save wizard choices; what the wizard would have asked keeps its factory value:
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: commands are read first too | `light`: outgoing actions are read first (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands and edits, without inspecting files a command loads or restricting program access | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
+
+In `full`, routine reads, test runs and ordinary edits in the workspace or home usually need no model check. Some harmless calls still reach the checker because of their arguments or where they run. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
 
 Reviewers and helpers are proposed from the reachable Main at each read (none while
 the keys present do not settle which provider serves Main) until they are edited on
@@ -141,10 +152,16 @@ whole settings file or credentials. Repeated restarts do not fix a parser mismat
 ## Moving an installed app to a new bundled Python
 
 Packages built from this source bundle CPython 3.12.15; 7.11.0 and earlier
-bundle Python 3.10. Pillow 13, which carries the image-decoder security
-fixes, needs Python 3.11 or newer, so an app on 3.10 keeps Pillow 12.3 after
-Dashboard → Updates: it keeps working, and stays exposed until the app itself
-is replaced. Only a new application package or image changes the interpreter.
+bundle Python 3.10. The image-decoder fixes in Pillow 13 and the model-download
+lock fixes in filelock 4.3.3 need Python 3.11 or newer. On Python 3.10,
+Dashboard → Updates keeps Pillow 12.3 and filelock 3.32.2 without those fixes.
+Plain pip installs on 3.10 have no new filelock requirement. Only a new
+application package or image changes the interpreter.
+
+On Unix, keep the Hugging Face model cache (normally `~/.cache/huggingface/hub`;
+overridable with `HF_HOME` or `HF_HUB_CACHE`) in a directory other accounts cannot
+modify. With the old lock library, a cache writable by other users can allow
+duplicate downloads or damage to files your account can write.
 
 Desktop (macOS, Windows, Linux):
 
@@ -167,12 +184,13 @@ Desktop (macOS, Windows, Linux):
    copy files on Python 3.12 ("changed during read" on attachments, generated
    images and delegated results); when nothing is newer, this Update
    changes nothing. To check, run the app's interpreter with your data directory's user
-   packages and expect 3.12.15 and Pillow 13. On macOS:
+   packages and expect 3.12.15 and Pillow 13. With this checkout's runtime lock,
+   filelock should report 4.3.3. On macOS:
 
    ```bash
    PYTHONUSERBASE="$HOME/Ouroboros/data/state/python-userbase" \
      /Applications/Ouroboros.app/Contents/Frameworks/python-standalone/bin/python3 \
-     -B -c "import sys, PIL; print(sys.version.split()[0], PIL.__version__, PIL.__file__)"
+     -B -c "import sys, PIL, filelock; print(sys.version.split()[0], PIL.__version__, PIL.__file__); print(filelock.__version__, filelock.__file__)"
    ```
 
    On Linux the interpreter is `_internal/python-standalone/bin/python3` in the
@@ -194,9 +212,9 @@ new app and start the kept one: it reads its own 3.10 packages and environments
 rebuild again. A managed container moves the same way: Update on the current
 image, then start the new image on the same volumes (Containers below).
 Android's Ubuntu 24.04 environment already runs Python 3.12, so its Update alone
-brings Pillow 13. A source checkout on Python 3.10 keeps Pillow 12.3; recreating
-its environment on Python 3.12
-(`uv sync --locked --extra browser --group dev --python 3.12`) brings Pillow 13.
+brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 keeps
+Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
+(`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
 The move leaves what only the old app reads; delete it once that app is gone:
 `state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)
@@ -649,8 +667,8 @@ service on a trusted Linux host and the work in containers of its own:
   native run's read-only inputs (a session scratch its task owns and retires with it), session scratch
   and package download caches, private Git indexes (`tmp`), and each installed script skill's reviewed
   payload (`skills/<name>/<content hash>`, verified against the service's digests before every run and
-  replaced if changed) with its dependencies built there. Without it, these are refused; nothing falls
-  back to the service.
+  replaced if changed) with its dependencies built there (Python packages with the image's own `python3`
+  and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
 - `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
   identities this server measured at its start (at Panic itself, when it had none) and never waits
   for it: what Docker answers before the exit is logged, anything else stays unconfirmed. Nothing

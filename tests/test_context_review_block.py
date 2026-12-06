@@ -240,12 +240,12 @@ def test_the_seats_without_credentials_are_a_block_fact_and_every_seat_is_the_lo
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     handles = _handles()
     monkeypatch.setattr(provider_models, "model_has_credentials_in_settings",
-                        lambda model, settings: model != "openai/gpt-5.6-terra")
+                        lambda model, settings, **_lane: model != "openai/gpt-5.6-terra")
     some, _ = _block()
     assert some["pool_without_credentials"] == [handles["critic-key"]]
     assert "no_pool_row_has_credentials" not in some, "the session seat and a funded api seat still answer"
 
-    monkeypatch.setattr(provider_models, "model_has_credentials_in_settings", lambda model, settings: False)
+    monkeypatch.setattr(provider_models, "model_has_credentials_in_settings", lambda model, settings, **_lane: False)
     unfunded, _ = _block()
     assert unfunded["pool_without_credentials"] == [handles["critic-key"], handles["packet-key"]]
     assert "no_pool_row_has_credentials" not in unfunded, "the session seat logs in itself"
@@ -256,7 +256,7 @@ def test_the_seats_without_credentials_are_a_block_fact_and_every_seat_is_the_lo
     assert api_only["no_pool_row_has_credentials"] is True
     assert len(api_only["pool_without_credentials"]) == len(api_only["pool"]) == 2
 
-    monkeypatch.setattr(provider_models, "model_has_credentials_in_settings", lambda model, settings: True)
+    monkeypatch.setattr(provider_models, "model_has_credentials_in_settings", lambda model, settings, **_lane: True)
     funded, _ = _block()
     assert "pool_without_credentials" not in funded and "no_pool_row_has_credentials" not in funded
 
@@ -315,11 +315,19 @@ def test_both_context_paths_carry_the_block(tmp_path, monkeypatch):
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     env, memory = _make_env_and_memory(tmp_path)
     shared = context._capture_context_core(env, memory, {"id": "root", "type": "task", "text": "w"}, None, None)
-    declared = context._capture_context_core(env, memory, {
+    plan = context.build_context_fit_plan(env, memory, {
         "id": "child", "type": "task", "delegation_role": "subagent", "text": "Q",
         "configured_subagent": {"route": {"kind": "api_model"}}, "task_contract": {"input_sources": "declared"},
-    }, None, None)
+    }, preferred_mode="low", route_resolver=lambda *_a, **_kw: (
+        {"provider": "fixture", "model": "fixture"},
+        types.SimpleNamespace(route_fp="", status="confirmed", stale=False, window_tokens=1_000_000)))
 
+    from ouroboros.context_view_facts import system_block_origins
+
+    declared = plan.core
+    message = plan.projection("low").system_message()
+    (index,) = [i for i, block in enumerate(message["content"]) if _HEADER in block["text"]]
+    assert system_block_origins(message, plan, "low")[index] == "shared context"
     assert _decode(shared.semi_stable_text)["source"] == "structured"
     assert _decode(declared.semi_stable_text) == _decode(shared.semi_stable_text)
     assert _HEADER not in shared.dynamic_text + declared.dynamic_text

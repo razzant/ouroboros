@@ -169,11 +169,26 @@ The retained attempt can carry `assembly_source_map` from the chosen context
 render: logical sections, selected forms, bounded source addresses and captured
 book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
+A send laid out for explicit cache marks records the sent blocks holding each
+canonical one (`system_parts`); a block is looked for only there, and one sent in
+two parts gets two ranges (`prepared_text`, `continued_text`).
 On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
-item and whose rest sits inside the notice gets two ranges (`prepared_text`,
-`continued_text`), and the first turn the notice opened is located by that fact
-alone, never by text that reads like a notice.
+item and whose rest sits inside the notice gets the same two ranges, and the
+first turn the notice opened is located by that fact alone, never by text that
+reads like a notice. The person's own server is sent
+the system item as one string; the ranges its sender gave each block in it, each
+with the block's role (`system_spans`: A, D, B or C, kept beside that fact),
+locate each block at its own range and only in its own role (a range with no
+recorded role locates nothing), and the stable blocks that fact counts before C
+(`stable_blocks`) make C's head the range after them, at the end of the string.
+A route whose server refused the ordinary turn order is sent the copy whose
+turns alternate (`usage.wire_layout.alternating_turns`: its merges, and the
+indices of its joined turns and its one-space bridges before the send's clock
+line joins or follows its last turn). The places that copy made, the clock
+line's included (`joined_turns`, kept beside the notice fact), locate no row,
+even where their bytes read like one (`position_unverified`); every other row is
+located at its own place in the copy.
 Ranges use Python Unicode positions before masking. They do not index the redacted
 body. Chapter identities attest the navigation's inputs, not delivery of whole
 chapter text. Conversation address samples are not a list of members or evidence
@@ -224,11 +239,41 @@ violation.
 | `transport_envelope` | HTTP headers, auth, SDK-added transport fields (user-agent, idempotency keys, `stream` flag where the SDK owns it) | Below the seam by construction; carries secrets and transport identity, not model-visible content | class-level row (no per-call enumeration) |
 | `provider_side_transform` | Server-side effects the host cannot observe pre-flight: prompt-cache application, provider truncation/normalization | Not host-controlled; the seam is the LAST host-controlled point, not the last point | class-level row |
 
-Delegated/harness model calls (`agent_session` executor lanes) are a
-lane-level instance of `provider_side_transform`: the host never holds the
-final wire bytes, so those lanes carry a disclosed
-`model_send_seal: unobserved` limit (same honesty pattern as the scope
-session's `read_provenance_expected` fact) rather than a fake seal.
+Delegated model calls lack wire evidence (`model_send_seal: unobserved`). The seal hashes in order, before
+redaction, what the final candidate shows: each assistant turn with its calls and bound results in the wire's own
+form (call IDs, the serial function lane's names and JSON results, or Responses items); on direct Anthropic its
+role/block stream, where adjacent roles coalesce and their blocks do not. Counts in older manifests prove no
+order: the reader checks their own retained projection, leaving masked rows and blocks unknown.
+Complete shown text, calls and every result prove a unit. A typed or bare part that says only its text is text;
+any other shown part is content. A route-only part neither proves nor withholds a unit: a reasoning carrier
+(native Ollama `thinking` counts as canonical `reasoning`; a flat copy of ordered OpenRouter text details is no
+carrier of its own), a known reasoning block or thought part, a consumed native turn's exact form. Inspect and
+an applied fold name one `replay_field` of a shown unit whose part was `omitted` from the send, `unbound` (an
+identical part of another row binds the sent copy to no one row) or `unknown` (the record counted none, or
+counted a text-bearing part under an older encoding). Units with identical shown parts prove together or not at
+all, and one sent copy that may be either a shown part or a route-only one of the same bytes proves neither.
+A consumed native reply is proven by its exact replay, or by its text and calls when they hold all it showed in
+its order: a server block, a citation, another filled field or text shown after a call exists only in the
+replay, and no identical row borrows that flat copy. A route change discards the replay but not this verdict: a
+host mark stays on the working row through a save, a restore and a return. An intact incomplete reply can prove
+the words actually kept, never an unfinished call or its missing ending. A host display can match its shown
+text or its exact intact container. An active native tool turn stays raw, yet claims its own sent copy beside
+an identical unit.
+When an adopted working view discards a bound native search receipt, `context_renewal._lost_native_source` saves
+supported result, source and citation fields in order as redacted, one-line JSON in its task's artifact store.
+This is an internal actor-readable projection, not a public, complete or unredacted copy of the provider reply.
+The working row keeps its source or a typed gap. `compact_context(inspect=true)` lists it beside its paged units,
+offering `read_file` only when the actual admitted arguments can reach the projection. An open cursor can page
+through the same line. A fixed zero cursor can request the whole file once; it cannot advance if delivery clips it.
+The file's positions precede the scrub; inspection locates the row in the observed view. Opaque content, replay IDs,
+signatures, queries and reasoning stay out. Unknown shapes and partial entries are disclosed, not reconstructed.
+Saving or listing the projection proves neither exposure nor replay and does not change folding or model sends.
+Restored older physical observations re-check the same attempt under its task ID;
+only verified working recovery can name the predecessor. Live delivery evidence
+already proves its own rows and is not replaced by an earlier send. An unproved
+explicit fold or note replacement leaves the view unchanged. A legacy queued keep
+list that might represent a tail fold requires the same complete tool evidence
+unless a unique acknowledged choice after the saved prefix proves it was ordinary; inspection alone selects nothing.
 
 ## 5. Divergence classes and their canonicalization contract
 
@@ -351,13 +396,13 @@ are bytes of their sources alone; the changing context C and the transcript are
 reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Resident
 memory is two scopes: its head (identity, the catalogue, the connections map) follows the state of
 memory, the mode and the forms the host gave its sections, while my story after it is one
-text only until a work has it narrowed for its window. On Anthropic routes, where the
-transport gives the changing context the spare mark
-(`llm_messages._cache_declared_system_context`), the block goes as those two texts and its
-mark ends the story while that is whole, the head once it was narrowed
-(`llm_messages.SHARED_HEAD_KEY`), so a new work reads another work's start through the
-head. The cut is the transport's: the canonical messages, and with them the prefix fact
-below, do not see it. Before
+text only until a work has it narrowed for its window. On Anthropic routes the block goes
+as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
+changing context's common opening, and the mark other works can use ends the head on a
+work's first request and that opening on later ones
+(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.1 "Prompt caching"). The
+order and the cuts are the transport's: the canonical messages, and with them the
+comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with
 the last ANSWERED request of the same route in this task and writes the result on
 the attempt's ledger row (`transcript_prefix.attempt_prefix_fact` →
@@ -380,21 +425,42 @@ and an `append` beside a large write is not a contradiction this record resolves
 - `base_at`: when this route's last answered request was answered (epoch seconds).
   Its start was earlier, so the time from `base_at` to an attempt's own dispatch is at
   most the time between the two starts (a cache lifetime runs from a request's start).
+- `start_lease`: after a work's own cold sleep, until a request is answered: `kept` (the
+  answered start went out again) or why it was captured anew (`too_late`,
+  `resumed_by_hand`, `changed: <parts>`, …; `start_lease.py`).
+- `sent` (every send with cache marks that has an attempt context: each request of a task's
+  own loop, a helper task's included, and a call outside it, as a review seat, vision or a
+  safety check, on an API route whose window is known; such a call takes a helper context,
+  `view_kind` `helper`, and its `prefix` is `sent` alone. A call
+  without a context, as on a subscription engine's native lane, a Settings provider test or a
+  route whose window is unknown, records no `prefix`): `marks`, the element each mark closes,
+  in wire order (`tools.<i>`, `system.<block>`, `messages.<i>` for a mark on a message itself,
+  `messages.<i>.<block>` on one of its blocks, `messages.<i>.<block>.<k>` inside a result
+  block, as one of several parallel results in a turn); `system`,
+  for each sent system block a digest of the request up to its end, the tool list
+  first; `parts`, the sent blocks holding each canonical one. Two requests of one model
+  repeat each other as far as these digests agree, whichever works sent them, so the
+  first unequal one is where the later departed, and an entry it could read is one an
+  earlier request marked at an equal digest. Some 200 bytes a row.
 
 A candidate becomes its route's base when an answer of that route that read its
 input arrives (`note_prefix_answer`, where the response arrives: input tokens
 reported or output generated, no provider error; a body error read nothing): the accepted answer (it must
 start with the candidate that waited for it; a send adds its own later rows, as its
-clock line), or, at the next measurement, an answer the loop did not accept (an empty
-or output-limited reply was still written and charged); the waiting candidate and the
-answer ride a continuation checkpoint. A candidate never answered moves no base; an
+clock line), or an answer the loop did not accept (an empty or output-limited reply was
+still written and charged), counted as the round goes on (`count_processed_send`) or at
+the next measurement; the waiting candidate and the answer ride a continuation
+checkpoint. A candidate never answered moves no base; an
 answer of another route, or a route sent unmeasured, ends its wait. A retry inside one
 call after its own answer extends that answered request (`refresh_attempt_prefix`);
 a retry after a failed send keeps its call's fact. Seams named after the measurement
 stay for the next request.
-Sends outside Main's loop (helpers, reviews) carry no fact; the forced final takes its
-fact from the input it measured. The routes' records ride the continuation
-checkpoint with the observer's other state (`OBSERVER_STATE_ATTRS`).
+A context without a measured candidate's fact carries `sent` alone; the forced final takes
+its fact from the input it measured. A route's base also keeps what its sender made of the
+tool list beyond the schemas (`sender`: the order GigaChat and a person's own server keep,
+OpenRouter's own search tool; none for a private-address server, which decides it per send),
+which a cold return compares (`start_lease.rebind_kept`). The routes'
+records ride the continuation checkpoint with the observer's other state (`OBSERVER_STATE_ATTRS`).
 
 One reader names the class (`transcript_prefix.prefix_class`), in the provider's
 own order: `first_request`, `entered_model`, `tools_changed` (a reworded tool
@@ -404,8 +470,12 @@ description or parameter rewrites every running task's start once), `system_chan
 row's `prompt_cache_ttl` names, so the previous start was longer ago still:
 arithmetic over recorded facts, said as time, never as "expired", and never derived
 for `default`, an absent lifetime or an undispatched row), `returned_to_model`,
-`append`; a row without a fact is `not_recorded`. Nothing decides by the fact or the
-class.
+`append`; a row without a comparison is `not_recorded`. Nothing decides by the class. Two facts
+decide where a send's cache marks stand, and never what it says: `departs`, whether the mark
+other works can use ends the memory's head (`first`, `route`) or the common opening (any later
+request; without the route's record, one with an answer in view), and `bare_retry`, a size-refused
+retry without room for another round: it marks neither a row nor its system part's end, buys no
+entry and keeps its rows in the form marked requests gave them.
 
 The Costs page's period view (`gateway/cost_period.py`,
 `GET /api/cost-breakdown?period=24h|7d|30d`) reads the calls reserved in a period

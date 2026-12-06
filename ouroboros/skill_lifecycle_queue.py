@@ -149,7 +149,7 @@ def local_skill_reviews_settled() -> bool:
         return not _review_deliveries
 
 
-def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> None:
+def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> threading.Thread:
     """A tool may return early; keep the worker until its lifecycle writes finish."""
     def run():
         try:
@@ -167,6 +167,7 @@ def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> None
         except BaseException:
             _review_deliveries.discard(thread)
             raise
+    return thread
 
 
 @dataclass

@@ -795,23 +795,27 @@ test('a refusal is said in the host\'s words; only a changed stop says its stop 
         { task_id: 'task-down', task_name: 'Server failed', panic_hold_id: 'hold-down' }];
     const r = rig(t, { answers: {
         'task-digest': refusal(409, { error: 'installation_panic_pending', message: 'Resume refused: the installation is still stopped by Panic.' }),
-        'task-sweep': refusal(409, { error: 'selection_authority_unavailable', message: 'Resume refused: its state could not be read.' }),
+        'task-sweep': refusal(503, { error: 'selection_authority_unavailable', resume_refused: true,
+            message: 'Resume refused: The current stop or permission to resume could not be verified. Try again later.' }),
         'task-audit': refusal(409, { error: 'selection_owner_held', message: 'Resume refused: it is paused separately.' }),
         'task-moved': refusal(409, { error: 'panic_selection_changed', message: 'Resume refused: The selected Panic hold changed.' }),
-        'task-down': refusal(503, { error: 'store unavailable' }),
+        'task-down': refusal(503, { error: 'store unavailable' }),  // unmarked: still no answer
+        'task-store': refusal(503, { error: 'snapshot_not_persisted', resume_refused: true,
+            message: 'Resume refused: snapshot not persisted' }),
     } });
-    r.panic.snapshot(census(rows), 10);
+    r.panic.snapshot(census([...rows, { task_id: 'task-store', task_name: 'Store', panic_hold_id: 'hold-store' }]), 10);
     r.part('panicAll').click();
     r.part('panicResume').click();
     await settle();
     const said = id => [r.outcome(id).textContent, r.outcome(id).dataset.tone];
     assert.deepEqual(said('task-digest'), ['Resume refused: the installation is still stopped by Panic.', 'error']);
-    assert.deepEqual(said('task-sweep'), ['Resume refused: its state could not be read.', 'error']);
+    assert.deepEqual(said('task-sweep'), ['Resume refused: The current stop or permission to resume could not be verified. Try again later.', 'error']);
     assert.deepEqual(said('task-audit'), ['Resume refused: it is paused separately.', 'error']);
     assert.deepEqual(said('task-moved'), ['Not resumed: its stop changed after you chose it.', 'warn']);
     assert.deepEqual(said('task-down'), ['No answer came back; it may already be back in the queue.', 'neutral']);
+    assert.deepEqual(said('task-store'), ['Resume refused: snapshot not persisted', 'error']);
     await settle();
-    assert.equal(r.state.posts.length, rows.length, 'nothing is sent again by itself');
+    assert.equal(r.state.posts.length, rows.length + 1, 'nothing is sent again by itself');
 });
 
 test('the lifetime\'s signal reaches the request: an ended lifetime cancels it and is no answer, never a retry', async (t) => {

@@ -29,7 +29,7 @@ from ouroboros.loop import run_llm_loop
 from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_transport import (
     TransportWaitEpisode,
-    _provider_terminal_text,
+    provider_terminal_fallback_text,
     engine_unanswered,
     fallback_chain_allowed,
     reconcile_transport_wait,
@@ -438,7 +438,7 @@ def test_interactive_idle_bound_ends_the_turn_with_engine_words(tmp_path):
                      "sent, and this turn ends without an answer."]
     rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert rows[-1]["detail"] == "interactive_wait_window_exhausted"
-    text = _provider_terminal_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=960.0,
+    text = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=960.0,
                                    interactive=True, is_deadline_exhausted=False)
     assert text == ("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), and "
                     "this turn ended after 16.0 min of waiting without completing. Last reported code: daemon_unreachable.")
@@ -449,7 +449,7 @@ def test_owner_deadline_ends_a_managed_wait_with_engine_words(tmp_path):
     past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)).isoformat()
     episode = TransportWaitEpisode(started_monotonic=time.monotonic() - 60, engine_unanswered=True, wait_iterations=1)
     assert _step(tmp_path, episode, usage, notes, deadline_at=past) is False and notes == []  # a managed terminal
-    text = _provider_terminal_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=0.0,
+    text = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=0.0,
                                    interactive=False, is_deadline_exhausted=False)
     assert text.startswith("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), "
                            "and the task ended without completing.")
@@ -463,7 +463,7 @@ def test_stop_during_the_wait_names_the_silent_engine(control):
 
     reason = REASON_OWNER_STOPPED_DIRECT_TURN if control == "stop" else REASON_OWNER_REQUESTED_FINALIZATION
     usage = {"_last_llm_error_kind": "transport_unavailable", "_last_llm_failure": _daemon_row()}
-    text = _provider_terminal_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=120.0,
+    text = provider_terminal_fallback_text(usage, is_context_overflow=False, is_transport_wait=True, waited_sec=120.0,
                                    is_deadline_exhausted=False, control_reason=reason, wait_cause="transport_unavailable")
     action = "Stop" if control == "stop" else "Wrap up"
     assert text == (f"⚠️ The owner requested {action} while the local Claudexor engine was not answering. "

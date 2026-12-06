@@ -196,6 +196,7 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
                         "prompt_ref": prompt_ref, "response_ref": response_ref})]
     members = evidence_packs.loose_members(tmp_path, "review")
     pack, sidecar = evidence_packs.write_pack(tmp_path, "review", 1, members)
+    evidence_packs.ensure_index(tmp_path)  # the pass's one rebuild, before its writer (``index_upsert``)
     evidence_packs.index_upsert(tmp_path, pack, sidecar)
     for member in members:
         member["source"].unlink()
@@ -219,4 +220,7 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
         if catalog == "held":
             holder.join(10)
     assert not [item for item in mismatches if item.startswith("unreadable_")], mismatches
-    assert receipts[0]["dispatched"]["model"] == "model-a" and receipts[0]["observed"]["model"] == "model-a"
+    # Both receipts were read from the pack: the prompt's slot names the sent model, and the response's usage names
+    # the target the reply was bound and priced under. Which model answered is the reply's own claim
+    # (``observed.model``), and this reply names none.
+    assert receipts[0]["dispatched"]["model"] == "model-a" and receipts[0]["api_response_target"] == "model-a"

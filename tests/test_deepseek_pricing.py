@@ -169,6 +169,11 @@ def test_only_an_interval_wholly_inside_the_windows_is_off_peak(tariff, start, e
 
 def test_the_currency_is_one_bounded_read_of_the_selected_key_kept_only_in_this_process(tariff, monkeypatch):
     calls = _balance(monkeypatch, USD)
+    monkeypatch.setenv("OUROBOROS_PRICING_TTL_SEC", "60")
+    # Force the former false positive: the expiry contains the same digits as the balance.
+    expires_at = 1_000_000_009.9957475
+    monkeypatch.setattr(catalog, "time", SimpleNamespace(
+        time=catalog.time.time, monotonic=lambda: expires_at - 60.0))
     fact = catalog.account_currency(KEY)
     assert fact["currency"] == "USD" and fact["source"] == "deepseek_user_balance" and fact["observed_at"]
     assert set(fact) == {"currency", "source", "observed_at"}, "no balance, key or fingerprint"
@@ -177,7 +182,11 @@ def test_the_currency_is_one_bounded_read_of_the_selected_key_kept_only_in_this_
     assert call["url"] == "https://api.deepseek.com/user/balance"
     assert call["headers"]["Authorization"] == f"Bearer {KEY}"
     assert (call["allow_redirects"], call["timeout"]) == (False, 5.0)
-    assert KEY not in json.dumps(catalog._currency) and "9.99" not in json.dumps(catalog._currency)
+    digest = hashlib.sha256(KEY.encode()).hexdigest()
+    assert "9.99" in repr(expires_at)
+    assert datetime.fromisoformat(fact["observed_at"]).tzinfo is not None
+    assert catalog._currency == {digest: ("USD", fact["observed_at"], expires_at, "")}
+    assert KEY not in json.dumps(catalog._currency)
     other = _balance(monkeypatch, {"balance_infos": [{"currency": "CNY", "total_balance": "1"}]})
     assert catalog.account_currency("sk-another")["currency"] == "CNY" and len(other) == 1, "per key"
 

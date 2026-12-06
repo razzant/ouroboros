@@ -242,8 +242,9 @@ def test_main_pins_that_engines_own_account_and_an_agent_names_only_its_computer
     roster = {"enabled": True, "items": [{"subagent_id": "helper", "recommended_use": "remote helper", "access": "full",
                                           "review_eligible": True, "route": {"kind": "agent_session", "target_id": "codex"}}]}
     # The owner already consented to what Main and the roles that follow it send to vps with its Codex source, for its
-    # address, home and store, so choosing a model there again stays an ordinary Save (the first consent itself:
-    # tests/test_remote_recipients.py).
+    # address, home and store, so choosing a model there again sends nothing new (the first consent itself:
+    # tests/test_remote_recipients.py). Light, unchosen, follows Main onto that engine and Safety follows Light, so the
+    # Save still asks where Safety checks actions (``_move_safety_checks``).
     confirmed = [{"engine": "vps", "ssh_host": host.rows[0]["ssh_host"], "engine_home": host.rows[0]["engine_home"],
                   "store": STORE, "principal": PRINCIPAL, "source": "codex", "scope": scope}
                  for scope in ("main", "light", "safety", "vision", "consciousness")]
@@ -267,9 +268,12 @@ def test_main_pins_that_engines_own_account_and_an_agent_names_only_its_computer
     account.select_option("remote-main")
     expect(main.locator("[data-model-role-status]")).to_contain_text("If Build box is unreachable, Main tries: gpt-5.5.")
     _frames(page, main, "remote-main-chosen")
-    before = main_choice._disk(ui)
-    posts = main_choice._save(ui)
-    assert posts and all(status == 200 for _m, _p, _b, status, _r in posts), posts
+    before, sent = main_choice._disk(ui), len(ui["exchanges"])
+    press_editor_save(page, answer=_move_safety_checks)
+    posts = [exchange for exchange in ui["exchanges"][sent:] if exchange[0] == "POST"]
+    # The first write is refused with the question and saves nothing; the one carrying the owner's answer saves.
+    assert [(status, answer.get("code")) for _m, _p, _b, status, answer in posts] == [
+        (409, "remote_recipient_unconfirmed"), (200, None)], posts
     disk = main_choice._disk(ui)
     assert main_choice._lanes(ui) == {"OUROBOROS_MODEL": REMOTE_MAIN, "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-5.5"}, \
         "Main alone: no other role was authored (the seeded fallback stays as it was)"
@@ -310,6 +314,24 @@ def test_main_pins_that_engines_own_account_and_an_agent_names_only_its_computer
     expect(main.locator("select[data-model-role-source] option:checked")).to_have_text(
         "On Build box · Codex (model) · not checked")
     _frames(page, main, "remote-main-not-connected")
+
+
+def _move_safety_checks(page):
+    """Main's Save on an engine where Safety's checker would follow it: nothing new goes there, yet where Safety checks
+    actions is the owner's answer. The checker it has now has no key here, so only Move is open, and not preselected."""
+    from playwright.sync_api import expect
+
+    dialog = page.locator(".confirm-dialog-backdrop")
+    expect(dialog).to_contain_text("What goes to a server engine")
+    checker = dialog.locator("fieldset.recipient-checker")
+    expect(checker).to_contain_text("Where Safety checks actions")
+    expect(checker).to_contain_text("It has no key or local runtime here, so it could not answer.")
+    expect(checker.locator('[data-checker="keep"]')).to_be_disabled()
+    move = checker.locator('[data-checker="send"]')
+    expect(move).to_be_enabled()
+    expect(move).not_to_be_checked()
+    move.check()
+    dialog.locator("[data-confirm-ok]").click()
 
 
 def test_owed_stops_a_removal_and_an_unread_status_are_said_on_the_list_and_the_page(engines_ui):

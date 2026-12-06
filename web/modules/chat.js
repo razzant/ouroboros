@@ -12,7 +12,7 @@ import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
 import { appendProjectRow, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
-import { createTaskEpisodes } from './task_episodes.js';
+import { createTaskEpisodes, namedFacts } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
 import { syncCostBreakdown } from './cost_breakdown_presentation.js';
 import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
@@ -142,7 +142,6 @@ import {
     mergeStickyCostMeta,
     applyToolObservation,
     noteToolHostMetrics,
-    partitionLocalEchoJournal,
     projectCollapsedActivity,
     positiveTaskTerminalFact,
     TERMINAL_SUBAGENT_EVENTS,
@@ -388,17 +387,6 @@ export function createChatInstance({
     // Queue-loss candidates and single-flight detail reads.
     const missingManagedTaskIds = new Set();
     const managedTaskDetailReads = new Set();
-    // Owner rows kept until history confirms client_message_id.
-    const localEchoJournal = new Map();
-    const LOCAL_ECHO_JOURNAL_MAX = 50;
-
-    function recordLocalEcho(clientMessageId, text, ts) {
-        if (!clientMessageId) return;
-        localEchoJournal.set(clientMessageId, { clientMessageId, text, ts, annotation: null });
-        while (localEchoJournal.size > LOCAL_ECHO_JOURNAL_MAX) {
-            localEchoJournal.delete(localEchoJournal.keys().next().value);
-        }
-    }
 
     function recordConcludedActivity(activityId, phase = '') {
         const aid = taskKey(activityId);
@@ -1242,11 +1230,11 @@ export function createChatInstance({
         liveCardRecords.set(normalizedGroupId, record);
         liveCardBound.observe(liveCardRecords.size);
         // apply a name that arrived (task_named) before this card existed.
-        const _pendingName = pendingSuggestedNames.get(normalizedGroupId);
-        if (_pendingName && !record.isSubagent) {
+        const early = pendingSuggestedNames.get(normalizedGroupId);
+        if (early && !record.isSubagent) {
             pendingSuggestedNames.delete(normalizedGroupId);
-            record.suggestedName = _pendingName;
-            record.titleEl.textContent = _pendingName;
+            record.episode = early;
+            record.suggestedName = record.titleEl.textContent = early.name;
         }
         clearStickyCardState(record);
         setLiveCardPhase(record, 'working');
@@ -1279,24 +1267,20 @@ export function createChatInstance({
     }
 
     // Apply a coined name to a visible main card; buffer an early task_named frame.
-    function applySuggestedName(taskId, name) {
-        return withStableViewport(() => applySuggestedNameMutation(taskId, name));
-    }
-
-    function applySuggestedNameMutation(taskId, name) {
-        const tid = taskKey(taskId);
-        const nm = taskKey(name);
-        if (!tid || !nm) return false;
-        const record = liveCardRecords.get(tid);
-        if (!record) {
+    function applySuggestedName(taskId, name, title, modelCoined) {
+        return withStableViewport(() => {
+            const tid = taskKey(taskId);
+            const nm = taskKey(name);
+            if (!tid || !nm) return false;
+            const record = liveCardRecords.get(tid);
+            if (record) return episodes.rename(record, nm, title, modelCoined);
             // task_named reaches every instance, so bound the early-name buffer.
-            pendingSuggestedNames.set(tid, nm);
+            pendingSuggestedNames.set(tid, namedFacts(pendingSuggestedNames.get(tid), nm, title, false, modelCoined));
             if (pendingSuggestedNames.size > 100) {
                 pendingSuggestedNames.delete(pendingSuggestedNames.keys().next().value);
             }
             return false;
-        }
-        return episodes.rename(record, nm);
+        });
     }
 
     // A parent card comes only from the parent's OWN evidence here (its record, a census
@@ -2124,11 +2108,6 @@ export function createChatInstance({
                     const old = olds.get(row);
                     return !old?.isConnected || leaveBubble(row, old, held.has(row)) || !cardRows.add(row);
                 });
-                // Retire only local echoes this source snapshot confirms.
-                const localEcho = partitionLocalEchoJournal(localEchoJournal, new Set(ownerSends.ids(messages)));
-                for (const entry of localEcho.confirmed) {
-                    localEchoJournal.delete(entry.clientMessageId);
-                }
 
                 const endings = replayedTerminalRecords(messages, liveCardRecords, historicalTerminals);
                 // First pass builds card state without DOM insertion.
@@ -2485,10 +2464,7 @@ export function createChatInstance({
             { views, reply, ts: sentTs, queued: result?.status === 'queued' });
         // Chat sends carry their minted client_message_id.
         const pendingId = result?.clientMessageId || '';
-        if (pendingId) {
-            catchUp.trackSend(pendingId, result?.status === 'queued');
-            recordLocalEcho(pendingId, text, sentTs);
-        }
+        if (pendingId) catchUp.trackSend(pendingId, result?.status === 'queued');
         syncChatStatus();
         composer.resize();
         reading.followAfterLayout();
@@ -3201,7 +3177,7 @@ export function createChatInstance({
         // Only the host places relay reads, including resolved older quotes.
         if (msg.action === 'steer_task' && msg.status === 'read' && !msg.source_row_address) return;
         const own = isMyThread(msg);
-        const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own, journal: localEchoJournal });
+        const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own });
         (own && msg.status === 'needs_manual_target' ? withRemoteActivity : withStableViewport)(apply);
 
         const receiptCid = String(msg.client_message_id || '');
@@ -3219,12 +3195,15 @@ export function createChatInstance({
         if (!cid) return;
         unconfirmed.flushed(cid);  // the kept frame offers Send again from now on
         markPendingDropped(cid);
-        localEchoJournal.delete(cid);
         if (pendingSubmissions.delete(cid)) syncChatStatus();
     });
 
     onWs('log', (msg) => {
         if (!msg?.data) return;
+        if (isMain && msg.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(msg.data.task_id))) {
+            portals.reflectRecoveredOutcome(msg);
+            return;
+        }
         // A log frame carries its task's canonical Project chat_id: only that panel builds/animates/finalizes its
         // card; a legacy frame without one goes to Main.
         if (!isMyLogThread(msg)) return;
@@ -3232,12 +3211,9 @@ export function createChatInstance({
         if (!msg.data._historical && ['task_done', 'task_model_wait'].includes(msg.data.type)) reread();
     });
 
-    // Admission names the card and its future Project. The broadcast has only
-    // task_id: applySuggestedName ignores ids this thread does not hold.
+    // This broadcast names work by task_id, whether its card is mounted yet or not.
     onWs('task_named', (msg) => {
-        withRemoteActivity(
-            () => applySuggestedName(msg?.task_id || '', msg?.suggested_name || ''),
-        );
+        withRemoteActivity(() => applySuggestedName(msg?.task_id, msg?.suggested_name, msg?.title, msg?.model_coined));
     });
 
     onWs('outbound_sent', (evt) => {
@@ -3352,7 +3328,7 @@ export function createChatInstance({
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,
-        historyPager, showLatest, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase });
+        historyPager, showLatest, search: replies.search, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase });
     // Main's bar: Restart, Panic, the budget and the consciousness chip; a Project's bar is app.js's.
     header = asPanel ? null : createRoomHeader({ bar: pageHeader, ws, shade: roomWork, openDashboardTab,
         refreshState: refreshHeaderControlState });
@@ -3465,7 +3441,7 @@ export function createChatInstance({
             // The buffered collections go last; a page replay never clears the subagent lineage, only this does.
             for (const held of [explicitCardExpansion, reviewDisclosureByTask, pendingSuggestedNames, subagentChildParents,
                 subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, pendingUserBubbles,
-                localEchoJournal, seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
+                seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
                 pendingHistoryUpserts, pendingLiveEvictions]) held.clear();
             messageKeyOrder.length = 0;
             recentCoverage = null;

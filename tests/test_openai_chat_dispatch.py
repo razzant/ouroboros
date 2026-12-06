@@ -742,6 +742,109 @@ def test_a_custom_call_the_schema_refuses_names_its_field_and_its_healthy_neighb
     assert target.path.read_bytes() == note.raw and journal.read_bytes() == rows
 
 
+def test_a_custom_call_whose_name_is_no_bare_token_is_named_by_its_length_and_given_the_call_form(tmp_path):
+    """The arguments pasted into a custom call's name: the exact schema refuses it as an unknown tool before any
+    handler, the refusal repeats nothing from that name and gives the call's form in place of asking to correct the
+    arguments; a bare unknown name keeps its exact refusal."""
+    from ouroboros.tool_policy import call_form_line, miss_label
+    from ouroboros.tools.knowledge import get_tools as knowledge_tools
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    schemas = {entry.name: entry.schema for entry in knowledge_tools()}
+    candidate = bind_wire_candidate(
+        target=_target(),
+        api_surface="chat.completions",
+        source_payload={
+            "model": "future-model-without-prefix",
+            "messages": [{"role": "user", "content": "Read the note."}],
+            "reasoning_effort": "medium",
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "function": schemas["knowledge_read"]}],
+        },
+        candidate_spec=WireCandidateSpec("openai_chat_custom", "medium", "requested_wire_form"),
+        requested_effort="medium",
+        ladder_ordinal=1,
+    )
+    glued = 'knowledge_read {"topic": "CANARY-7f3a9e"}'
+    calls, receipts = normalize_openai_custom_tool_calls([
+        _custom_call("call-glued", glued, "{}"), _custom_call("call-bare", "knowledge_lookup", "{}")], candidate)
+    assert [receipt.error_code for receipt in receipts] == ["unknown_tool", "unknown_tool"]
+    drive = tmp_path / "drive"
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=drive, task_id="custom"))
+    registry._ctx._request_wire_custom_receipts = receipts
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    messages = [{"role": "assistant", "content": "", "tool_calls": calls}]
+
+    errors = handle_tool_calls(calls, registry, logs, "task", StatefulToolExecutor(), messages, {"tool_calls": []},
+                               lambda _text: None)
+
+    replies = {item["tool_call_id"]: item["content"] for item in messages if item.get("role") == "tool"}
+    assert errors == 2, replies
+    assert (f"⚠️ TOOL_ARG_ERROR: Arguments for {miss_label(glued)} failed the exact custom-tool schema "
+            f"(unknown_tool). {call_form_line(False)}") in replies["call-glued"], replies
+    assert "canary" not in replies["call-glued"].lower() and "Correct the arguments" not in replies["call-glued"]
+    assert ("⚠️ TOOL_ARG_ERROR: Arguments for 'knowledge_lookup' failed the exact custom-tool schema "
+            "(unknown_tool). Correct the arguments and call the tool again.") in replies["call-bare"], replies
+
+
+def test_custom_declined_spellings_offer_canonical_syntax_without_dispatch(tmp_path):
+    import json
+
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("unchanged.txt", "changed.txt"):
+        (work / name).write_text("before\n", encoding="utf-8")
+    drive = tmp_path / "drive"
+    registry = ToolRegistry(repo_dir=work, drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=work, drive_root=drive, task_id="custom-args"))
+    schemas = [registry.get_schema_by_name(name) for name in ("edit_batch", "schedule_subagent")]
+    candidate = bind_wire_candidate(
+        target=_target(), api_surface="chat.completions",
+        source_payload={"model": "future-model-without-prefix", "messages": [{"role": "user", "content": "Use the fixture."}],
+                        "reasoning_effort": "medium", "tool_choice": "auto", "tools": schemas},
+        candidate_spec=WireCandidateSpec("openai_chat_custom", "medium", "requested_wire_form"),
+        requested_effort="medium", ladder_ordinal=1,
+    )
+    edit = {"old_str": "before", "new_str": "after"}
+    actor = {"subagent_id": "fixture", "objective": "Read the fixture", "expected_output": "One sentence"}
+    specs = [
+        ("shared", "edit_batch", {"path": "unchanged.txt", "edits": [edit]}),
+        ("other_edit_error", "edit_batch", {"path": "unchanged.txt",
+            "edits": [{**edit, "path": "unchanged.txt", "count": "wrong-type"}]}),
+        ("title", "schedule_subagent", {**actor, "title": "Fixture notes"}),
+        ("unknown", "schedule_subagent", {**actor, "fixture_extra": "not a field"}),
+        ("canonical", "edit_batch", {"edits": [{**edit, "path": "changed.txt"}]}),
+    ]
+    raw = {call_id: json.dumps(args) for call_id, _name, args in specs}
+    calls, receipts = normalize_openai_custom_tool_calls([
+        _custom_call(call_id, name, raw[call_id]) for call_id, name, _ in specs
+    ], candidate)
+    assert [receipt.allows_execution for receipt in receipts] == [False, False, False, False, True]
+    assert {r.tool_call_id: r.arguments_sha256 for r in receipts} == {
+        call_id: canonical_sha256(text) for call_id, text in raw.items()}
+    registry._ctx._request_wire_custom_receipts = receipts
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    messages = [{"role": "assistant", "content": "", "tool_calls": calls}]
+    assert handle_tool_calls(calls, registry, logs, "task", StatefulToolExecutor(), messages, {"tool_calls": []},
+                             lambda _text: None) == 4
+
+    replies = {row["tool_call_id"]: row["content"] for row in messages if row.get("role") == "tool"}
+    assert "put `path` inside each edit" in replies["shared"]
+    assert '{"edits":[{"path":"example.txt","old_str":"before","new_str":"after"}]}' in replies["shared"]
+    assert "remove `title`" in replies["title"] and "`objective` names the work" in replies["title"]
+    assert "`expected_output`" in replies["title"]
+    assert "edits/0/count" in replies["other_edit_error"] and "Canonical syntax" not in replies["other_edit_error"]
+    assert "schema_validation_failed" in replies["unknown"] and "Canonical syntax" not in replies["unknown"]
+    assert (work / "unchanged.txt").read_text(encoding="utf-8") == "before\n"
+    assert (work / "changed.txt").read_text(encoding="utf-8") == "after\n"
+    assert not registry._ctx.pending_events
+
+
 def test_custom_receipt_rejects_canonical_argument_tampering():
     message, receipts = _invalid_custom_exchange()
     message["tool_calls"][0]["function"]["arguments"] = '{"marker":"ok"}'

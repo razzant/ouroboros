@@ -121,23 +121,46 @@ class _StreamedChat(golden._FakeResponse):
         return None
 
 
-def _loop_round(tmp_path, monkeypatch, model, env, step, *, round_idx=1, accumulated=None):
-    """One real main-loop round over a recorded provider body; returns llm_round,
-    persisted llm_usage counters and the adapter usage the loop received."""
+class _BufferedChat(golden._FakeResponse):
+    """A full SDK dump includes default nulls; the choice retains its fields-set witness."""
+
+    @property
+    def choices(self):
+        choices = super().choices
+        for choice, raw in zip(choices, self._body.get("choices") or []):
+            choice.model_fields_set = set(raw)
+        return choices
+
+    def model_dump(self):
+        body = super().model_dump()
+        for choice in body.get("choices") or []:
+            choice.setdefault("finish_reason", None)
+        return body
+
+
+def _loop_round(tmp_path, monkeypatch, model, env, step, *, round_idx=1, accumulated=None,
+                buffered=False, use_local=False):
+    """One real main-loop round over a provider fixture; returns both counter rows and adapter usage."""
+    from ouroboros import loop_llm_call
     from ouroboros.llm import LLMClient
-    from ouroboros.loop_llm_call import call_llm_with_retry
 
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(golden, "_FakeRequestsResponse", _StreamedNative)
-    monkeypatch.setattr(golden, "_FakeResponse", _StreamedChat)
+    monkeypatch.setattr(golden, "_FakeResponse", _BufferedChat if buffered or use_local else _StreamedChat)
+    if buffered:
+        wire_options = loop_llm_call.main_loop_wire_options
+        monkeypatch.setattr(loop_llm_call, "main_loop_wire_options",
+                            lambda *args, **kwargs: {**wire_options(*args, **kwargs), "stream": False})
     recorder, events, logs = golden._Recorder([step]), queue.Queue(), tmp_path / "logs"
+    spec = {"pricing_estimate": 0.001, **({"local_context_length": 8192} if use_local else {})}
     with contextlib.ExitStack() as stack:
-        golden._install_fakes(stack, recorder, {"pricing_estimate": 0.001})
+        golden._install_fakes(stack, recorder, spec)
         message, _cost = contextvars.Context().run(
-            call_llm_with_retry, LLMClient(), [{"role": "user", "content": "hi"}], model, None,
-            "low", 1, logs, "presence", round_idx, events, {} if accumulated is None else accumulated, "task", False)
+            loop_llm_call.call_llm_with_retry, LLMClient(), [{"role": "user", "content": "hi"}], model, None,
+            "low", 1, logs, "presence", round_idx, events, {} if accumulated is None else accumulated, "task", use_local)
     assert message and recorder.script == [] and len(recorder.sends) == 1
+    assert "_round_finish_observation" not in message and "finish_reason_unrecognized" not in message
     [round_row] = [row for row in _rows(logs / "events.jsonl") if row["type"] == "llm_round"]
     assert round_row["record_contract_version"] == 2
     usage_events = []
@@ -148,6 +171,70 @@ def _loop_round(tmp_path, monkeypatch, model, env, step, *, round_idx=1, accumul
     [usage_event] = usage_events
     persisted = _persisted_usage(usage_event, tmp_path / "supervisor")
     return [round_row[key] for key in COUNTERS], persisted, usage_event["usage"]
+
+
+def _finish_row(tmp_path):
+    [row] = [row for row in _rows(tmp_path / "logs" / "events.jsonl") if row["type"] == "llm_round"]
+    return row, {key: row[key] for key in ("finish_reason", "finish_reason_unrecognized") if key in row}
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "local", "gigachat"])
+@pytest.mark.parametrize("finish,expected", [
+    pytest.param({}, {}, id="omitted-with-sdk-default"),
+    pytest.param({"finish_reason": None}, {"finish_reason": None}, id="explicit-null"),
+    pytest.param({"finish_reason": "stop"}, {"finish_reason": "stop"}, id="stop"),
+    pytest.param({"finish_reason": "vendor_marker"}, {"finish_reason_unrecognized": True}, id="unknown-short"),
+    pytest.param({"finish_reason": "vendor_marker" * 24}, {"finish_reason_unrecognized": True}, id="unknown-long"),
+    pytest.param({"finish_reason": " stop "}, {"finish_reason_unrecognized": True}, id="not-a-canonical-label"),
+])
+def test_buffered_adapter_finish_observation(tmp_path, monkeypatch, offline, provider, finish, expected):
+    usage = {"prompt_tokens": 2, "completion_tokens": 1,
+             "_round_finish_observation": {"finish_reason": "length"}}  # not host evidence
+    if provider == "gigachat":
+        completion = golden._gigachat_completion
+
+        def sdk_reply(body):
+            result = completion(body)
+            choice = result.choices[0]
+            choice.finish_reason = finish.get("finish_reason")
+            choice.model_fields_set = set(finish)
+            return result
+
+        monkeypatch.setattr(golden, "_gigachat_completion", sdk_reply)
+        model, env = "gigachat::GigaChat-3-Pro", {"GIGACHAT_CREDENTIALS": "gigachat-fixture-key"}
+        body = {"message": {"content": "ok"}, "usage": usage}
+    else:
+        model, env = "x-ai/grok-4.5", {"OPENROUTER_API_KEY": "or-fixture-key"}
+        body = {"id": "finish-facts", "choices": [{"index": 0, **finish,
+                "message": {"role": "assistant", "content": "ok"}}], "usage": usage}
+    _loop_round(tmp_path, monkeypatch, model, env, {"kind": "response", "body": body},
+                buffered=True, use_local=provider == "local")
+    row, actual = _finish_row(tmp_path)
+    assert row["provider"] == provider
+    assert actual == expected
+    assert "vendor_marker" not in json.dumps(row)
+
+
+def test_chat_stream_finish_observation(tmp_path, monkeypatch, offline):
+    body = {"id": "finish-facts", "choices": [{"index": 0, "finish_reason": "content_filter",
+            "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1}}
+    _loop_round(tmp_path, monkeypatch, "x-ai/grok-4.5", {"OPENROUTER_API_KEY": "or-fixture-key"},
+                {"kind": "response", "body": body})
+    assert _finish_row(tmp_path)[1] == {"finish_reason": "content_filter"}
+
+
+@pytest.mark.parametrize("finish,expected", [
+    pytest.param({}, {}, id="omitted"),
+    pytest.param({"stop_reason": None}, {"finish_reason": None}, id="explicit-null"),
+    pytest.param({"stop_reason": "refusal"}, {"finish_reason": "refusal"}, id="streamed-refusal"),
+])
+def test_native_adapter_finish_observation(tmp_path, monkeypatch, offline, finish, expected):
+    body = {"id": "msg_finish", "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+            **finish, "usage": {"input_tokens": 2, "output_tokens": 1}}
+    _loop_round(tmp_path, monkeypatch, "anthropic::claude-sonnet-4.6", ANTHROPIC,
+                {"kind": "response", "status_code": 200, "json": body}, buffered=finish.get("stop_reason") != "refusal")
+    assert _finish_row(tmp_path)[1] == expected
 
 
 ANTHROPIC = {"ANTHROPIC_API_KEY": "anthropic-fixture-key"}
