@@ -289,13 +289,11 @@ def _unpublished(rows: List[Dict[str, Any]]) -> set:
     return {str(meta["task"].get("id") or "") for meta in rows if meta.get("_unpublished")}
 
 
-def publish_awaiting_rows() -> bool:
-    """Outside Q: one admission barrier for every lane row not on disk yet (a carrier awaited, or its own
-    executor's bind); True when none stays unpublished.
+def publish_awaiting_rows() -> bool | None:
+    """Outside Q: publish the lane rows awaiting their first carrier.
 
-    The capture happens under Q inside the barrier and covers every row marked before it, so only the rows
-    collected before the barrier lose their mark; a row admitted meanwhile keeps it for the next pass.
-    A failed barrier (False: the documents on disk are the previous generation's) keeps them all held.
+    Only True clears their marks. False means a failed write; None preserves a prior queue or names no queue.
+    The capture covers rows collected before the barrier, never a row admitted meanwhile.
     """
     from supervisor import queue
 
@@ -303,14 +301,22 @@ def publish_awaiting_rows() -> bool:
         pending = [meta for meta in _pool().RUNNING.values() if conversation_row(meta) and meta.get("_unpublished")]
     if not pending:
         return True
-    if queue.publish_queue_snapshot(reason="conversation_turn_admitted") is False:
-        log.warning("Conversation turns %s admitted but their rows are not on disk yet: no carrier holds them",
+    published = queue.publish_queue_snapshot(reason="conversation_turn_admitted")
+    if published is not True:
+        log.warning("Conversation turns %s have no confirmed queue publication: no carrier holds them",
                     [str(meta["task"].get("id") or "") for meta in pending])
-        return False
+        return published
     with _queue_lock:
         for meta in pending:
             meta.pop("_unpublished", None)
     return True
+
+
+class ConversationAdmissionUnconfirmed(RuntimeError):
+    """An unpublished first intake was retired without dispatch."""
+
+    def __init__(self, message: str = "The queue write could not be confirmed; the turn did not start."):
+        super().__init__(message)
 
 
 def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
@@ -319,16 +325,23 @@ def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
     Under Q again the row takes a ready idle carrier, else the disclosed degraded executor on a physical
     fact (``worker_chat_lane._degrade_if_no_carrier_can_start``; ``InlineExecutorUnavailable`` propagates
     to the caller when its thread cannot start); a row a Stop took meanwhile, one already held or reserved for
-    its own executor, or one whose barrier failed is left as it is (the lane's next pass looks again).
+    its own executor is left in place. An armed lane retries a failed write; first intake reports a refusal
+    when the saved queue must be kept or no lane can retry. An already owned crash retry is retained.
     """
+    from supervisor.queue_publication import mark_dirty_locked
     from supervisor.worker_chat_lane import _degrade_if_no_carrier_can_start
 
-    publish_awaiting_rows()
+    published = publish_awaiting_rows()
     task_id = str(meta["task"].get("id") or "")
     with _queue_lock:
-        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None
-                or meta.get("_unpublished") or meta.get("_inline_bind")):
+        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None or meta.get("_inline_bind")):
             return
+        if meta.get("_unpublished"):
+            if int(meta.get("attempt") or 1) > 1 or (armed() and published is not None):
+                return
+            _pool().RUNNING.pop(task_id)
+            mark_dirty_locked("conversation_turn_unpublished")
+            raise ConversationAdmissionUnconfirmed()
         slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
         if slot is not None and hand_to_carrier(meta, slot):
             return
@@ -365,7 +378,7 @@ def live_turn_count() -> int:
 # ---------------------------------------------------------------------------
 
 def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "", quiet: bool = False,
-               reply_expected: bool = False, reserved: bool = False) -> Dict[str, Any]:
+               reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False) -> Dict[str, Any]:
     """Under Q and the repo-writer gate lock (the caller's): the RUNNING row, marked, awaiting its barrier.
 
     Durable intent before effects: the row is written here and published by ``dispatch_admitted_turn``
@@ -377,9 +390,10 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     ``reserved``: the caller binds the turn to its own inline executor (``inline_carrier.start_inline_turn``,
     which clears the mark); until then the row is ``_inline_bind``, awaiting no carrier, so the tick's lane
     pass in the barrier window hands it to none.
+    A standalone Host keeps source custody in its own store, not a supervisor snapshot.
     """
     from ouroboros.task_status import execution_owner_record
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     pool = _pool()
     now = time.time()
@@ -397,11 +411,13 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     row_task = {key: value for key, value in task.items() if key != "_fresh_identity"}
     meta = _awaiting_row(row_task, attempt=1, client_message_id=client_message_id, reply_expected=reply_expected,
                          fresh_identity=task.get("_fresh_identity"))
-    meta["_unpublished"] = True  # on disk only once its barrier lands (``dispatch_admitted_turn``, outside Q)
+    if not standalone_host:
+        meta["_unpublished"] = True
     if reserved:
         meta["_inline_bind"] = True
     pool.RUNNING[task_id] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_admitted")  # a mark under Q; the barrier follows outside it
+    if not standalone_host:
+        mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
     return meta
 
 
@@ -428,7 +444,7 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     the dead slot's replacement among them). Until that barrier lands the retry is visibly unstarted, held
     from every carrier, as an admission's (``admit_turn``).
     """
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     # The retry is the attempt its owner names from here, as every assignment binds it: its first frame
     # (``task_started``), its addressed frames and a host terminal never claim the dead attempt's number.
@@ -438,7 +454,7 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
                          reply_expected=prior.get("reply_expected"), fresh_identity=prior.get("fresh_identity"))
     meta["_unpublished"] = True
     _pool().RUNNING[str(task["id"])] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_retried")
+    mark_dirty_locked("conversation_turn_retried")
     return meta
 
 
@@ -674,15 +690,12 @@ def replenish_after_claim() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
-def reconcile_under_project_fence() -> None:
-    """Reconcile the lane while the project pool is fenced: the crash fuse that fences project slots does
-    not fence the conversation lane, and the fenced ``assign_tasks`` returns before ``reconcile_worker_capacity``,
-    the lane's other caller. A waiting turn is dispatched, a refused spawn noticed, the degraded executor
-    started. Lifecycle serializer held by the caller."""
+def reconcile_without_project_assignment() -> None:
+    """Reconcile the conversation on a project-only fence; an indeterminate tick runs neither lane."""
     try:
         reconcile_conversation_lane()
     except Exception:
-        log.exception("Conversation lane reconcile under the project fence failed")
+        log.exception("Conversation lane reconcile without project assignment failed")
 
 
 def lane_turn_rows(*, queue_held: bool = False) -> List[Dict[str, Any]]:

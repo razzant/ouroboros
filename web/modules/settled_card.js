@@ -419,14 +419,14 @@ function endingStamp(detail, current, frozen, matchesPhase = true) {
     const rank = current && (hasOutcomeDetails(current) || current.outcome_phase) ? 5
         : published ? (facts && matchesPhase ? 4 : 3) : facts ? 2 : detail.outcome_phase ? 1 : 0;
     return { rank, attempt: attemptOf(detail), lifecycle: lifecycleOf(detail),
-        time: isoMicros(current?.revision || detail.ts || detail.timestamp) };
+        time: isoMicros(current?.revision || (detail.type === 'task_done' && detail.revision) || detail.ts || detail.timestamp) };
 }
 
 // A known outcome need not be a replayed ending. The same evidence rank keeps a bare lifecycle
 // from replacing richer facts of that lifecycle while the episode can still be open.
-export function observePortalOutcome(record, source, outcome) {
+export function observePortalOutcome(record, source, outcome, current = null) {
     if (!outcome) return record.portalOutcome?.outcome || record.observedOutcome || '';
-    const { lifecycle, rank } = endingStamp(source);
+    const { lifecycle, rank } = endingStamp(source, current);
     const prior = record.portalOutcome;
     if (!prior || lifecycle !== prior.lifecycle || rank >= prior.rank) {
         record.portalOutcome = { lifecycle, rank, outcome };

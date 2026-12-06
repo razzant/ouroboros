@@ -234,11 +234,14 @@ def test_parent_selects_a_lost_child_start_from_its_own_addressed_refusal(tmp_pa
     parent.event_queue = SimpleNamespace(put_nowait=events.append)
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_: None)
     bridge = _bridge(tree, [])
+    requests = []
 
     def request(choices=None):
         reply = join_ledger._resume_child_task(parent, "child-run", reason=REASON, accept_unknown=choices)
         assert "Resume requested" in reply
-        _handle_budget_resume_child(events.pop(), bridge)
+        event = events.pop()
+        requests.append(event["request_id"])
+        _handle_budget_resume_child(event, bridge)
 
     request()
     message, = drain_owner_entries(private, parent.task_id, set(), parent.task_attempt)
@@ -257,6 +260,14 @@ def test_parent_selects_a_lost_child_start_from_its_own_addressed_refusal(tmp_pa
     assert [row["id"] for row in tree.workers.PENDING if row.get("_budget_pause_resume")] == ["child-run"]
     decision = custody.invocation_record(tmp_path, "lost")["resume_decisions"]["child-run"]
     assert (decision["by"]["task_id"], decision["choice_id"]) == (parent.task_id, choice)
+    from ouroboros.work_stop import read_child_resume_outcome, read_resume_attempt
+
+    assert read_resume_attempt(tmp_path, "child-run")["request_id"] == requests[-1]
+    first = read_child_resume_outcome(tmp_path, parent.task_id, "child-run", requests[0])
+    final = read_child_resume_outcome(tmp_path, parent.task_id, "child-run", requests[-1])
+    assert first["ok"] is False and first["answer"]["error"] == outcome["error"]
+    assert final["ok"] is True
+    assert not read_child_resume_outcome(tmp_path, "foreign", "child-run", requests[-1])
 
 
 def test_root_only_resume_shows_each_retained_child_held_with_its_request_door(tmp_path, monkeypatch):
@@ -350,6 +361,27 @@ def test_the_selected_child_loses_its_stop_and_the_same_id_dispatches_with_its_s
     assert running["status"] == "running" and running["current_stop"] == {}
     assert "dispatch" not in running["execution_observation"]
     assert cost_projection(running) == cost_before
+
+
+@pytest.mark.parametrize(("stamps", "reason", "still_paused"), [
+    ({}, "budget", False),
+    ({"task_attempt": 2}, "budget", True),
+    ({"pause_generation": 3}, "budget", True),
+    ({"grant_generation": 4}, "budget", True),
+    ({"grant_id": "another-grant"}, "budget", True),
+    ({"pause_id": "another-pause"}, "budget", True),
+    ({}, "sleep", True),
+])
+def test_roster_reads_a_legacy_resume_handoff(stamps, reason, still_paused):
+    from ouroboros.peer_roster import _roster_stop_record
+
+    pause = {"state": "resume_granted", "reason": reason, "task_attempt": 1, "pause_id": "p", "pause_generation": 1,
+             "grant": {"grant_id": "g", "generation": 1}}
+    stored = {"budget_pause": pause, "owner_pause": {"state": "requested"}}
+    task = {"_attempt": 1, "_budget_pause_resume": {"grant_id": "g", "pause_id": "p", **stamps}}
+    shown = _roster_stop_record(task, stored, 1)
+    assert ("budget_pause" in shown) is still_paused
+    assert shown["owner_pause"] == stored["owner_pause"]
 
 
 def test_a_new_pause_during_selection_holds_the_child_again_under_its_tree(tmp_path, monkeypatch):

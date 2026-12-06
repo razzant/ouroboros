@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.llm import LLMClient
 from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
-from ouroboros.loop_llm_call import _emit_live_log
+from ouroboros.llm_observability import emit_main_live_log
 from ouroboros.utils import sanitize_tool_result_for_log
 
 
@@ -89,7 +89,7 @@ def _emit_checkpoint_event(
         except Exception:
             log.debug("Checkpoint row of %s not written; the live frame still goes out", task_id, exc_info=True)
     if event_queue is not None:
-        _emit_live_log(event_queue, payload)
+        emit_main_live_log(event_queue, payload, now=utc_now_iso)
 
 
 def _extract_plain_text_from_content(content: Any) -> str:
@@ -504,6 +504,16 @@ def owner_input_revision(ctx: Any) -> int:
     return len(_owner_rows(ctx))
 
 
+def owner_reply_scope(ctx: Any, *, prefix_size: int | None = None) -> dict | None:
+    """Bind a frozen reply to this exact addressed prefix, not to an ordinal from another run."""
+    rows = _owner_rows(ctx)
+    size = len(rows) if prefix_size is None else prefix_size
+    if type(size) is not int or not 0 <= size <= len(rows):
+        return None
+    body = json.dumps(rows[:size], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return {"size": size, "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
+
+
 OWNER_REPLY_OWED_REFUSAL = "owner_reply_owed: your human wrote after your last live message; answer before finishing silently"
 
 
@@ -584,6 +594,7 @@ def _acceptance_observation_state(ctx: Any) -> Dict[str, Any]:
             unknown = queue_inspection_unknown(ctx, exc)
     facts = {
         "owner_source_sha256": owner_source_sha256(ctx),
+        "owner_row_count": len(getattr(ctx, "_owner_directives", None) or ()),  # private: distinguish dialogue from a fence change
         "owner_generation": int(getattr(agent, "_owner_message_generation", 0) or 0) if agent else None,
         "fence_token": token,
         "queue_generation": int(state.get("owner_message_generation") or 0) if isinstance(state, dict) and state else None,
@@ -614,20 +625,43 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     return kinds
 
 
-def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
-    """Unread owner-authority input a source acknowledgement must not hide (``ids``: the entries' ids instead of their
-    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
+def _pending_owner_input(ctx: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Unread owner-authority input as ``(direct kinds, entries)``, one peek over a COPY of the seen-set.
+
+    The entries are exactly the ones ``owner_authority_kinds`` counts (the round top performs the real drain),
+    so a caller can ask what they carry without a second read of the mailbox.
+    """
     from ouroboros.owner_mailbox import drain_owner_entries
 
     incoming = getattr(ctx, "_acceptance_observation_incoming", None)
-    kinds = ["direct_incoming"] if incoming is not None and not incoming.empty() else []
+    direct = ["direct_incoming"] if incoming is not None and not incoming.empty() else []
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if drive_root is None or not task_id:
-        return kinds
-    entries = drain_owner_entries(pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
-                                  getattr(ctx, "task_attempt", None) or 1)
-    return kinds + ([str(entry.get("msg_id") or "") for entry in entries if owner_authority_kinds([entry])] if ids
-                    else owner_authority_kinds(entries))
+        return direct, []
+    entries = [entry for entry in drain_owner_entries(
+        pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
+        getattr(ctx, "task_attempt", None) or 1) if owner_authority_kinds([entry])]
+    return direct, entries
+
+
+def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
+    """Unread owner-authority input a source acknowledgement must not hide (``ids``: the entries' ids instead of their
+    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
+    direct, entries = _pending_owner_input(ctx)
+    return direct + ([str(entry.get("msg_id") or "") for entry in entries] if ids
+                     else owner_authority_kinds(entries))
+
+
+def _pending_quiz_comment(entry: Dict[str, Any]) -> bool:
+    """A typed comment in an answered quiz; neither the asking task's label nor a secret-form outcome."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER
+    from ouroboros.owner_quiz import secret_outcome_block
+
+    if entry.get("kind") != KIND_QUIZ_ANSWER or secret_outcome_block(entry) is not None:
+        return False
+    delivery = entry.get("quiz_delivery")
+    block = delivery.get("answer_snapshot") if isinstance(delivery, dict) else None
+    return isinstance(block, dict) and isinstance(block.get("comment"), str) and bool(block["comment"].strip())
 
 
 def capture_acceptance_observation(
@@ -697,6 +731,7 @@ def _record_acceptance_source_ack(ctx: Any, ack: AcceptanceAck, *, observed: Any
         "error_type": str(marks[0].get("error_type") or "") if marks else "",
         "observed": _observation_facts(observed), "current": _observation_facts(current),
         "pending_kinds": list(ack.facts.get("pending_kinds") or []),
+        "pending_quiz_comment": bool(ack.facts.get("pending_quiz_comment")),
     }
     try:
         append_jsonl(task_pacing.acceptance_timing_events_path(ctx), row)
@@ -724,10 +759,13 @@ def acknowledge_acceptance_observation(ctx: Any, source_sha256: str) -> Acceptan
     if observed.get("owner_source_sha256") != source_sha256:
         ack = refuse(ACK_SOURCE_NOT_OBSERVED, latest_observed_sha256=str(observed.get("owner_source_sha256") or ""))
         return _record_acceptance_source_ack(ctx, ack, observed=observed, current=None)
-    pending = _pending_owner_input_kinds(ctx)
-    if pending:
+    direct, pending_entries = _pending_owner_input(ctx)
+    if direct or pending_entries:
+        pending = direct + owner_authority_kinds(pending_entries)
         return _record_acceptance_source_ack(
-            ctx, refuse(ACK_OWNER_INPUT_UNREAD, pending_kinds=pending), observed=observed, current=None)
+            ctx, refuse(ACK_OWNER_INPUT_UNREAD, pending_kinds=pending,
+                        pending_quiz_comment=any(map(_pending_quiz_comment, pending_entries))),
+            observed=observed, current=None)
     current = _acceptance_observation_state(ctx)
     facts["current"] = _observation_facts(current)
     unknown = ACK_QUEUE_STATE_UNKNOWN if any(
@@ -764,6 +802,8 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
     # break prompt caches that reuse only a byte-prefix of the previous request
     # (issue #906).
     facts = {key: value for key, value in observation.items() if key in OBSERVATION_FACTS}
+    offer = getattr(ctx, "_completion_offered", None) or {}
+    draft_hash = offer.get("answer_sha256")
     return (
         "[ACCEPTANCE_SUBJECT_OBSERVATION]\n"
         + json.dumps(facts, ensure_ascii=False, sort_keys=True)
@@ -776,6 +816,8 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
         "While a review is running, answer status questions through send_user_message "
         "and keep the retained deliverable; a short progress reply is not its replacement. "
         "This observation supersedes an earlier source selector, not the owner's words."
+        + (f" The unselected draft answer_sha256={draft_hash} can be chosen by an explicit finish "
+           "with this fresh owner-source selector, or you may give complete new bytes." if draft_hash else "")
     )
 
 
@@ -786,7 +828,8 @@ def prepare_acceptance_observation(ctx: Any, trace: dict, incoming: Any, message
     from ouroboros.delivery_facts import noted
 
     observed = capture_acceptance_observation(ctx, trace, incoming)
-    if not getattr(ctx, "_delivery_control_required", False) and not noted(getattr(ctx, "_delivery_candidate", None)):
+    if not (getattr(ctx, "_delivery_control_required", False) or getattr(ctx, "_completion_offered", None)
+            or noted(getattr(ctx, "_delivery_candidate", None))):
         return
     note = acceptance_observation_prompt(ctx, observed)
     if not note:

@@ -800,12 +800,32 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     with contextlib.suppress(Exception):
         bind_reviewer_slot_record_id(dict(facts.get("slot_executions") or {}), str(payload.get("record_id") or ""))
     durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
-    result = review_result(payload, reused=False)
+    result = _result_with_stopped_offers(ctx, payload, reused=False)
     result["durable"] = durable
     if wave.request.surface not in SINGLE_QUESTION:
         from ouroboros.review_history_view import queue_review_history_context
         queue_review_history_context(ctx, family="commit", repo_root=wave.root,
                                      record_id=str(payload.get("record_id") or ""))
+    return result
+
+
+def _result_with_stopped_offers(ctx: ToolContext, record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
+    """First delivery and reuse read the original attempt's roster, like collection, without repairing it."""
+    result = review_result(record, reused=reused)
+    if not (offers := result["continuable_seats"]):
+        return result
+    from ouroboros.store import StoreError
+    from ouroboros.tools.review_collection import offered_now, resolve_reference
+
+    try:
+        root, attempt, _ = resolve_reference(ctx, result["review_reference"])
+    except (OSError, StoreError, ValueError) as exc:
+        result["continuable_seats"] = []
+        result["continuation_unavailable"] = [
+            {**{key: offer[key] for key in ("seat_id", "operation_id", "run_id")},
+             "reason": "roster_unavailable", "message": f"roster_unavailable: {exc}"} for offer in offers]
+    else:
+        result.update(offered_now(ctx, root, attempt, record))
     return result
 
 
@@ -1229,7 +1249,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                 prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
                 if prior is not None:
                     replay_look_head(ledger_root(ctx), prior["record"])
-                    return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
+                    return {**_result_with_stopped_offers(ctx, prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
                             **_allowance(ctx, wave)}
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:

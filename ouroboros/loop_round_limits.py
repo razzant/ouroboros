@@ -1030,7 +1030,7 @@ def _loop_exit_after_exception(
 
 
 def _handle_model_wait_control(
-    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None,
+    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None, post_batch=False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Rejoin the existing terminal rails after a model call yields to control.
 
@@ -1039,7 +1039,7 @@ def _handle_model_wait_control(
     remains the supervisor's death-then-settlement transaction.
     """
     from ouroboros.cancel_intents import STOP_POLICY_IMMEDIATE, active_intent, stop_policy
-    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait
+    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, pause_control_kind
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
     reason = error.control_reason
@@ -1050,7 +1050,7 @@ def _handle_model_wait_control(
     error.control_rails_seen = True
     if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
-    if reason == "owner_launch_authority_unavailable":
+    if reason == "owner_launch_authority_unavailable" and not post_batch:
         # Only the positively unsent handoff waits, and only on positive lock contention;
         # sent effects never retry. Reuse this task's live stack and control/deadline
         # checks, no scheduler. Any other physical cause (permission, identity, kernel)
@@ -1087,6 +1087,11 @@ def _handle_model_wait_control(
                     raise
             reason = error.control_reason
             break
+
+    def keep_ledger_attempts(*ids: str) -> None:
+        usage = ctx.accumulated_usage
+        usage["ledger_attempt_ids"] = list(dict.fromkeys((*usage.get("ledger_attempt_ids", []), *ids)))
+
     if reason == "owner_pause":
         # Before request bytes (a pre-dispatch wait or the send's launch
         # handoff) nothing is in flight. After them the receiver abandoned its
@@ -1096,22 +1101,23 @@ def _handle_model_wait_control(
 
         if getattr(error, "receiver_abandoned", False):
             abandoned = list(getattr(error, "ledger_attempt_ids", None) or [])
-            ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-                *ctx.accumulated_usage.get("ledger_attempt_ids", []), *abandoned]))
+            keep_ledger_attempts(*abandoned)
             owner_ctx = getattr(ctx.tools, "_ctx", None)
             if owner_ctx is not None:
                 owner_ctx._abandoned_model_attempts = list(dict.fromkeys([
                     *(getattr(owner_ctx, "_abandoned_model_attempts", None) or []), *abandoned]))
+        if post_batch:
+            from ouroboros.working_checkpoint import save_before_effects
+            save_before_effects(ctx, "post_batch")
         enter_owner_pause(ctx)
         return None
-    if reason == "owner_pause_authority_unreadable" or reason.startswith("owner_launch_authority_unavailable"):
-        # An unreadable owner-Pause fence or launch lock is neither a Stop nor money: the same work
-        # is saved on the technical rail where that capture works; otherwise this typed cause ends it.
-        from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
-
-        request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
-        raise error
     if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
+        if pause_control_kind(error) == "authority":
+            # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
+            # same work on the technical rail if it can be captured; otherwise keep this typed cause.
+            from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
+
+            request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
         raise error
     owner = current_model_wait()
     root = ctx.status_drive_root or ctx.drive_root
@@ -1130,11 +1136,7 @@ def _handle_model_wait_control(
     )
     capture = getattr(error, "physical_attempt_capture", None)
     unknown = outcome_unknown_on_chain(error)
-    ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-        *ctx.accumulated_usage.get("ledger_attempt_ids", []),
-        *getattr(error, "ledger_attempt_ids", []),
-        *([capture.attempt_id] if capture is not None else []),
-    ]))
+    keep_ledger_attempts(*getattr(error, "ledger_attempt_ids", []), *([capture.attempt_id] if capture is not None else []))
     if unknown:
         ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
     control_text = str(controls.get("finalize_now") or "")
@@ -1287,10 +1289,8 @@ def _maybe_early_finalize(
         return None
     # An active episode owns the deadline sliver: its last free redial +
     # no-resend terminal replace the paid deadline_local finalize call.
-    if transport_episode is None:
-        deadline_result = _maybe_deadline_local_finalize(limit_ctx, tools)
-        if deadline_result is not None:
-            return deadline_result
+    if transport_episode is None and (deadline_result := _maybe_deadline_local_finalize(limit_ctx, tools)) is not None:
+        return deadline_result
     # Typed soft landing: the ledger fence stays the untouched backstop;
     # an exhausted ceiling wraps up BEFORE spending a round, even in an outage.
     return _loop()._soft_land_exhausted_ceiling(limit_ctx, cost_ceiling) if cost_ceiling is not None else None

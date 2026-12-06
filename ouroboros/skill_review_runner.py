@@ -133,7 +133,7 @@ def _file_stamp(path: pathlib.Path) -> tuple:
 
 
 def skill_review_ui_projection(
-    drive_root: pathlib.Path, skill_name: str,
+    drive_root: pathlib.Path, skill_name: str, *, attempt_snapshot: Optional[dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     """Sanitized current run, the last ten rows in its review group, and the
     exact count of older group rows that ten-row window leaves out.
@@ -183,9 +183,49 @@ def skill_review_ui_projection(
                 "history_omitted": max(0, len(group_rows) - len(history)),
             }
         _UI_PROJECTION_CACHE[cache_key] = (stamp, projection, current)
-    # Liveness is not a file fact — a pid dies without a byte changing — so the
-    # memo above never answers it.
+    # Liveness, custody and time remaining can change without a history stamp.
+    if any(row.get("continuable_seats") for row in projection.get("history", ())):
+        projection = {**projection, "history": _checked_skill_history(
+            drive_root, projection["history"], attempt_snapshot if attempt_snapshot is not None else {})}
     return _present_dead_running_job(projection, current)
+
+
+def _checked_skill_history(drive_root: pathlib.Path, history: list, attempt_snapshot: dict[str, dict]) -> list:
+    from types import SimpleNamespace
+
+    from ouroboros.review_continuation import checked_offers
+    from ouroboros.review_ledger import load_record
+    from ouroboros.review_state import load_state
+    from ouroboros.tools.review_collection import attempt_roster
+
+    task_id = "api_skill_review"
+    checked = []
+    for row in history:
+        if not row.get("continuable_seats"):
+            checked.append(row)
+            continue
+        record_id = str(row.get("record_id") or "")
+        try:
+            record = load_record(drive_root, record_id) if record_id else None
+        except (OSError, ValueError, RuntimeError):
+            record = None
+        shown = {k: v for k, v in row.items() if k != "continuable_seats"}
+        if not record:
+            checked.append({**shown, "continuation_unavailable": [
+                {**{k: seat[k] for k in ("seat_id", "operation_id", "run_id")}, "reason": "ledger_unavailable",
+                 "message": "ledger_unavailable: the review record cannot be read"} for seat in row["continuable_seats"]]})
+            continue
+        if "by_record" not in attempt_snapshot:
+            attempt_snapshot["by_record"] = {a.review_record_id: a for a in load_state(drive_root).attempts if a.task_id == task_id}
+        attempt = attempt_snapshot["by_record"].get(record_id)
+        roster = (attempt_roster(drive_root, attempt) if attempt and not attempt.raw_stripped
+                  else SimpleNamespace(task_id=task_id, root_task_id="", rows={}))
+        offers = checked_offers(None, drive_root, record, roster)
+        for gap in offers.get("continuation_unavailable", []):
+            if gap["reason"] in {"start_unreadable", "checking_progress_unavailable"}:
+                gap["message"] = f"{gap['reason']}: the seat's original start or checking copy cannot be confirmed"
+        checked.append({**shown, **{k: v for k, v in offers.items() if v}})
+    return checked
 
 
 def _present_dead_running_job(projection: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
@@ -855,7 +895,7 @@ def _outcome_payload(
         payload["dispatch_refusal_code"] = outcome.dispatch_refusal_code
     if getattr(outcome, "turn_on_when_ready", ""):
         payload["turn_on_when_ready"] = outcome.turn_on_when_ready
-    for key in ("record_id", "reused", "pending", "paid", "seats", "governance", "continuable_seats"):
+    for key in ("record_id", "reused", "pending", "paid", "seats", "governance", "continuable_seats", "continuation_unavailable"):
         value = getattr(outcome, key, None)
         if value:
             payload[key] = value

@@ -148,9 +148,11 @@ def _task_line(ctx: Any, drive: Any, state: Dict[str, Any], entry: Any) -> str:
 
 # ``owner_continue.continuation_eligibility`` refusals a later fact may still turn into an offer: a budget whose close
 # is not recorded yet, a deadline that cannot be read, a non-completed end (or a rail's) whose cause is neither an owner
-# stop, a hard limit nor a recorded technical cause (a reconciliation may still record one). An ordinary completed row
-# is ``author_finished`` before that test. ``every_offer`` holds them as offers; the registration reading does not.
-_UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "interruption_cause_unrecorded"})
+# stop, a hard limit nor a recorded technical cause, or an adopted answer without a bound delivery proof.
+# An ordinary completed row is ``author_finished`` before that test. ``every_offer`` holds them as offers;
+# the registration reading does not.
+_UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "interruption_cause_unrecorded",
+                               "finalization_delivery_unconfirmed", "resource_refusal_continue_unconfirmed"})
 
 
 def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable_handles=(),

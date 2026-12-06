@@ -178,7 +178,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/pause` | (§6) |
 | POST | `/api/tasks/{task_id}/owner-keep` | `OwnerKeepRequest`; keep/release materials |
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
-| POST | `/api/tasks/{task_id}/resume` | |
+| POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
 | POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |

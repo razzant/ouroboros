@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
 import json
 import hashlib
 import mimetypes
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -24,8 +26,8 @@ import {createChatInstance} from '/web/modules/chat.js';
 const handlers=new Map(),sent=[];window.fixture={handlers,sent};
 fixture.instance=createChatInstance({ws:{on(t,f){handlers.set(t,f);return()=>handlers.delete(t)},
 isConnected:()=>true,send(v){sent.push(v);return {status:'sent'}}},
-state:{activePage:'chat',projectChatIds:new Set(),unreadCount:0},updateUnreadBadge(){},
-chatId:1,idPrefix:'chat',mountEl:document.getElementById('mount'),
+state:{activePage:'chat',projectChatIds:new Set(PROJECT_CHATS),unreadCount:0},updateUnreadBadge(){},
+chatId:ROOM_CHAT,idPrefix:'chat',mountEl:document.getElementById('mount'),
 stateSnapshots:{begin:()=>({generation:1,requestedAt:Date.now()}),gate(){return Promise.resolve(this.begin())},
 isCurrent:()=>true,apply(){},fail(){}}});
 </script></body></html>'''
@@ -34,7 +36,46 @@ isCurrent:()=>true,apply(){},fail(){}}});
 @pytest.mark.ui_browser
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_physical_episode_content_survives_continue(tmp_path, engine):
+    _exercise_episode_history(tmp_path, engine, chat_id=1)
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_project_quota_episode_survives_continue(tmp_path, engine, monkeypatch):
+    from ouroboros import config
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.outcomes import public_task_result
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.terminal_projection import _project_row
+    from tests.test_chat_history_paging_browser import _append, _store_promoted_quota_refusal
+
+    monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(config, 'SETTINGS_PATH', tmp_path / 'settings.json')
+    project = create_project(tmp_path, 'e2', name='Report totals')
+    chat_id = project['chat_id']
+    for tid in ('e2', 'e3'):
+        bind_task_to_project(tmp_path, tid, project['id'], chat_id, origin={'absent': 'system'})
+    lineage = {'chat_id': chat_id, 'project_id': project['id'], 'root_task_id': 'e2', 'delegation_role': 'root'}
+    task = {**lineage, 'id': 'e2', 'type': 'task', 'source': 'promote_chat_to_task', '_attempt': 1,
+            'title': 'Continue: check totals', 'text': 'Check totals'}
+    write_task_result(tmp_path, 'e2', 'running', **lineage, title=task['title'], source=task['source'], task_attempt=1,
+                      execution_owner=execution_owner_record(tmp_path, task, 'pooled'))
+    quota = _store_promoted_quota_refusal(tmp_path, task)
+    _append(tmp_path, 'chat', [_project_row('e2', quota, {}, {})])
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={'chat_id': str(chat_id)})))
+    [quota_row] = [r for r in json.loads(response.body)['messages']
+                   if r.get('task_id') == 'e2' and r.get('system_type') == 'task_summary']
+    assert quota_row['continuation_offer'] == {'eligible': True, 'cause': 'subscription_window_exhausted', 'refusal': ''}
+    _exercise_episode_history(tmp_path, engine, chat_id, quota_case=(public_task_result(quota), quota_row))
+
+
+def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
     from playwright.sync_api import expect, sync_playwright
+
+    project_chats = [chat_id] if quota_case is not None else []
+    room_html = HTML.replace('ROOM_CHAT', str(chat_id)).replace('PROJECT_CHATS', json.dumps(project_chats))
 
     review_bytes = b'Original physical review source\nREVIEW_SOURCE_TAIL\n'
     review_ref = {'kind': 'task_source', 'root': 'artifact_store',
@@ -69,7 +110,7 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
             content_type = 'application/json'
             status = 200
             if path == '/':
-                data, content_type = HTML.encode(), 'text/html'
+                data, content_type = room_html.encode(), 'text/html'
             elif path.startswith('/web/'):
                 source = (ROOT / path.lstrip('/')).resolve()
                 if source.is_relative_to(ROOT / 'web') and source.is_file():
@@ -119,7 +160,7 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
                     page.evaluate('([kind,row])=>fixture.handlers.get(kind)(row)', [kind, row])
 
                 def narrate(task_id, name, text):
-                    row = {'chat_id': 1, 'task_id': task_id, 'role': 'assistant', 'is_progress': True,
+                    row = {'chat_id': chat_id, 'task_id': task_id, 'role': 'assistant', 'is_progress': True,
                            'narration': True, 'text': text, 'suggested_name': name, 'ts': T,
                            **{k: details[task_id][k] for k in ('continue_requester', 'initiator') if k in details[task_id]}}
                     emit('chat', row)
@@ -141,8 +182,46 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
                 def report_successor(task_id):
                     page.evaluate('task => fixture.instance.hydrateStateSnapshot({supervisor_ready:true,'
                                   'active_chat_activities_complete:true,active_chat_activities:[task]})',
-                                  {'task_id': task_id, 'activity_id': task_id, 'chat_id': 1,
+                                  {'task_id': task_id, 'activity_id': task_id, 'chat_id': chat_id,
                                    'kind': 'managed_task', 'phase': 'working', 'started_at': 1792224000})
+
+                if quota_case is not None:
+                    quota_detail, quota_row = quota_case
+                    second_row = narrate('e2', 'Continue: check totals', 'Checking new totals')
+                    second = page.locator('.chat-live-card[data-task-id="e2"]')
+                    expand(second)
+                    details['e2'].update(quota_detail, continuation_offer=quota_row['continuation_offer'])
+                    emit('chat', {**quota_row, 'ts': T})
+                    expect(second.locator('[data-continue-task]')).to_have_text('Continue')
+                    set_continuation('e2', 'e3', 'admitted')
+                    third_row = narrate('e3', 'Continue: publish totals', 'Publishing totals')
+                    report_successor('e3')
+                    third = page.locator('.chat-live-card[data-task-id="e3"]')
+
+                    def capture_quota_episode(name):
+                        previous = third.locator('details[data-episode-task="e2"]')
+                        expand(third)
+                        heading = previous.locator(':scope > summary')
+                        expect(heading).to_be_visible()
+                        expect(heading).to_contain_text('Failed')
+                        expect(heading).to_contain_text('Model subscription quota ran out before the task could finish.')
+                        expect(third.locator(':scope > [data-live-summary-button] [data-live-phase]')).to_have_text('Working')
+                        if previous.get_attribute('open') is None:
+                            heading.click()
+                        expect(previous).to_have_attribute('open', '')
+                        expect(previous.locator('[data-continue-task], [data-cancel-run]')).to_have_count(0)
+                        previous.screenshot(path=evidence / name, animations='disabled')
+
+                    capture_quota_episode('past-quota.png')
+                    history[:] = [dict(third_row, history_id='h3'), dict(second_row, history_id='h2'),
+                                  {**quota_row, 'continuation_offer': details['e2']['continuation_offer'],
+                                   'ts': T, 'history_id': 'hs2'}]
+                    page.reload()
+                    page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
+                    capture_quota_episode('past-quota-reloaded.png')
+                    assert not errors.unexpected(), errors
+                    assert not posts, posts
+                    return
 
                 first_row = narrate('e1', 'Original report', 'Checking original report')
                 review_row = {'chat_id': 1, 'task_id': 'e1', 'role': 'system',
@@ -336,7 +415,8 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
         server.shutdown()
         server.server_close()
         thread.join(5)
-        (evidence / 'facts.json').write_text(json.dumps(facts, indent=2), encoding='utf-8')
+        if quota_case is None:
+            (evidence / 'facts.json').write_text(json.dumps(facts, indent=2), encoding='utf-8')
 
 
 @pytest.mark.ui_browser

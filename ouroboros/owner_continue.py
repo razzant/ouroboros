@@ -24,7 +24,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import pathlib
 import re
@@ -50,8 +49,6 @@ from ouroboros.safety_evidence import closure_notice, mailbox_mail_kind, opening
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_results import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document
-
-log = logging.getLogger(__name__)
 
 VERB = "continue"
 BINDING_VERSION = 1
@@ -154,9 +151,7 @@ def _same_opening(row, ref, address, original, words, index, *, typed=False):
     if row.get("row_sha256") and ref.get("row_sha256"):
         return row["row_sha256"] == ref["row_sha256"]
     msg_id = row.get("msg_id") or ""
-    if msg_id.startswith("row:"):
-        return msg_id == address
-    if row.get("client_message_id"):
+    if not msg_id.startswith("row:") and row.get("client_message_id"):
         if typed and not ref.get("row_sha256"):
             return (row["client_message_id"] == ref.get("client_message_id")
                     and str(row.get("chat_id")) == str(ref.get("chat_id")))
@@ -251,7 +246,9 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
     from ouroboros.extension_late_result import restricted_return
     from ouroboros.outcomes import recorded_cause
     from ouroboros.review_records import recorded_stop_rationale
+    from ouroboros.task_finalization import quota_continue_cause
     from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.working_checkpoint import REASON_FINALIZATION_INCOMPLETE
 
     status = str(result.get("status") or "")
     if not result:
@@ -285,8 +282,21 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
     consumed = (carry or {}).get("execution_consumed_sec")
     if consumed is not None and consumed >= carry["execution_timeout_sec"]:
         return {"eligible": False, "cause": "execution_deadline", "refusal": "hard_limit_reached"}
+    if reason == REASON_FINALIZATION_INCOMPLETE:
+        # A matching delivery changes the refusal, never permission to repeat an adopted final.
+        recovery = result.get("finalization_recovery")
+        if (result.get("reason_code") == reason and result.get("terminal_origin") == "model_final"
+                and isinstance(recovery, dict) and recovery.get("delivery_bound") is True
+                and type(recovery.get("attempt")) is int and type(result.get("task_attempt")) is int
+                and recovery["attempt"] == result["task_attempt"]):
+            return {"eligible": False, "cause": f"{reason}_delivered", "refusal": "final_answer_delivered"}
+        return {"eligible": False, "cause": reason, "refusal": "finalization_delivery_unconfirmed"}
     if source in TECHNICAL_CANCEL_SOURCES or str(origin.get("reason") or "") == "server_shutdown":
         cause = source or "server_shutdown"
+    elif reason == "resource_refusal_no_resend":
+        cause = quota_continue_cause(result)
+        if origin or not cause:
+            return {"eligible": False, "cause": reason, "refusal": "resource_refusal_continue_unconfirmed"}
     elif not origin and reason in TECHNICAL_REASON_CODES:
         cause = reason
     elif author_stopped:
@@ -296,7 +306,7 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
                 "refusal": "interruption_cause_unrecorded"}
     if carry is not None and consumed is None:
         return {"eligible": False, "cause": cause, "refusal": "execution_budget_unknown"}
-    if cause == AUTHOR_STOP_CAUSE and deadline and seconds_until(deadline) is None:
+    if cause in {AUTHOR_STOP_CAUSE, "subscription_window_exhausted"} and deadline and seconds_until(deadline) is None:
         return {"eligible": False, "cause": cause, "refusal": "deadline_unknown"}
     # Where Continue would be offered: a deep self-review saves no midpoint, so a successor would be an ordinary task
     # (a finished or owner-stopped one keeps its own refusal above).
@@ -457,25 +467,19 @@ def _agent_note_opening(root: pathlib.Path, result: Dict[str, Any], task_id: str
     from ouroboros.dialogue_provenance import admission_note, agent_note_text, declared_author, program_source
     from ouroboros.store import StoreError
 
-    note = admission_note(result)
-    if not note:
-        gaps.append("agent_note_unreadable")
-        return None
-    opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]),
-               "row_address": str(note.get("row_address") or "")}
-    row = None
-    if opening["row_address"]:
+    if (note := admission_note(result)) and (address := note["row_address"]):
         try:
-            row, _found = resolve_row(root, opening["row_address"])
+            row, _found = resolve_row(root, address)
         except (OSError, ValueError, TypeError, StoreError):
             row = None
-    if declared_author(row) == note["author"] and program_source(row) == "late_result":
-        return {**opening, "words": "", "late_result": True}
-    words = agent_note_text(row) if declared_author(row) == note["author"] else ""
-    if not words:
-        gaps.append("agent_note_unreadable")
-        return None
-    return {**opening, "words": words}
+        if declared_author(row) == note["author"]:
+            opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]), "row_address": address}
+            if program_source(row) == "late_result":
+                return {**opening, "words": "", "late_result": True}
+            if words := agent_note_text(row):
+                return {**opening, "words": words}
+    gaps.append("agent_note_unreadable")
+    return None
 
 
 def valid_agent_note(opening: Any) -> bool:
@@ -1146,17 +1150,18 @@ def _relay_owner_inputs(root, entry: dict):
 
 
 def continuation_room(drive_root: Any, predecessor_task_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
-    """The room a FRESH Continue is admitted to: ``{"chat_id", "project_id"}``.
+    """The current Project binding outranks the interrupted row's old room; the original words and folder stay.
 
-    "Turn into project" writes only the immutable task<->Project binding, the one truth about a task's room (owner
-    decision B4=A); the interrupted worker's own result keeps the chat and project copy it started with, so the
-    binding outranks that copy and unbound work keeps its own row. Only the room moves: the original owner message,
-    its ref and the prepared folder stay the predecessor's. An unreadable store or a malformed row raises, so the
-    caller refuses before its claim instead of admitting the work to Main.
-    """
+    Unreadable or changed facts required for an offer refuse before the claim (B4=A)."""
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.task_finalization import moved_presence_quota_project
 
     bound = project_binding_for_task(drive_root, predecessor_task_id, strict=True)
+    if moved := moved_presence_quota_project(result):
+        if not bound or bound.get("origin_bound") or moved != {
+            "project_id": bound.get("project_id"), "chat_id": bound.get("project_chat_id"),
+        }:
+            raise ValueError("Moved Presence Project binding no longer matches the refused attempt")
     if not bound:
         return {"chat_id": result.get("chat_id"), "project_id": str(result.get("project_id") or "")}
     chat = bound.get("project_chat_id")
@@ -1205,12 +1210,6 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
                 rows.append({"source": source, "content": row["content"],
                              **{key: row[key] for key in keys if row.get(key)}})
     return rows
-
-
-def _host_notice(row: Dict[str, Any]) -> bool:
-    """A later row the host wrote, never my human's words: the record of a card input whose submission is unavailable,
-    or the notice that my human closed a question unanswered (its writer's kind, ``safety_evidence.closure_notice``)."""
-    return row.get("source") == OWNER_CARD_INPUT or closure_notice(row)
 
 
 def _later_time(row: Dict[str, Any]) -> str:
@@ -1408,16 +1407,18 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                       agent_note_heading(note["author"], address=note["row_address"]), note["words"]]
     if later:
         # A mail row whose writer's kind was never kept may be my human's words or the host's record of their act.
-        untyped = [row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind")) for row in later]
-        has_notice = any(untyped) or any(_host_notice(row) for row in later)
+        # Unavailable form submissions and unanswered closures are the host's records, not the owner's words.
+        kinds = [(row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind")),
+                  row.get("source") == OWNER_CARD_INPUT or closure_notice(row)) for row in later]
+        has_notice = any(unknown or notice for unknown, notice in kinds)
         lines += ["", "Later inputs in that task's record (in order):" if has_notice else
                       "Other owner words in that task's record (verbatim, in order):"]
-        for row, unknown in zip(later, untyped):
+        for row, (unknown, notice) in zip(later, kinds):
             if isinstance(row.get("card"), dict):
                 lines.extend(_card_lines(row))
             else:
                 text, prefix = row["content"], f"- {_later_time(row)} "
-                if _host_notice(row):
+                if notice:
                     text = "Host record: " + text
                 elif row.get("source") == OWNER_PRESS:
                     text = press_record(text, row.get("source_task_id"), who="the owner", card=row)

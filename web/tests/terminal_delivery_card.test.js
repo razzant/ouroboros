@@ -10,7 +10,7 @@ import {
 // objective.warning the pill reads plus the typed terminal_delivery the cause line renders.
 
 const EXHAUSTED = 'Sending the final answer was not confirmed after the delivery attempts ran out';
-const UNKNOWN = 'Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.';
+const UNKNOWN = 'Delivery of this final answer is unconfirmed. The result is in task details.';
 
 function card(delivery, extra = {}) {
     const row = {
@@ -47,9 +47,9 @@ test('an exhausted delivery without a preserved copy never claims one', () => {
 });
 
 test('an unreadable delivery registry is shown, not hidden', () => {
-    const row = card({ state: 'unknown' });
+    const row = card({ state: 'unknown', registry: 'unreadable' });
     assert.equal(taskTerminalPhase(row), 'warn');
-    assert.equal(taskReasonDetail(row), UNKNOWN);
+    assert.equal(taskReasonDetail(row), 'The delivery registry could not be read. The result is in task details.');
     assert.equal(taskTerminalSummary(row).headline, 'Done with warnings');
 });
 

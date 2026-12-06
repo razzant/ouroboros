@@ -331,7 +331,7 @@ def _typed_transfer(facts: Dict[str, Any], *, settled: bool = True) -> Dict[str,
         {"target_root": root} if len(json.dumps(root, ensure_ascii=True)) <= _ROOT_META_BYTES
         else {"target_root_omitted": True})}
     if not settled:
-        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None}
+        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None, "operation_outcome": "unknown"}
     unindexed, shown, room = list(facts["unindexed"]), [], _UNINDEXED_META_BYTES
     for path in unindexed[:_UNINDEXED_SHOWN]:
         room -= len(json.dumps(str(path), ensure_ascii=True)) + 1

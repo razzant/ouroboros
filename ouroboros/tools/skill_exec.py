@@ -907,13 +907,13 @@ def _handle_review_skill(
                      "Read what reached you; the same skill_review call collects this review at $0 (no second dispatch); "
                      "if a message left it, " + left_wave_terms())
     if payload.get("job_id") and payload.get("content_hash"):
-        reference = {"job_id": payload["job_id"], "content_hash": payload["content_hash"]}
-        if payload.get("record_id"):
-            reference["record_id"] = payload["record_id"]
+        reference = {key: payload[key] for key in ("job_id", "content_hash", "record_id") if payload.get(key)}
         markdown += "\n\nReview reference: " + json.dumps(reference, sort_keys=True)
         if payload.get("record_id") and payload.get("continuable_seats"):  # a stopped seat continues only by this choice
             markdown += ("\n\nContinuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats="
                          "[{seat_id, operation_id}])): " + json.dumps(payload["continuable_seats"], sort_keys=True))
+    if gaps := payload.get("continuation_unavailable"):
+        markdown += "\n\nUnavailable stopped seats: " + json.dumps(gaps, sort_keys=True)
     if refusal_code := payload.get("dispatch_refusal_code"):
         return _skill_review_refusal(ctx, refusal_code, markdown)
     return markdown

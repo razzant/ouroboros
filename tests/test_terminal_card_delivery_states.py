@@ -346,10 +346,9 @@ def test_an_unreadable_registry_card_says_delivery_could_not_be_confirmed(tmp_pa
     assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_SETTLED
     (row,) = _terminal_rows(tmp_path, tid)
     assert row["outcome_phase"] == "warn" and row["outcome"] == "Done with warnings"
-    assert row["terminal_delivery"] == {"state": "unknown"}
+    assert row["terminal_delivery"] == {"state": "unknown", "registry": "unreadable"}
     assert row["outcome_axes"]["objective"]["warning"] == "terminal_delivery_unknown"
-    assert row["reason_detail"] == ("Delivery of the final answer could not be confirmed because the delivery "
-                                    "registry could not be read; the result is in task details.")
+    assert row["reason_detail"] == "The delivery registry could not be read. The result is in task details."
     assert row["reason_detail"] in row["text"]
     stored = load_task_result(tmp_path, tid)
     assert "warning" not in (stored.get("outcome_axes") or {}).get("objective", {}), "no durable change to the task's axes"
@@ -452,7 +451,7 @@ def test_retained_delivery_evidence_when_the_registry_has_no_answer(tmp_path, re
     elif saved == "confirmed":
         assert "terminal_delivery" not in card and "could not be confirmed" not in card["text"]
     elif saved == "different":
-        assert card.get("terminal_delivery") == ({"state": "unknown"} if registry == "unreadable" else None)
+        assert card.get("terminal_delivery") == ({"state": "unknown", "registry": "unreadable"} if registry == "unreadable" else None)
     else:
         assert card["terminal_delivery"] == {"state": "exhausted", "scope": "task"}
         assert "affected answer is unknown" in card["completion_notice"]["detail"]
@@ -471,7 +470,7 @@ def test_stop_receipt_keeps_the_destination_the_sender_confirmed(tmp_path, reach
     (tmp_path / "state" / "terminal_deliveries.json").write_text("{", encoding="utf-8")
     assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_SETTLED
     [card] = _terminal_rows(tmp_path, tid)
-    assert card.get("terminal_delivery") == (None if reached == 7 else {"state": "unknown"})
+    assert card.get("terminal_delivery") == (None if reached == 7 else {"state": "unknown", "registry": "unreadable"})
 
 
 def test_a_capacity_eviction_in_a_worker_records_the_mark_and_the_copy_only(tmp_path, monkeypatch):

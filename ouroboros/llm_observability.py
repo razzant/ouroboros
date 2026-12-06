@@ -13,12 +13,12 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 from ouroboros.context_timing import STEPS as _STEPS, carry_spans, host_step, measured_sections, section_spans, timed
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.anthropic_native_custody import public_custody_projection
-from ouroboros.utils import emit_cognitive_operation_event, sanitize_tool_result_for_log, utc_now_iso
+from ouroboros.utils import append_jsonl, emit_cognitive_operation_event, emit_log_event, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.physical_attempt_context import attempt_fact
 
 
@@ -44,6 +44,30 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
         })
     except Exception:
         logging.getLogger(__name__).debug("Failed to emit main LLM call state event", exc_info=True)
+
+
+def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any], *, now: Callable[[], str]) -> None:
+    """Send a Main round's live log frame with the caller's observation clock."""
+    timed("event_put", emit_log_event, event_queue, {"ts": now(), **payload}, log_label="LLM live")
+
+
+def emit_main_round_finished(
+    event_queue: Optional[queue.Queue], drive_logs: pathlib.Path, event: Dict[str, Any], live_identity: Dict[str, Any], *,
+    tool_calls: Any, content: Any, rounds: int, now: Callable[[], str],
+) -> None:
+    """Publish the usable round's bounded live frame, then append the durable observation."""
+    emit_main_live_log(event_queue, {
+        "type": "llm_round_finished", **live_identity,
+        **{key: event[key] for key in (
+            "record_contract_version", "reasoning_effort", "cost_usd", "prompt_tokens", "completion_tokens",
+            "cached_tokens", "cache_write_tokens", "prompt_cache_ttl", "effort", "effort_resolution",
+            "request_wire", "claudexor", "duration_ms",
+        ) if key in event},
+        "response_kind": "tool_calls" if tool_calls else "message",
+        "tool_call_count": len(tool_calls) if isinstance(tool_calls, list) else 0, "rounds": rounds,
+        "has_text": bool(content and str(content).strip()),
+    }, now=now)
+    append_jsonl(drive_logs / "events.jsonl", event)
 
 
 _RUSAGE = ("ru_nvcsw", "ru_nivcsw", "ru_majflt", "ru_oublock")

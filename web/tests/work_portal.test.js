@@ -1923,6 +1923,318 @@ async function failedWithContinue(f, details) {
 const lateFinal = (id = 'w-1-c1') => ({ role: 'system', system_type: 'project_completion_summary', task_id: id, project_id: 'p-1',
     project_name: 'Audit', content: 'The audit is complete.', ts: '2026-10-10T12:42:30Z' });
 
+test('a Project receipt revises only its existing Main portal and only at its stored attempt and revision', async () => {
+    const f = fixture();
+    const older = '2026-10-10T12:00:21.000001Z';
+    const failedAt = '2026-10-10T12:00:21.000002Z';
+    const updatedAt = '2026-10-10T12:00:21.000003Z';
+    const failed = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt,
+        status: 'failed', task_attempt: 2, reason_code: 'finalization_incomplete', outcome_final: true };
+    const unrelated = 'Project-only evidence that must never be painted in Main';
+    const receipt = { type: 'task_outcome_updated', task_id: 'w-1', chat_id: 7, task_attempt: 2,
+        ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: 2, revision: updatedAt,
+            status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete',
+            terminal_origin: 'model_final', reason_detail: unrelated,
+            finalization_recovery: { attempt: 2, delivery_bound: true, chat_id: 7 } } };
+    const emit = (data, room = data.chat_id, projectThread = room > 1) =>
+        f.emit('log', { type: 'log', chat_id: room, project_thread: projectThread, data });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        await f.instance.refreshHistory();  // Settle Main's initial history before counting feed nodes.
+        f.frame(startedAudit);
+        f.state(partial([], [audit]));
+        emit(failed);
+        await settle();
+        const node = f.card('w-1'), link = reference(node), rows = f.messages.children.length;
+        assert.equal(node.dataset.portal, '1');
+        assert.equal(outcome(), 'Failed');
+        const readsBefore = f.reads.slice();
+        for (const [bad, room] of [
+            [{ ...receipt, task_id: 'unshown', current_outcome: { ...receipt.current_outcome, task_id: 'unshown' } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome, task_id: 'another-task' } }],
+            [{ ...receipt, chat_id: 8 }],
+            [receipt, 8],
+            [{ ...receipt, chat_id: 0 }],
+            [{ ...receipt, chat_id: 1 }],
+            [{ ...receipt, task_attempt: 3, current_outcome: { ...receipt.current_outcome, task_attempt: 3,
+                finalization_recovery: { attempt: 3, delivery_bound: true, chat_id: 7 } } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome, revision: older } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome,
+                finalization_recovery: { attempt: 2, answer: 'delivered', chat_id: 7 } } }],
+        ]) {
+            emit(bad, room);
+            assert.equal(outcome(), 'Failed');
+        }
+        assert.ok(!f.card('unshown'));
+        emit(receipt);
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        // An older publication arrives later at the same address as the original Main card.
+        emit({ ...failed, ts: receipt.ts });
+        emit(receipt);
+        await settle();
+        assert.equal(outcome(), 'Done');
+        assert.equal(f.card('w-1'), node);
+        assert.equal(reference(node), link);
+        assert.equal(f.messages.children.length, rows);
+        assert.ok(!f.part('w-1', 'live-activity').textContent.includes(unrelated));
+        assert.deepEqual(f.reads, readsBefore);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
+// The receipt can reach a portal Main still shows open: its census or its record read may not have met the ending yet.
+const failedAt = '2026-10-10T12:00:21.000002Z';
+const deliveredAt = '2026-10-10T12:00:21.000003Z';
+const storedFailure = { task_id: 'w-1', task_attempt: 2, status: 'failed', reason_code: 'finalization_incomplete', ts: failedAt,
+    terminal_origin: 'model_final', outcome_axes: { lifecycle: { status: 'failed' } },
+    finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: false },
+    continuation_offer: { eligible: false, cause: 'finalization_incomplete', refusal: 'finalization_delivery_unconfirmed' } };
+const deliveredReceipt = (attempt = 2) => ({ type: 'task_outcome_updated', task_id: 'w-1', chat_id: 7, task_attempt: attempt,
+    ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: attempt, revision: deliveredAt,
+        status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete', terminal_origin: 'model_final',
+        finalization_recovery: { attempt, delivery_bound: true, chat_id: 7 } } });
+// The record after the binding, and the attempt's own Failed publication and Main summary from before it.
+const deliveredRecord = { ...storedFailure, finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: true, chat_id: 7 },
+    continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered', refusal: 'final_answer_delivered' } };
+const lateFailedDone = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt, status: 'failed',
+    task_attempt: 2, reason_code: 'finalization_incomplete', outcome_final: true };
+const lateFailedSummary = { role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1',
+    project_name: 'Audit', content: 'The audit stopped.', ts: failedAt, task_attempt: 2, status: 'failed',
+    reason_code: 'finalization_incomplete', outcome_axes: { lifecycle: { status: 'failed' } } };
+const logFrame = (f, data) => f.emit('log', { type: 'log', chat_id: data.chat_id, project_thread: data.chat_id > 1, data });
+
+test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Failed summary, publication, census or earlier read cannot undo it', async () => {
+    let release;
+    const f = fixture({ hold: { 'w-1': new Promise((resolve) => { release = resolve; }) }, details: { 'w-1': storedFailure } });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    const running = { ...audit, task_attempt: 2 };
+    try {
+        await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+        f.frame(startedAudit);
+        f.state(partial([], [running]));
+        await settle();
+        const node = f.card('w-1');
+        assert.equal(node.dataset.portal, '1');
+        f.state({ active_chat_activities: [] });  // the work left the census: its record read is sent and held
+        assert.deepEqual(f.reads, ['w-1']);
+        logFrame(f, deliveredReceipt(1));
+        assert.equal(node.dataset.finished, '0', 'the portal shows attempt 2: an older attempt\'s receipt ends nothing');
+        const rows = f.messages.children.length;
+        logFrame(f, deliveredReceipt());
+        assert.equal(node.dataset.finished, '1');
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        assert.equal(f.messages.children.length, rows, 'the receipt draws no row');
+        release();  // the read sent before the receipt answers with the stored Failed
+        await settle();
+        logFrame(f, lateFailedDone);
+        f.frame(lateFailedSummary);
+        f.state(partial([], [running]));  // a lagging census still lists the run
+        logFrame(f, deliveredReceipt());
+        await settle();
+        assert.ok(f.card('w-1') === node && node.isConnected);
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        assert.deepEqual(f.reads, ['w-1'], 'no read follows the receipt');
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// Without a numbered census row the portal cannot tell the receipt's attempt from another: the record it reads after the
+// receipt names the attempt it holds, and the read sent before the receipt no longer answers.
+for (const [holds, record, ended] of [
+    ['the delivered attempt', deliveredRecord, true],
+    ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, false],
+]) test(`a delivered-answer receipt makes a Main portal without an attempt read its record again: ${holds}`, async () => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const answer = (body) => ({ ok: true, json: async () => body });
+    const f = fixture({ detailReply: (_id, n) => (n === 1 ? held.then(() => answer(storedFailure)) : answer(record)) });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+        f.frame(startedAudit);
+        f.state(partial([], [audit]));
+        await settle();
+        const node = f.card('w-1');
+        f.state({ active_chat_activities: [] });
+        assert.deepEqual(f.reads, ['w-1']);
+        logFrame(f, deliveredReceipt());
+        assert.equal(node.dataset.finished, '0', 'the receipt alone does not name this portal\'s attempt');
+        await settle();
+        assert.deepEqual(f.reads, ['w-1', 'w-1'], 'its record is read again');
+        release();  // the read sent before the receipt answers with the stored Failed
+        await settle();
+        assert.equal(node.dataset.finished, ended ? '1' : '0');
+        assert.notEqual(outcome(), 'Failed');
+        if (ended) {  // proven Done: the attempt's late Failed publication and summary, and a lagging census, undo nothing
+            assert.equal(outcome(), 'Done');
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            f.state(partial([], [audit]));
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        }
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// The opposite order: the attempt's own Failed publication lands between the receipt and the answer of the record read
+// after it, and the Continue control's read of the now Failed card can answer first. Only a record that holds the
+// receipt's delivery ends the portal Done; one that does not keeps its Failed.
+for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Failed']]) {
+    test(`a late Failed publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
+        const gates = [];
+        const held = [0, 1].map(() => new Promise((resolve) => { gates.push(resolve); }));
+        const answer = (body) => ({ ok: true, json: async () => body });
+        const f = fixture({ detailReply: (_id, n) => (held[n - 1] || Promise.resolve())
+            .then(() => answer(n === 1 ? storedFailure : record)) });
+        const outcome = () => f.part('w-1', 'live-phase').textContent;
+        try {
+            await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+            f.frame(startedAudit);
+            f.state(partial([], [audit]));
+            await settle();
+            f.state({ active_chat_activities: [] });
+            logFrame(f, deliveredReceipt());
+            await settle();
+            assert.deepEqual(f.reads, ['w-1', 'w-1']);
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            await settle();
+            gates[1]();  // the record read after the receipt answers
+            await settle();
+            assert.equal(outcome(), shown);
+            const reads = f.reads.length;
+            gates[0]();  // the read sent before the receipt answers last, beside a lagging census
+            f.state(partial([], [audit]));
+            await settle();
+            assert.equal(outcome(), shown);
+            assert.equal(f.reads.length, reads, 'neither the earlier read nor the census reads again');
+            assert.deepEqual(f.posts, []);
+        } finally { gates.forEach((open) => open()); f.close(); }
+    });
+}
+
+// The card's physical attempt (its own start) and Main's census number (a control ordinal) can differ: the census can
+// count the next attempt while the card still shows the older start. Only the attempt the card shows takes the receipt at
+// once; a card that started an older one reads its record once, and the record names the attempt it holds.
+const startedAttempt = (attempt) => ({ type: 'task_started', task_id: 'w-1', chat_id: 1, task_attempt: attempt,
+    cancelable: true, ts: '2026-10-10T12:00:01Z' });
+const countedPortal = async (f, started, counted) => {
+    await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+    f.frame(startedAudit);
+    logFrame(f, startedAttempt(started));
+    f.state(partial([], [{ ...audit, task_attempt: counted }]));
+    await settle();
+    const node = f.card('w-1');
+    assert.equal(node.dataset.portal, '1');
+    assert.equal(node.dataset.finished, '0');
+    return node;
+};
+for (const [started, reads] of [[2, 0], [1, 1]]) {
+    test(`a delivered-answer receipt of the attempt Main's census counts ends a portal whose card started attempt ${started}`, async () => {
+        const f = fixture({ details: { 'w-1': deliveredRecord } });
+        const outcome = () => f.part('w-1', 'live-phase').textContent;
+        try {
+            await countedPortal(f, started, 2);
+            const before = f.reads.length;
+            logFrame(f, deliveredReceipt());
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.equal(f.reads.length - before, reads, 'a card that started an older attempt reads its record once');
+            logFrame(f, lateFailedDone);  // the attempt's own Failed publication and summary, and a lagging census
+            f.frame(lateFailedSummary);
+            f.state(partial([], [{ ...audit, task_attempt: 2 }]));
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+            assert.equal(f.reads.length - before, reads, 'never a poll');
+            assert.deepEqual(f.posts, []);
+        } finally { f.close(); }
+    });
+}
+
+test('a Main portal whose card started an older attempt refuses, unread, a receipt its census already counts past', async () => {
+    const f = fixture({ details: { 'w-1': deliveredRecord } });
+    try {
+        const node = await countedPortal(f, 1, 3);
+        const reads = f.reads.length;
+        for (const attempt of [2, 1]) {
+            logFrame(f, deliveredReceipt(attempt));
+            await settle();
+            assert.equal(node.dataset.finished, '0', `attempt ${attempt} is older than the counted attempt 3`);
+        }
+        assert.equal(f.reads.length, reads);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
+for (const [intervening, shown] of [
+    ['same attempt', 'Done'], ['newer attempt', 'Working'], ['different room', 'Working'],
+    ['different delivery', 'Working'],
+]) test(`Main portal receipt read in flight: ${intervening}`, async () => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const delivery = { ...deliveredRecord.finalization_recovery, delivery_id: 'final:synthetic-answer' };
+    const receipt = deliveredReceipt();
+    receipt.current_outcome.finalization_recovery.delivery_id = intervening === 'different delivery'
+        ? 'final:another-answer' : delivery.delivery_id;
+    const f = fixture({ hold: { 'w-1': held }, details: { 'w-1': { ...deliveredRecord, finalization_recovery: delivery } } });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        const node = await countedPortal(f, 1, 2);
+        const reads = f.reads.length;
+        logFrame(f, receipt);
+        await settle();
+        assert.equal(f.reads.length, reads + 1, 'the addressed GET is in flight');
+        const row = { ...audit, task_attempt: intervening === 'newer attempt' ? 3 : 2, last_line: 'More progress.' };
+        if (intervening === 'different room') {
+            f.frame({ ...startedAudit, history_id: 'moved-audit', project_id: 'p-2', project_name: 'Release' });
+            assert.equal(node.dataset.projectId, 'p-2');
+            f.state(partial([], [{ ...row, chat_id: 8, project_id: 'p-2', project_name: 'Release' }]));
+        } else f.state(partial([], [row]));
+        await settle();
+        const rows = f.messages.children.length;
+        release();
+        await settle();
+        assert.equal(outcome(), shown);
+        assert.equal(node.dataset.finished, shown === 'Done' ? '1' : '0');
+        assert.equal(f.card('w-1'), node);
+        assert.equal(f.messages.children.length, rows, 'the receipt adds no message');
+        if (shown === 'Done') {
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        }
+        assert.equal(f.reads.length, reads + 1, 'no second GET to handle the census repaint');
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// The record read for the receipt speaks for the attempt it holds: a newer attempt keeps the portal open, and the counted
+// attempt without the receipt's delivery keeps its own Failed.
+for (const [holds, record, finished, phase] of [
+    ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, '0', 'Working'],
+    ['no delivery', storedFailure, '1', 'Failed'],
+]) test(`a receipt reaching a portal whose card started an older attempt: its record holds ${holds}`, async () => {
+    const f = fixture({ details: { 'w-1': record } });
+    try {
+        const node = await countedPortal(f, 1, 2);
+        const reads = f.reads.length;
+        logFrame(f, deliveredReceipt());
+        await settle();
+        assert.equal(f.reads.length - reads, 1);
+        assert.equal(node.dataset.finished, finished);
+        assert.equal(f.part('w-1', 'live-phase').textContent, phase);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
 test('W3: a portal already showing Failed follows a later Continue that finished between censuses', async () => {
     for (const via of ['binding and final', 'binding', 'final']) {
         const details = {};

@@ -18,7 +18,8 @@ import logging
 from ouroboros import model_concurrency, working_checkpoint
 from ouroboros.llm_observability import (
     SendRefusals, _remember_llm_call as _remember_llm_call, emit_main_call_state as _emit_main_llm_call_state,
-    host_step, persist_observed_call, record_main_request, record_main_response, round_receipt,
+    emit_main_live_log, emit_main_round_finished, host_step, persist_observed_call,
+    record_main_request, record_main_response, round_receipt,
 )
 from ouroboros.context_timing import timed
 from ouroboros.deadline_utils import (
@@ -35,7 +36,7 @@ from ouroboros.llm_substitution import (
     request_parameter_refusal, same_route_refusal, stamp_parameter_refusal, stamp_substitutions,
 )
 from ouroboros.model_wait import (
-    OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
+    RoundQuotaAttempt, OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
@@ -519,15 +520,6 @@ class LlmErrorClassification:
     untyped: bool = False
 
 
-def _emit_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any]) -> None:
-    """Thin wrapper around the SSOT helper — keeps the call-site signature stable."""
-    timed(
-        "event_put", emit_log_event, event_queue,
-        {"ts": utc_now_iso(), **payload},
-        log_label="LLM live",
-    )
-
-
 def _short_error_text(value: Any, limit: int = 220) -> str:
     text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
     if len(text) <= limit:
@@ -852,8 +844,8 @@ def _record_llm_call_error(
     Return whether the caller must stop retrying the unchanged request."""
     safe_error = sanitize_tool_result_for_log(repr(error))
     classification = classify_llm_exception(error, safe_error)
-    if ctx.task_type == "presence":  # stays True only while every attempt so far provably never started
-        ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
+    # Shared first-round no-send observation; inline Presence consumes it under its own separate retry policy.
+    ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
     provider_message = _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
@@ -1070,7 +1062,7 @@ def _emit_empty_response_events(
     """
     content = details.get("content")
     tool_calls = details.get("tool_calls")
-    _emit_live_log(event_queue, {"type": event_type, "task_type": task_type, **base})
+    emit_main_live_log(event_queue, {"type": event_type, "task_type": task_type, **base}, now=utc_now_iso)
     append_jsonl(drive_logs / "events.jsonl", {
         "ts": utc_now_iso(), "type": event_type,
         **base,
@@ -1237,9 +1229,7 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
-    """``capture`` when it is the current logical call's own physical attempt, else None: the attempt captured last
-    before the call began (``prior_attempt_id``) stays its own call's fact, so a call that dispatched nothing (a
-    fallback refused before its send) carries none rather than borrowing the preceding attempt's."""
+    """A pre-send refusal cannot borrow the capture left by the preceding call."""
     return capture if capture is not None and getattr(capture, "attempt_id", None) != prior_attempt_id else None
 
 
@@ -1356,6 +1346,7 @@ def call_llm_with_retry(
     route_caution = (None, False, "")  # a failed send's caution, whether it was withheld and its route; noted when no answer came
     exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
     for attempt in range(transient_budget):
+        quota = None
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") or model_account_override) if letter else model_account_override
         for stale in ("_last_llm_failure", "_acting_route_failure"): accumulated_usage.pop(stale, None)  # a pre-send refusal cannot borrow the previous attempt
@@ -1372,10 +1363,6 @@ def call_llm_with_retry(
         # This call's physical sends, its own retries included: each refused one's two counts, logged and told once.
         attempts = SendRefusals(physical_send_claim, drive_logs, event_queue, {"task_id": task_id, **call_ids, **_scope_lineage(), "model": model}, usage=accumulated_usage)
 
-        def observed_dispatch(capture, tracker=attempts, identity=call_identity):
-            _emit_main_llm_call_state(event_queue, identity, "dispatched", capture=capture)
-            tracker.dispatched(capture)
-
         request_ref: Dict[str, Any] = {}
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
@@ -1391,10 +1378,10 @@ def call_llm_with_retry(
                 send_messages = [*send_messages, {"role": "user", "content": letter.frame}]
             if (accumulated_usage.get(ROUND_STARTED_KEY) or {}).get("round_id") != round_id:
                 accumulated_usage[ROUND_STARTED_KEY] = {"round_id": round_id, "at": time.monotonic()}
-            _emit_live_log(event_queue, {
+            emit_main_live_log(event_queue, {
                 "type": "llm_round_started", "task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt,
                 "model": model, "reasoning_effort": effort, "use_local": bool(use_local),
-            })
+            }, now=utc_now_iso)
             kwargs = {
                 "messages": send_messages, "tools": tools, "model": model,
                 "chat_conversation_id": task_chat_conversation_id(task_id),
@@ -1442,12 +1429,20 @@ def call_llm_with_retry(
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
             wire = (lambda request, candidate, reservation: _admit_letter(letter, request, candidate, reservation)) if letter else None
+            quota = RoundQuotaAttempt(accumulated_usage, activity_attempt, round_idx)
+
+            def observed_dispatch(capture, tracker=attempts, identity=call_identity, quota=quota):
+                quota.seen.add(capture.attempt_id)
+                _emit_main_llm_call_state(event_queue, identity, "dispatched", capture=capture)
+                tracker.dispatched(capture)
+
             with strict, with_wire_admission(wire), track_physical_attempts(attempts), observe_dispatch(observed_dispatch):
                 msg, usage = _send_main_candidate(
                     llm, kwargs, model=model, use_local=use_local, deadline_ts=deadline_ts,
                     physical_context=physical_context, candidate_predicate=candidate_predicate if attempt == 0 else None,
                     physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy,
                     canonical_messages=messages, native_source_target=(drive_root, task_id))
+            quota = None  # A returned response cannot attest a pre-dispatch refusal.
             physical = _own_capture(last_physical_attempt_capture(), prior)
             included = letter.observe(physical, usage) if letter else None
             mark_last_answer(accumulated_usage)
@@ -1482,7 +1477,7 @@ def call_llm_with_retry(
                 attempts.close(None, accumulated_usage)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical)
                 return None, cost  # the reply is retained above, but cannot act for the original room
-            if task_type == "presence": accumulated_usage["_presence_pre_dispatch_only"] = False  # a response reached the model
+            accumulated_usage["_presence_pre_dispatch_only"] = False  # a response has been received
             _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
             # A provider-stated terminal that is no result reads as a reply without usable output (``reply_usability``).
             if usage_reply_usability(usage, msg) == "unusable" or (not tool_calls and (not content or not content.strip())):
@@ -1510,7 +1505,7 @@ def call_llm_with_retry(
                     accumulated_usage[RETRY_WALL_EXHAUSTED_KEY] = True
                 return None, cost
             attempts.close(None, accumulated_usage)  # a refusal outlived by its own retry still has one row and fact
-            for stale in ("execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
+            for stale in ("_quota_round", "execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
                           RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
                 accumulated_usage.pop(stale, None)  # a USABLE response closes the round's repeat records and Resume claim
             accumulated_usage["rounds"] = accumulated_usage.get("rounds", 0) + 1
@@ -1518,7 +1513,7 @@ def call_llm_with_retry(
                 _record_round_cache_facts(accumulated_usage, usage, round_idx=round_idx, round_id=round_id,
                                           model=display_model, provider=provider))
             ledger_ids = list(usage.get("ledger_attempt_ids") or [])  # the last one carried this response (#807)
-            _round_event = {
+            round_event = {
                 "ts": utc_now_iso(), "type": "llm_round", "record_contract_version": RECORD_CONTRACT_VERSION,
                 **{key: accumulated_usage[key] for key in ("first_request_at", "first_answer_at")},
                 "task_id": task_id, "execution_id": execution_id, **_scope_lineage(),
@@ -1535,17 +1530,10 @@ def call_llm_with_retry(
                 "response_ref": response_ref.get("manifest_ref") if response_ref else None,
                 **round_receipt(), **finish_reason_field(usage, msg),  # host preparation counted; recognised finish label (#3242)
             }
-            _emit_live_log(event_queue, {
-                "type": "llm_round_finished", "task_id": task_id, "task_type": task_type, **call_ids,
+            emit_main_round_finished(event_queue, drive_logs, round_event, {
+                "task_id": task_id, "task_type": task_type, **call_ids,
                 "task_attempt": task_attempt, "model": display_model,
-                **{key: _round_event[key] for key in (
-                    "record_contract_version", "reasoning_effort", "cost_usd", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
-                    "prompt_cache_ttl", "effort", "effort_resolution", "request_wire", "claudexor", "duration_ms") if key in _round_event},
-                "response_kind": "tool_calls" if tool_calls else "message",
-                "tool_call_count": len(tool_calls) if isinstance(tool_calls, list) else 0, "rounds": accumulated_usage["rounds"],
-                "has_text": bool(content and str(content).strip()),
-            })
-            append_jsonl(drive_logs / "events.jsonl", _round_event)
+            }, tool_calls=tool_calls, content=content, rounds=accumulated_usage["rounds"], now=utc_now_iso)
             _emit_main_llm_call_state(event_queue, call_identity, "finished", capture=physical)
             return msg, cost
         except UsageAccountingError as e:  # a known pre-send refusal keeps the letter; any other end retires it
@@ -1554,6 +1542,8 @@ def call_llm_with_retry(
             _emit_main_llm_call_state(event_queue, call_identity, "failed")
             raise  # Monetary/ledger rails are not provider failures.
         except Exception as e:
+            if quota is not None:
+                quota.refused(e, prior)
             if getattr(e, "route_caution_used", None):  # an earlier send of the call went on that route
                 note_route_caution(accumulated_usage, e.route_caution_used[0], route=e.route_caution_used[1])
             if getattr(e, "route_caution", None):

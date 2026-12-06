@@ -521,6 +521,8 @@ def test_root_grant_refuses_a_cached_tree_snapshot_and_admits_a_fresh_read(tmp_p
     0-age cached snapshot beside a read that just failed refuses typed
     (``root_accounting_unavailable``); a working ledger admits, and spend at
     the actual root cap still refuses (``root_hard_cap_exhausted``)."""
+    from starlette.testclient import TestClient
+
     from ouroboros import usage_accounting, usage_store
     from ouroboros.task_store import patch_document
     from ouroboros.usage_admission import task_money_snapshot
@@ -549,10 +551,13 @@ def test_root_grant_refuses_a_cached_tree_snapshot_and_admits_a_fresh_read(tmp_p
         usage_accounting.mark_dispatched(unresolved)
         usage_accounting.settle_attempt(unresolved, {}, cost_usd=None, cost_final=False)
     usage_accounting._stash_root_accounting("strict-root", {"settled_usd": 1.0, "accounted_usd": 1.0}, 10.0)
-    with monkeypatch.context() as fault:
+    with TestClient(_wake_http_app(tmp_path)) as client, monkeypatch.context() as fault:
         fault.setattr(usage_store, "read", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ledger unavailable")))
-        refused = queue.resume_budget_paused_task("strict-root")
+        response = client.post("/api/tasks/strict-root/resume")
+    refused = response.json()
+    assert response.status_code == 503 and refused["resume_refused"] is True
     assert refused["error"] == "root_accounting_unavailable" and refused["action"] == "retry_or_cancel"
+    assert "cost accounting could not be read" in refused["message"]
     assert "_budget_pause" in task and "_budget_pause_resume" not in task
 
     spent_task, _spent_row = _parked(tmp_path, monkeypatch, task_id="strict-root-spent", scope="root")
@@ -561,7 +566,10 @@ def test_root_grant_refuses_a_cached_tree_snapshot_and_admits_a_fresh_read(tmp_p
             model="m", provider="openai", reservation_usd=10.0))
         usage_accounting.mark_dispatched(at_cap)
         usage_accounting.settle_attempt(at_cap, {"prompt_tokens": 1}, cost_usd=10.0, cost_final=True)
-    assert queue.resume_budget_paused_task("strict-root-spent")["error"] == "root_hard_cap_exhausted"
+    with TestClient(_wake_http_app(tmp_path)) as client:
+        response = client.post("/api/tasks/strict-root-spent/resume")
+    assert response.status_code == 409 and response.json()["error"] == "root_hard_cap_exhausted"
+    assert "resume_refused" not in response.json()
     assert "_budget_pause" in spent_task and "_budget_pause_resume" not in spent_task
 
     snap = task_money_snapshot(tmp_path, task, "strict-root")

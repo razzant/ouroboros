@@ -784,7 +784,9 @@ def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
 
     kept: List[Dict[str, str]] = []
-    if not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
+    if getattr(ctx, "_child_resumes_before_sleep", None):
+        kept = [{"kind": "child Resume", "detail": "selection answers are still held by this process"}]
+    elif not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
         try:
             return request_sleep(ctx, chosen, MODE_COLD)
         except ColdSleepBlocked as exc:
@@ -963,38 +965,37 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
 
 
 def enter_cold_sleep(limit_ctx: Any) -> None:
-    """The round boundary after a COLD sleep was armed (``model_sleep``).
+    """At an armed cold sleep, save the loop on the exact-pause carrier; only its chosen sources wake it.
 
-    The loop's own continuation is saved and the process parks under the same
-    exact-pause carrier; nothing wakes it but its selected sources through the
-    supervisor's sleep-wake policy. Bound external work needs the body's exact
-    acceptance before release. Other writers and local services refuse the park:
-    the model is told the blockers and stays awake — never a killed helper.
+    Observe the original child choices before writing a newer park. Bound runs
+    need exact body acceptance; other writers/services block the park without
+    ending any helper. Report the blockers and keep the model awake.
     """
     from ouroboros.budget_pause import request_pause, RAIL_MODEL_SLEEP
     from ouroboros.model_detach import is_detach, pool_available
-
+    from ouroboros.tools.control_events import child_resume_sleep_gaps
     ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
-    sleep = getattr(ctx, "_model_sleep", None) if ctx is not None else None
-    if not isinstance(sleep, dict) or sleep.get("mode") != "cold":
+    sleep = getattr(ctx, "_model_sleep", None)
+    if not isinstance(sleep, dict) or sleep.get("mode") != MODE_COLD:
         return
     blockers = cold_blockers(ctx, allow_transfer=True)
-    if is_detach(sleep) and not pool_available().get("available"):
+    detach = is_detach(sleep)
+    if detach and not pool_available().get("available"):
         blockers.append({"kind": "worker_pool_unavailable"})
+    if gaps := ([] if blockers or detach else child_resume_sleep_gaps(ctx)):
+        blockers = [{"kind": "child Resume", "detail": "; ".join(gaps)}]
     if blockers:
         if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
             ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
         ctx._model_sleep = None
         limit_ctx.messages.append({"role": "user", "content": (
-            "[SYSTEM NOTICE]\nYour cold sleep was not taken: this task still runs "
+            "[SYSTEM NOTICE]\nYour cold sleep was not taken: " + ("" if gaps else "this task still runs ")
             + "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}" for b in blockers)
-            + ". Sleep warm, wait for it, or stop it first.")})
+            + ("." if gaps else ". Sleep warm, wait for it, or stop it first."))})
         return
     if withdraw_for_new_holds(ctx, limit_ctx.messages):
-        return  # a stop begun since arming reaches the mind before the park; the same request then sleeps
+        return  # a newly seen hold reaches the mind before the park
     request_pause(limit_ctx, rail=RAIL_MODEL_SLEEP, scope="task", reason_text="The model chose a cold sleep.")
     if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
         ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
     ctx._model_sleep = None  # no continuation owner: the ordinary loop continues awake
-
-

@@ -73,22 +73,31 @@ class _Engine:
 
 
 @pytest.fixture
-def stopped_wave(author, fake_route, monkeypatch):
+def stopped_wave(author, fake_route, monkeypatch, request):
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools import review
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
 
     a = author
-    set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
-                                             pool_seat("second", "fake-review=fake-small", kind="agent_session")))
-    routes = [ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION]
-    plan = {"models": ["m1", "fake-review=fake-small"], "routes": routes, "efforts": ["high"] * 2,
-            "slot_ids": ["first", "second"], "use_local": [False] * 2, "subagent_ids": ["", ""],
-            "session_targets": ["", "fake-review=fake-small"], "session_profiles": ["", ""],
-            "retrieves": [True, True], "parts": [("change", "coupling")] * 2,
-            "session_tasks": ["Review this candidate."] * 2,
-            "session_policies": [{"output_contract": REVIEW_TWO_PART_OBJECT_CONTRACT}] * 2,
-            "brief_shas": ["brief-sha"] * 2}
+    api, session = ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION
+    assignments = [("first", "m1", api), ("second", "fake-review=fake-small", session)]
+    variant = getattr(request, "param", False)
+    access = "workspace_write" if variant == "writable" else "readonly"
+    if variant is True:  # a real quorum can settle even with the session seat stopped
+        assignments.append(("third", "m2", api))
+    slot_ids, models, routes = map(list, zip(*assignments))
+    set_review_pool(monkeypatch, pool_roster(*(
+        pool_seat(slot, f"test/{model}", delivery="native") if route == api
+        else pool_seat(slot, model, kind="agent_session", access=access) for slot, model, route in assignments)))
+    n = len(assignments)
+    plan = {"models": models, "routes": routes, "efforts": ["high"] * n,
+            "slot_ids": slot_ids, "use_local": [False] * n, "subagent_ids": [""] * n,
+            "session_targets": [model if route == session else "" for _, model, route in assignments],
+            "session_accesses": [access if route == session else "" for _, _, route in assignments],
+            "session_profiles": [""] * n, "retrieves": [True] * n, "parts": [("change", "coupling")] * n,
+            "session_tasks": ["Review this candidate."] * n,
+            "session_policies": [{"output_contract": REVIEW_TWO_PART_OBJECT_CONTRACT}] * n,
+            "brief_shas": ["brief-sha"] * n}
 
     def prepared(ctx, commit_message, review_rebuttal="", repo_dir=None, goal="", scope="", subject=None):
         root = subject.review_root if subject is not None else ctx.repo_dir
@@ -103,6 +112,16 @@ def stopped_wave(author, fake_route, monkeypatch):
     monkeypatch.setattr(FakeGateway, "get_run", lambda self, run_id, **_kw: engine.detail(self, run_id))
     monkeypatch.setattr(FakeGateway, "agent_capabilities", lambda self: {
         "harnesses": [dict(FakeGateway.catalog_entry)], "runControlKeys": ["continueFrom"]})
+    if variant == "writable":
+        monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
+        original_init = FakeGateway.__init__
+
+        def init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            self.engine_version = "3.22.0"
+            self.ensure_full_access = lambda root: {"allowFullAccess": True}
+
+        monkeypatch.setattr(FakeGateway, "__init__", init)
     _git(a.repo, "add", "change.py")
     a.engine = engine
     a.reviewer.release()
@@ -449,9 +468,11 @@ def test_a_choice_waiting_on_a_publishing_operation_ends_at_pause_or_its_window_
     if ending == "pause":
         budget_pause.begin_dispatch_fence(TASK)
     else:  # the stopped run's own window, which the choice would continue, ends while it waits
+        from ouroboros import delegate_invocation
+
         end = parse_deadline_ts(review_continuation._window_end(
-            delegate_custody.custody_root(a.ctx), review_continuation._invocation(
-                delegate_custody.custody_root(a.ctx), "second", choice[0]["operation_id"], _seat(a, record_id))))
+            delegate_custody.custody_root(a.ctx), delegate_invocation.operation_record(
+                delegate_custody.custody_root(a.ctx), choice[0]["operation_id"], "second")))
         monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
     try:
         refused = finish()
@@ -460,12 +481,19 @@ def test_a_choice_waiting_on_a_publishing_operation_ends_at_pause_or_its_window_
     assert refused["status"] == "refused", refused
     assert refused["reason"] == ("stopped_or_paused" if ending == "pause" else "window_spent"), refused
     assert load_record(ledger_root(a.ctx), record_id) == before and len(a.engine.posts) == 1  # decided nothing
+    if ending == "window":
+        assert not refused["continuable_seats"]
+        [gap] = refused["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["reason"]) == ("second", choice[0]["operation_id"], "window_spent")
+        assert "still published its settlement" in refused["message"]
     if ending == "pause":  # after Resume, and once the worker has published, the same choice continues
         continued = _call(a, review_reference=reference, continue_seats=choice)
         assert continued["state"] == "settled" and len(a.engine.posts) == 2, continued
 
 
-def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_room_it_continues(stopped_wave, monkeypatch):
+@pytest.mark.parametrize("expires_during_admission", [False, True])
+def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_room_it_continues(
+        stopped_wave, monkeypatch, expires_during_admission):
     """No Pause fence anywhere; the task's own known spend has reached its fence. The successor would be new
     generation, so the known-spend admission every review wave rides refuses it at $0 before anything is decided;
     collecting the paid record stays free, and under a raised fence the same choice continues."""
@@ -500,9 +528,33 @@ def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_r
         text = out["text"]
         return json.JSONDecoder().raw_decode(text, 0 if text.startswith("{") else text.index("\n{") + 1)[0]
     before = load_record(ledger_root(a.ctx), record_id)
-    refused = call(5.0, continue_seats=choice)
+    with monkeypatch.context() as timed:
+        if expires_during_admission:
+            from datetime import timedelta
+
+            from ouroboros import deadline_utils
+
+            end = deadline_utils.utc_now() + timedelta(minutes=10)
+            timed.setattr(review_continuation, "_window_end", lambda *_: end.isoformat())
+            admit = review_continuation._admit_new_generation
+
+            def expire_when_refused(*args):
+                try:
+                    return admit(*args)
+                except review_continuation.ContinuationRefused:
+                    timed.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
+                    raise
+
+            timed.setattr(review_continuation, "_admit_new_generation", expire_when_refused)
+        refused = call(5.0, continue_seats=choice)
     assert refused["status"] == "refused" and refused["reason"] == "budget_insufficient", refused
     assert "per-task budget fence $5.000000" in refused["message"] and len(a.engine.posts) == 1
+    if expires_during_admission:
+        assert not refused["continuable_seats"]
+        [gap] = refused["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["reason"]) == ("second", choice[0]["operation_id"], "window_spent")
+    else:
+        assert refused["continuable_seats"] == first["continuable_seats"]
     assert load_record(ledger_root(a.ctx), record_id) == before  # nothing decided
     assert call(5.0)["state"] == "settled" and len(a.engine.posts) == 1  # collecting the paid record stays free
     continued = call(50.0, continue_seats=choice)
@@ -582,12 +634,24 @@ def test_a_lost_original_start_keeps_its_window_when_recovered(stopped_wave, mon
     held = delegate_custody.replay(a.data)["run-1"]
     assert held.started_ts == now["value"].isoformat(), "publication time is not rewritten as the old request time"
     assert held.window_origin == original.isoformat() and held.max_seconds == 30
-    choice = [{"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}]
-    continued = _call(a, review_reference=first["review_reference"], continue_seats=choice)
+    assert first["state"] == "settled", first
+    record_id = first["record_id"]
+    choice = [{"seat_id": "second", "operation_id": _seat(a, record_id)["operation_id"]}]
+    expected = ("second", choice[0]["operation_id"], "run-1")
     if elapsed > 30:
-        assert continued.get("reason") == "window_spent" and len(a.engine.posts) == 1, continued
+        assert first["continuable_seats"] == [], first
+        [gap] = first["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["run_id"]) == expected and gap["reason"] == "window_spent"
+        before = load_record(ledger_root(a.ctx), record_id)
+        refused = _call(a, review_reference=first["review_reference"], continue_seats=choice)
+        assert (refused["status"], refused["reason"], refused["continuable_seats"]) == ("refused", "window_spent", [])
+        assert len(a.engine.posts) == 1 and load_record(ledger_root(a.ctx), record_id) == before
     else:
+        [offer] = first["continuable_seats"]
+        assert (offer["seat_id"], offer["operation_id"], offer["run_id"]) == expected
+        continued = _call(a, review_reference=first["review_reference"], continue_seats=choice)
         assert continued["state"] == "settled" and len(a.engine.posts) == 2, continued
+        assert a.engine.posts[1][0]["continueFrom"] == "run-1"
         assert 0 < a.engine.posts[1][0]["maxSeconds"] <= 30 - elapsed
 
 

@@ -404,12 +404,10 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
 
 
 def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import live_terminal_event
 
     try:
-        for key, value in provider_completion_fields(result or {}).items():
-            event.setdefault(key, value)
-        ctx.bridge.push_log(event)
+        ctx.bridge.push_log(live_terminal_event(ctx.DRIVE_ROOT, event, result or {}))
     except Exception:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
 

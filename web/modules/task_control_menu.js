@@ -470,7 +470,14 @@ export async function resumeTaskAction(taskId, { resume = resumeTask, toast = sh
         announceMembershipGap(ack.membership_gaps, 'resume', toast);  // read from the Pause's current record
     } catch (exc) {
         // Handled here, never rethrown: the menu callback is fire-and-forget.
-        toast(resumeRefusalWords(exc), 'error');
+        // A marked 503 is the supervisor's own refusal of this attempt (#3891): said in its words, as a 409.
+        // An unmarked 503, another 5xx or a lost answer proves neither refusal nor cause: an answer may have
+        // arrived without settling the outcome, so it stays unknown — never a refusal, never retried.
+        const status = Number(exc?.status);
+        const refused = (status >= 400 && status < 500) || (status === 503 && exc?.body?.resume_refused === true);
+        toast(refused ? resumeRefusalWords(exc)
+            : tx('The Resume outcome is unknown; read the task.'),
+            refused ? 'error' : 'muted');
     } finally {
         release();
         resumeReads.add(id);

@@ -637,6 +637,72 @@ def test_from_inside_a_leaving_batch_only_its_viewing_image_leaves_and_a_resume_
         assert (row in renewal_seed(rows)[0]) is not leaves and 'view_image' in units_since_note(rows, None)
 
 
+def test_floor_placeholder_rows_leave_with_their_batch_and_an_older_owner_instruction_survives(tmp_path):
+    """#4472: actually fit both owner instructions by removing only the old view-image batch and its floor rows."""
+    from ouroboros.context_images import evict_stale_image_blocks
+    from ouroboros.context_renewal import _cut_units, renewal_seed, renewal_view
+    from ouroboros.loop_messages import _append_or_merge_user_content
+
+    price = estimate_context_prompt_tokens
+    for reader_available in (True, False):
+        head, original = _viewing_batch('Preserve the earlier constraint: compare only the first table.', (
+            ('v1', 'view_image', {'path': 'one.png'}), ('v2', 'view_image', {'path': 'two.png'}),
+            ('c', 'run_command', {'cmd': ['example-report-counter']})))
+        older = head[2]
+        newer = bound_host_row('owner_words', 'Now check that the caption is readable too.')
+        image = original['content'][-1]
+
+        def blocks(names):
+            return [block for name in names for block in (
+                {'type': 'text', 'text': f'[image: {name}]'},
+                {**image, '_caption': f'[image: {name}]', '_source_path': f'/original/{name}'})]
+
+        rows = list(head)
+        _append_or_merge_user_content(rows, blocks(('one.png', 'two.png', 'shot.png')))
+        batch_row = rows[-1]
+        rows += [_recorded(ident, 'Attached.') for ident in ('v1', 'v2', 'v')]
+        rows.append(_recorded('c', 'Counts for ordinary report rows. ' * 100))  # a batch large enough to buy its index
+        rows += [{'role': 'assistant', 'content': 'I read the table.'}, newer,
+                 {'role': 'assistant', 'content': 'I will check the caption.'}]
+        _append_or_merge_user_content(rows, blocks(('outside-a.png', 'outside-b.png')))
+        independent_image = rows[-1]
+        independent_text = {'role': 'user', 'content': 'Separate note, outside the tool batch.'}
+        rows.append(independent_text)
+        assert evict_stale_image_blocks(rows, owner_mode='nano', reader_available=reader_available)
+        assert sum(bool(block.get('_evicted_image')) for block in batch_row['content']) == 3
+        assert sum(block['type'] == 'image_url' for block in independent_image['content']) == 2
+        assert (rows.index(older),) in _cut_units(rows)[0], 'the old instruction is actually eligible to be cut'
+
+        altered = copy.deepcopy(batch_row)
+        altered['content'][-1]['text'] += ' altered'
+        mixed = copy.deepcopy(batch_row)
+        mixed['content'].append({'type': 'text', 'text': 'Independent note in this row.'})
+        for changed in (altered, mixed):
+            control = [changed if row is batch_row else row for row in rows]
+            assert changed in renewal_seed(control)[0]
+
+        # Price the envelope for the known admissible projection, not for the unit whose removal is under test.
+        reference, _ = renewal_view([row for row in rows if row is not batch_row], observation=None,
+                                   drive_root=tmp_path, task_id='reference', measure=price)
+        usable = price(reference) + 16
+        equiv = [altered if row is batch_row else row for row in rows]
+        negative, _ = renewal_view(equiv, observation=None, drive_root=tmp_path, task_id='control', measure=price)
+        seed, left = renewal_seed(rows, usable_input=usable)
+        assert batch_row not in seed, (left, batch_row)
+        projected, record = renewal_view(rows, observation=None, drive_root=tmp_path,
+                                         task_id=f'floor-{reader_available}', measure=price, usable_input=usable)
+        assert record and price(projected) <= usable < min(price(rows), price(negative)), (
+            price(projected), usable, price(rows), price(negative), left)
+        ctx = SimpleNamespace(messages=rows, accumulated_usage={'_context_refusal_round': 1,
+            '_context_capacity_total_tokens': usable, '_context_response_reserve_tokens': 0}, drive_root=tmp_path,
+            drive_logs=tmp_path / 'logs', task_id=f'floor-{reader_available}', round_idx=1, event_queue=None,
+            tool_schemas=[])
+        assert renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(messages=rows)))
+        assert price(rows) <= usable, (price(rows), usable)
+        assert all(row in rows for row in (older, newer, independent_text, independent_image))
+        assert batch_row not in rows
+
+
 def test_an_obsolete_mark_row_pays_before_the_owners_words_and_the_producer_sends_nothing_more(tmp_path):
     """Another work makes a mark and later releases it: the creation row states nothing the release row does not state
     anew, so the mark producer would not send it again (``mark_anchors.superseded_change_rows``); it is a superseded

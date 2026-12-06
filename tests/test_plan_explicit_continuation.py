@@ -34,6 +34,7 @@ harness, fake_route = _harness, _fake_route
 RESUMABLE = {"cause": "vendor_limit", "carriers": ["native"], "resetsAt": None, "session": None,
              "workspace": {"kind": "none", "root": None}}
 OFFER = "Continuable stopped participants (plan_task(continue_seats=[{seat_id, operation_id}])): "
+UNAVAILABLE = "Reviewer continuation unavailable: "
 
 
 @pytest.fixture
@@ -108,7 +109,7 @@ def _offered(h, ctx):
     """The reply hook writes the participant first, its ledger seat next: only then does the read offer it."""
     stopped = _settled(h, "failed")
     text = _eventually(lambda: _call(ctx)[0], lambda read: OFFER in read, "the read offering the stopped participant")
-    return stopped, json.loads(text.split(OFFER)[1])
+    return stopped, json.loads(text.split(OFFER)[1].splitlines()[0])
 
 
 def _hold_the_stopped_worker(monkeypatch):
@@ -493,6 +494,285 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     assert len(h.engine.turns) == 2
 
 
+@pytest.mark.parametrize("missing", ["expired", "unreadable"])
+def test_a_refused_plan_choice_keeps_the_unselected_participants_offer(plan_session, monkeypatch, missing):
+    from dataclasses import replace
+
+    from ouroboros import delegate_custody_current, delegate_invocation, review_continuation, store
+    from ouroboros.tools.plan_ask import continue_participants
+
+    h = plan_session
+    ctx = h.make_ctx()
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+    h.engine.fates["run-2"] = "stop"
+    _write(ctx, ask=["s2", "s3"])
+
+    def read():
+        return plan_record.load_plan_record(h.drive, "task-1")
+
+    def offered():
+        text, _ = _call(ctx)
+        return json.loads(text.split(OFFER)[1].splitlines()[0]) if OFFER in text else []
+
+    offers = _eventually(offered, lambda rows: len(rows) == 2, "both stopped plan seats offered")
+    selected = next(row for row in offers if row["seat_id"] == "s2")
+    unselected = next(row for row in offers if row["seat_id"] == "s3")
+    before, posts = read(), list(h.engine.turns)
+    if missing == "expired":
+        window = review_continuation._window_end
+        monkeypatch.setattr(review_continuation, "_window_end", lambda custody, invocation: (
+            "2000-01-01T00:00:00+00:00" if invocation.get("run_id") == selected["run_id"] else window(custody, invocation)))
+    else:
+        token = delegate_custody_current.run(h.drive, selected["run_id"]).invocation_id
+        lookup = delegate_invocation.invocation_record
+
+        def read_start(root, invocation, **kw):
+            if invocation == token:
+                raise store.StoreBusy("/private/start-fixture")
+            return lookup(root, invocation, **kw)
+
+        monkeypatch.setattr(delegate_invocation, "invocation_record", read_start)
+
+    text, result = _call(ctx)
+    assert result.status == "ok" and "operation_outcome" not in result.meta
+    assert json.loads(text.split(OFFER)[1].splitlines()[0]) == [unselected]
+    [gap] = json.loads(text.split(UNAVAILABLE)[1])
+    reason = "window_spent" if missing == "expired" else "start_unreadable"
+    assert (gap["ask_id"], gap["seat_id"], gap["operation_id"], gap["reason"]) == (
+        selected["ask_id"], "s2", selected["operation_id"], reason)
+    assert "/private/start-fixture" not in text
+    with pytest.raises(review_continuation.ContinuationRefused) as raised:
+        continue_participants(ctx, before, [{k: selected[k] for k in ("seat_id", "operation_id")}],
+                              state_root=h.drive, task_id="task-1")
+    assert raised.value.reason == reason
+    assert raised.value.offers == [{k: v for k, v in unselected.items() if k != "ask_id"}]
+    assert read() == before and h.engine.turns == posts
+
+
+@pytest.mark.parametrize("fate", ["unknown", "terminal_wins", "definitely_refused", "start_confirmed",
+                                   "queued_without_run_id", "typed_definite_refusal", "control_interrupt"])
+def test_a_lost_plan_continuation_return_names_its_operation_without_a_second_send(plan_session, monkeypatch, fate):
+    from ouroboros import delegate_custody, review_substrate
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+    from ouroboros.tools import plan_ask
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    ask, _ = _participant(h)
+    chosen = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+
+    def lost_after_send(request, *, slots, **_kw):
+        # The exact recorded turn reaches the fake engine, without its acknowledgement reaching the host.
+        [slot] = slots
+        assert request.reconciliation_identity["plan_ask_id"] == ask["ask_id"]
+        pending = _participant(h)[1]
+        [decision] = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"]
+        assert pending["operation_id"] == decision["operation_id"] and slot.slot_id == "s2"
+        start = delegate_custody.invocation_record(h.drive, decision["invocation_id"])
+        assert start["state"] == "pending"
+        if fate == "control_interrupt":
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+            raise PhysicalDispatchInterrupted("owner control")
+        if fate in {"definitely_refused", "typed_definite_refusal"}:
+            assert delegate_custody.emit(h.drive, delegate_custody.START_FAILED, {
+                "run_id": "", "invocation_id": decision["invocation_id"], "task_id": "task-1", "reason": "fixture_refused",
+                "definite": True, "surface": "plan_review", "slot_id": "s2"})
+        else:
+            response = FakeGateway.start_thread_turn(None, decision["thread_id"], start["request"], idempotency_key=decision["invocation_id"])
+            if fate == "start_confirmed":
+                assert delegate_custody.emit(h.drive, delegate_custody.STARTED, {
+                    "run_id": response["runId"], "invocation_id": decision["invocation_id"], "task_id": "task-1",
+                    "root_task_id": "task-1", "surface": "plan_review", "slot_id": "s2", "operation_id": decision["operation_id"]})
+        if fate in {"queued_without_run_id", "typed_definite_refusal"}:
+            from ouroboros.review_execution import ReviewRouteUnavailable
+
+            raise ReviewRouteUnavailable("lost return /private/review-fixture", code=fate)
+        raise OSError("lost return /private/review-fixture")
+
+    run_review_request = review_substrate.run_review_request
+    monkeypatch.setattr(review_substrate, "run_review_request", lost_after_send)
+    if fate == "control_interrupt":
+        from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+        with pytest.raises(PhysicalDispatchInterrupted):
+            _call(ctx, continue_seats=chosen)
+        participant = _participant(h)[1]
+        assert participant["status"] == "pending" and not participant.get("continuation_return_lost")
+        assert len(h.engine.turns) == 1
+        return
+    if fate == "terminal_wins":
+        settle = plan_ask.settle_ledger_seat
+
+        def reply_first(root, task_id, record_id, seat_id, facts, **kw):
+            if facts.get("continuation_return_lost"):
+                # Same operation finishes after the unknown plan row, before the ledger's pending echo takes its lock.
+                plan_ask.record_reply(ctx, state_root=root, task_id=task_id, ask_id=ask["ask_id"], seat_id=seat_id, row={
+                    "slot_id": seat_id, "operation_id": facts["operation_id"], "operation_state": "settled",
+                    "model": "fake-review=fake-small", "text": CLEAN, "delegated_run_id": "run-2"})
+            return settle(root, task_id, record_id, seat_id, facts, **kw)
+
+        monkeypatch.setattr(plan_ask, "settle_ledger_seat", reply_first)
+
+    unknown = fate in {"unknown", "queued_without_run_id"}
+    refused = fate in {"definitely_refused", "typed_definite_refusal"}
+    posts = 1 if refused else 2
+    for _ in range(2):  # exact repeated choice; never another POST even if its caller lost the response
+        text, result = _call(ctx, continue_seats=chosen)
+        assert result.status == "ok" and result.meta["plan_ask_id"] == ask["ask_id"], text
+        outcome = "unknown" if unknown else "completed"
+        assert result.meta["operation_outcome"] == outcome
+        trace = _typed_result_metadata("plan_task", text, False, result)
+        assert _prior_tool_allows_quota_continue({"tool": "plan_task", **trace}) is not unknown
+        assert "/private/review-fixture" not in text and len(h.engine.turns) == posts
+        assert (("Continuation outcome unknown in ask " + ask["ask_id"]) in text) is unknown
+        assert ("Continued in ask" in text) is (fate in {"terminal_wins", "start_confirmed"})
+        assert ("No reviewer started in ask" in text) is refused
+        if unknown:
+            assert OFFER not in _call(ctx)[0]
+            assert len(h.engine.turns) == posts
+        assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+
+    participant, seat = _participant(h)[1], load_record(h.drive, ask["record_id"])["rows"][0]
+    (decision,) = seat["continuations"]
+    assert participant["operation_id"] == seat["operation_id"] == decision["operation_id"] != stopped["operation_id"]
+    if posts == 2:
+        assert h.engine.turns[1][2] == decision["invocation_id"]
+    assert (participant["status"], seat["status"], seat["operation_state"]) == {
+        "unknown": ("pending", "pending", "custody_lost"), "terminal_wins": ("answered", "responded", "settled"),
+        "definitely_refused": ("not_dispatched", "not_dispatched", "not_dispatched"),
+        "start_confirmed": ("pending", "pending", "in_flight"),
+        "queued_without_run_id": ("pending", "pending", "custody_lost"),
+        "typed_definite_refusal": ("not_dispatched", "not_dispatched", "not_dispatched"),
+    }[fate]
+
+    if refused:
+        # A definite refusal made no run, so a new choice (not the old replay) can continue the original stop.
+        read, _ = _call(ctx)
+        [offered] = json.loads(read.split(OFFER)[1].splitlines()[0])
+        assert (offered["seat_id"], offered["operation_id"], offered["ask_id"]) == ("s2", decision["operation_id"], ask["ask_id"])
+        assert (offered["run_id"], offered["continues_run"], offered["engine_stop"]["cause"]) == ("", "run-1", "vendor_limit")
+        assert len(h.engine.turns) == 1  # the passive offer did not send the refused turn
+
+        monkeypatch.setattr(review_substrate, "run_review_request", run_review_request)
+        new_choice = [{k: offered[k] for k in ("seat_id", "operation_id")}]
+        text, result = _call(ctx, continue_seats=new_choice)
+        assert result.status == "ok" and result.meta["plan_ask_id"] == ask["ask_id"], text
+        answered = _settled(h, "answered")
+        current = _eventually(lambda: load_record(h.drive, ask["record_id"])["rows"][0],
+                              lambda row: row["status"] == "responded", "the new choice's ledger reply")
+        refused_decision, new_decision = current["continuations"]
+        assert refused_decision == decision and new_decision["supersedes"] == decision["operation_id"]
+        assert new_decision["operation_id"] == answered["operation_id"] != decision["operation_id"]
+        assert new_decision["continues_run"] == "run-1" and new_decision["origin_invocation_id"] == decision["origin_invocation_id"]
+        (first_thread, _first, first_key), (thread, body, key) = h.engine.turns
+        assert thread == first_thread == "thread-1" and "continueFrom" not in body
+        assert key == new_decision["invocation_id"] and key not in {decision["invocation_id"], first_key}
+        assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+        _call(ctx, continue_seats=new_choice)
+        assert len(h.engine.turns) == 2  # even the new choice is exact-replay only once recorded
+
+
+def _trace_row(text, result):
+    """The saved trace row of a plan_task call, as the loop types it."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+
+    return {"tool": "plan_task", "result": text,
+            **_typed_result_metadata("plan_task", text, result.status == "error", result)}
+
+
+def _quota_continues(rows, at=None):
+    """Manual Continue over this saved trace when the last request was provably unstarted for quota."""
+    from ouroboros.task_finalization import _terminal_resource_observation
+
+    usage = {"terminal_origin": "host_notice", "_quota_round": {"attempt": 1, "round": 4, "attempt_ids": ["send-4"]},
+             "resource_refusal": {"reason": "subscription_window_exhausted", "transport_reason": "quota",
+                                  "temporary": True, "physical_attempt_id": "send-4", "round": 4}}
+    return "unstarted_request" in _terminal_resource_observation(
+        usage, "resource_refusal_no_resend", {"tool_calls": rows}, 1, at)
+
+
+def test_released_plan_continuation_does_not_claim_a_start_until_receipted(plan_session, monkeypatch):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+    h = plan_session
+    ctx = h.make_ctx()
+    rows = [_trace_row(*_write(ctx, ask=["s2"]))]
+    stopped, _ = _offered(h, ctx)
+    choice = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    record = (h.drive, "task-1")
+    entered, release = threading.Event(), threading.Event()
+    start = FakeGateway.start_thread_turn
+
+    def wait_for_reply(self, thread, request, *, idempotency_key):
+        entered.set()
+        assert release.wait(30)
+        return start(self, thread, request, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", wait_for_reply)
+    try:
+        for _ in range(2):  # the second call joins the first physical dispatch
+            text, result = _call(ctx, continue_seats=choice)
+            assert entered.wait(30)
+            assert result.meta["operation_outcome"] == "unknown", text
+            assert "Awaiting dispatch confirmation" in text and "Continued in ask" not in text, text
+            trace = _typed_result_metadata("plan_task", text, False, result)
+            assert not _prior_tool_allows_quota_continue({"tool": "plan_task", **trace})
+            rows.append(_trace_row(text, result))
+            read, read_result = _call(ctx)
+            assert "dispatch not confirmed" in read and OFFER not in read and len(h.engine.turns) == 1, read
+            rows.append(_trace_row(read, read_result))
+        # the stopped operation settled; its successor awaits receipt
+        assert _quota_continues([]) and not _quota_continues(rows, record)
+    finally:
+        release.set()
+    _settled(h, "answered")
+    # The reply arrived on its own: no repeated continue_seats, nothing posted again, and that ask's record proves it.
+    assert len(h.engine.turns) == 2 and _quota_continues(rows, record) and not _quota_continues(rows)
+    ask = plan_record.load_plan_record(h.drive, "task-1")["asks"][0]
+    assert {(r["tool_result_meta"]["plan_ask_id"], r["tool_result_meta"]["plan_ask_record"]) for r in [rows[0], *rows[1::2]]} == {
+        (ask["ask_id"], ask["record_id"])}  # the ask and each continuation name that ask; a read names none
+    assert all("plan_ask_id" not in r["tool_result_meta"] for r in rows[2::2])
+    reused = [{**r, "tool_result_meta": {**r["tool_result_meta"], "plan_ask_record": "rl-other"}}
+              if "plan_ask_record" in r["tool_result_meta"] else r for r in rows]
+    assert not _quota_continues(reused, record)  # the same ask number under another record id proves nothing
+    text, result = _call(ctx, continue_seats=choice)
+    assert result.meta["operation_outcome"] == "completed" and "Continued in ask" in text, text
+    assert len(h.engine.turns) == 2
+
+
+def test_queued_plan_continuation_without_a_run_id_is_lookup_only(plan_session, monkeypatch):
+    from ouroboros import delegate_custody
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    choice = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+
+    def queued(self, thread, request, *, idempotency_key):
+        h.engine.turns.append((thread, dict(request), idempotency_key))
+        return {"state": "queued"}  # provider did not return a run ID or an accepted-invocation lookup
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", queued)
+    text, result = _call(ctx, continue_seats=choice)
+    assert result.meta["operation_outcome"] == "unknown", text
+    lost = _eventually(lambda: _participant(h)[1], lambda p: p.get("unresolved"), "loss of the queued turn receipt")
+    assert lost["operation_id"] != stopped["operation_id"]
+    assert len(h.engine.turns) == 2
+    token = h.engine.turns[-1][2]
+    assert delegate_custody.invocation_record(h.drive, token)["handoff"] == HANDOFF_ENTERED
+    for _ in range(2):
+        assert OFFER not in _call(ctx)[0]  # passive collection never makes a new offer or POST
+        text, result = _call(ctx, continue_seats=choice)
+        assert result.meta["operation_outcome"] == "unknown" and len(h.engine.turns) == 2, text
+
+
 def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_a_choice_decides_nothing(plan_session, monkeypatch):
     """Between the participant's write and its ledger seat's, the read offers nothing and naming the operation is
     refused at $0: an offer always means the seat's stop is recorded. Once it is, the same choice continues."""
@@ -599,7 +879,8 @@ def test_the_owners_pause_ends_a_choice_waiting_on_a_publishing_worker_at_zero_a
 
 def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_after_its_window(plan_session, monkeypatch):
     """START recorded, participant never reopened, so nothing went out. Past the original window the repeat sends no
-    turn, settles the seat unsent and says so; the reply it would promise can never arrive."""
+    turn, settles the seat unsent and says so; the reply it would promise can never arrive. The unsent refusal names
+    its ask, so a quota Continue reads that ask's record at the finish: neither the refusal nor its repeat holds it."""
     from ouroboros import deadline_utils, delegate_custody
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.review_continuation import WINDOW_SPENT
@@ -614,16 +895,22 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     monkeypatch.setattr(plan_record, "reopen_participant", lambda *_a, **_k: (_ for _ in ()).throw(
         OSError("process ended before the reopen")))
     text, result = _call(ctx, continue_seats=chosen)
+    rows, record = [_trace_row(text, result)], (h.drive, "task-1")
     monkeypatch.setattr(plan_record, "reopen_participant", reopen)
     ask, participant = _participant(h)
     decision = load_record(h.drive, ask["record_id"])["rows"][0]["continuations"][0]
     assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text, text
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"]) and len(h.engine.turns) == 1
     assert participant["operation_id"] == stopped["operation_id"] and decision["window_end"]
+    assert {key: result.meta.get(key) for key in ("plan_ask_id", "plan_ask_record", "operation_outcome")} == {
+        "plan_ask_id": ask["ask_id"], "plan_ask_record": ask["record_id"], "operation_outcome": "unknown"}
+    assert _quota_continues(rows, record) and not _quota_continues(rows)  # only that ask's record proves it
 
     later = parse_deadline_ts(decision["window_end"]) + timedelta(seconds=5)
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: later)
     text, result = _call(ctx, continue_seats=chosen)
+    rows.append(_trace_row(text, result))
+    assert _quota_continues(rows[1:], record) and _quota_continues(rows, record), rows
     seat = load_record(h.drive, ask["record_id"])["rows"][0]
     assert len(h.engine.turns) == 1, h.engine.turns[1:]
     assert (seat["status"], seat["failure_code"]) == ("not_dispatched", WINDOW_SPENT), seat
@@ -632,6 +919,30 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     assert (now["operation_id"], now["status"], now["failure_code"]) == (decision["operation_id"], "not_dispatched", WINDOW_SPENT)
     assert now["prior_operations"][-1]["operation_id"] == stopped["operation_id"] and not now.get("pending_invocation_id")
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"])["state"] == "failed_definite"
+
+
+def test_a_plan_choice_whose_reopen_landed_before_the_call_failed_keeps_quota_continue_closed(plan_session, monkeypatch):
+    """The reopen lands, then the call fails: the refusal is the same unsent one, but its participant now carries the
+    successor toward a send. That ask's record shows it awaiting dispatch, so the refusal opens no quota Continue (a
+    choice of several seats can fail after carrying any of them)."""
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, _offers = _offered(h, ctx)
+    reopen = plan_record.reopen_participant
+
+    def landed_then_failed(*args, **kwargs):
+        reopen(*args, **kwargs)
+        raise OSError("process ended after the reopen")
+
+    monkeypatch.setattr(plan_record, "reopen_participant", landed_then_failed)
+    text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
+    monkeypatch.setattr(plan_record, "reopen_participant", reopen)
+    carried = _participant(h)[1]
+    assert result.code == "TOOL_ERROR" and "PLAN_CONTINUATION_UNSENT" in text and len(h.engine.turns) == 1, text
+    assert carried["operation_id"] != stopped["operation_id"] and plan_record.awaits_dispatch(carried), carried
+    assert result.meta["operation_outcome"] == "unknown"
+    assert not _quota_continues([_trace_row(text, result)], (h.drive, "task-1"))
 
 
 def test_a_plan_choice_at_a_reached_budget_fence_sends_no_turn_and_with_room_it_continues(plan_session, monkeypatch):

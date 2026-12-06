@@ -578,12 +578,14 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
 def _handle_budget_resume_child(evt: Dict[str, Any], ctx: Any) -> None:
     """A root selects a descendant, an intermediate parent its direct child. Resume checks its current grant."""
     from ouroboros.owner_mailbox import write_task_message
+    from ouroboros.work_stop import keep_child_resume_outcome
     from supervisor.queue_timeouts import _task_drive_for_task
     from supervisor.queue import _queue_lock
     from supervisor.queue_transitions import resume_budget_paused_task
 
     task_id = str(evt.get("task_id") or "").strip()
     requester = str(evt.get("requested_by") or "").strip()
+    request_id = str(evt.get("request_id") or "")
     with _queue_lock:
         target = next((row for row in ctx.PENDING if str(row.get("id") or "") == task_id), None)
         target = target or (getattr(ctx, "RUNNING", {}).get(task_id) or {}).get("task")
@@ -592,21 +594,37 @@ def _handle_budget_resume_child(evt: Dict[str, Any], ctx: Any) -> None:
             target is not None and requester
             and requester in (str(target.get("parent_task_id") or ""), str(target.get("root_task_id") or ""))
         )
+    root = pathlib.Path(parent.get("budget_drive_root") or ctx.DRIVE_ROOT)
+    answer_offered = False
+
+    def record_answer(outcome: dict) -> None:
+        nonlocal answer_offered
+        keep_child_resume_outcome(root, requester, task_id, request_id, outcome)
+        answer_offered = True
+
     if not lineage_ok:
         outcome: Dict[str, Any] = {"ok": False, "error": "not_a_budget_paused_descendant"}
+        record_answer(outcome)
     else:
         # A MODEL-issued selection: the grant additionally requires the live
         # owner-derived Resume grant of the target's own root (never lineage alone).
         from ouroboros.control_actor import accepting_unknown, mind_control
         reason = str(evt.get("reason") or "")
         named = evt.get("accept_unknown")
-        with mind_control(requester, reason), accepting_unknown(named if isinstance(named, list) else (), reason):
-            outcome = resume_budget_paused_task(task_id, selected_by=requester)
+        try:
+            with mind_control(requester, reason), accepting_unknown(named if isinstance(named, list) else (), reason):
+                outcome = resume_budget_paused_task(task_id, selected_by=requester, request_id=request_id,
+                                                    record_child_answer=record_answer)
+        except Exception:
+            if not answer_offered:
+                record_answer({"error": "resume_outcome_unknown"})
+            raise
     event = {
         "ts": evt.get("ts", utc_now_iso()),
         "type": "budget_resume_child_outcome",
         "task_id": task_id,
         "requested_by": requester,
+        **({"request_id": request_id} if request_id else {}),
         "reason": str(evt.get("reason") or "")[:500],
         **{key: value for key, value in outcome.items() if key != "task_id"},
     }

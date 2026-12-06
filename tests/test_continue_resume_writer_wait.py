@@ -491,7 +491,7 @@ def test_a_refused_resume_leaves_nothing_a_crash_can_restore_and_start(tmp_path,
         patched.setattr(queue_module, "publish_queue_snapshot", lambda **k: published.append(k) or real_publish(**k))
         _decision_unreadable(patched)
         status, refusal = _http(api_task_resume, successor)
-    assert status == 409 and refusal["error"] == "grant_not_recorded", refusal
+    assert status == 503 and refusal["error"] == "grant_not_recorded" and refusal["resume_refused"] is True, refusal
     assert _row(workers, successor)["_budget_pause_hold"] == hold
     landed = _on_disk(tmp_path, successor)
 
@@ -566,7 +566,7 @@ def test_a_publication_that_fails_returns_the_stop_and_the_disk_follows(tmp_path
         patched.setattr(queue, "atomic_write_text", write)
         patched.setattr(queue_publication, "_write_alive", certify)
         status, refusal = _http(api_task_resume, successor)
-    assert status == 409 and refusal["error"] == "snapshot_not_persisted", refusal
+    assert status == 503 and refusal["error"] == "snapshot_not_persisted" and refusal["resume_refused"] is True, refusal
     assert _row(workers, successor)["_budget_pause_hold"] == hold
     if fault == "nothing_landed":
         assert _on_disk(tmp_path, successor) == hold, "the old document stands"
@@ -600,7 +600,7 @@ def test_a_crash_before_any_write_lands_after_a_torn_publication_still_starts_no
         patched.setattr(queue, "atomic_write_text", write)
         patched.setattr(queue_publication, "_write_alive", lambda *_a, **_k: False)
         status, refusal = _http(api_task_resume, successor)
-    assert status == 409 and refusal["error"] == "snapshot_not_persisted", refusal
+    assert status == 503 and refusal["error"] == "snapshot_not_persisted" and refusal["resume_refused"] is True, refusal
     assert _on_disk(tmp_path, successor) != hold, "the part that landed is what the disk says"
     _boot_after_crash(tmp_path, monkeypatch, workers, queue)
     _nothing_starts(tmp_path, workers)

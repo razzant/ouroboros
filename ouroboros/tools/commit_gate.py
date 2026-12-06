@@ -953,6 +953,11 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
         bind_panel(ctx, panel)
 
 
+COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "
+                      "commit tool and omit author_disposition. The reviewer continues on its frozen subject in the "
+                      "same paid gate if the reviewed bytes are staged, otherwise read-only.")
+
+
 def _return_commit_feedback(ctx: ToolContext, message: str, started: float, before: dict, after: dict,
                             *, pending: bool = False, reason: str = "author_decision_required", findings: Optional[list] = None,
                             note: str = "") -> dict:
@@ -977,9 +982,11 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.tools.review_collection import shown_field
+    from ouroboros.review_continuation import record_with_continuation_candidates
+    from ouroboros.tools.review_collection import offered_now, shown_field
 
-    state = load_state(pathlib.Path(ctx.drive_root))
+    root = pathlib.Path(ctx.drive_root)
+    state = load_state(root)
     row = state.latest_attempt_for(repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
         task_id=str(getattr(ctx, "task_id", "") or ""), tool_name="commit_reviewed", attempt=ctx._current_review_attempt_number)
     reference = {"surface": "commit", **{key: getattr(row, key) for key in ("repo_key", "task_id", "tool_name", "attempt", "pre_review_fingerprint")},
@@ -1011,17 +1018,15 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                     + left_wave_terms(commit=True) + " " + note)
     if not pending:
         git_mod._unstage_candidate(ctx)
-    from ouroboros.review_continuation import offers_for
-
-    offers = offers_for(ctx, reference.get("review_record_id"))
-    if offers:  # a stopped session seat continues only by the author's explicit choice, in the same wave
-        choice += ("A reviewer in continuable_seats stopped with work its engine can continue: the same commit tool with "
-                   "review_reference and continue_seats (no author_disposition) continues it over its frozen subject. ")
+    record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
+    offers = offered_now(ctx, root, row, record) if record else {}
+    if offers.get("continuable_seats"):
+        choice += COMMIT_SEAT_CHOICE + " "
     seats = _recorded_seat_verdicts(ctx, reference.get("review_record_id"))
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **({"seat_verdicts": seats} if seats else {}),
-            "review_outcome": asdict(row) if row is not None else {}, **({"continuable_seats": offers} if offers else {}),
+            "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
     return {"status": "reviewed", "message": text, "review_reference": reference,

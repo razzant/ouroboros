@@ -27,7 +27,7 @@ from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, batch_member_settlement,
     claim_settlement, elapsed_ms, host_settlement, invocation_fields, new_invocation, persist_dispatch_source,
-    start_log_field, worker_phrase, worker_position,
+    batch_member_not_started, start_log_field, worker_phrase, worker_position,
 )
 from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
@@ -49,7 +49,7 @@ from ouroboros.tools.tool_result import (
     ToolResult,
 )
 from ouroboros.usage_accounting import UsageAccountingError
-from ouroboros.model_wait import ModelWaitInterrupted
+from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
     emit_cognitive_operation_event,
@@ -1168,7 +1168,9 @@ def handle_tool_calls(
     whole, best effort, and no cap is invented.
     """
     initial_count = len(llm_trace.get("tool_calls") or [])
-    results = execute_tool_calls(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
+    results, control = execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
+    if (control := typed_model_control(control)) is not None and not pause_control_kind(control):  # a raw one leaves typed
+        raise control
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
     from ouroboros.loop_nudges import observe_handover_work
@@ -1176,6 +1178,8 @@ def handle_tool_calls(
     observe_handover_work(tools._ctx, llm_trace, batch)
     if substantive_tool_calls(batch):
         tools._ctx._skill_finalization_injected = False
+    if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
+        raise control
     return errors
 
 
@@ -1213,20 +1217,10 @@ def _left_by_control(tools: ToolRegistry, tc: Dict[str, Any], control: BaseExcep
         f"⚠️ TOOL_ERROR ({fn_name}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
 
 
-def execute_tool_calls(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
-                       stateful_executor: StatefulToolExecutor, llm_trace: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Run one batch's effects and return their results; ``process_tool_results`` records them."""
-    results, control = execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
-    if control is not None:
-        raise control
-    return results
-
-
 def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
                        stateful_executor: StatefulToolExecutor, llm_trace: Dict[str, Any],
                        ) -> Tuple[List[Dict[str, Any]], Optional[Exception]]:
-    """``execute_tool_calls`` for a caller that records a batch cut short: one result per call, exact where it
-    finished, beside the exception that ended the batch, which that caller raises after recording them."""
+    """Run a batch: one result per call, exact where it finished, beside the control that cut it short."""
     from ouroboros.openai_chat_dispatch import custom_tool_argument_error, custom_validation_by_call_id
     from ouroboros.loop_delivery import completion_observation
     if not isinstance(getattr(tools._ctx, "_completion_observation", None), dict):
@@ -1316,6 +1310,9 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
             keep_first_receipts([outcomes[i][1] for i in segment if outcomes.get(i, (False,))[0]])
         if raised:  # the legacy pool: what its collector surfaced; a group: the smallest request index raised
             control = surfaced if legacy else outcomes[raised[0]][1]
+            if pause_control_kind(control):  # a sibling's already-observed Stop, typed or raw, wins over a park
+                control = next((exc for _, exc in (outcomes[i] for i in raised) if getattr(exc, "code", "") == ModelWaitInterrupted.code
+                                and getattr(exc, "control_reason", "") in {"cancelled", "panic", "finalize_requested"}), control)
             break
     results: List[Any] = []
     for idx, tc in enumerate(tool_calls):
@@ -1455,7 +1452,8 @@ def process_tool_results(
     from ouroboros.task_pacing import record_tool_activity
 
     for exec_result in results:
-        record_tool_activity(ctx, exec_result)
+        if not batch_member_not_started(exec_result):
+            record_tool_activity(ctx, exec_result)
     from ouroboros.artifacts import task_id_for_artifacts
     from ouroboros.delegation_knowledge_index import with_knowledge_index
 
@@ -1487,14 +1485,8 @@ def process_tool_results(
                     [*review_updates, *dialogue_updates, *image_messages])
     messages[:] = staged
 
-    for exec_result, view in zip(results, views):
-        if ctx is not None:
-            from ouroboros.delegate_output import acknowledge_staged_output_delivery
-
-            acknowledge_staged_output_delivery(ctx, exec_result, view)
+    for exec_result, view, observation in zip(results, views, image_observations):
         fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
-        error_count += bool(is_error)
-
         truncated_result = str(view["result"])
         result_partial = bool(view.get("result_partial"))
         result_source_ref = view.get("result_source_ref") if isinstance(view.get("result_source_ref"), dict) else {}
@@ -1513,6 +1505,12 @@ def process_tool_results(
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(
             'partial_retained' if result_partial and result_source_ref else 'partial_unavailable' if result_partial else 'selected_result'))
+        if batch_member_not_started(exec_result):
+            continue  # the model gets its answer in order; no invocation to acknowledge or count
+        if ctx is not None:
+            from ouroboros.delegate_output import acknowledge_staged_output_delivery
+            acknowledge_staged_output_delivery(ctx, exec_result, view)
+        error_count += bool(is_error)
         acknowledge_inline_result(ctx, typed, view)
         from ouroboros.child_result_handoff import stage_tool_result
         stage_tool_result(ctx, exec_result, view, shown_result, messages)
@@ -1573,6 +1571,7 @@ def process_tool_results(
                                      *([exec_result["delivery_note"]] if exec_result.get("delivery_note") else [])]}
                if "producer_source_ref" in exec_result else {}),
             **late_watch_fields(exec_result, ctx),
+            **({"image_attachment": observation} if observation else {}),
         })
 
     # These resident facts and exact bodies were included before allocation. Append
@@ -1593,8 +1592,5 @@ def process_tool_results(
     # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
     # the transport's adjacency repair to fix an interleaving we created ourselves.
     messages.extend(image_messages)
-    for row, observation in zip(llm_trace["tool_calls"][-len(results):], image_observations):
-        if observation:
-            row["image_attachment"] = observation
 
     return error_count

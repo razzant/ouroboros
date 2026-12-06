@@ -194,8 +194,79 @@ def test_a_degraded_executor_whose_thread_cannot_start_leaves_the_row_admitted_a
     assert _inline_slot() is None and get_direct_activity_registry().get("t-unstarted") is None
 
 
+@pytest.mark.parametrize("chat_id", [1, 93])
+def test_owner_turn_stays_preparing_when_degraded_thread_cannot_start(degraded, monkeypatch, chat_id):
+    from os import getpid
+
+    from supervisor import message_bus, queue
+
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", getpid())
+    monkeypatch.setattr(queue, "QUEUE_PUBLICATION", None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    actions = []
+    monkeypatch.setattr(message_bus.get_bridge(), "send_chat_action", lambda *a, **k: actions.append((a, k)))
+
+    def refuse_start(_carrier):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(inline_carrier.InlineCarrier, "start", refuse_start)
+    meta = worker_chat_lane.handle_chat_direct(chat_id, "hello", task_metadata={"client_message_id": "cm-retry"})
+    assert meta is not None and meta["worker_id"] is None and not meta.get("_unpublished")
+    tid = meta["task"]["id"]
+    assert not degraded.sent, "no terminal failure and no notice of inline execution"
+    assert [(args, facts["activity_id"], facts["phase"]) for args, facts in actions] == [
+        ((chat_id, "typing"), tid, "preparing")]
+    assert not degraded.actor.ran and inline_carrier.inline_vitals()["degraded_total"] == 0
+    [row] = conversation_lane.lane_turn_rows()
+    assert (row["chat_id"], row["client_message_id"], row["phase"], row["carrier"]) == (
+        chat_id, "cm-retry", "preparing", "awaiting")
+
+    spare = _ready_spare()
+    workers.WORKERS[spare.wid] = spare
+    with workers._queue_lock:
+        assert conversation_lane.dispatch_awaiting_turns() == 1
+        assert conversation_lane.dispatch_awaiting_turns() == 0
+    assert spare.in_q.get_nowait()["id"] == tid and spare.in_q.empty()
+    assert conversation_lane.lane_turn_rows()[0]["phase"] == "working"
+
+
 
 # ---- a live call's row is the inline executor's from admission to bind (review F1) ------------------------------
+
+@pytest.mark.parametrize("thread_refused", [True, False])
+def test_live_call_withdrawal_only_answers_not_started_with_thread_refusal(degraded, monkeypatch, thread_refused):
+    from ouroboros import call_peers, live_conversation
+    from supervisor import message_bus
+
+    class Turn:
+        model = "synthetic"
+        spec = SimpleNamespace(call_id="call-unbound")
+
+    closed, actions = [], []
+    monkeypatch.setattr(live_conversation, "LiveConversationTurn", Turn)
+    monkeypatch.setattr(call_peers, "close_hub", lambda call_id, reason, **_: closed.append((call_id, reason)))
+    monkeypatch.setattr(message_bus.get_bridge(), "send_chat_action", lambda *a, **k: actions.append((a, k)))
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("synthetic executor failure")
+
+    if thread_refused:
+        monkeypatch.setattr(inline_carrier.InlineCarrier, "start", refuse)  # real producer types physical nonstart
+    else:
+        monkeypatch.setattr(inline_carrier, "start_inline_turn", refuse)  # no such evidence at this boundary
+
+    worker_chat_lane.handle_chat_direct(1, "hello", task_metadata={"client_message_id": "cm-call"}, realtime_turn=Turn())
+    assert closed == [("call-unbound", "call_start_failed")]
+    assert not degraded.actor.ran and conversation_lane.lane_turn_rows() == []
+    assert inline_carrier.inline_vitals()["inline_executions"] == []
+    [(args, action)] = actions
+    [(_, terminal)] = degraded.sent
+    assert args == (1, "typing") and action["client_message_id"] == "cm-call"
+    assert terminal["task_id"] == action["activity_id"] and terminal["task_id"] not in workers.RUNNING
+    assert (action["phase"], terminal["system_type"]) == (
+        ("preparing", "task_not_started") if thread_refused else ("thinking", "task_error"))
+
 
 def _ready_spare(wid=5):
     spare = workers.Worker(wid, Process(5000 + wid), InputQueue(), lane=LANE_CONVERSATION, busy_task_id=None)
@@ -316,8 +387,8 @@ def test_inline_start_phases_reach_the_admitted_row(degraded, monkeypatch, execu
 
 @pytest.fixture
 def author(degraded, monkeypatch):
-    """The pre-queue Host's Presence author: no queue and no armed pool in this process yet, where
-    ``dispatch_presence_turn`` admits (a server owning its queue refuses typed before its pool arms:
+    """The standalone Host's Presence author: no queue and no armed pool in this process, where
+    ``dispatch_presence_turn`` admits (an embedded Host refuses typed before its pool arms:
     ``tests/test_conversation_lane_presence.py``), so the lane's own dispatch runs the body on the degraded
     executor over ``_UnarmedFrames``. The body is held (the seam under test is the stop); released, it sends
     the one ``presence_turn_settled`` frame ``carry_presence_turn`` sends, which the real handler settles.
@@ -378,7 +449,7 @@ def author(degraded, monkeypatch):
         def dispatch(execution):  # admitted as ``dispatch_presence_turn`` admits a Host turn: never reserved
             with workers._queue_lock, workers._repo_writer_gate_lock:
                 meta = conversation_lane.admit_turn(task, chat_id=1, client_message_id=f"src-{turn_id}",
-                                                    quiet=True, reply_expected=False)
+                                                    quiet=True, reply_expected=False, standalone_host=True)
             conversation_lane.dispatch_admitted_turn(meta)
 
         execution, started = registry.start_or_dispatch(turn_id, identity=f"id-{turn_id}", reserve=lambda: True,
@@ -466,6 +537,7 @@ def test_boot_sweep_spares_a_published_unbound_presence_admission_for_the_new_po
     from ouroboros.presence_runner import PresenceTurnResult
     from supervisor import queue
 
+    monkeypatch.setattr(queue, "INITIALIZED", True)  # these admission rows really publish to the fixture's snapshot
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
     author.original.proc.alive = False
     author.original.busy_task_id = "stale-worker-presence"
@@ -493,7 +565,6 @@ def test_boot_sweep_spares_a_published_unbound_presence_admission_for_the_new_po
             booted.append(True)
             meta = workers.RUNNING[turn_id]
             assert "_unpublished" not in meta and meta["worker_id"] is None
-            queue.INITIALIZED = True
             assert workers.kill_workers(preserve_pending=True, startup=True)
             assert 0 not in workers.WORKERS and author.torn == [42]
             assert "stale-worker-presence" not in workers.RUNNING and "stale-direct" not in workers.RUNNING
@@ -543,7 +614,9 @@ def test_boot_sweep_before_spawn_lets_published_unbound_presence_bind_inline_and
     ``dispatch_admitted_turn`` re-takes Q BEFORE ``spawn_workers()``, the spared row binds one negative Host
     pseudo-slot, the new pool starts beside it, and the turn settles once."""
     from ouroboros import presence_carrier
+    from supervisor import queue
 
+    monkeypatch.setattr(queue, "INITIALIZED", True)
     author.original.proc.alive = False
     turn_id = "t-unbound-inline"
     task = {"id": turn_id, "chat_id": 1, "text": "hello", "metadata": {}, "_presence_turn": True,
@@ -588,8 +661,9 @@ def test_ordinary_stop_and_cancel_custody_still_settle_an_unbound_presence_admis
     from ouroboros import presence_carrier
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.task_results import load_task_result
-    from supervisor import task_lifecycle
+    from supervisor import queue, task_lifecycle
 
+    monkeypatch.setattr(queue, "INITIALIZED", True)
     with workers._queue_lock, workers._repo_writer_gate_lock:
         meta = conversation_lane.admit_turn(
             {"id": "t-unbound-shutdown", "chat_id": 1, "text": "hello", "metadata": {}, "_presence_turn": True,

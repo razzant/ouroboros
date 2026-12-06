@@ -15,7 +15,7 @@ import os
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from ouroboros.runtime_limits import get_promote_confirm_wait_sec
 from ouroboros.tool_capabilities import ROUTING_VERBS
@@ -70,7 +70,7 @@ def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = F
 
 
 def _emit_control_event(ctx: ToolContext, evt: Dict[str, Any]) -> str:
-    """Emit a control event live when possible, preserving legacy fallback."""
+    """Emit live when possible; a child choice with ambiguous delivery is never deferred for resend."""
     def _mark_typed_routing_action() -> None:
         event_type = str(evt.get("type") or "")
         if not any(event_type in events for events in ROUTING_VERBS.values()):
@@ -132,21 +132,166 @@ def _emit_control_event(ctx: ToolContext, evt: Dict[str, Any]) -> str:
             log.debug("Failed to record promote emission", exc_info=True)
 
     event_queue = getattr(ctx, "event_queue", None)
-    if event_queue is not None:
+    if callable(put := getattr(event_queue, "put_nowait", None)):
         try:
-            event_queue.put_nowait(dict(evt))
+            put(dict(evt))
             _mark_typed_routing_action()
             _record_emitted("live")
             return "live"
-        except (AttributeError, queue.Full):
+        except queue.Full:
             pass
         except Exception:
+            if evt.get("type") == "budget_resume_child":
+                return "unconfirmed"  # the call may have reached the supervisor
             log.warning("Live control event emission failed; falling back to pending_events", exc_info=True)
     with _SCHEDULE_EMIT_LOCK:
         ctx.pending_events.append(evt)
     _mark_typed_routing_action()
     _record_emitted("deferred")
     return "deferred"
+
+
+def emit_child_resume(ctx: ToolContext, event: dict) -> tuple[str, str]:
+    """Name one original selection; normal rounds never wait for its answer."""
+    import uuid
+
+    from ouroboros.tools.control import _emit_control_event
+
+    request_id = uuid.uuid4().hex
+    event = {**event, "request_id": request_id}
+    status = _emit_control_event(ctx, event)
+    with _SCHEDULE_EMIT_LOCK:
+        requests = getattr(ctx, "_child_resumes_before_sleep", None)
+        if requests is None:
+            requests = ctx._child_resumes_before_sleep = {}
+        requests[request_id] = (event, status)
+    return request_id, status
+
+
+def drain_pending_events(ctx: ToolContext, submit: Callable[[dict], None]) -> None:
+    """Warm park drains in order; a possibly sent child choice cannot reach the final drain."""
+    while ctx.pending_events:
+        event = ctx.pending_events[0]
+        try:
+            submit(event)
+        except queue.Full:
+            raise  # proven unsent; keep the buffer as before
+        except Exception:
+            if event.get("type") == "budget_resume_child":
+                del ctx.pending_events[0]
+            raise
+        del ctx.pending_events[0]
+
+
+def _submit_deferred_child_resume(ctx: ToolContext, event: dict, *, ending: bool) -> str:
+    """Submit a proven-unsent buffer head at most once; never drain unrelated controls."""
+    with _SCHEDULE_EMIT_LOCK:
+        for index, entry in enumerate(ctx.pending_events):
+            if entry is event:
+                if index and not ending:
+                    return "deferred"  # leave the choice for the ordinary FIFO drain
+                del ctx.pending_events[index]
+                break
+        else:
+            return "unconfirmed"  # another boundary may already have submitted it
+    put = getattr(getattr(ctx, "event_queue", None), "put_nowait", None)
+    if ending or not callable(put):
+        return "not_submitted"
+    try:
+        put(dict(event))
+        return "live"
+    except queue.Full:
+        return "not_submitted"
+    except Exception:
+        return "unconfirmed"
+
+
+def child_resume_sleep_gaps(ctx: ToolContext) -> list[str]:
+    """Before a voluntary cold park only: observe exact answers, not permission or liveness.
+
+    Read the supervisor's answer to each original request. Never replay a
+    possibly submitted request: missing evidence stays unknown. An awake
+    return retains only unresolved requests, in this context, not a checkpoint.
+    """
+    import time
+
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.config import CHILD_RESUME_CONFIRM_WAIT_SEC
+    from ouroboros.store import acquisition_budget
+    from ouroboros.tool_access_paths import canonical_data_root
+    from ouroboros.work_stop import read_child_resume_outcome, retire_child_resume_outcome
+
+    with _SCHEDULE_EMIT_LOCK:
+        tracked = getattr(ctx, "_child_resumes_before_sleep", None)
+        requests = dict(tracked or {})
+    if not requests:
+        return []
+    root = canonical_data_root(ctx)
+    waiter = getattr(ctx, "model_wait_context", None)
+
+    def ending() -> bool:
+        if dispatch_fenced(str(ctx.task_id)):
+            return True
+        try:
+            with acquisition_budget(0):
+                return bool(waiter is not None and (waiter.control_reason(strict_current=True)
+                                                        or waiter.pre_dispatch_pause()))
+        except Exception:
+            return True  # the caller keeps its ordinary control rails; this park need not wait
+
+    pending, retained, gaps = {}, {}, []
+    stopped = ending()
+    for request_id, (event, status) in requests.items():
+        target = event["task_id"]
+        if status == "deferred":
+            status = _submit_deferred_child_resume(ctx, event, ending=stopped)
+        if status == "deferred":
+            retained[request_id] = (event, status)
+            gaps.append(f"selection of {target} ({request_id}) is still queued behind earlier buffered events")
+        elif status in {"not_submitted", "serialization_failed"}:
+            gaps.append(f"selection of {target} ({request_id}) was not submitted")
+        else:
+            pending[request_id] = (event, status)
+
+    deadline = time.monotonic() + CHILD_RESUME_CONFIRM_WAIT_SEC
+    while pending and not stopped and not ending():
+        for request_id, (event, _status) in list(pending.items()):
+            target = event["task_id"]
+            try:
+                with acquisition_budget(0):
+                    record = read_child_resume_outcome(root, str(ctx.task_id), target, request_id)
+            except Exception:
+                continue
+            if not record:
+                continue
+            if record["ok"] is None:
+                gaps.append(f"selection of {target} ({request_id}) is unconfirmed: the Resume transition raised "
+                            "without a known outcome; it was not resent")
+                retained[request_id] = pending.pop(request_id)
+                continue
+            if record["ok"] is False:
+                answer = record.get("answer")
+                code = answer.get("error") if isinstance(answer, dict) else None
+                gaps.append(f"selection of {target} ({request_id}) was not granted: {code or 'reason unavailable'}")
+            try:
+                retire_child_resume_outcome(root, str(ctx.task_id), request_id)
+            except OSError:
+                log.warning("Consumed child Resume answer %s could not be retired", request_id, exc_info=True)
+            del pending[request_id]
+        remaining = deadline - time.monotonic()
+        if not pending or remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+    gaps.extend(f"selection of {event['task_id']} ({request_id}) is unconfirmed and may have been processed; it was not resent"
+                for request_id, (event, _status) in pending.items())
+    retained.update(pending)
+    with _SCHEDULE_EMIT_LOCK:
+        for request_id in requests:
+            if request_id in retained:
+                tracked[request_id] = retained[request_id]
+            else:
+                tracked.pop(request_id, None)
+    return gaps
 
 
 def _promotion_pool_disabled_from_snapshot(ctx: ToolContext) -> str:

@@ -33,6 +33,69 @@ def _read(root, name):
     return json.loads((root / "state" / name).read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("case", ("granted", "question", "new_stop", "wrong_grant", "old_attempt", "revoked",
+                                  "consumed", "wrong_pause", "wrong_generation", "owner_wait_carrier",
+                                  "missing_attempt", "wrong_handoff_attempt"))
+def test_work_list_projects_the_current_resume_not_its_old_pause(published, monkeypatch, case):
+    from ouroboros.peer_roster import independent_roots
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.work_stop import current_stop
+    from supervisor import workers
+
+    root, _now = published
+    monkeypatch.setattr(workers, "PENDING", queue.PENDING)
+    monkeypatch.setattr(workers, "RUNNING", queue.RUNNING)
+    holder = {"id": "x", "root_task_id": "x", "type": "task", "project_id": "p", "title": "Holding work"}
+    queue.RUNNING["x"] = {"task": holder, "worker_id": 0, "started_at": 1.0}
+    handoff = {"pause_id": "saved", "pause_generation": 2, "grant_id": "granted", "grant_generation": 3,
+               "task_attempt": 2}
+    task = {"id": "q", "root_task_id": "q", "type": "task", "project_id": "p", "_attempt": 2,
+            "_budget_pause_resume": handoff}
+    pause = {"state": "resume_granted", "reason": "budget", "rail": "global", "scope": "task", "pause_id": "saved",
+             "pause_generation": 2, "task_attempt": 2, "grant": {"grant_id": "granted", "generation": 3}}
+    facts = {"budget_pause": pause}
+    if case == "question":
+        facts["owner_wait"] = {"state": "waiting", "reason": "quiz", "task_attempt": 2, "quiz_id": "question"}
+    elif case == "new_stop":
+        facts["owner_pause"] = {"state": "paused", "fence_id": "new", "by": {"actor": "owner"}}
+    elif case == "wrong_grant":
+        handoff["grant_id"] = "different"
+    elif case == "old_attempt":
+        task["_attempt"] = 3
+    elif case in {"revoked", "consumed"}:
+        pause["grant"][case + "_at"] = "2026-11-29T00:00:00Z"
+    elif case == "wrong_pause":
+        handoff["pause_id"] = "another"
+    elif case == "wrong_generation":
+        handoff["pause_generation"] = 1
+    elif case == "owner_wait_carrier":
+        task["_owner_wait_resume"] = {"wait_id": "newer"}
+    elif case == "missing_attempt":
+        # An older carrier may omit this redundant stamp; the queued attempt,
+        # stored pause and its live exact grant still identify the same return.
+        handoff.pop("task_attempt")
+    elif case == "wrong_handoff_attempt":
+        handoff["task_attempt"] = 1
+
+    write_task_result(root, "q", "scheduled", **facts)
+    queue.PENDING.append(task)
+    assert queue.persist_queue_snapshot(reason="test")
+    stored_before = load_task_result(root, "q")["budget_pause"]
+    row = next(row for row in independent_roots(root)["roots"] if row["task_id"] == "q")
+    assert load_task_result(root, "q")["budget_pause"] == stored_before
+    assert current_stop({"id": "q", "_budget_pause": pause})["cause"] == "money"
+    if case in {"granted", "question", "missing_attempt"}:
+        assert row["lane_wait"] == {"lane": "project", "task_id": "x", "project_id": "p"}
+        assert not row.get("stop") and row.get("release") != "resume", row
+        assert not any(fact["kind"] == "budget" for fact in row.get("waiting", []))
+        if case == "question":
+            assert row["waiting"][0]["quiz_id"] == "question"
+    elif case == "new_stop":
+        assert row["stop"]["fence_id"] == "new" and row["stop"]["cause"] == "pause"
+    else:
+        assert row["stop"]["cause"] == "money" and row["release"] == "resume"
+
+
 def test_ticks_only_write_liveness_and_derive_durations_on_read(published, monkeypatch):
     root, now = published
     queue.RUNNING["task"] = {"task": {"id": "task", "text": "large task " * 10_000},

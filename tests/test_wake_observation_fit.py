@@ -551,7 +551,7 @@ def test_the_first_request_names_a_moved_conversations_technical_end_whole_or_pr
     assert selected == (task["metadata"]["wake_observation"]["projection_text"] if projected else task["text"])
     line, = (line for line in selected.splitlines() if line.startswith("- Interrupted project work "))
     assert '"Fixture moved work"' in line and ": resource_refusal_no_resend; project room answer unknown; " in line
-    assert ("; place reply outcome not recorded; final words unknown; Continue refused (interruption_cause_unrecorded); "
+    assert ("; place reply outcome not recorded; final words unknown; Continue refused (resource_refusal_continue_unconfirmed); "
             "get_task_result(task_id=") in line
     assert ("t29999" in selected) is not projected
 

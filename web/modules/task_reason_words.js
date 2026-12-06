@@ -77,6 +77,8 @@ export const TASK_CAUSE_PHRASES = {
     delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
     provider_unavailable: "The task could not get a usable model answer, so it could not finish",
+    resource_refusal_no_resend: "Model access did not become available, so the task could not finish.",
+    subscription_window_exhausted: "Model subscription quota ran out before the task could finish.",
     accounting_wait_expired: "Accounting access did not recover within this turn’s wait window",
     delivery_control_degraded: "Ouroboros's final delivery instruction could not be applied, so the answer stands as delivered.",
     authoring_handover_incomplete: "The saved result records an incomplete model handover.",
@@ -121,7 +123,7 @@ export const TASK_CAUSE_PHRASES = {
     finalization_incomplete: "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
     finalization_incomplete_delivered: "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
     terminal_delivery_exhausted: "Sending the final answer was not confirmed after the delivery attempts ran out",
-    terminal_delivery_unknown: "Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.",
+    terminal_delivery_unknown: "Delivery of this final answer is unconfirmed. The result is in task details.",
     // Presentation only; no producer stamps this as a reason code.
     reason_undescribed: "The recorded reason has no description yet.",
 };
@@ -134,11 +136,19 @@ export const DETAIL_ONLY_WARNINGS = ['receipt_absent', 'verification_red_unrecon
 export const UNSTARTED_REASONS = new Set(['subagent_executor_unavailable', 'subagent_workspace_unprepared',
     'subagent_inputs_unprepared', 'delegate_tools_invisible', 'delegate_visibility_unverified']);
 
-// Twin of working_checkpoint.delivered_answer_cause: the model's own final answer, proven delivered before its
-// task's finalization was cut, reads Done with this cause; '' for every other record.
+// Twin of working_checkpoint.delivered_answer_cause; a missing binding preserves old cards, not authority.
 export function deliveredAnswerCause(record, reason = 'finalization_incomplete') {
+    const recovery = record?.finalization_recovery;
     return reason === 'finalization_incomplete' && record?.reason_code === reason && record.terminal_origin === 'model_final'
-        && record.finalization_recovery?.answer === 'delivered' ? 'finalization_incomplete_delivered' : '';
+        && (recovery?.delivery_bound === true || (recovery?.delivery_bound === undefined && recovery?.answer === 'delivered'))
+        ? 'finalization_incomplete_delivered' : '';
+}
+
+// Diagnosis only (twin: task_finalization.resource_refusal_cause); the server separately decides Continue.
+export function resourceRefusalCause(record, reason) {
+    return reason === 'resource_refusal_no_resend' && (record?.card_quota_refusal === true
+        || record?.model_execution?.resource_refusal?.transport_reason === 'quota')
+        ? 'subscription_window_exhausted' : reason;
 }
 
 // Twin of tool_error_words.first_attempt_cause_key: the sentence key the stored actor_first_terminal PROVES about the
@@ -187,6 +197,7 @@ export function firstAttemptClauseKey(reason, execution) {
 
 export function taskReasonPhrase(code) {
     const raw = String(code || '');
+    if (raw === 'terminal_delivery_unknown') return tr('task.delivery.unconfirmed', TASK_CAUSE_PHRASES[raw]);
     // English is the source; an install language reads the sentence by its stable code (i18n.js).
     return TASK_CAUSE_PHRASES[raw] ? tr(`task.cause.${raw}`, TASK_CAUSE_PHRASES[raw]) : raw;
 }

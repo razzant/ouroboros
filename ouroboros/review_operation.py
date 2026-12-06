@@ -1101,6 +1101,49 @@ def _invocation_for_operation(root: Any, slot: Any, operation_id: str, row: dict
     return {**record, "invocation_id": token} if record is not None else None
 
 
+def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface: str, seat_id: str, row: dict,
+                         named: str, run_id: str, decision: dict) -> Tuple[dict, str, str, str, dict]:
+    """An explicit continuation's one reading for its offer and its choice (#4281): ``named``'s own start (the row's
+    one token, else the operation index, else the start bound to ``run_id``, the run the seat's record shows), proven
+    as below, and the run it leads to: ``(start, run, "", "", original)`` or ``(start, "", reason, text, {})``.
+    A recorded choice proven never sent keeps its own target and needs the original start named by that choice."""
+    from ouroboros import delegate_invocation as inv
+    from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens
+    from ouroboros.review_session_custody import review_continuation_descends_from as descends
+
+    tokens, lost, roots = recorded_invocation_tokens(row), "no_stopped_run", {v for v in (
+        root_task_id, str((row.get("recovery_binding") or {}).get("root_task_id") or "")) if v}
+    try:
+        token = next(iter(tokens)) if len(tokens) == 1 else ""
+        found = inv.invocation_record(root, token) if token else inv.operation_record(root, named, seat_id, run_id=run_id)
+        start = {**found, **({"invocation_id": token} if token else {})} if found else {}
+        state, own = str(start.get("state") or ""), str(start.get("run_id") or "")
+        never_sent = bool(decision) and not run_id and (
+            state in ("", "failed_definite") or (state, start.get("handoff")) == ("pending", inv.HANDOFF_UNSENT))
+        expected = {"task_id": task_id, "surface": surface, "slot_id": seat_id, "operation_id": named, "root_task_id": next(iter(roots), task_id)}
+        gap = (f"its start record is incomplete ({start.get('reason') or state})" if state == inv.LEGACY_GAP
+               else "its recorded roots disagree" if len(roots) > 1 else "the start record found belongs to another "
+               "task, seat or operation" if start and invocation_mismatch(start, expected, tokens)
+               else "" if never_sent or (state == "started" and own)
+               else {"": "no start record of it is on file here", "pending": "its start was never bound to a run",
+                             "failed_definite": "its start was refused before any run"}.get(state, "its start names no run"))
+        gap = gap or (f"run {run_id} is not proven to continue its run {own}" if run_id not in ("", own) and not descends(root, run_id, start) else "")
+        origin = str(decision.get("origin_invocation_id") or ("" if never_sent else start.get("invocation_id")) or "")
+        original = {}
+        if not gap and origin:
+            original = start if origin == start.get("invocation_id") else inv.invocation_record(root, origin) or {}
+        body = original.get("request")
+        if not gap and (not isinstance(body, dict) or not isinstance(body.get("prompt"), str) or "continueFrom" in body):
+            lost, gap = "original_request_unavailable", "its original start body is not retained"
+        target = str(decision.get("continues_run") or "") if never_sent else (run_id or own)
+    except (OSError, ValueError, RuntimeError):  # storage diagnostics do not belong in the returned per-seat reason
+        start, lost, gap = {}, "start_unreadable", "its start record cannot be read now"
+    if gap:
+        stopped = f"seat {seat_id} stopped" + (f" in run {run_id}" if run_id else "")
+        return start, "", lost, f"{stopped}, but {gap}: the run it would continue is not established", {}
+    return start, target, "", "", original
+
+
 def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, operation_id: str,
                               *, controller_known: bool = True, usage_ctx: Any = None) -> Tuple[Any, str]:
     """Attach-only reading of a delegated reviewer whose worker is gone.
@@ -1112,7 +1155,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     """
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
-        recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
+        invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
 
     if recorded_binding_conflicts(row.get("recovery_binding"), review_operation_binding(request, slot, operation_id)):
         return _row_actor(slot, operation_id, row, state="custody_lost",
@@ -1131,9 +1174,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
         expected = {"task_id": request.task_id, "surface": request.surface, "slot_id": slot.slot_id,
                     "operation_id": operation_id,
                     "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}
-        tokens = recorded_invocation_tokens(row)
-        if (any(str(record.get(k) or "") != str(value or "") for k, value in expected.items())
-                or (tokens and tokens != {str(record.get("invocation_id") or "")})):
+        if invocation_mismatch(record, expected, recorded_invocation_tokens(row)):
             return _row_actor(slot, operation_id, row, state="custody_lost",
                               reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
     if record is not None and record.get("state") == "started" and record.get("run_id"):

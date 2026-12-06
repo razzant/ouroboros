@@ -475,16 +475,24 @@ def test_the_host_adopts_only_a_refusal_the_child_reported_and_in_its_own_words(
 @pytest.mark.parametrize("reported_failure", [False, True])
 def test_a_refusal_preserves_report_failure_and_keeps_a_non_error_completion_blocked(
         tmp_path, task_ctx, reported_failure):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
     from ouroboros.tools import extension_dispatch
 
+    def typed_call(result):
+        return {"tool": NAME, **_typed_result_metadata(NAME, result.text, result.status != "ok", result)}
+
     report = json.dumps({"ok": not reported_failure, "reason": "stopped", "sent": ["part-1"],
-                         "observed_effect": True, "refused_step": True, "control_reason": "cancelled"})
+                         "observed_effect": True, "refused_step": True, "control_reason": "cancelled",
+                         "operation_outcome": "completed"})
     expected = ("error", "TOOL_REPORTED_FAILURE") if reported_failure else ("blocked", "OWNER_OPERATION_REFUSED")
     warning = "⚠️ SAFETY_WARNING: inspect the returned data before acting."
     with _call(task_ctx) as outcome:
         unlatched = extension_dispatch._extension_completion(report, "", handoff=outcome, ctx=task_ctx)
         assert unlatched.code == ("TOOL_REPORTED_FAILURE" if reported_failure else "OK")
         assert "refused_step" not in unlatched.meta, "producer JSON cannot manufacture a host refusal"
+        assert "operation_outcome" not in unlatched.meta
+        assert _prior_tool_allows_quota_continue(typed_call(unlatched)) is not reported_failure
         assert unlatched.text == report and not unlatched.host_annotations
         assert plugin_api.call_stop_state(SKILL)["reason"] == "operation_already_returned"
         plugin_api.adopt_child_stop(task_ctx, {"reason": "cancelled"})
@@ -502,6 +510,17 @@ def test_a_refusal_preserves_report_failure_and_keeps_a_non_error_completion_blo
     assert result.text == f"{report}\n\n{warning}\n\n{note}"
     assert CANCELLED["note"] in note and "confirms only that refusal" in note
     assert (facade.status, facade.code, facade.producer_text) == (*expected, report)
+    call = typed_call(result)
+    assert result.meta["operation_outcome"] == "unknown" and not _prior_tool_allows_quota_continue(call)
+    call["tool_result_meta"].pop("operation_outcome")  # resume of an older typed trace
+    assert not _prior_tool_allows_quota_continue(call)
+
+    with _call(task_ctx) as outcome:
+        plugin_api.adopt_child_stop(task_ctx, {"reason": "cancelled"})
+        no_entry = extension_dispatch._extension_result("unavailable", "EXTENSION_UNAVAILABLE", "not dispatched")
+        pre_dispatch = extension_dispatch._refused_failure(task_ctx, outcome, no_entry)
+    assert pre_dispatch.meta["refused_step"] and "physical_dispatch" not in pre_dispatch.meta
+    assert "operation_outcome" not in pre_dispatch.meta and _prior_tool_allows_quota_continue(typed_call(pre_dispatch))
 
 
 @pytest.mark.parametrize("status, code, bucket, phrase", [
@@ -525,7 +544,8 @@ def test_failure_and_timeout_remain_unresolved_beside_the_host_refusal(task_ctx,
         plugin_api.adopt_child_stop(task_ctx, {"reason": "cancelled"})
         refused = extension_dispatch._refused_failure(task_ctx, outcome, original)
     assert (refused.status, refused.code) == (status, code)
-    assert dict(refused.meta) == {**original.meta, "refused_step": True, "control_reason": "cancelled"}
+    assert dict(refused.meta) == {**original.meta, "refused_step": True, "control_reason": "cancelled",
+                                  "operation_outcome": "unknown"}
     assert refused.producer_text is None, "a raise or timeout has no producer receipt"
     assert refused.text == f"{failure}\n\n{refused.host_annotations[-1]}"
     assert refused.host_annotations[-1].startswith("⚠️ OWNER_OPERATION_REFUSED: ")

@@ -340,7 +340,8 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     ctx = harness.make_ctx()
     try:
         text, result = _write(ctx, ask="council")
-        assert result.meta["plan_pending_asks"] == 1 and "Still working: s1, s2, s3" in text
+        assert result.meta["plan_pending_asks"] == 1 and "Awaiting dispatch confirmation: s1, s2, s3" in text
+        assert result.meta["operation_outcome"] == "unknown"
         assert [p["status"] for p in _record(harness)["asks"][0]["participants"]] == ["pending"] * 3
         assert _wait_until(lambda: executor.execute_calls == 3)  # every worker reached its send
         assert _mailbox_entries(harness.drive, "task-1") == []

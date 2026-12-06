@@ -652,13 +652,16 @@ class WorkerDeath(BaseException):
     """The worker process dies here: nothing after it runs."""
 
 
-def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, crash=False, turn_script=None):
+def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, crash=False, turn_script=None,
+                  physical_attempt=None):
     """A root promoted from this conversation keeps the speaker carrier: the real loop and pipeline run it.
 
     A response may be a callable of the messages, like a turn's script; ``None`` is a provider that returns nothing.
     ``chat_id`` is the room it was admitted in (``"place"``: the conversation's own room); ``project`` binds it
     there, as admission does. ``pending`` holds the pipeline's events for the supervisor. ``crash``: the worker
-    dies inside the result store, after its answer was owed. ``turn_script`` replaces the source turn's one finish."""
+    dies inside the result store, after its answer was owed. ``turn_script`` replaces the source turn's one finish.
+    ``physical_attempt`` supplies the admitted worker's attempt when exercising the terminal proof; omitted keeps
+    the helper's original unnumbered fixture."""
     import queue
 
     from ouroboros import agent_task_pipeline as pipeline, loop
@@ -683,8 +686,15 @@ def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, cras
                                 timeout_sec=30, safety_policy="skip"))
     task = {"id": root_id, "type": "task", "chat_id": chat_id, "text": "Compile the report", "metadata": metadata,
             "delegation_role": "root", "_skip_post_task_synthesis": True}
+    admission = {}
+    if physical_attempt is not None:
+        from ouroboros.task_status import execution_owner_record
+
+        task["_attempt"] = physical_attempt
+        task["_execution_owner"] = execution_owner_record(room.data, task, "pooled")
+        admission.update(task_attempt=physical_attempt, execution_owner=task["_execution_owner"])
     write_task_result(room.data, root_id, "running", metadata=metadata, delegation_role="root", root_task_id=root_id,
-                      chat_id=chat_id)
+                      chat_id=chat_id, **admission)
     responses, inputs = iter(responses), []
 
     def respond(_llm, messages, *_a, **_kw):
