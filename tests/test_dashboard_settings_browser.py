@@ -24,7 +24,7 @@ import pytest
 
 from tests.settings_browser_helpers import HOME, open_settings
 from tests.test_segmented_layout_browser import _MEASURE as STRIP_MEASURE
-from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
+from tests.test_subscription_setup_browser import PROFILE_FRAME, capture, subscription_ui as subscription_ui
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 
 pytestmark = [pytest.mark.ui_browser]
@@ -800,3 +800,80 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     page.evaluate("document.documentElement.removeAttribute('dir')")
     assert {out for out, _ in ltr} == {True, False}, ltr
     assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)
+
+
+AT_REST = """() => !document.querySelector('[data-leaving]') && document.getAnimations().every((animation) =>
+    animation.playState !== 'running' || animation.effect?.getComputedTiming?.().iterations === Infinity)"""
+
+
+def _held_settings(ui, width, height, document):
+    """The app whose reads of the settings document wait here until `page.release(how)` settles them and every later
+    one ('fail', or 'answer' with `document`)."""
+    ui["settings"].update(STORED)
+    page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 720)
+    held, fate = [], ["hold"]
+
+    def settle(route, how):
+        if how == "fail":
+            route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "refused"}))
+        else:
+            route.fulfill(content_type="application/json", body=json.dumps(document))
+
+    def read(route):
+        if route.request.method != "GET":
+            route.fallback()
+        elif fate[0] == "hold":
+            held.append(route)
+        else:
+            settle(route, fate[0])
+
+    def release(how):
+        fate[0] = how
+        while held:
+            settle(held.pop(0), how)
+
+    page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query, read)
+    page.release = release
+    return page
+
+
+def test_a_card_whose_rows_are_all_left_out_hides_after_a_reconnect_read_as_after_its_own(ui):
+    """Issue #3469: on a managed deployment whose first read failed, the socket reconnects and the Dashboard reads on
+    its `open`: the channel row is left out and its card goes too, as when the tab reads the same document itself (a
+    card with a row shown stays: the node test's other direction, and every other test of this tab)."""
+    managed = {**ui["settings"], **STORED, "_meta": {**ui["settings"]["_meta"], "effects": EFFECTS,
+                                                     "policy_state": {"deployment": {"source": "deployment_policy", "version": 1}}}}
+    page = _held_settings(ui, 1360, 900, managed)
+    sockets = []
+
+    def socket(ws):
+        sockets.append(ws)
+        ws.send(PROFILE_FRAME)  # the serving socket proves the document's profile first
+        ws.send(json.dumps({"type": "heartbeat"}))
+
+    page.route_web_socket("**/ws", socket)
+    # One served SHA: a reconnect keeps the page (ws.js `decide`), where an answer without it reloads.
+    page.route(lambda url: urlparse(url).path == "/api/state", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"supervisor_ready": True, "active_chat_activities": [], "projects": [], "sha": "guard-3469"})))
+    page.release("fail")
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    _nav(page, "dashboard", 1360)
+    page.click('[data-dashboard-tab="updates"]')
+    row = f'#page-dashboard [data-setting-row="{CHANNEL}"]'
+    page.wait_for_function("(row) => document.querySelector(row)?.querySelector('[data-setting-meta]')?.textContent === 'Could not be read'", arg=row)
+    state = f"""() => {{ const node = document.querySelector('{row}'); const card = node.closest('section.ui-card');
+        return [node.hidden, card.hidden, Math.round(card.getBoundingClientRect().height)]; }}"""
+    assert page.evaluate(state)[:2] == [False, False], "the failed read leaves the row saying so in its card"
+    with page.expect_response(lambda response: urlparse(response.url).path == "/api/settings" and response.request.method == "GET"
+                              and response.status == 200) as reread:
+        page.release("answer")
+        count = len(sockets)
+        sockets[-1].close()
+    reread.value.finished()
+    assert len(sockets) > count, "the page opened a new socket"
+    page.wait_for_function(f"() => document.querySelector('{row}').hidden")
+    page.wait_for_function(AT_REST)
+    capture(page, f"3469-card-{page.context.browser.browser_type.name}-after-reconnect")
+    assert page.evaluate(state) == [True, True, 0], ("the reconnect read left the row out and its card stood", page.evaluate(state))
+    page.close()

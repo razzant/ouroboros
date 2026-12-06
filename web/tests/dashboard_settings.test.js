@@ -2445,3 +2445,32 @@ test('a shown Dashboard tab recovers its failed first read on reconnect; first o
     state.dashboardActiveSubtab = 'updates'; await reconnect();
     assert.equal(reads(), failed + 1, 'disposal releases the socket subscription');
 });
+
+test('a card whose rows are all left out takes no room after a reconnect read as after its own; a card with a row shown stays', async (t) => {
+    const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+    const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const listeners = new Set();
+    const ws = { on: (type, fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    const reconnect = async () => { listeners.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+    const dashboard = initDashboard({ state, ws });
+    const host = dashboard.page.querySelector('#dashboard-panel-updates');
+    const original = server.routes.get('/api/settings');
+    server.routes.set('/api/settings', () => response({ error: 'offline' }, 500));
+    const row = rowById('OUROBOROS_UPDATE_CHANNEL');
+    const settings = mountTabSettings(host, 'updates', { state, cards: [{ label: 'Which updates', solo: true }],
+        custom: () => row.control.options.map((option) => `<button data-setting-value="${option.value}">${option.label}</button>`).join('') });
+    await settle();
+    const card = host.querySelector('section');
+    const facts = () => [rowNode(card, 'OUROBOROS_UPDATE_CHANNEL').hidden, card.hidden];
+    assert.deepEqual(facts(), [false, false], 'the first read failed: the row says so and its card stands');
+    // A deployment that updates the installation itself: the reconnect's read leaves the row out, and its card with it.
+    server.routes.set('/api/settings', () => response({ OUROBOROS_UPDATE_CHANNEL: 'stable', _meta: { policy_state: { deployment: { managed: true } } } }));
+    await reconnect();
+    assert.deepEqual(facts(), [true, true], 'the reconnect read hides the card whose every row it left out');
+    // The same document read on an ordinary install: the row returns and its card with it, whichever read brings it.
+    server.routes.set('/api/settings', original);
+    await reconnect();
+    assert.deepEqual(facts(), [false, false], 'a card with a row shown stays');
+    dashboard.destroy(); settings.dispose();
+});

@@ -92,19 +92,18 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
         if (kind === 'caption') setRowMeta(span, text || '');  // the meta line's words: the row says when it has none
         else if (span && span.textContent !== (text || '')) span.textContent = text || '';
     };
+    // A card whose every row is left out (a managed deployment's channel) takes no room, whichever read painted its rows.
+    const fit = () => (cards ? Array.from(host.children) : [host]).forEach((card) => {
+        card.hidden = !Array.from(card.querySelectorAll('[data-setting-row]')).some((node) => !node.hidden);
+    });
     const rows = bindSettingRows(host, { ...ctx, onPaint: (settings, row, node) => {
         if (row.control?.kind === 'custom') onPaint?.(settings);
         const said = settings && words?.(settings)?.[row.id];
         say(node, 'caption', said?.caption);
         say(node, 'value', said?.value);
+        fit();
     } });
-    const paint = () => {
-        rows.paint();
-        // A card whose every row is left out (a managed deployment's channel) takes no room.
-        (cards ? Array.from(host.children) : [host]).forEach((card) => {
-            card.hidden = !Array.from(card.querySelectorAll('[data-setting-row]')).some((node) => !node.hidden);
-        });
-    };
+    const paint = () => { rows.paint(); fit(); };
     const read = async () => {
         const mine = ++reads;
         try { await readSettings(); } catch { /* each row keeps what it showed */ }
