@@ -264,6 +264,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # A place's work (and what it starts): {place_id, place_label?, provider?, actor?: {id?, label?, owner?, bot?}, wakes,
     # labels?, routed?}, by value from its admission's focus (``subagent_messages.place_origin``); absent on other work.
     place_origin: NotRequired[Dict[str, Any]]
+    convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
+    main_message_sent: NotRequired[bool]  # True when this turn delivered an owner-visible message/card to Main
     # Monetary projections are nullable when the physical-attempt ledger cannot be read: ``None`` is distinct from a
     # confirmed $0. The honest names (accounted upper bounds, not settled receipts), the only outbound spellings since
     # ABI 7.0 dropped the ``cost_usd[_with_children]`` aliases; cost_projection.py is the one author.

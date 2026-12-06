@@ -74,6 +74,66 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
+def convertible_to_project(record: Any, *, main_room: bool | None = None, bound: bool = False) -> bool:
+    """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
+
+    True iff ``record`` is an unbound Main root that is not a Place/Presence turn, own-clock/focus
+    wake, or scheduled run, AND positively holds a 1-click naming source matching ``_prepare_conversion``
+    (explicit ``title``, matched ``model_coined_name``, valid ``origin_message_ref``, or API admission).
+    """
+    from collections.abc import Mapping
+
+    if bound or main_room is False or not isinstance(record, Mapping):
+        return False
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    if (str(record.get("delegation_role") or metadata.get("delegation_role") or "").strip().lower() == "subagent"
+            or record.get("parent_task_id") or metadata.get("parent_task_id") or record.get("subagent_task_id")):
+        return False
+    if record.get("project_id") or metadata.get("project_id"):
+        return False
+    chat = record.get("chat_id")
+    if main_room is None and isinstance(chat, int) and not isinstance(chat, bool) and chat <= 0:
+        return False
+    from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+    from ouroboros.projects_registry import PROJECT_NAME_MAX
+    from ouroboros.subagent_messages import place_origin
+    from ouroboros.task_finalization import schedule_report_run
+
+    if (record.get("place_origin") or place_origin(metadata) or place_origin(record)
+            or is_presence_task(record) or is_presence_task({"metadata": metadata})):
+        return False
+    if (is_own_clock_wake(metadata) or is_focus_wake(metadata)
+            or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
+        return False
+    title = record.get("title")
+    if isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX:
+        return True
+    coined = record.get("model_coined_name")
+    if isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name"):
+        return True
+    ref = record.get("origin_message_ref") or metadata.get("origin_message_ref")
+    if owner_message_ref_is_valid(ref):
+        return True
+    if record.get("api_admission") or metadata.get("api_admission"):
+        return True
+    if (metadata.get("work_kind") == "owner"
+            and (record.get("_admission_token") or metadata.get("source") == "api_task")):
+        return True
+    return False
+
+
+def card_role_meta(record: Any, *, main_room: bool | None = None, bound: bool = False) -> dict:
+    """Read-time card facts projected onto history rows and live frames beside ``initiator_meta``."""
+    if not isinstance(record, dict):
+        return {}
+    facts: dict = {"convertible_to_project": convertible_to_project(record, main_room=main_room, bound=bound)}
+    if record.get("main_message_sent") is True:
+        facts["main_message_sent"] = True
+    return facts
+
+
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",
                          origin: dict, basis: dict, running: Any, pending: Any,
                          initiated_by: str = "mind", automatic_name: bool = False,

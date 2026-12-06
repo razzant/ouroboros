@@ -242,6 +242,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
     from ouroboros.history_retention import retention_summary
     from ouroboros.project_dialogue import outcome_phase
     from ouroboros.project_naming import summary_name_word
+    from ouroboros.project_placement import card_role_meta
     from ouroboros.subagent_messages import initiator_meta
     from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
@@ -255,7 +256,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
         "outcome_axes": axes, "_is_direct_chat": bool(result.get("_is_direct_chat")),
         "outcome_phase": phase, "outcome_final": final,
         **({"terminal_delivery": delivery} if delivery else {}),
-        **initiator_meta(result)}  # + the origin label, from the persisted metadata
+        **initiator_meta(result), **card_role_meta(result)}  # + the origin label and card role, from the persisted metadata
     if final:
         ending.update(provider_completion_fields({**result, "outcome_axes": axes, "terminal_delivery": delivery or {}}))
     for key in ("model_execution", "cancel_origin", "review_projection", "review_overrides", "finalization_recovery"):
@@ -305,7 +306,8 @@ def recorded_ending_labels(row: dict) -> dict:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
         labels["place_origin"] = dict(row["place_origin"])
-    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary"):
+    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary",
+                "convertible_to_project", "main_message_sent"):
         if type(row.get(key)) is bool and (key != "named_by_summary" or "wake_summary" in labels):
             labels[key] = row[key]
     return labels

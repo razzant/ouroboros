@@ -471,6 +471,10 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     fields["read_spans"] = finish_stamp(usage)
     if usage.get("owner_message_sent") is True:
         fields["owner_message_sent"] = True
+    if usage.get("main_message_sent") is True:
+        fields["main_message_sent"] = True
+    if usage.get("main_message_sent_latest") is True:
+        fields["main_message_sent_latest"] = True
     if usage.get("terminal_plan_review_open") is True:
         fields["terminal_plan_review_open"] = True
     for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):

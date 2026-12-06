@@ -23,6 +23,7 @@ from ouroboros.dialogue_provenance import presence_provenance_fields
 from ouroboros.llm_claudexor import propagate_model_error
 from ouroboros.observability import without_finalization_timing
 from ouroboros.outcomes import SAFETY_HELD_STATUSES, normalize_outcome_axes
+from ouroboros.project_placement import card_role_meta
 from ouroboros.subagent_messages import initiator_meta
 from ouroboros.synthesis_cost_text import _summary_row_cost_fields
 from ouroboros.tool_call_log import has_refused_step, is_plain_step_refusal
@@ -358,6 +359,7 @@ def _record_task_facts(env: Any, task: Dict[str, Any], usage: Dict[str, Any],
             # The chat block reads its chrome, the addressing fact and the
             # origin label from this row when the task result has been pruned.
             "_is_direct_chat": bool(task.get("_is_direct_chat")), **initiator_meta(task),
+            **card_role_meta({**task, **stored_result}, bound=bool(task.get("project_id"))),
             **({"typed_routing_action": str(usage["typed_routing_action"])} if usage.get("typed_routing_action") else {}),
             "text": "", **task_tool_metrics(llm_trace),
             "rounds": usage.get("rounds"),

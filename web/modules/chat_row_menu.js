@@ -94,8 +94,10 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         const words = [record.titleEl?.textContent, fullText(record.activityEl)].map((text) => String(text || '').trim());
         if (words.some(Boolean)) items.push(['copy', tr('code.copy', 'Copy'),
             () => copyTextWithToast(words.filter(Boolean).join('\n')), true]);
-        const { resumeRunBtn: resume, cancelRunBtn: stop } = record;
+        const { turnProjectBtn: convert, resumeRunBtn: resume, cancelRunBtn: stop } = record;
         const targetNow = cardControlGuard(record, readControls);
+        if (shown(convert)) items.push(['turn-into-project', convert.textContent, () => convert.click(), true,
+            () => shown(convert)]);
         if (shown(resume)) items.push(['resume', tr('task.control.resume', 'Resume'), () => resume.click(), true,
             () => shown(resume) && targetNow(ACTION_RESUME)]);
         if (shown(stop)) {

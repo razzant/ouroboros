@@ -1517,7 +1517,8 @@ def _no_tool_final_answer(
     for key, value in (getattr(tools._ctx, "_completion_selected", None) or {}).items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             limit_ctx.accumulated_usage[key] = value
-    if getattr(tools._ctx, "_owner_message_sent", False): limit_ctx.accumulated_usage["owner_message_sent"] = True
+    for _flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
+        if getattr(tools._ctx, f"_{_flag}", False): limit_ctx.accumulated_usage[_flag] = True
     from ouroboros.swarm_receipt import retain_comparison
     retain_comparison(tools._ctx)
     accept_handover_selection(tools._ctx, llm_trace)

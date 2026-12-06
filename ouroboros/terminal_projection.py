@@ -915,6 +915,23 @@ def rest_deferral(rest: Any, task_id: str, waits: dict) -> None:
         rest.wait(task_id, waits["on"], inputs=("terminal_deliveries",) if waits["on"] == "terminal_delivery" else ())
 
 
+def _main_mirror_already_delivered(stored: dict, done: dict) -> bool:
+    """True when a clean ``done`` root already sent its latest live message to Main and chose
+    ``finish_task(silent=true)`` with no host notice, salvage, or review/outcome caveats."""
+    from ouroboros import project_dialogue as dialogue
+    from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS, terminal_host_notice_text
+
+    if stored.get("wake_silent") is not True or stored.get("main_message_sent_latest") is not True:
+        return False
+    if stored.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS or terminal_host_notice_text(stored):
+        return False
+    if stored.get("finalization_recovery") or stored.get("delegated_runs_unreconciled"):
+        return False
+    if dialogue.outcome_phase(stored, done) != "done":
+        return False
+    return not dialogue._completion_verdict(stored, done)
+
+
 def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | None = None,
                                event: dict | None = None, event_queue: Any = None,
                                prepare: bool = True, waits: dict | None = None) -> str:
@@ -979,7 +996,7 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
             from ouroboros.task_finalization import quiet_finish
 
-            if quiet_finish(stored):
+            if quiet_finish(stored) or _main_mirror_already_delivered(stored, done):
                 disposition = dialogue.MAIN_MIRROR_INELIGIBLE
             else:
                 disposition, _queued = dialogue.project_completion_delivery_outcome(

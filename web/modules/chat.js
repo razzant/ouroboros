@@ -778,7 +778,7 @@ export function createChatInstance({
             if (work) syncCardHeadline(record);
             else if (isPortal(record)) record.titleEl.textContent = cardTitle(record, true);
         }
-        portals.syncConvert(record, isMain && work && !isPortal(record) && !(window.__ouroTaskBindings || {})[record.groupId]);
+        portals.syncConvert(record, work);
     }
 
     function syncCancelRunButton(record) {
@@ -1591,7 +1591,7 @@ export function createChatInstance({
         if (summary.model) record.agentModel = summary.model;
         // Keep the observed initiator.
         if (summary.initiator) record.initiator = summary.initiator;
-        noteOrigin(record, null, summary.placeOrigin);
+        noteOrigin(record, summary, summary.placeOrigin);
         if (summary.continueRequester) record.continueRequester = summary.continueRequester;
 
         // Only task facts own the outcome chip under a hold; failed tools are diagnostics.
@@ -3328,7 +3328,7 @@ export function createChatInstance({
         () => { const current = reading.claim(); reading.stick = false; return current; }, reading.scroll, options);
     const historyReveal = createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records: liveCardRecords,
         present: isInstanceVisible, expand: discloseLiveCard,
-        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin });
+        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: replies.surface });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,

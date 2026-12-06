@@ -17,7 +17,7 @@
  *   hydrate?: (record: Object, wasOpen: boolean) => void, // the card owner decides if shown Details need a read
  * }} owners
  */
-export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, hydrate = () => {}, pin = () => {} }) {
+export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, hydrate = () => {}, pin = () => {}, surface = (node) => node }) {
     // One history read for a navigation (the pager lets a window read in flight finish first): null once
     // the reader has moved on.
     async function read(isCurrent, load, claim = true) {
@@ -31,12 +31,13 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     // row the read named; null when the page holds nothing of it to show.
     function landing(taskId, anchor) {
         const card = records.get(taskId)?.root;
-        if (card?.isConnected) return card;
+        if (card?.isConnected) return surface(card) || card;
         const own = [...feed.querySelectorAll('[data-task-id]')].find((node) => node.dataset.taskId === taskId);
-        if (own) return own;
+        if (own) return surface(own) || own;
         const id = anchor?.history_id;
-        return id ? [...feed.querySelectorAll('[data-history-id], [data-source-history-id]')]
+        const row = id ? [...feed.querySelectorAll('[data-history-id], [data-source-history-id]')]
             .find((node) => node.dataset.historyId === id || node.dataset.sourceHistoryId === id) || null : null;
+        return row ? (surface(row) || row) : null;
     }
 
     // Exact references may name a line in a collapsed child card. Expand through the same card owner
@@ -82,19 +83,20 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const record = records.get(node.dataset.taskId);
             if (node.matches?.('.chat-live-card') && record) disclose(record);
         }
-        // A relay deck owns this row's visibility: its caller opens the deck before positioning/focusing it.
+        // A deck owns this row's visibility (including nested lines inside a tucked card): open it before landing.
         if (!target || target.closest?.('[hidden]')
-                || (target.getClientRects?.().length === 0 && target.dataset.deckTucked !== '1')) return null;
+                || (target.getClientRects?.().length === 0 && !target.closest?.('[data-deck-tucked="1"]'))) return null;
         // Earlier episodes have their own native toggle reader; portals have no Details here.
         for (const [record, wasOpen] of opened) {
             if (!record.episodeDisclosure && record.root?.dataset.portal !== '1') hydrate(record, wasOpen);
         }
-        return target;
+        return surface(target) || target;
     }
 
     return {
         exact,
         pin,
+        canOlder: () => Boolean(pager?.getState?.()?.canOlder),
         // Reply's caller claims once before any I/O and carries that intent across destination lookup.
         // Task references keep their work-card semantics; only row references require an exact node.
         // A failed read keeps its typed error (the host's reason code); `left`: a page was drawn without it.

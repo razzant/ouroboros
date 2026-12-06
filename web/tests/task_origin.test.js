@@ -466,3 +466,59 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
         assert.equal(f.line(), [PLACE, 'in its thread', 'tern-walker'].join(SEP));
     } finally { f.close(); }
 });
+
+
+test('isCardConvertible and syncBackgroundFoldable obey server truth and exclude warnings, review flags, and Main-speaking turns', async () => {
+    const { isCardConvertible, syncBackgroundFoldable } = await import('../modules/task_origin.js');
+    const makeRec = (overrides = {}) => {
+        const phase = { classes: new Set(['chat-live-phase', 'done']), contains(c) { return this.classes.has(c); } };
+        return {
+            isSubagent: false,
+            finished: true,
+            phaseEl: { classList: phase },
+            root: { dataset: { finished: '1' }, querySelector: () => null },
+            ...overrides,
+        };
+    };
+    // Server boolean wins in both directions.
+    assert.equal(isCardConvertible(makeRec({ convertibleToProject: true, placeOrigin: { placeId: 'p' } })), true);
+    assert.equal(isCardConvertible(makeRec({ convertibleToProject: false })), false);
+    // Work snapshot boolean wins when card has none yet.
+    assert.equal(isCardConvertible(makeRec(), { convertible_to_project: false }), false);
+    assert.equal(isCardConvertible(makeRec(), { convertible_to_project: true }), true);
+    // Legacy-host fallback hides Place, consciousness, and schedule cards.
+    assert.equal(isCardConvertible(makeRec({ placeOrigin: { placeId: 'p' } })), false);
+    assert.equal(isCardConvertible(makeRec({ initiator: 'consciousness' })), false);
+    assert.equal(isCardConvertible(makeRec({ scheduleName: 'Daily' })), false);
+    assert.equal(isCardConvertible(makeRec()), true);
+
+    // Background foldability: Place, quiet wake, modern quiet schedule fold in Main; warnings/mainMessageSent/owner tasks do not.
+    const placeCard = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    syncBackgroundFoldable(placeCard, true);
+    assert.equal(placeCard.root.dataset.bgFoldable, '1');
+
+    const wakeCard = makeRec({ initiator: 'consciousness', quietEffective: true });
+    syncBackgroundFoldable(wakeCard, true);
+    assert.equal(wakeCard.root.dataset.bgFoldable, '1');
+
+    const modernSched = makeRec({ scheduleName: 'Morning check', quietEffective: true });
+    syncBackgroundFoldable(modernSched, true);
+    assert.equal(modernSched.root.dataset.bgFoldable, '1');
+
+    // Never fold in a Project room, or when turn spoke to Main, or when review/warning flags exist, or ordinary owner work.
+    const nonMain = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    syncBackgroundFoldable(nonMain, false);
+    assert.equal(nonMain.root.dataset.bgFoldable, undefined);
+
+    const spokeMain = makeRec({ placeOrigin: { placeId: 'tg:1' }, mainMessageSent: true });
+    syncBackgroundFoldable(spokeMain, true);
+    assert.equal(spokeMain.root.dataset.bgFoldable, undefined);
+
+    const warned = makeRec({ placeOrigin: { placeId: 'tg:1' }, reviewOverrides: { count: 1 } });
+    syncBackgroundFoldable(warned, true);
+    assert.equal(warned.root.dataset.bgFoldable, undefined);
+
+    const ownerTask = makeRec({ convertibleToProject: true });
+    syncBackgroundFoldable(ownerTask, true);
+    assert.equal(ownerTask.root.dataset.bgFoldable, undefined);
+});

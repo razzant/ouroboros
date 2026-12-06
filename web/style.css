@@ -12882,6 +12882,71 @@ html[data-layout="stack"] .project-panel {
 .chat-relay-note .chat-relay-more:hover { background: none; box-shadow: none; }
 .chat-relay-note .chat-relay-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
+/* Clean completed background root cards stacked in Main (chat_relay_deck.js; DESIGN "Replies"):
+   reuses the relay deck's exact face, bottom ledges, quiet surface token, and reduced-motion rules
+   without shrinking text or overriding open-card reading/selection behavior. */
+.chat-live-card.chat-bg-deck-card[data-deck] {
+    --relay-reserve: 0px;
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    padding: 0 0 var(--relay-reserve) 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] { --relay-reserve: 8px; }
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] { --relay-reserve: 16px; }
+.chat-live-card.chat-bg-deck-card[data-deck-tucked="1"] { display: none !important; }
+.chat-live-card.chat-bg-deck-card[data-deck="open"]:not([data-deck-first="1"]) { margin-top: -6px; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-deck-span="1"] [data-live-when] { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot,
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot > .chat-live-foot-end { display: flex; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-summary-button { padding-bottom: var(--space-3); }
+.chat-live-card.chat-bg-deck-card > .chat-relay-words-inside { margin: 0 20px var(--space-3); }
+.chat-live-card.chat-bg-deck-card:not([data-deck]) > :is(.chat-relay-face, .chat-relay-ledge) { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
+    position: absolute;
+    border-radius: var(--radius-object);
+    background: var(--voice-ouroboros-note);
+    box-shadow: var(--elev-rest);
+    pointer-events: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-face { inset: 0 0 var(--relay-reserve) 0; z-index: -1; transition: var(--motion-tone); }
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge {
+    display: none;
+    left: 12px;
+    right: 12px;
+    top: 24px;
+    bottom: calc(var(--relay-reserve) - 8px);
+    z-index: -2;
+    background: var(--relay-ledge-1);
+    transform-origin: 50% 0;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge[data-level="2"] {
+    left: 24px;
+    right: 24px;
+    top: 48px;
+    bottom: 0;
+    z-index: -3;
+    background: var(--relay-ledge-2);
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] > .chat-relay-ledge[data-level="1"],
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] > .chat-relay-ledge { display: block; }
+@media (hover: hover) {
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"] { cursor: pointer; }
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { background: var(--voice-ouroboros-note-hover); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck="closed"]:active > .chat-relay-face:not(:has(button:active)) { filter: var(--press); }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target { animation: none; }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: chat-relay-target 1.4s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+    .chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: none; box-shadow: var(--elev-rest), 0 0 0 3px var(--accent-25); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] { box-shadow: none; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] > .chat-relay-face { box-shadow: var(--elev-rest), 0 0 0 100vmax transparent; transition: box-shadow 0.24s ease-out; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press="lift"] > .chat-relay-face { box-shadow: var(--elev-float), 0 0 0 100vmax var(--scrim); }
+
 /* His words lie in tucked cards: the blue mark after the excerpt says so, on the closed front card. */
 .chat-relay-words-inside {
     display: flex;

@@ -626,3 +626,69 @@ test('disposing a room aborts a pending sender lookup and prevents a late DOM wr
         assert.equal(note.querySelector('[data-intent="open-project"]'), null);
     } finally { f.close(); }
 });
+
+
+test('Main stacks clean completed background work cards beside relay notes as "{n} updates", preserves blue owner-words mark, respects open Details and surfaces nested lines', async () => {
+    let older = true;
+    const f = fixture({ chatId: 1, hasOlderHistory: () => older });
+    const { el } = f.env;
+    const bgCard = (id, title, { expanded = false } = {}) => {
+        const card = el('div', { className: 'chat-live-card',
+            dataset: { taskId: id, finished: '1', bgFoldable: '1', expanded: expanded ? '1' : '0' } },
+        el('div', { className: 'chat-live-summary-button' },
+            el('div', { className: 'chat-live-summary' },
+                el('span', { className: 'chat-live-phase done', text: 'Done' }),
+                el('span', { className: 'chat-live-title', text: title }),
+                el('div', { className: 'chat-live-doors' }, el('button', { className: 'chat-live-summary-side', text: 'Details' })))),
+        el('div', { className: 'chat-live-foot' },
+            el('div', { className: 'chat-live-meta', text: 'meta' }),
+            el('div', { className: 'chat-live-foot-end' })),
+        el('div', { className: 'chat-live-timeline' },
+            el('div', { className: 'chat-live-line', dataset: { rowAddress: `row:${id}@t#1` }, text: 'nested line' })));
+        f.feed.append(card);
+        f.decks.schedule();
+        return card;
+    };
+    try {
+        const r1 = f.note('relay body', { summary: 'Quoted note', quote: 'owner words here' });
+        const c1 = bgCard('bg-1', 'Telegram chat reply');
+        const c2 = bgCard('bg-2', 'Quiet morning wake');
+        await settle();
+
+        assert.equal(r1.dataset.deckTucked, '1');
+        assert.equal(c1.dataset.deckTucked, '1');
+        assert.equal(c2.dataset.deck, 'closed');
+        assert.equal(c2.dataset.deckEdges, '2');
+        assert.equal(f.act(c2).textContent, '3+ updates', 'topmost background stack shows + when older history exists');
+        assert.equal(f.mark(c2)?.textContent, 'Your words in 1 earlier note', 'blue mark surfaces on closed .chat-live-card front');
+
+        // Putting an anchor message above removes the top-edge + marker.
+        const anchor = el('div', { className: 'chat-bubble user', text: 'Hello' });
+        f.feed.prepend(anchor);
+        f.decks.schedule();
+        await settle();
+        assert.equal(f.act(c2).textContent, '3 updates');
+
+        // Surfacing a nested line inside a tucked background card opens the whole deck in place.
+        const nested = c1.querySelector('.chat-live-line');
+        assert.equal(f.decks.surface(nested), nested);
+        assert.equal(c1.dataset.deck, 'open');
+        assert.equal(c1.dataset.deckTucked, undefined);
+        assert.equal(f.act(r1).textContent, 'Show less');
+
+        // Doors vs. Containers: clicking an open card body does not toggle the deck.
+        c2.emit('click', { target: c2.querySelector('.chat-live-title') });
+        assert.equal(c2.dataset.deck, 'open');
+
+        // Folding via Show less works; opening Details on a new singleton prevents auto-tucking when joined.
+        f.act(r1).click();
+        assert.equal(c2.dataset.deck, 'closed');
+        f.row('break');
+        const reading = bgCard('bg-open', 'Reading details', { expanded: true });
+        await settle();
+        assert.equal(reading.dataset.deck, undefined, 'singleton has no deck chrome');
+        const joined = bgCard('bg-next', 'Next wake');
+        await settle();
+        assert.equal(joined.dataset.deck, 'open', 'open Details keeps joined deck open instead of tucking under the reader');
+    } finally { f.close(); }
+});

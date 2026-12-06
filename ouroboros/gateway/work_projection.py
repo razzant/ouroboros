@@ -855,6 +855,10 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                     project_id=str(room_row.get("project_id") or ""), since=_since(room_row), controls=controls)
         if presence_turn or (current_row or {}).get("kind") == "presence":
             work["place_turn"] = True  # a correspondent's Presence turn (the fact its controls read)
+        from ouroboros.project_placement import convertible_to_project
+        work["convertible_to_project"] = convertible_to_project(
+            durable or current_row, main_room=(work.get("room") == 1), bound=bool(work.get("project_id")),
+        )
         if entry.get("unbound_start"):
             work["unbound_start"] = True  # the Stop confirmation reads this (task_control_menu.js UNBOUND_STOP_BODY)
         if current_row is not None and current_row.get("lead"):

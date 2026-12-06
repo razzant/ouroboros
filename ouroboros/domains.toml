@@ -614,6 +614,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/delivery_facts.py" = "D01"
 "ouroboros/loop_forced_finalization.py" = "D01"
 "ouroboros/loop_messages.py" = "D01"
+"ouroboros/main_room_state.py" = "D01"  # live Main-room state facts for non-owner-Main roots in round facts
 "ouroboros/loop_model_call.py" = "D01"
 "ouroboros/loop_routes.py" = "D01"
 "ouroboros/loop_output_exhaustion.py" = "D01"

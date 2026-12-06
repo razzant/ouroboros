@@ -52,14 +52,15 @@ const thisWork = () => tr('chat.relay.this_work', 'this work');
 
 /**
  * One instance per room feed (chat_reply.js creates it beside the replies). `chatId` is the room (Main is 1): it decides
- * how the address reads. `onDomWrite` is the room's stable-viewport seam: every change that moves heights runs inside
- * it. `reading()` is the room's reading-position owner, `clearance()` the height of what covers the feed's top, `band()`
- * the part of the feed a reader sees (its bottom is the composer's top where the composer is drawn over the feed), and
- * `place(row, { follow })` the room's one explicit placement of a row under its header (or its return to the newest
- * message): the deck decides when a fanned column asks for it, never how the feed scrolls.
+ * how the address reads and allows clean completed background root cards (`.chat-live-card[data-bg-foldable="1"]`) to
+ * stack beside relay notes in the same chronological run. `onDomWrite` is the room's stable-viewport seam: every change
+ * that moves heights runs inside it. `reading()` is the room's reading-position owner, `clearance()` the height of what
+ * covers the feed's top, `band()` the part of the feed a reader sees (its bottom is the composer's top where the composer
+ * is drawn over the feed), `place(row, { follow })` the room's one explicit placement of a row under its header (or its
+ * return to the newest message), and `hasOlderHistory()` whether older history remains above the loaded page (`+`).
  */
 export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => write(), formatTime = formatMsgTime,
-    reading = null, clearance = () => 72, band = null, place = null,
+    reading = null, clearance = () => 72, band = null, place = null, hasOlderHistory = () => false,
     lookupProject = async (room, signal) => {
         const data = await fetchJson(`/api/projects?chat_id=${encodeURIComponent(room)}`, { signal });
         return data?.projects?.length === 1 ? data.projects[0] : null;
@@ -68,6 +69,70 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     const fresh = new Set();     // notes adopted since the last reconcile
     let scheduled = false, settled = false, destroyed = false;
     const inMain = Number(chatId) === MAIN_CHAT;
+    const isBgCard = (el) => Boolean(inMain && el?.classList?.contains?.('chat-live-card') && el?.dataset?.bgFoldable === '1');
+    const isMember = (el) => isNote(el) || isBgCard(el);
+    const actOf = (el) => (isNote(el) ? el.__relayNote.head.act : el.__bgDeckCard?.act || null);
+
+    function cardBusy(el) {
+        if (!el || isNote(el)) return false;
+        if (el.dataset?.expanded === '1' || el.dataset?.rowPress) return true;
+        if (el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]')) return true;
+        const active = globalThis.document?.activeElement;
+        if (active && el.contains?.(active) && active !== el.__bgDeckCard?.act) return true;
+        const sel = globalThis.document?.getSelection?.();
+        return Boolean(sel && !sel.isCollapsed && el.contains?.(sel.anchorNode));
+    }
+
+    function dressCard(card) {
+        if (card.__bgDeckCard) return card.__bgDeckCard;
+        card.classList.add('chat-bg-deck-card');
+        card.prepend(layer('chat-relay-ledge', 2), layer('chat-relay-ledge', 1), layer('chat-relay-face'));
+        const act = control('chat-relay-act btn btn-default btn-sm', '');
+        act.hidden = true;
+        const slot = card.querySelector?.(':scope > .chat-live-foot > .chat-live-foot-end')
+            || card.querySelector?.(':scope > .chat-live-foot') || card;
+        slot.append(act);
+        const whenEl = card.querySelector?.('[data-live-when]');
+        const spanEl = whenEl ? node('span', 'chat-live-when chat-bg-deck-span', '') : null;
+        if (spanEl) {
+            spanEl.hidden = true;
+            whenEl.after(spanEl);
+        }
+        card.__bgDeckCard = { act, spanEl };
+        card.addEventListener('click', (event) => {
+            const run = card.__relayRun || [card];
+            const open = card.dataset.deck === 'open';
+            if (event.target?.closest?.('.chat-relay-act')) {
+                event.stopPropagation();
+                setOpen(run, !open);
+                return;
+            }
+            // Doors vs. Containers (DESIGN): a closed stack opens on face press; an open card's body stays plain text.
+            if (run.length > 1 && !open
+                && !event.target?.closest?.('button, a, .chat-quote, .chat-live-doors, .chat-message-actions')
+                && !String(globalThis.document?.getSelection?.() || '')) {
+                setOpen(run, true);
+            }
+        });
+        return card.__bgDeckCard;
+    }
+
+    function undressCard(card) {
+        if (!card?.__bgDeckCard) return false;
+        const had = Boolean(card.dataset.deck || card.dataset.deckTucked || card.dataset.deckEdges || card.dataset.deckFirst);
+        setData(card, 'deck', null);
+        setData(card, 'deckTucked', null);
+        setData(card, 'deckEdges', null);
+        setData(card, 'deckFirst', null);
+        setData(card, 'deckSpan', null);
+        card.__bgDeckCard.act.hidden = true;
+        if (card.__bgDeckCard.spanEl) card.__bgDeckCard.spanEl.hidden = true;
+        card.querySelector?.(':scope > .chat-relay-words-inside')?.remove();
+        card.__relayPainted = '';
+        card.__relayRun = null;
+        card.__relayOpen = false;
+        return had;
+    }
 
     const timing = () => {
         let ease = '';
@@ -192,82 +257,119 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
 
     // `22:27–02:13` for a stack of today's notes; a shared day said once (`Oct 19, 22:27–23:13`), two days both
     // (`Oct 19, 22:27–Oct 20, 02:13`): the formatter's own compact clock, with its day before the comma.
+    const cardTimeInfo = (el) => {
+        const live = String(el.querySelector?.('[data-live-when]')?.textContent || '').trim();
+        if (live) return { short: live, full: String(el.querySelector?.('[data-live-when]')?.title || '') };
+        const ms = Number(el.dataset?.ts);
+        if (Number.isFinite(ms) && ms > 0) return formatTime(new Date(ms).toISOString()) || { short: '', full: '' };
+        return { short: '', full: '' };
+    };
+    const memberTime = (el) => (isNote(el) ? el.__relayNote.note.time : cardTimeInfo(el).short);
+    const memberWhen = (el) => (isNote(el) ? el.__relayNote.note.when : cardTimeInfo(el).full);
     function range(run) {
-        const a = run[0].__relayNote.note.time, b = run[run.length - 1].__relayNote.note.time;
+        const a = memberTime(run[0]), b = memberTime(run[run.length - 1]);
         if (!a || !b || a === b) return b || a || '';
         const split = (clock) => { const at = clock.lastIndexOf(', '); return at < 0 ? ['', clock] : [clock.slice(0, at + 2), clock.slice(at + 2)]; };
         const [dayA, clockA] = split(a), [dayB, clockB] = split(b);
         return dayA === dayB ? `${dayA}${clockA}–${clockB}` : `${a}–${b}`;
     }
 
+    const firstVisible = () => [...feed.children].find((el) => !transparent(el)) || null;
+
     // Everything that follows from a run and its state: who is in front, what is tucked, the ledges, the address, the
-    // controls. It is idempotent: a note whose place and state did not change keeps every node, so the room's ordinary
-    // reconciles write nothing here.
+    // controls. It is idempotent: a member whose place and state did not change keeps every node, so ordinary reconciles
+    // write nothing here.
     function paint(run, open) {
         const n = run.length;
         const deck = n > 1;
         const closed = deck && !open;
-        const quoted = closed ? run.slice(0, -1).filter(bubble => bubble.__relayNote.note.quoted).length : 0;
+        const relayOnly = run.every(isNote);
+        const atTopEdge = closed && Boolean(hasOlderHistory?.()) && firstVisible() === run[0];
+        const quoted = closed ? run.slice(0, -1).filter((el) => isNote(el) && el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
-        const extraRooms = closed ? new Set(run.map(bubble => bubble.__relayNote.note.room)).size - 1 : 0;
-        const works = closed && inMain ? worksOf(run) : null;
-        const held = run.find(bubble => bubble.__relayNote.head.act === document.activeElement);
+        const noteRun = run.filter(isNote);
+        const extraRooms = closed && relayOnly ? new Set(noteRun.map((el) => el.__relayNote.note.room)).size - 1 : 0;
+        const works = closed && inMain && relayOnly ? worksOf(noteRun) : null;
+        const held = run.find((el) => actOf(el) && actOf(el) === globalThis.document?.activeElement);
         let changed = false;
-        run.forEach((bubble, i) => {
+        run.forEach((el, i) => {
             const front = i === n - 1;
-            bubble.__relayRun = run;
-            if (deck) bubble.__relayOpen = open;  // a note split off on its own keeps its deck's intent for a later join
-            const key = [n, i, deck && open ? 1 : 0, bubble.dataset.raw, quoted, span, extraRooms,
-                works ? `${works.works}/${works.shared}` : ''].join('|');
-            if (bubble.__relayPainted === key) return;
-            bubble.__relayPainted = key;
+            const noteMember = isNote(el);
+            if (!noteMember) dressCard(el);
+            el.__relayRun = run;
+            if (deck) el.__relayOpen = open;  // a member split off on its own keeps its deck's intent for a later join
+            const key = [n, i, deck && open ? 1 : 0, noteMember ? el.dataset.raw : 'c', relayOnly ? 1 : 0,
+                atTopEdge ? 1 : 0, quoted, span, extraRooms, works ? `${works.works}/${works.shared}` : ''].join('|');
+            if (el.__relayPainted === key) return;
+            el.__relayPainted = key;
             changed = true;
             const tucked = closed && !front;
-            setData(bubble, 'deck', deck ? (open ? 'open' : 'closed') : null);
-            setData(bubble, 'deckTucked', tucked ? '1' : null);
-            setData(bubble, 'deckEdges', closed && front ? Math.min(n - 1, EDGES) : null);
-            setData(bubble, 'deckFirst', deck && open && i === 0 ? '1' : null);
-            const { note, head, more } = bubble.__relayNote;
-            // The closed stack's front card speaks for the whole stack: the other rooms that wrote, the works
-            // addressed, the time range.
+            setData(el, 'deck', deck ? (open ? 'open' : 'closed') : null);
+            setData(el, 'deckTucked', tucked ? '1' : null);
+            setData(el, 'deckEdges', closed && front ? Math.min(n - 1, EDGES) : null);
+            setData(el, 'deckFirst', deck && open && i === 0 ? '1' : null);
             const stack = closed && front;
-            head.extra.hidden = !(stack && extraRooms);
-            if (stack && extraRooms) {
-                head.extra.textContent = extraRooms === 1 ? tr('chat.relay.more_rooms_one', 'and 1 more room')
-                    : fmt('and {n} more rooms', { n: extraRooms });
+            const act = actOf(el);
+            if (act) {
+                if (stack) {
+                    act.hidden = false;
+                    const count = atTopEdge ? `${n}+` : n;
+                    act.textContent = relayOnly ? fmt('{n} notes', { n: count }) : fmt('{n} updates', { n: count });
+                    act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n }) : fmt('Show {n} updates', { n }));
+                    act.setAttribute('aria-expanded', 'false');
+                } else if (deck && open && i === 0) {
+                    act.hidden = false;
+                    act.textContent = tr('chat.relay.show_less', 'Show less');
+                    act.removeAttribute('aria-label');
+                    act.setAttribute('aria-expanded', 'true');
+                } else act.hidden = true;
             }
-            head.to.textContent = receiver(note, stack ? works : null);
-            head.time.textContent = stack && span ? span : note.time;
-            const first = run[0].__relayNote.note;
-            head.time.title = stack && span && first.when ? `${first.when} – ${note.when}` : note.when;
-            if (stack) {
-                head.act.hidden = false;
-                head.act.textContent = fmt('{n} notes', { n });
-                head.act.setAttribute('aria-label', fmt('Show {n} notes', { n }));
-                head.act.setAttribute('aria-expanded', 'false');
-            } else if (deck && open && i === 0) {
-                head.act.hidden = false;
-                head.act.textContent = tr('chat.relay.show_less', 'Show less');
-                head.act.removeAttribute('aria-label');
-                head.act.setAttribute('aria-expanded', 'true');
-            } else head.act.hidden = true;
-            // His words in tucked cards: the blue mark after the excerpt (the 22 Oct rule), on the closed front card.
-            const oldMark = bubble.querySelector(':scope > .chat-relay-words-inside');
+            if (noteMember) {
+                const { note, head, more } = el.__relayNote;
+                head.extra.hidden = !(stack && extraRooms);
+                if (stack && extraRooms) {
+                    head.extra.textContent = extraRooms === 1 ? tr('chat.relay.more_rooms_one', 'and 1 more room')
+                        : fmt('and {n} more rooms', { n: extraRooms });
+                }
+                head.to.textContent = receiver(note, stack ? works : null);
+                head.time.textContent = stack && span ? span : note.time;
+                const firstWhen = memberWhen(run[0]);
+                head.time.title = stack && span && firstWhen ? `${firstWhen} – ${note.when}` : note.when;
+                const raw = el.dataset.raw === '1';
+                more.textContent = raw ? tr('chat.relay.less', 'less') : tr('chat.relay.more', 'more');
+                more.setAttribute('aria-expanded', String(raw));
+                more.setAttribute('aria-label', raw ? fmt('Collapse note from {name}', { name: note.name })
+                    : fmt(note.quoted ? 'Read full note and quoted words from {name}' : 'Read full note from {name}', { name: note.name }));
+            } else {
+                const { spanEl } = el.__bgDeckCard || {};
+                const showSpan = Boolean(stack && span && spanEl);
+                if (spanEl) {
+                    spanEl.hidden = !showSpan;
+                    if (showSpan) {
+                        spanEl.textContent = span;
+                        const firstWhen = memberWhen(run[0]), lastWhen = memberWhen(el);
+                        spanEl.title = firstWhen && lastWhen && firstWhen !== lastWhen ? `${firstWhen} – ${lastWhen}` : (lastWhen || firstWhen);
+                    }
+                }
+                setData(el, 'deckSpan', showSpan ? '1' : null);
+            }
+            // His words in tucked cards: the blue mark on the closed front card (relay note or background work card).
+            const oldMark = el.querySelector?.(':scope > .chat-relay-words-inside');
             if (stack && quoted) {
                 const label = quoted === 1 ? tr('chat.relay.earlier_words_one', 'Your words in 1 earlier note')
                     : fmt('Your words in {n} earlier notes', { n: quoted });
                 if (oldMark) oldMark.textContent = label;
-                else bubble.querySelector(':scope > .chat-relay-excerpt').after(node('div', 'chat-relay-words-inside', label));
+                else {
+                    const anchor = noteMember ? el.querySelector(':scope > .chat-relay-excerpt')
+                        : el.querySelector?.(':scope > .chat-live-summary-button');
+                    if (anchor) anchor.after(node('div', 'chat-relay-words-inside', label));
+                    else el.append(node('div', 'chat-relay-words-inside', label));
+                }
             } else oldMark?.remove();
-            const raw = bubble.dataset.raw === '1';
-            more.textContent = raw ? tr('chat.relay.less', 'less') : tr('chat.relay.more', 'more');
-            more.setAttribute('aria-expanded', String(raw));
-            more.setAttribute('aria-label', raw ? fmt('Collapse note from {name}', { name: note.name })
-                : fmt(note.quoted ? 'Read full note and quoted words from {name}' : 'Read full note from {name}', { name: note.name }));
         });
-        // A focused control that left its card (an older note became the column's first card) follows the deck's one
+        // A focused control that left its card (an older member became the column's first card) follows the deck's one
         // control, so the keyboard reader is not dropped on the page.
-        if (held?.__relayNote.head.act.hidden) (open ? run[0] : run[n - 1]).__relayNote.head.act.focus({ preventScroll: true });
+        if (held && actOf(held)?.hidden) actOf(open ? run[0] : run[n - 1])?.focus({ preventScroll: true });
         return changed;
     }
 
@@ -398,14 +500,14 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     }
 
     /* ---- the feed ------------------------------------------------------------------------------------------------ */
-    // Runs of consecutive notes in feed order: hidden rows and the typing row are transparent, any other row ends a
-    // run. The presence of the owner's words never splits a run.
+    // Runs of consecutive notes and clean completed background cards in feed order: hidden rows and the typing row are
+    // transparent, any other row ends a run. The presence of the owner's words never splits a run.
     function runs() {
         const out = [];
         let run = [];
         const flush = () => { if (run.length) out.push(run); run = []; };
         for (const el of [...feed.children]) {
-            if (isNote(el)) {
+            if (isMember(el)) {
                 run.push(el);
             } else if (!transparent(el)) flush();
         }
@@ -424,17 +526,20 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         if (destroyed) return;
         const arrived = [...fresh].filter((bubble) => bubble.parentElement === feed);
         fresh.clear();
-        if (!feed.querySelector(':scope > .chat-relay-note')) { settled = true; return; }
+        const stale = [...feed.children].filter((el) => el.__bgDeckCard && !isBgCard(el));
+        const active = runs();
+        if (!active.length && !stale.length) { settled = true; return; }
         // One note landing at the newest end of a room already drawn is an arrival; a history page is not.
         const live = settled && arrived.length === 1 && atNewest(arrived[0]) ? arrived[0] : null;
         settled = true;
         onDomWrite(() => {
             let changed = false;
-            for (const run of runs()) {
-                // A deck stays open while any of its notes was open (a run joined by a removed row keeps it).
-                // A note being read on its own (its text open) opens the deck it joins; Show less keeps a deck shut.
-                const open = run.length > 1 && run.some((bubble) => bubble.__relayOpen
-                    || (!bubble.dataset.deck && bubble.dataset.raw === '1'));
+            for (const el of stale) changed = undressCard(el) || changed;
+            for (const run of active) {
+                // A deck stays open while any member was open, or while a member is being read (open note text, open
+                // card Details/Reviews, focus, menu or selection: DESIGN reader ownership); Show less keeps it shut.
+                const open = run.length > 1 && run.some((el) => el.__relayOpen
+                    || (!el.dataset.deck && (isNote(el) ? el.dataset.raw === '1' : cardBusy(el))));
                 changed = paint(run, open) || changed;
             }
             return changed;
@@ -454,10 +559,12 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         queueMicrotask(reconcile);
     }
 
-    // A row inserted between two notes, or taken out between them, changes the runs: the feed's child list says so where
-    // an observer exists (the browser); everywhere else each adopted note and each landed row asks for it.
-    const watcher = typeof MutationObserver === 'function' ? new MutationObserver(schedule) : null;
-    watcher?.observe(feed, { childList: true });
+    // A row inserted, removed, or changing its background-foldable eligibility changes the runs.
+    const watcher = typeof MutationObserver === 'function' ? new MutationObserver((records) => {
+        if (records.some((m) => m.target === feed || m.target?.parentElement === feed)) schedule();
+    }) : null;
+    watcher?.observe(feed, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['data-bg-foldable', 'data-portal', 'hidden'] });
 
     return {
         /** `row` is the history row or live frame. `quoted` counts owner words for the blue mark; `hasPanel` can
@@ -471,10 +578,12 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             schedule();
         },
         schedule,
-        /** A quote's jump to a tucked note opens its deck first, so the row it lands on is visible; else null. */
+        /** A jump to a tucked member (or any line inside it) opens its deck first, so the landing node shows; else null. */
         surface(target) {
-            if (!isNote(target) || target.dataset.deckTucked !== '1') return null;
-            setOpen(target.__relayRun, true, { instant: true });
+            const member = target?.closest?.('[data-deck-tucked="1"]')
+                || (target?.dataset?.deckTucked === '1' ? target : null);
+            if (!member || !member.__relayRun) return null;
+            setOpen(member.__relayRun, true, { instant: true });
             return target;
         },
         destroy() {
