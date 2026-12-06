@@ -6,7 +6,7 @@ import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { bindSourcePickers } from './source_picker.js';
 import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
-import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
+import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, paintWithRow, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
@@ -1504,15 +1504,13 @@ function mountWebSearch(container, { path, ctx }) {
                 <span class="ui-field-help">DeepSeek search takes no model: choose the key it uses.</span></label></div>
             <div class="ui-field-help" data-websearch-preview role="status"></div>
             ${SAVE_ROW}</section>`;
-    const [source, model, preview] = ['#s-websearch-source', '#s-websearch-model', '[data-websearch-preview]'].map((selector) => container.querySelector(selector));
+    const [source, model, preview, save, discard] = ['#s-websearch-source', '#s-websearch-model', '[data-websearch-preview]', '[data-editor-save]', '[data-editor-discard]'].map((selector) => container.querySelector(selector));
     // DeepSeek takes no model: under it the Key field, with its own help, stands in for Model (owner decision, 11 Nov 2026).
     const key = container.querySelector('#s-websearch-key');
     let searchKeys = {};  // the DeepSeek keys of Accounts the Key select offers
     let dirty = false;
     let previews = 0;
-    const save = container.querySelector('[data-editor-save]');
-    const discard = container.querySelector('[data-editor-discard]');
-    const formControls = [source, model, key, save, discard].filter(Boolean);
+    const formControls = [source, model, key, save, discard];
     const paintReadState = (settings = null) => {
         const unread = settings ? '' : settingsReadMessage();
         formControls.forEach((control) => { control.disabled = Boolean(unread); });
@@ -1555,12 +1553,13 @@ function mountWebSearch(container, { path, ctx }) {
         try { settings = await ctx.readSettings(); } catch { settings = settingsSnapshot(); }
         adopt(settings);
     };
+    // Until a read has filled the form, it follows every read: one that lands, whoever made it, is adopted.
+    const follow = () => { if (!asRead) adopt(settingsSnapshot()); };
     const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
-    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys);
-        container.querySelector('[data-editor-discard]').hidden = false; say({}); void showPreview(); };
+    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys); discard.hidden = false; say({}); void showPreview(); };
     const onClick = async (event) => {
         const button = event.target.closest?.('[data-editor-save]');
-        if (event.target.closest?.('[data-editor-discard]')) { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; void read(); return; }
+        if (event.target.closest?.('[data-editor-discard]')) { dirty = false; discard.hidden = true; void read(); return; }
         if (!button) return;
         setButtonBusy(button, true);
         let outcome;
@@ -1572,7 +1571,7 @@ function mountWebSearch(container, { path, ctx }) {
             if (landed(outcome)) asRead = wanted;  // the new baseline before the reread, for typing that reread keeps
         } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
         setButtonBusy(button, false);
-        if (landed(outcome) || outcome.state === 'unchanged') { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; await read(); }
+        if (landed(outcome) || outcome.state === 'unchanged') { dirty = false; discard.hidden = true; await read(); }
         say(saveWords(outcome));
     };
     const onShown = (event) => { if (event.detail?.path === path) void read(); };
@@ -1582,9 +1581,10 @@ function mountWebSearch(container, { path, ctx }) {
     model.addEventListener('input', edited);
     container.addEventListener('click', onClick);
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
-    adopt(settingsSnapshot());
+    follow();  // the last read at once, else it says it is reading; this page's own read follows
+    const offRead = paintWithRow('models:websearch', follow);
     void read();
-    return { unsaved: () => dirty, unmount() { container.removeEventListener('click', onClick); globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown); } };
+    return { unsaved: () => dirty, unmount() { offRead(); container.removeEventListener('click', onClick); globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown); } };
 }
 
 registerSettingsPage('models', {

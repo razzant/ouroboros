@@ -1019,6 +1019,47 @@ test('a page opened after a read paints its own facts and tunes its choices from
     assert.deepEqual(access(), before);
 });
 
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows opened cold applies the first read that lands, whoever made it: its own failed, a neighbour's answered`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        server.document = () => {
+            const read = document();
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            return (await gate.promise) ? answer(url, init) : response({ error: 'offline' }, 500);
+        });
+        const neighbour = readSettings().catch(() => null);  // another page's read, made first and still out
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        gates.slice(1).forEach((gate) => gate.resolve(false));  // the page's own read fails
+        await settle();
+        gates[0].resolve(true);
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        if (path === 'computer') {
+            assert.match(container.querySelector('[data-lan-address]').textContent, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address for other devices');
+        } else {
+            const offered = row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue);
+            assert.equal(offered.includes('cyber_pro'), false, 'Permissions offers nothing the organization closes');
+        }
+        handle.unmount();
+    });
+}
+
 test('Your rules follows the reads made anywhere: its own fails while a newer one runs, then says what that one and the next find', async (t) => {
     forgetSettingRows();
     forgetUnsavedRules();
