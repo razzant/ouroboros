@@ -1,49 +1,59 @@
-name: Context qualification for PR 4937
+name: Verify Max return and its corrected regressions on Ubuntu
 on:
   push:
-    branches: ['qa/4937-context-68d0443a']
+    branches: ['qa/4937-named-6dc74f5e']
 permissions:
   contents: read
 jobs:
-  named-outcomes:
+  targeted:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0e75d1fa1444d8d65314bf87b97e9c7e0595b35f
+          ref: 9deaffeb899023e58b192b7c84402ec7930ead6c
           persist-credentials: false
-      - name: Verify the exact source tested by the PR job
+      - name: Verify the exact PR checkout
         shell: bash
         run: |
           git show -s --format='source=%H tree=%T' HEAD
-          test "$(git rev-parse HEAD)" = 0e75d1fa1444d8d65314bf87b97e9c7e0595b35f
-          test "$(git rev-parse 'HEAD^{tree}')" = 68d0443aad88906ce10f582e912bb8de550c3b3a
+          test "$(git rev-parse HEAD)" = 9deaffeb899023e58b192b7c84402ec7930ead6c
+          test "$(git rev-parse 'HEAD^{tree}')" = 6dc74f5ec829f3c5fbdbf9cef6fe894c19ff5034
       - uses: ./.github/actions/setup-python-env
-      - name: Run the keyless context selection and its normal retry policy
+      - name: Run selected regression tests once without provider keys
         shell: bash
-        timeout-minutes: 38
         run: |
-          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate" > "$RUNNER_TEMP/context-gate-console.log" 2>&1
-      - name: Show named failures and counts when the suite returned a verdict
+          cases=(
+            tests/test_max_return.py::test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_stay
+            tests/test_max_return.py::test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view
+            tests/test_stream_timeout_recovery.py::test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient
+            tests/test_pause_model_receiver.py::test_abandoned_low_retirement_names_only_a_confirmed_physical_send
+            tests/test_capability_route.py::test_transport_scopes_and_client_caches_ignore_metadata_changes
+            tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
+            tests/test_max_return.py::test_only_the_answering_operations_own_continuation_names_an_auto_recipient
+            tests/test_llm_provider_routing.py::test_openai_account_change_rotates_client_and_opaque_recipient_together
+            tests/test_remote_engines.py::test_a_reviewers_rounds_without_a_turn_slot_stay_on_the_engine_that_issued_their_continuations
+          )
+          py=$(python -c 'import sys; print(sys.executable)')
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 "$py" -I -S scripts/safe_test.py \
+            --timeout 480 -- "$py" -m pytest -q -o addopts= -p no:cacheprovider \
+            --junitxml="$RUNNER_TEMP/selected.xml" "${cases[@]}" > "$RUNNER_TEMP/selected-console.log" 2>&1
+      - name: Report only the public case names and their outcomes
         if: always()
         shell: bash
         run: |
-          if [[ -f "$RUNNER_TEMP/context-gate/verdict.json" ]]; then
-            jq '{verdict,counts,rounds,failed:[.failed[].nodeid],flaky:[.flaky[].nodeid]}' "$RUNNER_TEMP/context-gate/verdict.json"
-          else
-            echo 'No final verdict; any partial test reports are retained separately.'
-          fi
-      - name: Preserve only public test projections
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: context-4937-68d0443a-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/context-gate/results.json
-            ${{ runner.temp }}/context-gate/events.jsonl
-            ${{ runner.temp }}/context-gate/verdict.json
-            ${{ runner.temp }}/context-gate/retry-*/results.json
-            ${{ runner.temp }}/context-gate/retry-*/events.jsonl
-          if-no-files-found: error
-          retention-days: 14
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(Path(os.environ['RUNNER_TEMP']) / 'selected.xml').findall('.//testcase')
+          failed = []
+          for case in cases:
+              status = next((k for k in ('error', 'failure', 'skipped') if case.find(k) is not None), 'passed')
+              print(status, case.get('classname'), case.get('name'))
+              if status != 'passed':
+                  failed.append(case.get('name'))
+          print(f'{len(cases)-len(failed)} of {len(cases)} passed')
+          if not cases or failed:
+              raise SystemExit(1)
+          PY
