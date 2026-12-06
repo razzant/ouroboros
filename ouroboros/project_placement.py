@@ -112,6 +112,24 @@ def convertible_to_project(
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
+    if is_continuation and drive_root is not None:
+        task_id = str(record.get("task_id") or record.get("id") or "").strip()
+        if task_id:
+            try:
+                from supervisor.continuation_admission import verified_work_episodes
+
+                episodes = verified_work_episodes(drive_root, task_id)
+                if episodes and episodes[0] != task_id:
+                    if _work_binding(drive_root, task_id, episodes).get("project_id"):
+                        return False
+                    from ouroboros.task_results import load_task_result
+
+                    first_rec = load_task_result(drive_root, episodes[0], strict=False)
+                    if isinstance(first_rec, Mapping):
+                        return convertible_to_project(first_rec, main_room=main_room, bound=bound)
+                    return False
+            except Exception:
+                return False
     title = record.get("title")
     if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
             and not (is_continuation and title.lstrip().startswith(CONTINUE_TITLE_PREFIX))):
@@ -136,23 +154,6 @@ def convertible_to_project(
     if (metadata.get("work_kind") == "owner"
             and (record.get("_admission_token") or metadata.get("source") == "api_task")):
         return True
-    if is_continuation and drive_root is not None:
-        task_id = str(record.get("task_id") or record.get("id") or "").strip()
-        if task_id:
-            try:
-                from supervisor.continuation_admission import verified_work_episodes
-
-                episodes = verified_work_episodes(drive_root, task_id)
-            except Exception:
-                episodes = ()
-            if episodes and episodes[0] != task_id:
-                if _work_binding(drive_root, task_id, episodes).get("project_id"):
-                    return False
-                from ouroboros.task_results import load_task_result
-
-                first_rec = load_task_result(drive_root, episodes[0], strict=False)
-                if isinstance(first_rec, Mapping):
-                    return convertible_to_project(first_rec, main_room=main_room, bound=bound)
     return False
 
 

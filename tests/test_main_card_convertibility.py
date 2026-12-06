@@ -506,7 +506,47 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
     live = live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ)
     assert live["convertible_to_project"] is True
 
-    # Once Episode 1 is bound to a Project, the settled successor loses convertibility.
+    # Paused Continue late-work routing-only census row with convertible_to_project preserves Episode 1 work_id!
+    snap_paused = works_snapshot(
+        tmp_path,
+        [{"activity_id": succ_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 200.0}],
+        {succ_id: {"running": True, "convertible_to_project": True}},
+    )
+    assert [w["work_id"] for w in snap_paused["works"]] == ["api-ep1"]
+
+    # Private-drive Continue successor: _bind_task_progress_for_task resolves Episode 1 from canonical budget_drive_root!
+    from ouroboros.agent import OuroborosAgent
+
+    private_drive = tmp_path / "private_exec_drive"
+    private_drive.mkdir()
+    captured_meta: list[dict] = []
+    stub_agent = SimpleNamespace(
+        env=SimpleNamespace(drive_root=private_drive, budget_drive_root=None),
+        _current_chat_id=1,
+        _current_task_metadata={**(succ.get("metadata") or {}), "budget_drive_root": str(tmp_path)},
+        _bind_task_progress=lambda tid, cid, meta, att, record_only=False: captured_meta.append(meta) or (lambda *_a, **_k: None),
+    )
+    OuroborosAgent._bind_task_progress_for_task(
+        stub_agent,
+        {"id": succ_id, "title": "Continue: Nightly API audit", "budget_drive_root": str(tmp_path)},
+    )
+    assert captured_meta and captured_meta[0]["convertible_to_project"] is True
+
+    # Strict binding store errors (StoreError / ValueError) inside Continue fallback fail closed, never raising!
+    from ouroboros import projects_registry as pr
+    from ouroboros.store import StoreRetired
+
+    for exc in (StoreRetired("bindings importing"), ValueError("malformed binding row")):
+        monkeypatch.setattr(pr, "project_binding_for_task", lambda *_a, _e=exc, **_k: (_ for _ in ()).throw(_e))
+        assert card_role_meta(succ, drive_root=tmp_path) == {"convertible_to_project": False}
+    monkeypatch.undo()
+
+    # Once Episode 1 is bound to a Project, the settled successor loses convertibility—even when it
+    # inherits a valid origin_message_ref (ordinary Web/Telegram owner Continue)!
+    succ_with_ref = {**succ, "origin_message_ref": _VALID_REF}
     proj = create_project(tmp_path, "bound-api", name="Bound API", origin="owner_ui")
     bind_task_to_project(tmp_path, "api-ep1", proj["id"], origin={"absent": "system"})
     assert card_role_meta(succ, drive_root=tmp_path)["convertible_to_project"] is False
+    assert card_role_meta(succ_with_ref, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(succ_with_ref, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ_with_ref)["convertible_to_project"] is False

@@ -414,9 +414,46 @@ def test_non_web_stale_ignores_card_row_subagent_relay_secret_and_fails_closed_o
     _write_prefs(tmp_path, {"main_seen_revision": 2})
     assert mrs._web_unread(tmp_path, "unknown", None, None) == "0"
 
-    # Hot-path scan cap: when raw_unread + 1 exceeds cap and unstamped rows fill the cap, fail closed to None -> "unknown".
+    # Hot-path scan cap: when unstamped rows after last_human fill the cap, fail closed to None -> "unknown".
     _write_prefs(tmp_path, {"main_seen_revision": 0})
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:06Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True)
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:07Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True)
     monkeypatch.setattr(mrs, "_NON_WEB_FEED_SCAN_CAP", 2)
     assert main_room_snapshot(tmp_path)["web_unread"] == "unknown"
+
+
+def test_non_web_after_seen_bounds_sqlite_work_on_large_unstamped_history(tmp_path):
+    """Backward revision-stamp probes must stay O(1) on large unstamped Main histories (never full table scan)."""
+    from contextlib import contextmanager
+    from ouroboros import main_room_state as mrs
+
+    def _measure(earlier_count: int, sub: str) -> tuple[bool | None, int]:
+        root = tmp_path / sub
+        root.mkdir()
+        for idx in range(earlier_count):
+            ds.append(root, "chat", {"ts": f"2026-12-06T08:{idx // 60:02d}:{idx % 60:02d}Z", "chat_id": 1, "direction": "out", "text": f"m{idx}"}, feed=True)
+        dm = ds.append(root, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 999888, "direction": "in", "text": "dm"})
+        ds.append(root, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "reply"}, feed=True)
+        ticks = [0]
+        orig_tx = ds.transaction
+
+        @contextmanager
+        def _counted_tx(r, *, write=False, **kw):
+            with orig_tx(r, write=write, **kw) as conn:
+                conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 100)
+                try:
+                    yield conn
+                finally:
+                    conn.set_progress_handler(None, 0)
+
+        ds.transaction = _counted_tx
+        try:
+            res = mrs._non_web_after_seen(root, earlier_count, 1, dm.seq, None)
+        finally:
+            ds.transaction = orig_tx
+        return res, ticks[0]
+
+    res_small, ops_small = _measure(64, "small")
+    res_large, ops_large = _measure(1000, "large")
+    assert res_small is True and res_large is True
+    assert ops_large <= max(ops_small * 2, ops_small + 10), f"Unbounded scan: 64->{ops_small}, 1000->{ops_large}"

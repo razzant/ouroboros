@@ -19,6 +19,7 @@ _PREFIX = "main_room (partial facts, not proof): "
 _INBOUND_PAGE_SIZE = 32
 _INBOUND_MAX_PAGES = 16
 _NON_WEB_FEED_SCAN_CAP = 512
+_STAMP_LOOKBACK_CAP = 64
 # Non-feed chat row kinds on chat_id=1 that never advance rooms.revision (message_bus.py:1351-1355).
 _NON_FEED_CHAT_KINDS = (
     "task_summary", "project_started", "project_handoff", "routing_options",
@@ -216,10 +217,10 @@ def _non_web_after_seen(
     card_rows_sql = ", ".join(f"'{k}'" for k in CARD_ROW_PLACEMENTS)
     delivery_sql = ", ".join(f"'{k}'" for k in DELIVERY_KINDS)
     child_ok_sql = ", ".join(f"'{k}'" for k in sorted(set(DELIVERY_KINDS) | set(SUBJECT_ROW_TYPES)))
-    needed = raw_unread + 1
-    scan_limit = min(needed, _NON_WEB_FEED_SCAN_CAP)
+    raw_cap = _NON_WEB_FEED_SCAN_CAP
+    stamp_cap = _STAMP_LOOKBACK_CAP
     with ds.transaction(root, write=False) as conn:
-        # 1. Exact check against any row carrying room_revisions["1"] on chat_id=1 or room_appearances("room:1").
+        # Bound every indexed scan BEFORE inspecting JSON body so unstamped histories stay strictly O(1).
         has_app = bool(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'"
         ).fetchone())
@@ -227,55 +228,70 @@ def _non_web_after_seen(
         rev_before_vals: List[int] = []
         after_feed_seqs: set[int] = set()
 
+        # Fetch up to raw_cap newest rows on chat_id=1 after last_human_seq in one bounded indexed scan,
+        # marking each row as feed-advancing or not so we know both the exact scanned count and matching seqs.
         rows_after = conn.execute(
-            "SELECT seq, json_extract(body, '$.room_revisions.\"1\"') AS rev1 "
-            "FROM dialogue INDEXED BY dialogue_room "
-            "WHERE stream='chat' AND chat_id=1 AND seq>? AND direction != 'in' "
+            "SELECT seq, json_extract(body, '$.room_revisions.\"1\"') AS rev1, "
+            "(direction != 'in' "
             f"AND (kind IS NULL OR kind NOT IN ({non_feed_sql})) "
             "AND coalesce(json_extract(body, '$.is_progress'), 0) != 1 "
             f"AND coalesce(json_extract(body, '$.card_row'), '') NOT IN ({card_rows_sql}) "
             f"AND (kind IN ({delivery_sql}) OR trim(coalesce(json_extract(body, '$.text'), '')) NOT IN ('', char(8203))) "
             f"AND (kind IN ({child_ok_sql}) OR (parent_task_id IS NULL "
-            "AND lower(coalesce(json_extract(body, '$.delegation_role'), '')) != 'subagent')) "
-            "ORDER BY seq DESC LIMIT ?",
-            (last_human_seq, scan_limit),
+            "AND lower(coalesce(json_extract(body, '$.delegation_role'), '')) != 'subagent'))) AS is_feed "
+            "FROM ("
+            "  SELECT seq, direction, kind, parent_task_id, body "
+            "  FROM dialogue INDEXED BY dialogue_room "
+            "  WHERE stream='chat' AND chat_id=1 AND seq>? "
+            "  ORDER BY seq DESC LIMIT ?"
+            ")",
+            (last_human_seq, raw_cap),
         ).fetchall()
-        for seq_val, rev1 in rows_after:
-            after_feed_seqs.add(int(seq_val))
+        raw_after_truncated = len(rows_after) >= raw_cap
+        for seq_val, rev1, is_feed in rows_after:
+            if is_feed:
+                after_feed_seqs.add(int(seq_val))
             if isinstance(rev1, int):
                 rev_after_vals.append(rev1)
 
         row_before = conn.execute(
-            "SELECT json_extract(body, '$.room_revisions.\"1\"') AS rev1 "
-            "FROM dialogue INDEXED BY dialogue_room "
-            "WHERE stream='chat' AND chat_id=1 AND seq<=? "
-            "AND json_extract(body, '$.room_revisions.\"1\"') IS NOT NULL "
-            "ORDER BY seq DESC LIMIT 1",
-            (last_human_seq,),
+            "SELECT rev1 FROM ("
+            "  SELECT json_extract(body, '$.room_revisions.\"1\"') AS rev1 "
+            "  FROM dialogue INDEXED BY dialogue_room "
+            "  WHERE stream='chat' AND chat_id=1 AND seq<=? "
+            "  ORDER BY seq DESC LIMIT ?"
+            ") WHERE rev1 IS NOT NULL LIMIT 1",
+            (last_human_seq, stamp_cap),
         ).fetchone()
         if row_before is not None and isinstance(row_before[0], int):
             rev_before_vals.append(row_before[0])
 
+        app_after_truncated = False
         if has_app:
             app_after = conn.execute(
                 "SELECT d.seq, json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
-                "FROM room_appearances a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq "
-                "WHERE a.key='room:1' AND a.stream='chat' AND a.seq>? "
-                "AND json_extract(d.body, '$.room_revisions.\"1\"') IS NOT NULL "
-                "ORDER BY a.seq DESC LIMIT ?",
-                (last_human_seq, scan_limit),
+                "FROM ("
+                "  SELECT stream, seq FROM room_appearances "
+                "  WHERE key='room:1' AND stream='chat' AND seq>? "
+                "  ORDER BY seq DESC LIMIT ?"
+                ") a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq",
+                (last_human_seq, raw_cap),
             ).fetchall()
+            app_after_truncated = len(app_after) >= raw_cap
             for seq_val, rev1 in app_after:
-                after_feed_seqs.add(int(seq_val))
                 if isinstance(rev1, int):
+                    after_feed_seqs.add(int(seq_val))
                     rev_after_vals.append(rev1)
             app_before = conn.execute(
-                "SELECT json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
-                "FROM room_appearances a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq "
-                "WHERE a.key='room:1' AND a.stream='chat' AND a.seq<=? "
-                "AND json_extract(d.body, '$.room_revisions.\"1\"') IS NOT NULL "
-                "ORDER BY a.seq DESC LIMIT 1",
-                (last_human_seq,),
+                "SELECT rev1 FROM ("
+                "  SELECT json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
+                "  FROM ("
+                "    SELECT stream, seq FROM room_appearances "
+                "    WHERE key='room:1' AND stream='chat' AND seq<=? "
+                "    ORDER BY seq DESC LIMIT ?"
+                "  ) a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq"
+                ") WHERE rev1 IS NOT NULL LIMIT 1",
+                (last_human_seq, stamp_cap),
             ).fetchone()
             if app_before is not None and isinstance(app_before[0], int):
                 rev_before_vals.append(app_before[0])
@@ -284,9 +300,11 @@ def _non_web_after_seen(
             return False
         if rev_before_vals and max(rev_before_vals) >= seen_int:
             return True
-        if needed > scan_limit and len(after_feed_seqs) >= scan_limit:
+        if len(after_feed_seqs) > raw_unread:
+            return False
+        if raw_after_truncated or app_after_truncated:
             return None
-        return len(after_feed_seqs) <= raw_unread
+        return True
 
 
 def _web_unread(

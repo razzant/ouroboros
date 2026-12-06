@@ -32,7 +32,7 @@ _RESULTS: Dict[str, Dict[str, Tuple[tuple, dict]]] = {}
 _RESULTS_LOCK = threading.Lock()
 # The census's execution facts for a member (gateway/state.py), never a work's identity.
 _EXECUTION_FACTS = frozenset({"running", "owner_pause_warm", "owner_wait", "cancel_pending", "nothing_to_stop",
-                              "tail_unknown"})
+                              "tail_unknown", "convertible_to_project"})
 
 
 def _first_name(*sources: Mapping[str, Any]) -> str:
