@@ -210,10 +210,11 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, wh
 
     The selected continuation must retain its authority; historical carriers
     neither veto it nor grant a fallback. A caller-owned non-put marker binds
-    only its own working claim. Pause and unknown facts keep custody; the
-    reaper reads source, claim and controls again before settlement. Close
-    offers no park this would expire (``expired_park_close._reaper_expires``);
-    ``strict`` lets that reader see an unanswered store instead of a refusal.
+    only its own working claim. Pause, unknown facts and a source whose archive
+    decision is still owed keep custody; the reaper reads source, claim and
+    controls again before settlement. Close offers no park this would expire
+    (``expired_park_close._reaper_expires``); ``strict`` lets that reader see an
+    unanswered store instead of a refusal.
     ``why`` gets ``"possible_handoff"`` when this occurrence or its matching receipt records a possible handoff.
     A foreign receipt does not decide this row's deadline; the usual independent checks still govern it.
     """
@@ -292,6 +293,8 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, wh
                     source = load_budget_pause(SimpleNamespace(task_id=task_id, task_attempt=task.get("_attempt") or 1,
                         budget_drive_root=result_root, drive_root=result_root), task[selected])
                     return source["_pause_row"].get("source_ref") == task[selected].get("source_ref")
+                if selected == "_working_recovery" and task[selected].get("pending_rolling_sha256"):
+                    return False  # its archive duty still owes this source's decision: no payload read under Q, no launch
                 if selected == "_working_recovery":
                     return (bool(_working_source(task, result_root)) if unsubmitted is not None
                             else _working_resume_granted(task, result_root, existing=stored))

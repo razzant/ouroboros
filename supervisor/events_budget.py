@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import pathlib
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
 from ouroboros.event_usage import event_token_counts
@@ -449,6 +449,50 @@ class OwnerFenceUnknown(RuntimeError):
     """A deferring park met an unreadable current owner fence; nothing was changed."""
 
 
+def acceptance_park_owner(fence: Dict[str, Any], worker: Any, task_id: str, attempt: int, *,
+                          direct_turn: bool = False) -> Optional[Dict[str, Any]]:
+    """Q held: whom an exact park binds its attempt's acceptance fence to, or None. Only the physical owner of
+    this attempt can carry its paused continuation. The inline conversation executor owns its fence in this
+    process, like a direct chat turn."""
+    from ouroboros.task_carrier import INLINE_EXECUTORS
+
+    owner = fence.get("pooled_owner")
+    inline = worker is not None and getattr(worker, "executor", "worker") in INLINE_EXECUTORS
+    parked = ({"direct_owner": {"task_attempt": attempt}}
+              if (direct_turn or inline) and "pooled_owner" not in fence else None)
+    if (not direct_turn and worker is not None and isinstance(owner, dict) and worker.busy_task_id == task_id
+            and type(owner.get("pid")) is int and owner["pid"] == worker.proc.pid
+            and type(owner.get("task_attempt")) is int and owner["task_attempt"] == attempt):
+        parked = {"pooled_owner": dict(owner)}
+    return parked
+
+
+def bind_paused_continuation(fence: Dict[str, Any], task_id: str, parked: Optional[Dict[str, Any]],
+                             pause: Dict[str, Any]) -> None:
+    """Q held: the still-active acceptance fence of ``task_id`` keeps ``parked`` with the exact pause it parked
+    under; only that pause's consumed Resume rebinds it (``queue_transitions._consumed_acceptance_handoff``)."""
+    if parked and fence.get("status") == "active" and fence.get("task_id") == task_id:
+        fence["paused_continuation"] = {**parked,
+            **{key: pause[key] for key in ("pause_id", "pause_generation", "source_ref")}}
+
+
+def latch_root_park_locked(marker: Dict[str, Any], owner_fence: Optional[str], *, revoked=None) -> None:
+    """Q held: a root-scope park raises its tree's latch under the generation rule, an owner's under the owner
+    fence read before Q (``_owner_park_fence_id``: its id, ``""`` released); ``None`` (unread) keeps the
+    current latch. The marker names the latch it parks under."""
+    from supervisor import queue as queue_mod
+
+    if marker["scope"] != "root":
+        return
+    latch = queue_mod.BUDGET_ROOT_FENCES.get(marker["root_task_id"])
+    if owner_fence is not None:
+        if owner_fence:
+            marker["fence_id"] = owner_fence
+        latch = _set_root_budget_pause_locked(marker["root_task_id"], marker, revoked=revoked)
+    if latch:
+        marker["fence_id"] = latch["fence_id"]
+
+
 def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any], *,
                                evt: Dict[str, Any] | None = None,
                                source: str = "worker_event",
@@ -461,7 +505,6 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
         BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker,
     )
     from ouroboros.model_detach import detached_fields, is_detach
-    from ouroboros.task_carrier import INLINE_EXECUTORS
     from supervisor import queue as queue_mod
     from supervisor.queue import _queue_lock
 
@@ -521,29 +564,11 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                     raise BudgetPauseSuperseded(f"queued pause changed: {task_id}")
                 paused_task = pending
             fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
-            worker = ctx.WORKERS.get(meta.get("worker_id"))
-            owner = fence.get("pooled_owner")
-            inline = worker is not None and getattr(worker, "executor", "worker") in INLINE_EXECUTORS
             lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
-            # Only the physical owner of this attempt can carry its paused continuation. The inline
-            # conversation executor owns its fence in this process, like a direct chat turn.
-            parked = ({"direct_owner": {"task_attempt": attempt}}
-                      if (direct_turn or inline) and "pooled_owner" not in fence else None)
-            if (not direct_turn and worker is not None and isinstance(owner, dict) and worker.busy_task_id == task_id
-                    and type(owner.get("pid")) is int and owner["pid"] == worker.proc.pid
-                    and type(owner.get("task_attempt")) is int and owner["task_attempt"] == attempt):
-                parked = {"pooled_owner": dict(owner)}
-            if parked and fence.get("status") == "active" and fence.get("task_id") == task_id:
-                fence["paused_continuation"] = {**parked,
-                    **{key: row[key] for key in ("pause_id", "pause_generation", "source_ref")}}
-            if marker["scope"] == "root":
-                latch = queue_mod.BUDGET_ROOT_FENCES.get(marker["root_task_id"])
-                if owner_fence is not None:
-                    if owner_fence:
-                        marker["fence_id"] = owner_fence
-                    latch = _set_root_budget_pause_locked(marker["root_task_id"], marker, revoked=revoked)
-                if latch:
-                    marker["fence_id"] = latch["fence_id"]
+            parked = acceptance_park_owner(fence, ctx.WORKERS.get(meta.get("worker_id")), task_id, attempt,
+                                           direct_turn=direct_turn)
+            bind_paused_continuation(fence, task_id, parked, row)
+            latch_root_park_locked(marker, owner_fence, revoked=revoked)
             ctx.RUNNING.pop(task_id, None)
             paused_task["_budget_pause"] = marker
             paused_task["_park_confirmation"] = ticket
@@ -847,21 +872,35 @@ def hold_budget_row(task: Dict[str, Any], *, reason: str, detail: str = "",
     if declared is not hold:
         return declared
     if result_root is not None:
-        try:
-            write_task_result(
-                result_root, str(task.get("id") or ""), STATUS_SCHEDULED,
-                reason_code=record_policy(hold)["ui_code"],
-                resource_limit={"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
-                                "resume_policy": "explicit_selection_same_seam", **hold},
-                # Restoring accepted work must not manufacture a scheduled
-                # receipt over missing/corrupt authority. Keep the queue hold.
-                _field_projector=(lambda current, incoming: incoming if current else None)
-                    if existing_result_only else None,
-                strict_existing_dict=existing_result_only,
-            )
-        except Exception:
-            log.debug("Budget hold projection failed for %s", task.get("id"), exc_info=True)
+        project_hold_result(result_root, str(task.get("id") or ""), hold, existing_result_only=existing_result_only)
     return hold
+
+
+def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], *, existing_result_only: bool = False,
+                        still: Optional[Callable[[Dict[str, Any]], bool]] = None,
+                        publication: Optional[Callable[..., Any]] = None) -> Optional[BaseException]:
+    """A held row's decision in its stored result, outside Q: ``scheduled`` under the record's own policy.
+
+    Restoring accepted work must not manufacture a scheduled receipt over missing/corrupt authority
+    (``existing_result_only``): the queue keeps its hold. ``still`` reads the current row inside the result's store
+    transaction and never takes Q: a decision that is no longer its row's own lands nothing, and a
+    terminal or Stop already stored outranks it (``write_task_result``'s reducer). Returns the write's
+    failure, ``None`` once it answered, for a caller that retries an unanswered write."""
+    def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return incoming if (current or not existing_result_only) and (still is None or still(current)) else None
+
+    try:
+        write_task_result(
+            result_root, task_id, STATUS_SCHEDULED, reason_code=record_policy(record)["ui_code"],
+            resource_limit={"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
+                            "resume_policy": "explicit_selection_same_seam", **record},
+            _field_projector=project if existing_result_only or still is not None else None,
+            strict_existing_dict=existing_result_only, _publication=publication,
+        )
+    except Exception as exc:
+        log.debug("Budget hold projection failed for %s", task_id, exc_info=True)
+        return exc
+    return None
 
 
 def hold_continuation_writers(task: Dict[str, Any], predecessor: str, blockers: Any, *,

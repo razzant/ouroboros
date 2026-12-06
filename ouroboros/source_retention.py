@@ -628,9 +628,9 @@ class RetentionWalk:
             except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
-        # A missing fallback cannot prove an earlier eligible source absent.
-        # In particular, transient I/O may recover without a metadata change.
-        transient = next((error for error in failures if isinstance(error, OSError)
+        # Across blob roots, a typed placement gap must reach _drain as an owed read.
+        waiting = next((error for error in failures if isinstance(error, packs.EvidenceUnavailable)), None)
+        transient = (waiting if kind == "blob" else None) or next((error for error in failures if isinstance(error, OSError)
                           and not isinstance(error, (FileNotFoundError, gzip.BadGzipFile))), None)
         if transient is not None:
             raise transient

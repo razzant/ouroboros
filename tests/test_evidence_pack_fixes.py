@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import gzip
+import hashlib
 import json
 import os
 import pathlib
@@ -666,3 +667,73 @@ def test_space_and_receipt_lock_release_independently(root, monkeypatch):
     monkeypatch.setattr(evidence_index_retry, "space_on", lambda _p: [device, 32])
     assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
     assert not packs.index_owed(root)
+
+
+@pytest.mark.parametrize("kind", ["txt", "json"])
+def test_blob_temporary_copy_failure_outweighs_corruption_until_a_copy_verifies(tmp_path, monkeypatch, kind):
+    raw = b'{"fixture":"ordinary synthetic bytes"}' if kind == "json" else b"ordinary synthetic bytes"
+    sha = hashlib.sha256(raw).hexdigest()
+    loose = tmp_path / "observability" / "blobs" / f"{sha}.{kind}.gz"
+    placement = packs.shared_placement_path(tmp_path, sha)
+    loose.parent.mkdir(parents=True)
+    if kind == "json":
+        placement.write_bytes(gzip.compress(raw))
+    else:
+        loose.write_bytes(gzip.compress(raw))
+    expected = PermissionError("temporary local read fault")
+    pack = tmp_path / "synthetic.xz"
+    member = {"task_id": "a", "generation": 1, "size": len(raw)}
+    monkeypatch.setattr(packs, "_placements", lambda *a, after, **kw: [(pack, member)] if after == ("", 0) else [])
+
+    def bad_pack(*args):
+        raise packs.EvidenceCorrupt("bad pack")
+
+    monkeypatch.setattr(packs, "member_bytes", bad_pack)
+    opened = gzip.open
+
+    def fail_one(path, *args, **kwargs):
+        if path in (loose, placement):
+            raise expected
+        return opened(path, *args, **kwargs)
+
+    ref = {"sha256": sha, "kind": kind, "encoding": "gzip", "size": len(raw)}
+    with monkeypatch.context() as patch:
+        patch.setattr(gzip, "open", fail_one)
+        with pytest.raises(PermissionError) as error:
+            packs.blob_bytes(tmp_path, ref)
+        assert error.value is expected
+        # A successful indexed copy outranks the same temporary loose error.
+        patch.setattr(packs, "member_bytes", lambda *a: raw)
+        assert packs.blob_bytes(tmp_path, ref) == raw
+    # The original copy is readable on retry; genuinely invalid gzip is not a transient filesystem fault.
+    assert packs.blob_bytes(tmp_path, ref) == raw
+    (placement if kind == "json" else loose).write_bytes(b"bad gzip")
+    with pytest.raises(packs.EvidenceCorrupt):
+        packs.blob_bytes(tmp_path, ref)
+
+
+def test_a_verified_packed_size_mismatch_outlasts_an_earlier_uncertain_copy(tmp_path, monkeypatch):
+    raw = b"synthetic pack member"
+    ref = {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "txt", "encoding": "gzip", "size": len(raw) + 1}
+    first, second = tmp_path / "first.xz", tmp_path / "second.xz"
+    tried = []
+
+    def locations(*args, after, **kwargs):
+        if after == ("", 0):
+            return [(first, {"task_id": "a", "generation": 1, "size": len(raw)})]
+        if after == ("a", 1):
+            return [(second, {"task_id": "b", "generation": 1, "size": len(raw)})]
+        pytest.fail("a digest verified against the requested SHA already answered")
+
+    def read(path, member):
+        tried.append(path)
+        if path == first:
+            raise packs.EvidenceUnavailable("one copy cannot be read", reason="damaged")
+        assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+        return raw
+
+    monkeypatch.setattr(packs, "_placements", locations)
+    monkeypatch.setattr(packs, "member_bytes", read)
+    with pytest.raises(packs.EvidenceCorrupt, match="size differs from its ref"):
+        packs.blob_bytes(tmp_path, ref)
+    assert tried == [first, second]

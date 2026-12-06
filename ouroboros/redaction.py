@@ -24,7 +24,6 @@ from ouroboros.secret_masking import (
 )
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES
 
-
 # A trailing quantity/identity qualifier names METADATA about a credential —
 # a count, budget, or label — never the secret value itself (``token_estimate``,
 # ``token_budget``, ``credential_profile_id``). Structural rule replacing the
@@ -349,6 +348,14 @@ def part_fact(item: Any, facts: Dict[tuple, tuple], *, path: str = "$",
     The value is None when custody projection and redaction leave the part's bytes alone (it is public as it is);
     record paths are relative to the part. None for a part that is not plain JSON: bytes made with ``default=str``
     would not name its value, so it is walked each time. Working a fact out counts its bytes as ``secret_scan``."""
+    keyed = _keyed_part_fact(item, facts, path=path, secret_literals=secret_literals)
+    return None if keyed is None else keyed[1]
+
+
+def _keyed_part_fact(
+    item: Any, facts: Dict[tuple, tuple], *, path: str = "$", secret_literals: bool = False,
+) -> Optional[Tuple[tuple, tuple, int]]:
+    """Return the exact ordered JSON + flags key, its checked fact and ordered byte count."""
     try:
         raw = json.dumps(item, ensure_ascii=False).encode("utf-8")
     except (TypeError, ValueError):
@@ -364,7 +371,7 @@ def part_fact(item: Any, facts: Dict[tuple, tuple], *, path: str = "$",
         public = not found and json.dumps(projected, ensure_ascii=False).encode("utf-8") == raw
         fact = facts[key] = (None if public else value, tuple((record.path[len(path):], record.rule) for record in found))
         counted("secret_scan", len(raw), key=key)
-    return fact
+    return key, fact, len(raw)
 
 
 def redact_projection(value: Any, *, facts: Optional[Dict[tuple, tuple]] = None, walk=None) -> RedactionResult:

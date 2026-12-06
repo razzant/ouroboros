@@ -611,13 +611,15 @@ def _finishing_reviews(drive_root: Any, row: Dict[str, Any], task_id: str) -> bo
         return False
 
 
-def _raw_work_facts(row: dict, *, pending: bool = False) -> dict:
+def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = None) -> dict:
     """Census omissions, including a pending row's own Panic hold, not a composed stop overlay."""
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     continuation = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
-    facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "title", "suggested_name", "focus",
+    facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "_working_recovery", "title", "suggested_name", "focus",
                                         "root_task_id", "parent_task_id", "original_task_id", "budget_drive_root", "owner_wait",
                                         "_presence_turn", "silence_attention", "lane_wait") if row.get(key)}
+    if (view or {}).get("archive_root_actor"):
+        facts["archive_root_actor"] = True  # the first classifier already checked the retry chain
     if pending:
         from ouroboros.work_stop import hold_fact, panic_hold_id, record_policy
 
@@ -1045,7 +1047,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                    if row.get("_project_admission_restore_hold") else {}),
             }
 
-        from ouroboros.work_stop import owner_fence_state, queue_control
+        from ouroboros.work_stop import archive_source_state, owner_fence_state, queue_control
 
         registries = SimpleNamespace(PENDING=pending_rows, BUDGET_ROOT_FENCES=fence_rows, DRIVE_ROOT=drive_root,
                                      RUNNING={task_id: {"task": row} for task_id, row, _started in running_rows})
@@ -1060,17 +1062,18 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 if owners_only:
                     activities.append(_activity(task_id, row, "queued", _epoch_or_zero(row.get("queued_at")), root=root))
                     continue
-                if work_facts is not None:
-                    work_facts[task_id] = _raw_work_facts(row, pending=True)
                 try:
                     control = queue_control(drive_root, row, fence_rows)  # the mind's readers read it alike
                     phase, interrupted, view = control["phase"], control["owner_resumed"], control["view"]
                     resume = interrupted or (phase in {"budget_paused", "budget_pausing"} and _pending_resume_available(
                         registries, row, owner_paused=(fence_rows.get(str(row.get("root_task_id") or task_id)) or {}).get(
                             "cause") == "owner_pause" or owner_fence_state(drive_root, row, task_id) == "paused"))
+                    resume = resume and archive_source_state(row) != "waiting"  # its source is not saved yet
                 except Exception:
                     log.debug("Pending-activity controls unavailable for %s", task_id, exc_info=True)
                     phase, interrupted, view, resume = "unknown", False, None, False
+                if work_facts is not None:
+                    work_facts[task_id] = _raw_work_facts(row, pending=True, view=view)
                 activities.append(_activity(task_id, row, phase, _epoch_or_zero(row.get("queued_at")), root=root,
                                             can_resume=resume, owner_resumed=interrupted, view=view,
                                             park="pending" if phase == "budget_paused" else ""))
@@ -1100,7 +1103,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                                             park="warm" if row.get("_owner_pause_warm") else ""))
                 if work_facts is not None:  # whether a settling Pause's member still executes, or waits parked warm
                     warm = {"owner_pause_warm": True} if row.get("_owner_pause_warm") else {}
-                    work_facts[task_id] = {**_raw_work_facts(row), "running": not warm, **warm}
+                    work_facts[task_id] = {**_raw_work_facts(row, view=control["view"]), "running": not warm, **warm}
         for task_id, row in presence_rows:
             # A live inline Presence turn is a root no queue map or registry holds: it is listed at its own room
             # (the binding loop below re-homes a moved one) with the one door it has, Stop (``work_status``),

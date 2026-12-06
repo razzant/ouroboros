@@ -447,6 +447,13 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
     answered = not running_all and not queued and _late_work_settled(root_drive, root_task_id)
     if answered and root_stopped(root_drive, root_task_id):
         return _release_settled_late_work(q, root_drive, root_task_id, fence)
+    from supervisor.restart_retention import settling_pause
+
+    if any(settling_pause(item) for item in parked):
+        # A member whose pause source its archive is still reading is not saved yet; the duty's park moves the
+        # signature this rest keeps (``_tree_signature``), so the tree comes due when it lands.
+        _note_rest(root_task_id, (fence_id, signature))
+        return str(fence.get("state") or "")
     from ouroboros.budget_pause import budget_pause_row
     from ouroboros.owner_pause import SETTLEMENT_EXTERNAL_RUNNING
     from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
@@ -830,10 +837,14 @@ _UNWRITTEN_STOPS: Dict[tuple, dict] = {}  # (root, fence id) -> ended members' r
 
 def _tree_signature(running: Iterable[Tuple[str, Dict[str, Any]]], pending: Iterable[Dict[str, Any]],
                     direct: bool) -> tuple:
-    """Which rows a tree holds and how they are parked: what a member's transition changes."""
+    """Which rows a tree holds and how they are parked (a source still being read included): what a member's
+    transition changes."""
+    from supervisor.restart_retention import settling_pause
+
     return (tuple(sorted((str(task_id), warm_paused_member(meta), str(meta.get("attempt")))
                          for task_id, meta in running)),
-            tuple(sorted((str(item.get("id") or ""), bool(pause_marker(item))) for item in pending)), direct)
+            tuple(sorted((str(item.get("id") or ""), bool(pause_marker(item)), bool(settling_pause(item)))
+                         for item in pending)), direct)
 
 
 def _note_rest(root_task_id: str, rest: Optional[tuple], *, looked: bool = True) -> None:
