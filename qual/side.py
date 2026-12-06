@@ -17,61 +17,120 @@ Endpoints (JSON in, JSON out):
   GET  /info                   data_dir, base_url, door facts, ssh pids, model-call count
   POST /api {method,path,payload,status}   the side's own owner API (status=true returns status+body)
   POST /script {name,args,repeat}          set the stub's script from qual/scripts.py (index reset)
-  POST /submit {description}   start a root task, returns task_id once RUNNING
+  POST /submit {description,timeout}  start a root task, returns task_id once RUNNING
   POST /wait {task_id,timeout} wait for the terminal row and the durable result
   GET  /calls?since=N          model-call transcript texts after index N
   POST /write {relpath,text}   write a synthetic file under the side's data dir
   POST /stop, POST /start      stop / start the server process tree (same data dir)
   POST /door_probe {...}       raw HTTP through a channel socket/port with chosen headers (scenario 4)
+  POST /quit_graceful {timeout}  the product's own Quit: ``quit\n`` on the server's launcher stop pipe
   POST /quit                   stop everything and exit
+
+Observability (run 1's side left no line at all and was gone when the job ended): the first line is printed
+before any import of the checkout; the control API answers ``/info`` from the start with ``phase``, ``error``
+and the tail of the server's own output (``server-stdio.log`` under ``--root``); a startup failure stays
+readable there instead of ending the process; ``faulthandler`` writes native crashes and, while startup runs,
+all thread stacks every ``--stack-every`` seconds to stderr. Run it with ``python -u``.
 """
 from __future__ import annotations
 
-import argparse
-import json
+import faulthandler
 import os
-import pathlib
-import socket
 import sys
-import threading
 import time
-import traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+
+_T0 = time.monotonic()
+
+
+def say(message: str) -> None:
+    """One timestamped line on stdout AND stderr (both are kept by the workflow), flushed at once."""
+    line = f"[side {time.strftime('%H:%M:%S', time.gmtime())}Z +{time.monotonic() - _T0:.1f}s] {message}"
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            pass
+
+
+say(f"process up pid={os.getpid()} python={sys.executable} argv={sys.argv[1:]}")
+faulthandler.enable(file=sys.stderr, all_threads=True)
+
+import argparse  # noqa: E402 - after the first line on purpose
+import json  # noqa: E402
+import pathlib  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import traceback  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+from urllib.parse import parse_qs, urlparse  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
 
 class Side:
-    def __init__(self, repo: pathlib.Path, root: pathlib.Path, role: str) -> None:
-        sys.path.insert(0, str(repo))
-        sys.path.insert(0, str(HERE))
-        os.environ.setdefault("OUROBOROS_E2E_DEEP", "mock")
-        from tests.system_e2e import harness  # noqa: E402 - the checkout under test
-
-        import scripts  # noqa: E402
-
-        self.h, self.scripts = harness, scripts
-        self.repo, self.root, self.role = repo, root, role
+    def __init__(self, repo: pathlib.Path, root: pathlib.Path, role: str, ready_timeout: float = 900.0) -> None:
+        self.repo, self.root, self.role, self.ready_timeout = repo, root, role, ready_timeout
         self.lock = threading.Lock()
-        self.stub = harness.ScriptedStubModel()
-        self.stub.__enter__()
-        self.settings = harness.keyless_settings(self.stub, OUROBOROS_MAX_WORKERS=4)
         self.server = None
-        self.start()
+        self.stub = None
+        self.phase, self.error = "created", ""
+        self.stdio = root / "server-stdio.log"
+
+    def set_phase(self, phase: str) -> None:
+        self.phase = phase
+        say(f"phase: {phase}")
+
+    def boot(self) -> None:
+        """Import the checkout, start the stub and the server; a failure is kept in ``error`` (``/info``)."""
+        try:
+            self.set_phase("importing the checkout's E2E stand")
+            sys.path.insert(0, str(self.repo))
+            sys.path.insert(0, str(HERE))
+            os.environ.setdefault("OUROBOROS_E2E_DEEP", "mock")
+            from tests.system_e2e import harness  # noqa: E402 - the checkout under test
+
+            import scripts  # noqa: E402
+
+            self.h, self.scripts = harness, scripts
+            self.set_phase("starting the scripted stub model")
+            self.stub = harness.ScriptedStubModel()
+            self.stub.__enter__()
+            self.settings = harness.keyless_settings(self.stub, OUROBOROS_MAX_WORKERS=4)
+            self.set_phase(f"starting the server (its output: {self.stdio})")
+            self.start()
+            self.set_phase("up")
+        except BaseException as exc:  # noqa: BLE001 - kept for /info and printed; the control API stays up
+            self.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            self.set_phase("failed")
+            say(f"boot failed: {self.error}")
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self) -> dict:
         with self.lock:
             if self.server is None:
-                self.server = self.h.start_server(self.repo, self.root, dict(self.settings), ready_timeout=600)
+                self.server = start_qual_server(self.h, self.repo, self.root, dict(self.settings), self.stdio,
+                                                self.ready_timeout)
                 if self.role == "linux":
                     self._install_remote_cli_wrapper()
+                if self.phase == "stopped":
+                    self.set_phase("up")
             return {"base_url": self.server.base_url}
+
+    def quit_graceful(self, timeout: float) -> dict:
+        """The product's Quit (launcher stop pipe); falls back to the harness stop when it does not exit."""
+        with self.lock:
+            server, self.server = self.server, None
+        if server is None:
+            return {"stopped": False}
+        self.set_phase("stopped")
+        return server.quit_graceful(timeout)
 
     def stop(self) -> dict:
         with self.lock:
             server, self.server = self.server, None
+        if server is not None:
+            self.set_phase("stopped")
         leftovers = server.stop() if server is not None else []
         return {"stopped": server is not None, "leftovers": [str(x) for x in (leftovers or [])]}
 
@@ -90,15 +149,18 @@ class Side:
 
     # -- facts ------------------------------------------------------------------------------
     def info(self) -> dict:
-        from ouroboros import peer_channel
-
         server = self.server
-        out = {"role": self.role, "up": server is not None, "calls": len(self.stub.calls), "pid": os.getpid()}
-        if server is None:
+        out = {"role": self.role, "up": server is not None, "phase": self.phase, "error": self.error,
+               "calls": len(self.stub.calls) if self.stub is not None else 0, "pid": os.getpid(),
+               "uptime_s": round(time.monotonic() - _T0, 1), "ready_timeout": self.ready_timeout,
+               "server_output_tail": tail(self.stdio, 3000)}
+        if server is None:  # before the checkout is importable too: /info never depends on it
             return out
         data = server.data_root
         out.update(base_url=server.base_url, data_dir=str(data), server_pid=getattr(server.proc, "pid", None))
         try:
+            from ouroboros import peer_channel
+
             out["door_dir"] = str(peer_channel.resolve_door_dir(data))
         except Exception as exc:  # facts only; never fails /info
             out["door_dir"] = f"unreadable: {exc}"
@@ -120,8 +182,8 @@ class Side:
             self.stub._script_index = 0
         return {"script": name, "repeat": repeat}
 
-    def submit(self, description: str) -> dict:
-        return {"task_id": self.h.submit_running(self.server, description, timeout=180)}
+    def submit(self, description: str, timeout: float = 180) -> dict:
+        return {"task_id": self.h.submit_running(self.server, description, timeout=timeout)}
 
     def wait(self, task_id: str, timeout: float) -> dict:
         row = self.server.wait_task(task_id, timeout=timeout)
@@ -131,7 +193,7 @@ class Side:
 
             with acting_as(self.server.data_root):
                 stored = self.h.wait_durable_result(self.h.ArtifactOracle(self.server.data_root), task_id,
-                                                    timeout=min(timeout, 120))
+                                                    timeout=min(timeout, 600))
         except Exception as exc:
             stored = {"error": f"{type(exc).__name__}: {exc}"}
         return {"row": row, "stored": stored}
@@ -184,7 +246,88 @@ class Side:
                 "target": spec.get("unix") or spec.get("port")}
 
 
-def serve(side: Side, host: str, port: int) -> None:
+def tail(path: pathlib.Path, size: int) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - size))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+class QualServerMixin:
+    """The checkout's keyless server, started with its output kept in a file and the launcher stop pipe open.
+
+    ``quit\n`` on that pipe is the product's own ordinary Quit (``server_process``: ``OUROBOROS_LAUNCHER_STOP_STDIN``),
+    so ``quit_graceful`` exercises the shutdown path (SSH holders stopped, then the door) that a process kill skips.
+    On Windows the base interpreter runs the server, as the repository's UI fixture does: the venv launcher would own
+    another PID and Job."""
+
+    def start(self, ready_timeout: float = 600):
+        from ouroboros.platform_layer import subprocess_new_group_kwargs
+
+        self._patch_settings_ports()
+        env = self._env()
+        env["OUROBOROS_LAUNCHER_STOP_STDIN"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"  # its own lines reach server-stdio.log as they happen (survives a re-exec)
+        python = sys.executable
+        if os.name == "nt":
+            python = str(getattr(sys, "_base_executable", sys.executable))
+            site = pathlib.Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages"
+            if site.is_dir():
+                env["PYTHONPATH"] = os.pathsep.join([str(site), env.get("PYTHONPATH", "")])
+        self.stdio_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.stdio_path, "ab") as sink:
+            sink.write(f"=== qual server start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+                       f"port {self.port} python {python} ===\n".encode("utf-8"))
+            sink.flush()
+            self.proc = subprocess.Popen([python, "server.py"], cwd=str(self.clone), env=env,
+                                         stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.STDOUT,
+                                         **subprocess_new_group_kwargs())
+        say(f"server pid {self.proc.pid} on {self.base_url}; waiting for readiness (<= {ready_timeout:.0f}s)")
+        try:
+            self._wait_ready(ready_timeout)
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def quit_graceful(self, timeout: float) -> dict:
+        started, proc = time.monotonic(), self.proc
+        if proc is None or proc.poll() is not None:
+            return {"stopped": False, "rc": None if proc is None else proc.returncode}
+        try:
+            proc.stdin.write(b"quit\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        except OSError as exc:
+            say(f"stop pipe write failed: {exc}")
+        try:
+            rc = proc.wait(timeout=timeout)
+            return {"stopped": True, "graceful": True, "rc": rc, "seconds": round(time.monotonic() - started, 1)}
+        except subprocess.TimeoutExpired:
+            leftovers = self.stop()
+            return {"stopped": True, "graceful": False, "rc": proc.poll(),
+                    "leftovers": [str(x) for x in leftovers or []], "seconds": round(time.monotonic() - started, 1)}
+
+
+def start_qual_server(h, repo: pathlib.Path, root: pathlib.Path, settings: dict, stdio: pathlib.Path,
+                      ready_timeout: float):
+    """``harness.start_server`` with the server's output kept (``stdio``) and the stop pipe open."""
+    h.assert_settings_keyless(settings)
+    settings = {"OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(root / "worktrees"), **settings}
+    data_root = root / "data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    settings_path = data_root / "settings.json"
+    h.write_settings_file(settings_path, settings)
+    cls = type("QualServer", (QualServerMixin, h.KeylessIsolatedServer), {})
+    server = cls(repo, data_root, settings_path, stdio_path=stdio)
+    server.start(ready_timeout=ready_timeout)
+    return server
+
+
+def serve(side: Side, host: str, port: int, stack_every: float) -> None:
     done = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -218,13 +361,16 @@ def serve(side: Side, host: str, port: int) -> None:
             path = urlparse(self.path).path
             try:
                 body = self._body()
+                if side.phase != "up" and path not in ("/quit", "/start") and not (
+                        side.phase == "stopped" and path in ("/script", "/door_probe")):
+                    return self._reply(503, {"error": f"side not up (phase {side.phase})", "detail": side.error})
                 if path == "/api":
                     return self._reply(200, side.api(body["method"], body["path"], body.get("payload"),
                                                      bool(body.get("status"))))
                 if path == "/script":
                     return self._reply(200, side.script(body["name"], body.get("args") or {}, body.get("repeat", 40)))
                 if path == "/submit":
-                    return self._reply(200, side.submit(body["description"]))
+                    return self._reply(200, side.submit(body["description"], float(body.get("timeout", 180))))
                 if path == "/wait":
                     return self._reply(200, side.wait(body["task_id"], float(body.get("timeout", 300))))
                 if path == "/write":
@@ -235,6 +381,8 @@ def serve(side: Side, host: str, port: int) -> None:
                     return self._reply(200, side.start())
                 if path == "/door_probe":
                     return self._reply(200, side.door_probe(body))
+                if path == "/quit_graceful":
+                    return self._reply(200, side.quit_graceful(float(body.get("timeout", 120))))
                 if path == "/quit":
                     self._reply(200, side.stop())
                     done.set()
@@ -245,11 +393,17 @@ def serve(side: Side, host: str, port: int) -> None:
 
     httpd = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=httpd.serve_forever, name="qual-ctl", daemon=True).start()
-    print(json.dumps({"ready": True, "ctl": f"http://{host}:{port}", **side.info()}), flush=True)
+    say(f"control API on http://{host}:{port} (answers /info during startup)")
+    if stack_every > 0:
+        faulthandler.dump_traceback_later(stack_every, repeat=True, file=sys.stderr)
+    side.boot()
+    faulthandler.cancel_dump_traceback_later()
+    say(json.dumps({"ready": side.phase == "up", "ctl": f"http://{host}:{port}", **side.info()}, default=str)[:4000])
     while not done.wait(1.0):
         pass
     httpd.shutdown()
-    side.stub.__exit__(None, None, None)
+    if side.stub is not None:
+        side.stub.__exit__(None, None, None)
 
 
 def main() -> int:
@@ -259,13 +413,15 @@ def main() -> int:
     ap.add_argument("--root", required=True, help="fresh directory for this side's data")
     ap.add_argument("--ctl-host", default="127.0.0.1")
     ap.add_argument("--ctl-port", type=int, required=True)
+    ap.add_argument("--stack-every", type=float, default=300.0,
+                    help="while starting, dump all thread stacks to stderr this often (0: never)")
+    ap.add_argument("--ready-timeout", type=float, default=900.0,
+                    help="seconds the server may take to answer (the TCG guest passes far more)")
     args = ap.parse_args()
     root = pathlib.Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic()
-    side = Side(pathlib.Path(args.repo).resolve(), root, args.role)
-    print(f"side {args.role} server up in {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
-    serve(side, args.ctl_host, args.ctl_port)
+    side = Side(pathlib.Path(args.repo).resolve(), root.resolve(), args.role, args.ready_timeout)
+    serve(side, args.ctl_host, args.ctl_port, args.stack_every)
     return 0
 
 

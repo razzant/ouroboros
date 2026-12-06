@@ -1,28 +1,58 @@
 # Windows ↔ Linux qualification harness (#4963, PLAN.md §5)
 
 Not part of the product. Push this folder to a QA branch `qa/windows-peer-qual` with
-`windows-peer-qual.yml` placed at `.github/workflows/windows-peer-qual.yml`. The workflow checks out
-the product branch (`windows-peer-4963` by default, or `product_ref`) at an exact commit. Both sides run
-that commit; the guest clones the public repository, so the product branch must be pushed first.
+`windows-peer-qual.yml` placed at `.github/workflows/windows-peer-qual.yml`. The workflow qualifies the
+product branch (`windows-peer-4963` by default, or `product_ref`) at one exact commit: the first job
+resolves it, and both sides run that commit. The guest clones the public repository, so push the product
+branch first.
 
 ## Topology
-- **Windows side**: the `windows-2025` runner, native CPython 3.12, the locked uv environment and
-  `%SystemRoot%\System32\OpenSSH\ssh.exe`. `side.py --role windows` starts a keyless server from the
-  repository's own E2E stand (`tests/system_e2e/harness.py`) plus a scripted stub model.
-- **Linux side**: an Ubuntu 24.04 cloud image under QEMU TCG on the same runner. It has a real Linux
-  kernel and real OpenSSH `sshd` with the product defaults. `guest/provision.sh` builds it from the same
-  commit and starts `side.py --role linux`. `side.py` installs `~/.local/bin/ouroboros` so the remote
-  CLI that Windows runs over SSH reaches this server.
-- **Product path**: Windows connects to the alias `qualpeer`, which `ssh.exe` resolves to 127.0.0.1:2222,
-  then QEMU user-net reaches the guest's sshd. Known hosts are exact and `StrictHostKeyChecking=yes`.
-- **Test control only**: the guest's `side.py` control port is forwarded to the runner's
-  127.0.0.1:2224. The product never uses it.
+- **guest-image job** (`ubuntu-24.04`, KVM when the runner offers it). It boots the Ubuntu 24.04 cloud image
+  once with a build seed. `guest/build.sh` installs packages, clones the commit, syncs the locked uv
+  environment, byte-compiles everything, installs `qual-side.service` (not enabled) and powers the guest off.
+  A smoke boot then uses the Windows job's own boot path (HTTP NoCloud seed, this run's keys, the side
+  started, `/info` up, SSH with exact known hosts, the remote `ouroboros` CLI). The image is compressed and
+  passed on as the artifact `guest-image`.
+- **qual job** (`windows-2025`, no nested virtualization).
+  - **Windows side**: the runner itself, with native CPython 3.12, the locked uv environment and
+    `%SystemRoot%\System32\OpenSSH\ssh.exe`. `side.py --role windows` starts a keyless server from the
+    repository's own E2E stand (`tests/system_e2e/harness.py`, base interpreter as in the repository's fixture)
+    plus a scripted stub model.
+  - **Linux side**: that image under QEMU TCG. It has a real Linux kernel and real OpenSSH `sshd` with the
+    product defaults. The guest only boots, installs this run's keys, fetches this run's `side.py` and
+    `scripts.py` and starts `qual-side.service` (`side.py --role linux`, output to the journal and the serial
+    console). The side installs `~/.local/bin/ouroboros`, so the CLI that Windows runs over SSH reaches it.
+  - **Product path**: Windows connects to the alias `qualpeer`, which `ssh.exe` resolves to 127.0.0.1:2222;
+    QEMU user-net then reaches the guest's sshd. Known hosts are exact and `StrictHostKeyChecking=yes`.
+  - **Test control only**: the guest side's control port is forwarded to the runner's 127.0.0.1:2224. The
+    product never uses it.
 
 ## Files
-`prepare.py` creates the keys, the alias and the NoCloud seed. `guest/provision.sh` builds the guest
-side. `side.py` runs one side. `scripts.py` holds the named stub-model steps. `coordinator.py` runs the
-scenarios. `negatives.py` holds the second-account and SSH-config controls. `summarize.py` writes the
-job summary table.
+| file | role |
+|---|---|
+| `prepare.py` | seeds and keys: `build` (image build), `smoke` (throwaway keys, smoke boot), `windows` (the run's keys, the alias, the boot seed) |
+| `guest/build.sh`, `guest/qual-side.service` | the one-time image build and the guest side's unit |
+| `side.py` | one side: server, stub model and a control API that answers `/info` from its first second |
+| `watch.py` | `wait` for the sides with periodic evidence; `copy` logs with a shared read |
+| `start_logged.ps1` | starts a long-lived process on Windows so that it outlives its step and keeps its output |
+| `scripts.py` | named stub-model steps |
+| `coordinator.py`, `negatives.py` | scenarios and negative controls; `report.json` after each |
+| `summarize.py` | the job summary table |
+| `run-1/` | facts, logs and the artifact of qualification run 1 (bring-up failure) |
+
+## When a run hangs or fails, read
+- The **wait step** of the job log. Every 4 minutes, and at once on any failure, it prints each side's phase,
+  error and server output, whether the Windows side's, QEMU's and the seed server's processes still live,
+  what the guest's port 2222 answers, and the tails of `guest-serial.log` (kernel, cloud-init, the guest
+  side's lines), `side-win.out/err`, `qemu.err` and `seed-http.err`. A failed phase or a dead process ends the
+  wait at once.
+- The **artifact** `windows-peer-qual`, which is always uploaded. It holds `report.json`, the guest serial log
+  (copied with a shared read before QEMU stops and again after), `qemu.*`, `seed-http.*`, `side-win.*`,
+  `win-server-stdio.log` and `guest-logs.txt` (the side's journal, cloud-init output and the guest server's
+  output, read over SSH).
+- The artifact `guest-image-logs` (build and smoke serial logs) when the first job fails.
+- `side.py` prints its first line before importing the checkout. While starting it dumps all thread stacks
+  every 5 minutes, and `faulthandler` reports native crashes.
 
 ## Scenarios (report.json, one record per scenario, saved after each)
 | id | what is proven |
@@ -33,20 +63,31 @@ job summary table.
 | s4_owner_ui_isolation | `/api/state`, `/api/settings` and `/ws` through `-L` (to Linux) and through the `-R` socket (to Windows) are never 200/101 |
 | s5_pause_stop_reconnect | paused link refuses a new letter; Stop of the sender's task reads back cancelled on Linux; Reconnect while Paused brings the channel up and keeps Paused |
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
-| n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door port, gets no 2xx from the door with forged Host/Origin/XFF; a co-bound `-L` listener receives 0 bytes while 5 letters are sent |
+| n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door port and gets no 2xx from the door with forged Host/Origin/XFF. A `-L` squatter gets 0 bytes while 5 letters (each carrying the channel key) are sent. The report says whether it could co-bind (`squat_bound`) or why not |
 | n2_config_forwards | an alias with `LocalForward 19999` is refused `ssh_config_forwards`; nothing listens on 19999 |
-| s7_quit_panic_revoke | Quit leaves no owned `ssh.exe` and an unrelated `ssh.exe` survives; restart reopens the confirmed link; Panic ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor |
+| n3_door_port_held | sampled every ~20 ms through the product's own Quit: no moment with an owned `ssh.exe` alive and the door port not listening. The same sampling of an abrupt server kill is reported only |
+| s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 
 ## Disclosed limits (also written into report.json)
 - The models are a scripted keyless stub, so live model judgment and Safety decisions are not tested.
 - The pair is one runner with a TCG guest. WAN, NAT, VPN, sleep/wake and Windows↔macOS are not covered.
+- The coordinator stretches only its own waits for the emulated guest (`--slow 4`). The product keeps its own
+  timeouts, such as 30 s for the remote CLI during Connect. `report.environment` records the guest's
+  measured SSH and CLI latency, so a timeout caused by the emulator can be told apart from a product defect.
 - Circles is driven through its owner HTTP API, not by clicks. The browser copy is covered by
   `tests/test_peer_intro_browser.py`.
 - The Windows side runs as the runner administrator. The second account in n1 is non-admin. A frozen
   packaged build is not exercised.
-- Quit is the harness's process-tree stop, the abrupt case. The launcher's graceful stop pipe is not
-  used.
-- S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and
-  the manual v2 invite flow.
-- Nothing here has run yet. First runs will need fixes to the harness itself. A harness FAIL is evidence
-  to read, not a product verdict.
+- n3 forces no "unconfirmed SSH stop". The branch where the port stays bound after shutdown is covered by
+  `tests/test_peer_door.py` only.
+- S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and the
+  manual v2 invite flow.
+
+## Run 1 (bring-up failure, no scenario ran; facts in `run-1/`)
+- **Windows side.** It was started with `Start-Process -Redirect…`, left both output files empty and was
+  gone at the job's end. QEMU and the seed server, started by plain `Start-Process`, were still alive. Now
+  it starts through `start_logged.ps1`, prints at once, answers `/info` while starting, and its PID is
+  watched.
+- **Guest.** It installed everything under TCG and was not up in 75 minutes. The image is now built in the
+  Linux job. The serial log was missing because `Copy-Item` reads with `FileShare.Read`, which QEMU's open
+  write handle refuses. `watch.py copy` reads with sharing, before QEMU stops and again after.

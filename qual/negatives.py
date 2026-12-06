@@ -1,8 +1,10 @@
-"""Negative controls of PLAN.md §5 that need a second local Windows account or a hostile SSH config.
+"""Negative controls of PLAN.md §5 that need a second local Windows account, a hostile SSH config or a sampled stop.
 
 The second account is created with a random password (never written to the report), runs small Python
 helpers through CreateProcessWithLogonW (the method Gate 0 G0-d proved on windows-2022/2025) and is
 deleted afterwards. Helpers write JSON into a shared scratch folder the coordinator reads.
+n3 samples the door port and the owned ssh.exe with psutil (a Windows dependency of the product, so present
+in the venv the coordinator runs in).
 """
 from __future__ import annotations
 
@@ -115,6 +117,15 @@ class Account:
         self.shared = pathlib.Path((os.environ.get("SystemDrive") or "C:") + "\\") / f"qual-neg-{secrets.token_hex(3)}"
         self.adv = ctypes.WinDLL("advapi32", use_last_error=True)
         self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # Declared signatures (full-width HANDLEs on Win64), as the product's Windows modules do.
+        self.adv.CreateProcessWithLogonW.argtypes = (
+            wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
+            wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR, ctypes.POINTER(_SI), ctypes.POINTER(_PI))
+        self.adv.CreateProcessWithLogonW.restype = wintypes.BOOL
+        self.k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        self.k32.WaitForSingleObject.restype = wintypes.DWORD
+        self.k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.k32.CloseHandle.restype = wintypes.BOOL
 
     def __enter__(self) -> "Account":
         made = subprocess.run(["net", "user", self.user, self._pw, "/add"], capture_output=True, text=True)
@@ -177,14 +188,18 @@ def second_account(run) -> dict:
             time.sleep(0.2)
         ev["squat_ready"] = ready.exists()
         sent = []
-        if ready.exists():
+        if ready.exists():  # co-bound: the notes (each carries the channel key) go out while it listens
             for i in range(5):
                 note = f"Synthetic note during a co-bound -L listener #{i} [N1]"
                 run.win.script("send_note", place_id=run.place_win, text=note, final=f"N1-{i}")
                 out = run.win.run_task(f"Send note {i} [N1]", timeout=300)
                 sent.append(str((out.get("stored") or {}).get("result") or "")[:200])
-        ev["sends"] = sent
+        ev["sends"] = sent  # delivered or refused: both are fine; only bytes at the squatter fail
         ev["squatter"] = acct.wait(squat, timeout=120)
+        assert "error" not in ev["squatter"], f"the squatter left no result, nothing proven: {ev['squatter']}"
+        ev["squat_bound"] = ev["squatter"].get("bound")  # e.g. "127.0.0.1 reuse=True", or None
+        if not ev["squat_bound"]:  # zero bytes is then structural: the port could not be co-bound at all
+            ev["squat_not_bound_because"] = ev["squatter"].get("bind_errors")
         assert ev["squatter"].get("bytes", 0) == 0, f"the co-bound listener received bytes: {ev['squatter']}"
     return ev
 
@@ -193,12 +208,99 @@ def _door_port(run) -> int:
     """The Windows door's port, read from the owned ssh.exe's ``-R <sock>:127.0.0.1:<door_port>``."""
     import re
 
-    from coordinator import owned_ssh
-
-    for proc in owned_ssh(run.link16):
+    for proc in run.owned():
         if m := re.search(r"-R\s+\S+:127\.0\.0\.1:(\d+)", str(proc.get("CommandLine") or "")):
             return int(m[1])
     raise AssertionError("the Windows door port is not discoverable from the owned ssh.exe")
+
+
+def door_port_held(run) -> dict:
+    """The door keeps its port while an owned ssh.exe lives (ARCHITECTURE ch.09).
+
+    Sampled through the product's own Quit, where it must hold (no sample shows an owned ssh.exe alive while the
+    door port is not listening), and through an abrupt kill of the server tree, which is only reported (a hard
+    crash may free the port before the Job ends ssh.exe). Each stop is followed by a restart and a reopened link."""
+    from coordinator import until
+
+    ev: dict = {}
+    for case in ("graceful", "abrupt"):
+        until(run.channel_up, 240, label=f"channel up before the {case} stop")
+        door_port, watched = _door_port(run), {p["ProcessId"] for p in run.owned()}
+        assert watched, f"no owned ssh.exe to watch before the {case} stop"
+        action = (lambda: run.win.quit_graceful(120)) if case == "graceful" else run.win.stop
+        ev[case] = _sample_stop(action, door_port, watched)
+        run.win.start()
+        assert ev[case]["listening_before"], f"{case}: the door port {door_port} was not listening before the stop"
+    until(run.channel_up, 240, label="channel up after n3")
+    graceful = ev["graceful"]
+    assert graceful["action"].get("graceful"), f"the product's Quit did not finish by itself: {graceful['action']}"
+    assert graceful["samples"] >= 5, f"too few samples to judge: {graceful['samples']}"
+    assert not graceful["violation_count"], ("an owned ssh.exe was alive while the door port was not listening: "
+                                             f"{graceful['violations'][:5]}")
+    assert not graceful["owned_left"], f"owned ssh.exe outlived Quit: {graceful['owned_left']}"
+    return ev
+
+
+def _sample_stop(action, door_port: int, watched: set) -> dict:
+    """Sample (door port listening, owned ssh.exe alive) every ~20 ms from before ``action`` until 3 s after it."""
+    import threading
+
+    import psutil
+
+    born = {}
+    for pid in watched:
+        try:
+            born[pid] = psutil.Process(pid).create_time()
+        except psutil.Error:
+            pass
+
+    def owned_alive() -> list:
+        alive = []
+        for pid, created in born.items():
+            try:
+                if psutil.Process(pid).create_time() == created:  # the same process, not a reused PID
+                    alive.append(pid)
+            except psutil.Error:
+                pass
+        return alive
+
+    def listening() -> bool:
+        return any(c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == door_port
+                   for c in psutil.net_connections(kind="tcp"))
+
+    samples, violations, marks, stop, t0 = [], [], {}, threading.Event(), time.monotonic()
+
+    def sampler() -> None:
+        while not stop.is_set():
+            # The port first, then the processes: a process never comes back, so "alive" read after "not
+            # listening" proves that both held at the moment of the port read.
+            port_open = listening()
+            alive = owned_alive()
+            t = round(time.monotonic() - t0, 3)
+            samples.append((t, port_open, len(alive)))
+            if alive and not port_open:
+                violations.append({"t": t, "owned_alive": alive})
+            if not port_open:
+                marks.setdefault("port_free_at", t)
+            if not alive:
+                marks.setdefault("owned_gone_at", t)
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=sampler, name="n3-sampler", daemon=True)
+    thread.start()
+    time.sleep(0.5)
+    marks["stop_called_at"] = round(time.monotonic() - t0, 3)
+    result = action()
+    marks["stop_returned_at"] = round(time.monotonic() - t0, 3)
+    time.sleep(3)
+    stop.set()
+    thread.join(10)
+    gone, free = marks.get("owned_gone_at"), marks.get("port_free_at")
+    return {"door_port": door_port, "watched": sorted(born), "action": result, "samples": len(samples),
+            "listening_before": bool(samples) and samples[0][1], "violation_count": len(violations),
+            "violations": violations[:20], "marks": marks, "owned_left": owned_alive(),
+            "free_before_gone_s": round(gone - free, 3) if gone is not None and free is not None and free < gone else 0,
+            "first_samples": samples[:3], "last_samples": samples[-3:]}
 
 
 def config_forwards(run) -> dict:

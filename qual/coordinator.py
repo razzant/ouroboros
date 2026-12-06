@@ -24,9 +24,11 @@ import traceback
 import urllib.request
 
 ALIAS = "qualpeer"
+SYSTEM_SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
 REQUIRED = ("s1_intro", "s2_work_both_ways", "s3_permissions_and_off", "s4_owner_ui_isolation",
             "s5_pause_stop_reconnect", "s6_drop_without_duplicates", "n1_second_account", "n2_config_forwards",
-            "s7_quit_panic_revoke")  # s7 revokes the link, so it runs last
+            "n3_door_port_held", "s7_quit_panic_revoke")  # s7 revokes the link, so it runs last
+SLOW = 1.0  # --slow: the harness's own waits stretch with the emulated guest; the product's timeouts never do
 
 
 class Ctl:
@@ -57,8 +59,12 @@ class Ctl:
     def script(self, name: str, repeat: int = 40, **args) -> dict:
         return self._call("POST", "/script", {"name": name, "args": args, "repeat": repeat})
 
+    def submit(self, description: str) -> str:
+        return self._call("POST", "/submit", {"description": description, "timeout": 180 * SLOW},
+                          timeout=180 * SLOW + 60)["task_id"]
+
     def run_task(self, description: str, timeout: float = 600) -> dict:
-        task_id = self._call("POST", "/submit", {"description": description})["task_id"]
+        task_id, timeout = self.submit(description), timeout * SLOW
         out = self._call("POST", "/wait", {"task_id": task_id, "timeout": timeout}, timeout=timeout + 60)
         out["task_id"] = task_id
         return out
@@ -75,11 +81,16 @@ class Ctl:
     def start(self) -> dict:
         return self._call("POST", "/start", {})
 
+    def quit_graceful(self, timeout: float = 120) -> dict:
+        """The product's own Quit (``quit`` on the launcher stop pipe); the side falls back to a kill and says so."""
+        return self._call("POST", "/quit_graceful", {"timeout": timeout}, timeout=timeout + 60)
+
     def door_probe(self, **spec) -> dict:
         return self._call("POST", "/door_probe", spec)
 
 
 def until(pred, timeout: float, step: float = 0.5, label: str = "condition"):
+    timeout *= SLOW
     deadline, last = time.monotonic() + timeout, None
     while time.monotonic() < deadline:
         try:
@@ -113,17 +124,44 @@ def ssh_processes() -> list:
                    "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine")
 
 
-def owned_ssh(link16: str) -> list:
-    return [p for p in ssh_processes() if isinstance(p, dict) and link16 and link16 in str(p.get("CommandLine") or "")]
+def owned_ssh(link16: str, exclude=()) -> list:
+    """ssh.exe processes whose command line names the link, minus the harness's own foreign ones (by PID)."""
+    return [p for p in ssh_processes() if isinstance(p, dict) and link16 and link16 in str(p.get("CommandLine") or "")
+            and p.get("ProcessId") not in set(exclude)]
+
+
+def guest_latency() -> dict:
+    """Seconds for an SSH round trip and for the guest's ``ouroboros`` CLI (what connect-ssh runs remotely within the
+    product's own 30 s budget), cold then warm. Under TCG a slow CLI is an environment fact, not a product defect."""
+    out: dict = {}
+    for name, remote in (("ssh_true", "true"), ("cli_help_cold", "~/.local/bin/ouroboros --help > /dev/null"),
+                         ("cli_help_warm", "~/.local/bin/ouroboros --help > /dev/null")):
+        started = time.monotonic()
+        try:
+            res = subprocess.run([SYSTEM_SSH, "-o", "BatchMode=yes", ALIAS, remote], capture_output=True, text=True,
+                                 timeout=300)
+            out[name] = {"seconds": round(time.monotonic() - started, 1), "rc": res.returncode,
+                         "stderr": res.stderr[-300:]}
+        except subprocess.TimeoutExpired:
+            out[name] = {"seconds": None, "rc": None, "stderr": "timed out after 300 s"}
+    return out
 
 
 class Run:
     def __init__(self, win: Ctl, lin: Ctl, out: pathlib.Path) -> None:
         self.win, self.lin, self.out = win, lin, out
-        self.report: dict = {"schema": "windows-peer-qual/1", "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                             "disclosures": DISCLOSURES, "scenarios": {}}
+        self.report: dict = {"schema": "windows-peer-qual/2", "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                             "slow": SLOW, "disclosures": DISCLOSURES, "scenarios": {}}
         self.link_id = ""
         self.place_win = self.place_lin = ""
+        self.foreign: dict[int, str] = {}  # harness-started ssh.exe PIDs that the product must leave alone
+
+    def owned(self) -> list:
+        return owned_ssh(self.link16, exclude=self.foreign)
+
+    def foreign_alive(self, procs: dict, after: str) -> None:
+        dead = {self.foreign[pid]: proc.returncode for pid, proc in procs.items() if proc.poll() is not None}
+        assert not dead, f"{after} ended a foreign ssh.exe (harness-started, not the product's): {dead}"
 
     # -- bookkeeping -------------------------------------------------------------------------
     def save(self) -> None:
@@ -188,7 +226,7 @@ class Run:
         self.place_lin = self.peer_place(self.lin)["place_id"]
         ev["descriptor"] = [n for n in self.win.info().get("state_peer", []) if n.startswith("l-")]
         assert ev["descriptor"], "the owner-only channel descriptor l-<link16>.json was not published"
-        procs = owned_ssh(self.link16)
+        procs = self.owned()
         ev["ssh_exe"] = procs
         assert len(procs) == 1, f"expected exactly one owned ssh.exe for the link, saw {procs}"
         exe = str(procs[0].get("ExecutablePath") or "").lower()
@@ -284,7 +322,7 @@ class Run:
         self.win.script("assign", place_id=self.place_win, letter="Long synthetic work [S5]", answer="never-sent",
                         expect="never", final="S5-FINAL", repeat=200)
         self.lin.script("ask_and_hold", question="S5 waiting question", repeat=200)
-        task_id = self.win._call("POST", "/submit", {"description": "Start long work on Linux [S5]"})["task_id"]
+        task_id = self.win.submit("Start long work on Linux [S5]")
         until(lambda: any("S5 waiting question" in t for t in self.win.calls_since(0)["texts"]), 300,
               label="Linux asked (work accepted)")
         paused = self.win.api_status("POST", f"/api/places/{self.place_win}", {"state": "paused"})
@@ -303,7 +341,7 @@ class Run:
               180, label="the Linux work reads back cancelled")
         ev["linux_rows"] = lin_tasks()
         # Reconnect while Paused: drop the channel, then reconnect; the place stays Paused.
-        for proc in owned_ssh(self.link16):
+        for proc in self.owned():
             subprocess.run(["taskkill", "/F", "/PID", str(proc["ProcessId"])], capture_output=True)
         rec = self.win.api_status("POST", f"/api/peer-links/{self.link_id}/reconnect", {})
         ev["reconnect"] = rec.get("status")
@@ -317,16 +355,16 @@ class Run:
         self.win.script("assign", place_id=self.place_win, letter="Synthetic once-only work [S6]", answer="S6-ANSWER",
                         expect=marker, final="S6-FINAL", repeat=200)
         self.lin.script("ask_then_result", question="S6 question", answer="S6-ANSWER", marker=marker, size=2000)
-        task_id = self.win._call("POST", "/submit", {"description": "Once-only work [S6]"})["task_id"]
+        task_id = self.win.submit("Once-only work [S6]")
         until(lambda: any("Synthetic once-only work" in json.dumps(t) for t in self.lin.api("GET", "/api/tasks")
                           .get("tasks", [])), 300, label="Linux accepted the S6 letter")
         killed = []
-        for proc in owned_ssh(self.link16):  # drop right after acceptance (receipt may be in flight)
+        for proc in self.owned():  # drop right after acceptance (receipt may be in flight)
             subprocess.run(["taskkill", "/F", "/PID", str(proc["ProcessId"])], capture_output=True)
             killed.append(proc["ProcessId"])
         ev["killed"] = killed
         until(self.channel_up, 240, label="channel back after the drop (fresh session)")
-        out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 900}, timeout=960)
+        out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 900 * SLOW}, timeout=900 * SLOW + 60)
         assert out["row"].get("status") == "completed", out["row"]
         rows = [t for t in self.lin.api("GET", "/api/tasks").get("tasks", []) if "Synthetic once-only work" in json.dumps(t)]
         ev["linux_tasks"] = len(rows)
@@ -334,33 +372,49 @@ class Run:
 
     # -- S7 Quit/restart, Panic, Revoke -------------------------------------------------------------
     def s7_quit_panic_revoke(self, ev: dict) -> None:
-        unrelated = subprocess.Popen([r"C:\Windows\System32\OpenSSH\ssh.exe", "-N", "-o", "BatchMode=yes", ALIAS],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        """The product's own Quit, restart, Panic, restart after Panic, Revoke: each ends exactly the owned ssh.exe.
+        Two foreign ssh.exe hold live sessions throughout: an unrelated one and a mimic whose command line names the
+        link, so only PID custody, never a command-line match, may decide what the product ends."""
+        scratch = pathlib.Path(os.environ.get("RUNNER_TEMP") or str(self.out))
+        base = [SYSTEM_SSH, "-N", "-o", "BatchMode=yes"]
+        procs: dict = {}
         try:
-            time.sleep(3)
-            ev["quit"] = self.win.stop()
-            time.sleep(2)
-            ev["owned_after_quit"] = owned_ssh(self.link16)
+            until(self.owned, 120, label="an owned ssh.exe before Quit")
+            mimic_log = str(scratch / f"mimic-{self.link16}.log")
+            for name, argv in (("unrelated", [*base, ALIAS]),
+                               ("mimic: link16 in its command line", [*base, "-E", mimic_log, ALIAS])):
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+                procs[proc.pid], self.foreign[proc.pid] = proc, name
+            time.sleep(5 * SLOW)
+            ev["foreign"] = {name: pid for pid, name in self.foreign.items()}
+            self.foreign_alive(procs, "connecting (harness: a foreign session could not be held)")
+            ev["owned_before_quit"] = [p["ProcessId"] for p in self.owned()]
+            ev["quit"] = self.win.quit_graceful(120)
+            assert ev["quit"].get("graceful"), f"the product's Quit did not finish by itself: {ev['quit']}"
+            ev["owned_after_quit"] = self.owned()
             assert not ev["owned_after_quit"], "owned ssh.exe survived Quit"
-            assert unrelated.poll() is None, "Quit killed an unrelated ssh.exe"
+            self.foreign_alive(procs, "Quit")
             self.win.start()
             until(self.channel_up, 240, label="confirmed link reopened after restart")
-            self.win.api_status("POST", "/api/command", {"cmd": "/panic"})
-            until(lambda: not owned_ssh(self.link16), 30, label="Panic ended the owned ssh.exe")
-            assert unrelated.poll() is None, "Panic killed an unrelated ssh.exe"
-            ev["panic_ok"] = True
+            ev["panic"] = self.win.api_status("POST", "/api/command", {"cmd": "/panic"}).get("status")
+            until(lambda: not self.owned(), 30, label="Panic ended the owned ssh.exe")
+            self.foreign_alive(procs, "Panic")
             self.win.stop()
             self.win.start()
             time.sleep(20)
-            ev["owned_after_panic_restart"] = owned_ssh(self.link16)
+            ev["owned_after_panic_restart"] = self.owned()
             assert not ev["owned_after_panic_restart"], "restart after Panic reopened SSH without the owner"
             revoke = self.win.api_status("POST", f"/api/peer-links/{self.link_id}/revoke", {})
             ev["revoke"] = revoke.get("status")
             until(lambda: not any(n.startswith("l-") for n in self.win.info().get("state_peer", [])), 30,
                   label="descriptor removed on revoke")
-            assert not owned_ssh(self.link16)
+            assert not self.owned()
+            self.foreign_alive(procs, "Revoke")
         finally:
-            unrelated.kill()
+            for proc in procs.values():
+                proc.kill()
+            self.foreign.clear()
 
     # -- negatives ---------------------------------------------------------------------------
     def n1_second_account(self, ev: dict) -> None:
@@ -373,32 +427,46 @@ class Run:
 
         ev.update(negatives.config_forwards(self))
 
+    def n3_door_port_held(self, ev: dict) -> None:
+        import negatives
+
+        ev.update(negatives.door_port_held(self))
+
 
 DISCLOSURES = [
     "Model calls are a scripted keyless stub on both sides: transport, auth, permissions, queueing, Pause/Stop/"
     "Panic/Revoke and de-duplication are qualified, not live model judgment or Safety decisions.",
-    "The Linux peer is an Ubuntu cloud image under QEMU TCG on the Windows runner (real Linux kernel, real "
-    "OpenSSH sshd, user-mode networking); not a separate physical machine, no WAN, NAT, VPN or sleep/wake.",
+    "The Linux peer is an Ubuntu 24.04 cloud image provisioned in a separate Linux job and booted under QEMU TCG "
+    "on the Windows runner (real Linux kernel, real OpenSSH sshd, user-mode networking); not a separate physical "
+    "machine, no WAN, NAT, VPN or sleep/wake. The harness's own waits are stretched by --slow for the emulated "
+    "guest; the product's timeouts are its own (report.environment has the guest's measured SSH and CLI latency).",
     "Introduction is driven through the owner HTTP API the Circles screen calls, not by clicking the screen.",
     "The Windows side runs as the runner account (an administrator); the negative checks use a separate "
     "temporary non-admin account. A packaged (frozen) Windows build is not exercised.",
-    "Quit is the harness stop (process-tree termination), the abrupt case for leftovers; the launcher's "
-    "graceful stop pipe is not exercised here.",
+    "Quit in s7 and n3 is the product's own Quit (quit on the launcher stop pipe). n3 also kills the server tree "
+    "abruptly and only reports what it saw: a hard crash may free the door port before the Job ends ssh.exe "
+    "(ARCHITECTURE ch.09). The branch where an unconfirmed SSH stop keeps the port bound after shutdown is forced "
+    "only in the portable test (tests/test_peer_door.py), not here.",
     "S6 drops ssh.exe right after the receiver records the letter; the exact moment between acceptance and "
     "the sender's receipt is best effort, not forced by a hook.",
 ]
 
 
 def main() -> int:
+    global SLOW
     ap = argparse.ArgumentParser()
     ap.add_argument("--win", required=True)
     ap.add_argument("--linux", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", default="", help="comma list of scenario names")
+    ap.add_argument("--slow", type=float, default=1.0, help="multiplier for the harness's own waits (TCG guest)")
     args = ap.parse_args()
+    SLOW = max(1.0, args.slow)
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     run = Run(Ctl(args.win, "windows"), Ctl(args.linux, "linux"), pathlib.Path(args.out))
     run.report["sides"] = {"windows": run.win.info(), "linux": run.lin.info()}
+    run.report["environment"] = guest_latency()
+    print(f"guest latency: {json.dumps(run.report['environment'])}", flush=True)
     run.save()
     only = {s for s in args.only.split(",") if s}
     for name in REQUIRED:

@@ -1,0 +1,17 @@
+# The Linux side of the qualification pair. Started (never enabled) by the boot seed's runcmd after
+# cloud-init has installed the run's keys. Output goes to the journal AND the serial console, so the
+# Windows job's guest-serial.log shows the side's first line, its phases and any failure.
+[Unit]
+Description=Ouroboros qualification side (Linux)
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ouro
+WorkingDirectory=/home/ouro/ouroboros
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ouro/ouroboros/.venv/bin/python -u /home/ouro/qual/side.py --role linux --repo /home/ouro/ouroboros --root /home/ouro/qroot --ctl-host 0.0.0.0 --ctl-port 8799 --stack-every 300 --ready-timeout 3600
+StandardOutput=journal+console
+StandardError=journal+console
+Restart=no
