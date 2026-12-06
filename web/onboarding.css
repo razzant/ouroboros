@@ -11,6 +11,9 @@
   --wizard-content-pad: 14px;
   --wizard-footer-height: 0px; /* measured by onboarding_wizard.js::observeFooter */
   --wizard-footer-clearance: calc(var(--wizard-footer-height) + 8px);
+  /* Setup has no sidebar, though from 720 px its layout is docked: the room-wide rules that leave the sidebar its box
+     (the page's notice column, style.css) leave none here. */
+  --sidebar-effective-width: 0px;
 }
 
 /* A control reached with Tab or revealed by a script never stops under the pinned footer, however many lines
