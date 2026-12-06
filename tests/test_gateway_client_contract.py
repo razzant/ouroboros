@@ -115,6 +115,22 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     )
 
 
+def test_a_completion_copys_answer_row_is_published_optional_live_and_in_history(tmp_path):
+    """A Main completion copy's door names its answer's row (DESIGN "Project completion mirror") on both carriers the
+    contract publishes: the live frame and the history row, where an older copy's is derived on read."""
+    from ouroboros.gateway.contracts import ChatOutbound, NotRequired
+    from ouroboros.gateway.history_contracts import ChatHistoryMessage
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        schemas = client.get("/api/contract").json()["schemas"]
+    for cls, schema in ((ChatOutbound, schemas["ChatOutbound"]),
+                        (ChatHistoryMessage, schemas["ChatHistoryResponse"]["properties"]["messages"]["items"])):
+        # Python 3.10's typing keeps typing_extensions' NotRequired wrapper, which later versions strip.
+        assert typing.get_type_hints(cls, include_extras=True)["project_row_address"] in (str, NotRequired[str]), cls.__name__
+        assert schema["properties"]["project_row_address"] == {"type": "string"}, cls.__name__
+        assert "project_row_address" not in schema.get("required", ()), cls.__name__
+
+
 def test_contract_exposes_calls_without_diagnostic_probe_frames():
     from ouroboros.gateway.contracts import ChatInbound
 

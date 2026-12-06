@@ -10,7 +10,7 @@ import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
 import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
-import { appendProjectRow, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
+import { appendProjectRow, openAnswerAt, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
 import { createTaskEpisodes, namedFacts } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
@@ -278,7 +278,7 @@ export function createChatInstance({
         frameNode: chatMedia.bubbleFrameNode,
         renderMaterial: chatMedia.buildDocumentBubble,
         releaseMaterials: chatMedia.release,
-        mountMarkdown: mountChatMarkdown,
+        mountMarkdown: (host, text) => mountChatMarkdown(host, text, { rowLinks: true }),
         enhanceMarkdown: enhanceMountedMarkdown,
         showToast,
         fetchDetail: fetchTaskDetailStrict,
@@ -1996,7 +1996,7 @@ export function createChatInstance({
         const { meta, ts, legacyKey, messageKey, deliveryKey } = messageIdentity(text, role, timestamp, isProgress, opts, chatId);
         const bubbles = () => [...messagesDiv.querySelectorAll('.chat-bubble')];
         const delivered = deliveryKey && seenMessageKeys.has(deliveryKey) && bubbles().find(node => node.dataset.deliveryId === opts.deliveryId);
-        if (delivered) return recordBubble(delivered);
+        if (delivered) { const named = openAnswerAt(delivered, opts.projectRowAddress); return recordBubble(delivered) || named; }
         const prior = findPriorBubble(bubbles, historyNodes, opts, replayKeys, legacyKey, chatId);
         if (prior && (opts.historyId || _historyReplayActive)) {
             rememberMessageKey(messageKey);
@@ -2422,12 +2422,11 @@ export function createChatInstance({
         onReadingLatest, arriving: () => reading.arriving, delivered: newestFacts.delivered,
         older: async current => {
             await historyPager.whenIdle();
-            if (!current()) return {};
-            const direction = readReceipt.continuation(pagerRecent);
-            // A failed present keeps the existing horizon repair.
-            if (direction === 'latest') return historyPager.latest(null, RECEIPT);
-            if (direction && !historyPager.getState().error) return historyPager.older(RECEIPT);
-            return historyPager.edge('older', { current, tags: RECEIPT });
+            const { error, retryDirection } = historyPager.getState();
+            // No walk to an unknown target, past a failed page or a refused view; a failed present is repaired.
+            const direction = current() && (!error || ['latest', 'recent'].includes(retryDirection)) && readReceipt.continuation(pagerRecent);
+            const result = direction === 'older' ? await (error ? historyPager.edge('older', { current, tags: RECEIPT }) : historyPager.older(RECEIPT)) : {};
+            return (direction === 'latest' || result.error?.body?.reason_code === 'history_view_changed') && current() ? historyPager.latest(null, RECEIPT) : result;
         },
         present: current => historyPager.whenIdle().then(() => current() && historyPager.getState().canNewer && historyPager.latest(null, RECEIPT)),
         land: (latest, token) => reading.land(() => newestMessageOffset(latest, newestFacts), token),
@@ -2801,7 +2800,12 @@ export function createChatInstance({
         readNewest: syncHistory, newestInFlight: () => historySyncPromise, newestRead: () => [catchUp.newestRequest, recentApplied], catchingUp: () => catchUp.reconnecting,
         canArrive: () => !arrivalGate(), arrivalGate,
         rebaseOlderEdge: ({ canNewer, canOlder }) => historyWindow?.horizonGap && !canNewer && !(canOlder && readingHistory()),
-        isPageProtected: isHistoryPageProtected,
+        isPageProtected: isHistoryPageProtected, mountedIds: () => new Set([...historyStamps(messagesDiv).map(([id]) => id),
+            ...[...liveCardRecords.values()].flatMap(record => record.root?.isConnected ? [...(record.historyIds || [])] : [])]),
+        // A changed view never re-anchors on a work card's line.
+        edgeRows: () => [...new Set([...messagesDiv.querySelectorAll('[data-row-address]')].filter(node => node.dataset.originProjected !== '1'
+            && !node.closest('[data-portal="1"], .chat-live-line') && !(node.dataset.historyId || '').startsWith('progress:'))
+            .map(node => node.dataset.rowAddress))],
         onState: snapshot => syncLoadOlderControl(snapshot),
     });
     // The saved text shown until the first canonical read (chat_preview.js); `self` carries room_retire.js's kept selection.
@@ -2812,7 +2816,7 @@ export function createChatInstance({
     function syncLoadOlderControl(snapshot = historyPager.getState()) {
         if (destroyed || leaving) return;
         withStableViewport(() => {
-            const coverage = historyCoverage(recentCoverage, snapshot.coverage);
+            const coverage = historyCoverage(recentCoverage, snapshot.coverage, snapshot.replaced);
             if (recentHasOrigins && !coverage.complete) coverage.gaps = true;
             historyWindow = historyControls.render(snapshot, coverage, reading.approximate);
             return true;
@@ -2830,9 +2834,9 @@ export function createChatInstance({
             return historySyncPromise ? owned : syncHistory({ reason: 'retry' });
         }
         const snapshot = historyPager.getState();
-        // ↓'s own failed read is a fresh ↓, later reading supersedes it; a changed view reads the present in place.
+        // ↓'s own failed read is a fresh ↓, later reading supersedes it; a changed view re-anchors or reads the present.
         if (snapshot.retryReturn) return showLatest({ reason: 'retry' });
-        if (snapshot.error?.body?.reason_code === 'history_view_changed') {
+        if (snapshot.error?.body?.reason_code === 'history_view_changed' && !snapshot.reanchors) {
             reading.cancel();
             return historyPager.latest(null, { reason: 'retry', decision: 'view_changed' });
         }

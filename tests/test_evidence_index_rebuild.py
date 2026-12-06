@@ -1167,6 +1167,14 @@ def _unreadable_sidecar(drive, how):
     return sidecar, good, refs
 
 
+def _waits(read):
+    """A read by sha that meets the index's record of an unread sidecar before any copy: the address waits
+    (``evidence_unavailable``, ``damaged``), never an absence or that sidecar's corruption, and no copy has a verdict."""
+    with pytest.raises(packs.EvidenceUnavailable) as raised:
+        read()
+    assert (raised.value.reason, raised.value.copy) == ("damaged", ""), raised.value
+
+
 @pytest.mark.parametrize("how", ["rewritten", "chmod", "changed_in_the_pass", "released"])
 @pytest.mark.parametrize("where", ["main", "child"])
 def test_a_sidecar_unreadable_at_the_build_returns_by_the_dispatcher_once_it_reads(tmp_path, monkeypatch, where, how):
@@ -1260,10 +1268,11 @@ def test_an_earlier_body_s_index_without_a_sidecar_is_enrolled_by_the_read_by_sh
                                                                                                 where):
     """An index an earlier body built records an unread sidecar only in its fault words (``sidecar_errors``: no names,
     no stamps), the job row holds no witness and a retained child's record may be gone. The cache stays usable for all
-    else, so a boot owes nothing and no look dispatches. The public read by sha that misses beside that record answers
-    ``evidence_corrupt`` as it did and, past the index lock, enrolls the witness of the name those words carry: while
-    the file stays refused the reconcile cadence's retry look spawns nothing; once it reads with its bytes and stat as
-    they were, the next retry look's child (``--retry``) rebuilds it and the same read returns the exact bytes."""
+    else, so a boot owes nothing and no look dispatches. The public read by sha that misses beside that record waits
+    (``evidence_unavailable``: the address stays good) and, past the index lock, enrolls the witness of the name those
+    words carry: while the file stays refused the reconcile cadence's retry look spawns nothing; once it reads with its
+    bytes and stat as they were, the next retry look's child (``--retry``) rebuilds it and the same read returns the
+    exact bytes."""
     from ouroboros.install_identity import acting_as
     from tests.test_evidence_packing_mandatory_census import _dispatch
 
@@ -1296,8 +1305,7 @@ def test_an_earlier_body_s_index_without_a_sidecar_is_enrolled_by_the_read_by_sh
         assert maintenance.due(tmp_path, lane="packing") == [] == maintenance.due(tmp_path, lane="packing",
                                                                                   retry_child_fault=True)
         assert packs.blob_bytes(drive, refs["a"][0]) == refs["a"][1]  # what it indexed answers as before
-        with pytest.raises(packs.SidecarCorrupt):
-            packs.blob_bytes(drive, refs["b"][0])
+        _waits(lambda: packs.blob_bytes(drive, refs["b"][0]))
         if where == "main":
             witness = maintenance_jobs.job(tmp_path, "evidence_packing")["sidecar_retry"]
         else:
@@ -1434,8 +1442,7 @@ def test_a_recovered_sidecar_waits_for_room_with_the_index_still_answering_then_
     assert blocked.value.retry["kind"] == "space" and blocked.value.retry["index"][:2] == built
     assert not packs.index_owed(root) and evidence_index_retry.file_identity(index)[:2] == built
     assert [packs.blob_bytes(root, ref) for ref in old_refs] == old_raws and _tasks(root) == {"old"}
-    with pytest.raises(packs.SidecarCorrupt):  # still recorded unread: never answered as absent
-        packs.blob_bytes(root, new_refs[0])
+    _waits(lambda: packs.blob_bytes(root, new_refs[0]))  # still recorded unread: never answered as absent
     assert packs.ensure_index(root) == {"repaired": 1} and evidence_index_retry.file_identity(index)[:2] == built
     assert [packs.blob_bytes(root, ref) for ref in new_refs] == new_raws
     assert [packs.blob_bytes(root, ref) for ref in old_refs] == old_raws and packs.ensure_index(root) is None
@@ -1505,8 +1512,7 @@ def test_the_in_place_repair_rebuilds_only_for_sqlite_s_verdict_of_damage(root, 
         assert evidence_index_retry.file_identity(index)[:2] != built and _tasks(root) == {"old", "new"}
     else:
         assert evidence_index_retry.file_identity(index)[:2] == built and _tasks(root) == {"old"}
-        with pytest.raises(packs.SidecarCorrupt):  # still recorded unread: never answered as absent
-            packs.blob_bytes(root, new_refs[0])
+        _waits(lambda: packs.blob_bytes(root, new_refs[0]))  # still recorded unread: never answered as absent
         assert packs.ensure_index(root) == {"repaired": 1} and evidence_index_retry.file_identity(index)[:2] == built
     assert [packs.blob_bytes(root, ref) for ref in new_refs] == new_raws and packs.ensure_index(root) is None
 
@@ -1555,10 +1561,14 @@ def local_archive_install(tmp_path):
     pytest.param("absent", False, id="absent"),
     pytest.param("broken", False, id="broken"),
     pytest.param("absent", True, id="absent-main-held"),
+    pytest.param("refused", False, id="refused"),
 ])
 def test_the_last_indexed_copy_failing_enrolls_the_unread_sidecars_and_keeps_its_own_answer(
         local_archive_install, monkeypatch, copy, main_held):
-    """The last indexed copy fails. Its failure stays the read's answer while the missing sidecar is enrolled.
+    """The last indexed copy fails while the index records b's sidecar, which holds the same bytes, as unread. The read
+    waits (``evidence_unavailable``, ``damaged``: the address stays good) and keeps that copy's own verdict, ``absent``
+    or ``corrupt``, in fixed words naming neither a path nor the unread sidecar, while the missing sidecar is enrolled;
+    an open that fails with no verdict on the file, like the loose miss before it, leaves no verdict to keep.
     If the main current store is held, the witness waits on disk until that install's packing lane records it."""
     from tests._store_journal_shared import exclusive_hold
     from tests.test_evidence_packs import _blob
@@ -1579,17 +1589,28 @@ def test_the_last_indexed_copy_failing_enrolls_the_unread_sidecars_and_keeps_its
     packs.ensure_index(root)
     if copy == "absent":  # the one indexed copy is gone, or its XZ no longer decodes behind a sound stream header
         first.unlink()
-    else:
+    elif copy == "broken":
         first.write_bytes(first.read_bytes()[:12].ljust(first.stat().st_size, b"\0"))
+    else:  # or its open is refused: no verdict on the file
+        opened = packs.member_bytes
+
+        def refused(pack, *args, **kwargs):
+            if pack.name == first.name:
+                raise PermissionError(13, "refused")
+            return opened(pack, *args, **kwargs)
+
+        monkeypatch.setattr(packs, "member_bytes", refused)
     with ExitStack() as held:
         if main_held:
             holder = held.enter_context(closing(exclusive_hold(store.store_path(root))))
             held.callback(holder.execute, "ROLLBACK")
             with pytest.raises(store.StoreBusy), store.open_store(root, write=False, wait_sec=0):
                 pytest.fail("the main current store is not held")
-        with pytest.raises(FileNotFoundError if copy == "absent" else packs.EvidenceCorrupt) as raised:
+        with pytest.raises(packs.EvidenceUnavailable) as raised:  # b's copy may still answer: never absent or corrupt
             packs.blob_bytes(root, ref)
-    assert not isinstance(raised.value, packs.SidecarCorrupt) and unread.name not in str(raised.value)
+    verdict, words = {"absent": "absent", "broken": "corrupt"}.get(copy, ""), str(raised.value)
+    assert (raised.value.reason, raised.value.copy) == ("damaged", verdict), raised.value
+    assert str(root) not in words and (not verdict or (verdict in words and unread.name not in words)), words
     job = "evidence_packing"
     waiting = root / evidence_packer.ENROLLMENTS
     if main_held:

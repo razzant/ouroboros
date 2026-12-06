@@ -86,6 +86,55 @@ test('a jump and its return let the room keep its selection before their blur; a
     nav.destroy(); layers.destroy();
 });
 
+test('a jump that continues the one into the room it leaves keeps that one return; any other jump returns to it', async () => {
+    const layers = createLayerStack({ win: null, doc: null }), restored = [], released = [];
+    const doc = { addEventListener() {}, removeEventListener() {} };
+    const place = (key, label) => ({ key, label, restore: () => { restored.push(key); }, release: () => released.push(key) });
+    let here = place('chat', 'Main');
+    const nav = createPageNavigation({ layers, doc, canLeave: () => true, capture: () => here });
+    const show = (key, label) => () => { here = place(key, label); };
+    // A door in Main opens its room; the landing follows its moved row on into another room (app.js `landOnAnswer`).
+    let claim = { navigation: 1, layer: null };
+    await nav.go('project:beacon', show('project:beacon', 'Beacon'), { continues: claim });
+    assert.equal(claim.layer, layers.returnPage().id, 'the claim names the return its jump pushed');
+    await nav.go('project:atlas', show('project:atlas', 'Atlas'), { continues: claim });
+    assert.equal(layers.size(), 1);
+    assert.equal(layers.returnPage().back.label, 'Main', 'its Back names where the door was pressed');
+    assert.deepEqual(released, ['project:beacon'], 'the room between is let go');
+    layers.back('control'); await settle();
+    assert.deepEqual([restored.splice(0), layers.size()], [['chat'], 0], 'one Back, and Main is back');
+    // A quote's jump from that room (no continuation) returns to it first.
+    here = place('chat', 'Main');
+    await nav.go('project:beacon', show('project:beacon', 'Beacon'));
+    await nav.go('project:atlas', show('project:atlas', 'Atlas'));
+    assert.equal(layers.size(), 2);
+    layers.back('control'); await settle();
+    layers.back('control'); await settle();
+    assert.deepEqual(restored.splice(0), ['project:beacon', 'chat']);
+    // A room opened from the sidebar has no jump to continue: the room it left is the way back.
+    here = place('project:beacon', 'Beacon');
+    await nav.go('project:atlas', show('project:atlas', 'Atlas'), { continues: { navigation: 2, layer: null } });
+    assert.equal(layers.returnPage().back.label, 'Beacon');
+    layers.back('control'); await settle();
+    assert.deepEqual(restored.splice(0), ['project:beacon']);
+    // A door beside a room already on screen pushed no return: an earlier visit's into that room stays its own, even
+    // when it names that room, so Back goes through the room the door's row left before the place it came from.
+    here = place('chat', 'Main');
+    await nav.go('project:beacon', show('project:beacon', 'Beacon'));
+    await nav.go('project:atlas', show('project:atlas', 'Atlas'), { continues: { navigation: 3, layer: null } });
+    assert.equal(layers.size(), 2);
+    layers.back('control'); await settle();
+    layers.back('control'); await settle();
+    assert.deepEqual(restored.splice(0), ['project:beacon', 'chat']);
+    // Followed back to where the door was pressed, nothing is left to return to.
+    here = place('chat', 'Main'); released.length = 0;
+    claim = { navigation: 4, layer: null };
+    await nav.go('project:beacon', show('project:beacon', 'Beacon'), { continues: claim });
+    await nav.go('chat', show('chat', 'Main'), { continues: claim });
+    assert.deepEqual([layers.size(), released, claim.layer], [0, ['project:beacon', 'chat'], null]);
+    nav.destroy(); layers.destroy();
+});
+
 test('only keyboard dismissals ask the returned place to show its focus ring', async () => {
     const layers = createLayerStack({ win: null, doc: null }), restored = [];
     const doc = { addEventListener() {}, removeEventListener() {} };

@@ -677,6 +677,39 @@ def test_an_admission_while_a_restart_is_pending_publishes_its_barrier_outside_q
         assert queue.PENDING == [] and _read(root, "queue_snapshot.json")["pending"] == []
 
 
+def test_a_durable_admission_counts_as_saved_only_by_its_own_written_row(published, monkeypatch):
+    """#2799, writer level: a held row counts as saved (``admission_saved``) only once a capture carrying that very
+    row under its own hold landed, and only while no capture taken since its admission opened left it out: such a
+    capture may still land after the older bundle, so that bundle proves nothing for the row."""
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    root, _now = published
+    saved = queue_publication.admission_saved
+    monkeypatch.setitem(queue.DURABLE_ADMISSIONS, "own-hold", "writing")  # open, as its admission registers it
+    row = _task("held", **{ADMISSION_RECEIPT_HOLD: "own-hold"})
+    with queue._queue_lock:
+        queue.PENDING.append(row)
+        own = queue_publication._capture("admission")
+        assert not saved(row, "own-hold"), "captured, not yet written: no positive fact"
+    assert queue_publication._publish(own) is True
+    assert [entry["id"] for entry in _read(root, "queue_snapshot.json")["pending"]] == ["held"]
+    assert "own-hold" not in (root / "state/queue_snapshot.json").read_text(encoding="utf-8"), "format unchanged"
+    with queue._queue_lock:
+        assert saved(row, "own-hold") and not saved(dict(row), "own-hold") and not saved(row, "other-hold")
+        carrying = queue_publication._capture("tick")
+        assert saved(row, "own-hold"), "a later capture that carries the row keeps the fact"
+        queue.PENDING.remove(row)  # the row leaves the queue while its admission is still open
+        leaving = queue_publication._capture("tick")
+        assert not saved(row, "own-hold"), "a later capture without it may still land"
+    assert queue_publication._publish(carrying) is True
+    with queue._queue_lock:
+        assert not saved(row, "own-hold"), "the bundle on disk carries it; the capture that may land next does not"
+    assert queue_publication._publish(leaving) is True
+    assert _read(root, "queue_snapshot.json")["pending"] == []
+    with queue._queue_lock:
+        assert not saved(row, "own-hold")
+
+
 def test_embedded_and_shared_rows_restore_alike(tmp_path, monkeypatch):
     """Format 1 (every row embedded) and format 2 (shared values) restore the same parked task."""
     from tests._budget_pause_exact_helpers import _install_queue, _parked

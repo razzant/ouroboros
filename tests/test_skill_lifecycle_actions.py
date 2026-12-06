@@ -216,3 +216,18 @@ def test_non_owner_presence_cannot_reuse_an_owner_chat_reference(skill_actor, ac
     assert result["ok"] is False and result["status_code"] == 403
     assert "Presence" in result["error"]
     assert load_skill_grants(ctx.drive_root, "demo")["granted_permissions"] == []
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("missing_credential", "API key or sign in"), ("connection_unavailable", "reviewer’s connection"),
+    ("remote", "Claudexor engines"), ("unknown", "no verdict"),
+])
+def test_switch_reports_current_review_connection_refusal(skill_actor, monkeypatch, code, expected):
+    ctx, _skill, revision = skill_actor
+    save_review_state(ctx.drive_root, "demo", SkillReviewState(status="pending", content_hash=revision))
+    monkeypatch.setattr("ouroboros.skill_review_runner.skill_review_ui_projection", lambda *_: {
+        "current": {"content_hash": revision, "dispatch_refusal_code": "connection_unavailable" if code == "remote" else code,
+                    "dispatch_refusal_settings": "engines" if code == "remote" else "accounts"},
+    })
+    result = run_skill_action(ctx, "demo", "enable")
+    assert not result["ok"] and expected in result["error"], result

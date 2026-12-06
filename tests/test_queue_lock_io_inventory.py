@@ -61,6 +61,16 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/continuation_admission.py in _replay", "store.read"):
         "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
         "one state for the replay); its barrier runs outside Q; a residual named in the journal",
+    ("supervisor/queue.py in enqueue_with_admission_receipt", "store.write"):
+        "a host admission's scheduled receipt (task_admission._host_receipt), one short store transaction under the hold "
+        "that finds its row still queued; a durable admission's queue barrier, and a restart list's wait for it, run "
+        "between its two holds, outside Q (#2799). Residual this drive does not reach: the receipt is the row's whole "
+        "first card (project_id too), so for a row bound to a Project room that reads closed the same write reopens it "
+        "(task_results.write_task_result: a lock-free registry snapshot read, then update_project(closed=None), which "
+        "waits up to 4 s for the registry writer lock), as the API admission's receipt under Q already does",
+    ("supervisor/queue.py in enqueue_with_admission_receipt", "store.read"):
+        "that receipt's readback when its write did not land or must not (unsaved, missed by a restart's list): one "
+        "short read of that one card under the hold that decides its row, never a scan of other rows (#2799)",
     ("supervisor/task_admission.py in reserve_task_admission", "store.read"):
         "the reservation reads the task's stored record under its own hold (task_admission.py: not this item's file; "
         "the hunk that moves the read before the hold is in the journal)",
@@ -296,6 +306,25 @@ def _drive_restart_pending_admission(tmp_path, monkeypatch) -> None:
     assert (data / "state" / "queue_snapshot.json").exists(), "durable before the reply"
 
 
+def _drive_durable_host_admission(tmp_path, monkeypatch) -> None:
+    """A host admission saved before its answer (#2799: a turn saved for Restart, the first meeting): the row is
+    published between its two holds; under Q only its receipt's store write and, when that write does not land, that
+    receipt's one readback (here read absent: the row is withdrawn and refused, never admitted)."""
+    from supervisor import task_admission
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    admitted = queue.enqueue_with_admission_receipt({"id": "host-audit", "type": "task", "chat_id": 0, "text": "audit",
+                                                     "root_task_id": "host-audit", "metadata": {}}, durable=True)
+    assert not admitted.get("_admission_blocked") and not admitted.get("_admission_uncertain"), admitted
+    assert (data / "state" / "queue_snapshot.json").exists(), "saved before its receipt"
+    monkeypatch.setattr(task_admission, "write_task_result", lambda *a, **k: None)  # a receipt write that lands nothing
+    refused = queue.enqueue_with_admission_receipt({"id": "host-unwritten", "type": "task", "chat_id": 0, "text": "x",
+                                                    "root_task_id": "host-unwritten", "metadata": {}}, durable=True)
+    assert refused.get("_admission_blocked") == "scheduled_result_persist_failed", refused
+    assert refused.get("_admission_never_admitted") and not any(row["id"] == "host-unwritten" for row in queue.PENDING)
+
+
 def _drive_api_task(tmp_path, monkeypatch) -> None:
     from ouroboros.gateway.tasks import _enqueue_api_task_durably
 
@@ -420,6 +449,8 @@ def test_no_io_under_q_beyond_the_named_inventory(lane, tmp_path, monkeypatch, a
     _drive_settlement(tmp_path / "settlement")
     with monkeypatch.context() as scoped:
         _drive_restart_pending_admission(tmp_path / "restart", scoped)
+    with monkeypatch.context() as scoped:
+        _drive_durable_host_admission(tmp_path / "host", scoped)
     with monkeypatch.context() as scoped:
         _drive_exact_pause_and_wake(tmp_path / "sleep", scoped)
     with monkeypatch.context() as scoped:

@@ -46,6 +46,7 @@ from ouroboros.shared_values import TOKEN_PATTERN, token
 from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
 from supervisor.queue_snapshot import QUEUE_SNAPSHOT_SCHEMA_VERSION, _PENDING_FIELDS, _keeps_saved_queue, retry_pausing_envelopes
+from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 from supervisor.work_stop_migration import FORMAT_KEY, FORMAT_VERSION
 
 
@@ -69,11 +70,18 @@ _FORCED_REASONS = frozenset({"startup", "pre_restart_exit", "server_shutdown"})
 #: The process-ending doors: their publication embeds every row whole, without the shared table,
 #: so an older body restores it after a rollback (the restart exit; the shutdown kill of every door).
 _EXPORT_REASONS = frozenset({"pre_restart_exit", "server_shutdown"})
-#: A restored probe's own publication. Once an export was taken while the process is ending (``_supervisor_stop``, set
-#: first by the teardown, a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded),
-#: a late one (a writer still open because the loop outlived the teardown's bounded join) keeps that export's form.
-#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+#: A restored probe's own publication.
 _LOCATED_REASON = "legacy_park_receipt_located"
+#: Late writers. Once an export was taken while the process is ending (``_supervisor_stop``, set first by the teardown,
+#: a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded), a late one keeps that
+#: export's form: a restored probe's (a writer still open because the loop outlived the teardown's bounded join) and a
+#: durable admission's save or withdrawal (published outside Q, so it may land after an export taken meanwhile; it does
+#: so from when a returning stop names its returns, ``queue.RETURNS_NAMED``, before that stop's own exports), as does
+#: the mark of a host admission's row kept under Q, made after it (``queue.enqueue_with_admission_receipt``'s ``mark``).
+#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+_ADMISSION_REASONS = frozenset({"agent_restart_admission", "agent_restart_admission_unconfirmed",
+                                "update_description_requested", "deep_self_review_enqueued", "evolution_task_enqueued"})
+_LATE_REASONS = frozenset({_LOCATED_REASON, *_ADMISSION_REASONS})
 _ALIVE_NAME = "queue.alive"
 _SNAPSHOT_NAME = "queue_snapshot.json"
 _DISPATCH_NAME = "queue_dispatch.json"
@@ -88,9 +96,11 @@ _REPORTED_TASK_FACTS = ("model_waits", "focus")
 
 # Captures take sequence numbers under Q. published_seq includes failed barriers: an older capture
 # must never resurrect their permissions. published and census describe successful writes only.
-# Failed writes require a complete rewrite. The tick accounts for each failure once.
+# Failed writes require a complete rewrite. The tick accounts for each failure once. admission_gaps: the tokens of
+# open durable admissions (``queue.DURABLE_ADMISSIONS``) whose row some capture left out (``admission_saved``).
 _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": None, "census": None,
-                          "park_confirmations": (0, []), "park_activity": {}, "park_activity_captured": set(),
+                          "park_confirmations": (0, []), "admission_holds": (), "admission_gaps": set(),
+                          "park_activity": {}, "park_activity_captured": set(),
                           "process_export": False, "capture_seq": 0, "published_seq": 0, "write_failed": False,
                           "failed_writes": 0, "failures_answered": 0, "failed_streak": 0,
                           "alive_heartbeats": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
@@ -211,9 +221,9 @@ def reset() -> None:
     """A new queue generation (``queue.init``): nothing marked, nothing published, no tick publisher, no writer."""
     global _PUBLISHER, _WRITER
     _STATE.update(revision=0, published=0, reason="", kept=None, census=None, park_confirmations=(0, []),
-                  park_activity={}, park_activity_captured=set(), process_export=False,
+                  admission_holds=(), admission_gaps=set(), park_activity={}, park_activity_captured=set(),
                   capture_seq=0, published_seq=0, write_failed=False, failed_writes=0, failures_answered=0, failed_streak=0,
-                  alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
+                  process_export=False, alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
     _PUBLISHER = None
     ended, _WRITER = _WRITER, _TickWriter()  # rebound first: a capture of the ended generation is refused by identity
     ended.stop()
@@ -295,6 +305,18 @@ def park_certified(task, ticket):
     leaves its task; a write of a later capture that no longer held it certifies nothing for it."""
     return getattr(ticket, "certified", False) or any(
         item is task and held is ticket for item, _marker, held in _STATE["park_confirmations"][1])
+
+
+def admission_saved(task, token):
+    """Under Q: the capture written last carried this very row under this very admission hold, its own barrier's
+    capture or a later one that overtook it; no write failed since (the bundle on disk is unknown then); and no capture
+    taken while that admission was open left the row out (``admission_gaps``, recorded by ``_capture``). Invariant for
+    a capture still hanging: ``_publish`` never lands a capture older than one already landed, so only a later capture
+    can still replace the bundle, and each of those carries the row too. A True barrier proves that a write landed,
+    never that this row was in it (``queue.enqueue_with_admission_receipt``)."""
+    held = _STATE["admission_holds"]
+    return (not _STATE["write_failed"] and token not in _STATE["admission_gaps"]
+            and any(item is task and hold == token for item, hold in held))
 
 
 def current_park_activity(event_id):
@@ -544,6 +566,11 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
     _STATE["waits"] = waits
     pending_rows, park_confirmations = [], []
+    admission_holds = tuple((t, t[ADMISSION_RECEIPT_HOLD]) for t in pending_items if t.get(ADMISSION_RECEIPT_HOLD))
+    with _queue()._DURABLE_SETTLED:  # Q, then the admissions' own condition, as close_durable_admissions takes them
+        open_admissions = set(_queue().DURABLE_ADMISSIONS)
+    carried = {hold for t, hold in admission_holds if not t.get("_terminalization_retry")}  # the decision's own row
+    _STATE["admission_gaps"] = (_STATE["admission_gaps"] & open_admissions) | (open_admissions - carried)
     for t in pending_items:
         ticket = t.get("_park_confirmation")
         if isinstance(ticket, (str, dict)) and ticket and isinstance(t.get("_budget_pause"), dict):
@@ -579,11 +606,11 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
             _STATE["process_export"] = True
     return {
         "revision": _STATE["revision"], "seq": _STATE["capture_seq"], "census": census,
-        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or (
-            reason == _LOCATED_REASON and _STATE["process_export"]),
+        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or reason in _LATE_REASONS and (
+            _STATE["process_export"] or reason in _ADMISSION_REASONS and bool(_queue().RETURNS_NAMED)),
         "forced": reason in _FORCED_REASONS,
         "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
-        "park_activity": list(_STATE["park_activity"].values()),
+        "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
@@ -854,6 +881,7 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
             if changed:
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
             _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
+            _STATE["admission_holds"] = capture["admission_holds"]  # the held rows the bundle on disk now carries
             for _task, _marker, ticket in capture["park_confirmations"]:
                 if hasattr(ticket, "certified"):
                     ticket.certified = True  # its moved turn may be answered even after the ticket leaves

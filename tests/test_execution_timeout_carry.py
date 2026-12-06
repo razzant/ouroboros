@@ -143,6 +143,20 @@ def _packed_working_checkpoint(tmp_path, monkeypatch, *, pending_call=False):
     return job, checkpoint, expected
 
 
+def _lose_other_tasks_pack(root):
+    """Delete ``other-task.xz``, the only copy of the checkpoint's packed part: its working state is proven lost.
+
+    An indexed member read keeps this process's forward cursor (``evidence_packs._reader``) open on its pack between
+    lookups, and the fixture's own completed read left one here. Windows refuses to unlink a file a handle holds
+    (WinError 32): with no read in flight, close just that reader, then delete the real file."""
+    from ouroboros import evidence_packs as packs
+    from tests._packed_read_probe import release_pack_readers
+
+    directory = packs.packs_dir(root)
+    assert release_pack_readers(directory) == 1  # this root's one pack, open since the fixture's read
+    (directory / packs.pack_name("other-task", 1)).unlink()
+
+
 UNAVAILABLE_REASON = {"busy": "busy", "rebuild": "damaged"}  # how ``_index_cannot_answer`` makes the read unknown
 
 
@@ -209,7 +223,6 @@ def test_crash_retry_waits_for_a_checkpoint_part_in_another_tasks_pack(tmp_path,
 def test_restart_return_keeps_its_exact_checkpoint_before_a_worker_gets_it(tmp_path, monkeypatch, outcome):
     from contextlib import nullcontext
 
-    from ouroboros import evidence_packs as packs
     from ouroboros import store
     from ouroboros import working_checkpoint as wc
     from supervisor import queue, state, workers
@@ -239,7 +252,7 @@ def test_restart_return_keeps_its_exact_checkpoint_before_a_worker_gets_it(tmp_p
             checkpoint.write_bytes(b"{")
         else:
             rolling = checkpoint.read_bytes()
-            (packs.packs_dir(tmp_path) / packs.pack_name("other-task", 1)).unlink()
+            _lose_other_tasks_pack(tmp_path)
             assert checkpoint.read_bytes() == rolling
     if outcome != "available":
         assert not _assign_one(workers, state, monkeypatch)  # assignment reads no archive (#3814)
@@ -421,7 +434,6 @@ def test_snapshot_restart_preserves_request_only_pause(tmp_path, monkeypatch, ou
     from contextlib import nullcontext
 
     from ouroboros import budget_pause as bp
-    from ouroboros import evidence_packs as packs
     from ouroboros import store
     from ouroboros import working_checkpoint as wc
     from ouroboros.cancel_intents import has_active_intent, request_cancel
@@ -490,7 +502,7 @@ def test_snapshot_restart_preserves_request_only_pause(tmp_path, monkeypatch, ou
         return
     if outcome == "lost-part":  # the working state is proven gone: the debt ends, the row and its bytes stay
         rolling = checkpoint.read_bytes()
-        (packs.packs_dir(tmp_path) / packs.pack_name("other-task", 1)).unlink()
+        _lose_other_tasks_pack(tmp_path)
         _archive_recovery(queue)
         assert queue.PENDING == [row] and not settling_pause(row) and not archive_recovery_owed(queue)
         assert continuation_refusal(row)["reason"] == "restore_refused:pause_source_unreadable"
@@ -1686,7 +1698,6 @@ def test_a_refusal_still_owed_to_its_result_survives_an_ordinary_save_and_load(t
     with the row through an ordinary snapshot and restore, as the row's own decision does, and keeps the duty due.
     The next pass writes just that refusal without opening the archive. An unanswered ownership read keeps it owed;
     a Stop, answer or exact park that now owns the attempt keeps its own result instead."""
-    from ouroboros import evidence_packs as packs
     from ouroboros import working_checkpoint as wc
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.task_results import load_task_result
@@ -1696,7 +1707,7 @@ def test_a_refusal_still_owed_to_its_result_survives_an_ordinary_save_and_load(t
     from supervisor.restart_retention import REFUSAL_UNSAID
 
     task_id, row, _expected = _settling_pause(tmp_path, monkeypatch)
-    (packs.packs_dir(tmp_path) / packs.pack_name("other-task", 1)).unlink()  # its working state is proven lost
+    _lose_other_tasks_pack(tmp_path)  # its working state is proven lost
     stored = load_task_result(tmp_path, task_id, strict=True)
 
     def busy(*_args, **_kwargs):
@@ -1970,7 +1981,6 @@ def test_a_decided_pause_loss_keeps_its_owed_write_over_an_unreadable_record_at_
     the snapshot while that stop record cannot answer. Its unreadable record proves nothing newer: the row keeps its
     own refusal and the owed write, nothing is published meanwhile, and once the record answers the duty writes just
     that refusal. A Stop, answer or exact park recorded after the restart still owns the result."""
-    from ouroboros import evidence_packs as packs
     from ouroboros import store, task_results
     from ouroboros import working_checkpoint as wc
     from ouroboros.cancel_intents import request_cancel
@@ -1981,7 +1991,7 @@ def test_a_decided_pause_loss_keeps_its_owed_write_over_an_unreadable_record_at_
     from supervisor.restart_retention import REFUSAL_UNSAID
 
     task_id, row, _expected = _settling_pause(tmp_path, monkeypatch)
-    (packs.packs_dir(tmp_path) / packs.pack_name("other-task", 1)).unlink()  # its working state is proven lost
+    _lose_other_tasks_pack(tmp_path)  # its working state is proven lost
     stored = load_task_result(tmp_path, task_id, strict=True)
 
     def busy(*_args, **_kwargs):

@@ -220,7 +220,7 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
     return continue_or_repair(ctx, root, attempt, record, None)
 
 
-def collect_change(ctx, reference, continue_seats=None):
+def collect_change(ctx, reference, continue_seats=None, *, skill_lifecycle=False):
     """Join original operations at $0; never freeze, test, apply or consume a cycle. ``continue_seats`` (or a
     recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave. A code
     result carries the work's allowance as a new wave's answer does (read free, for the wave's own checkout)."""
@@ -230,7 +230,7 @@ def collect_change(ctx, reference, continue_seats=None):
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     root, attempt, record = resolve_reference(ctx, reference)
-    result = collect_wave(ctx, root, attempt, record, continue_seats,
+    result = collect_wave(ctx, root, attempt, record, continue_seats, skill_lifecycle=skill_lifecycle,
                           reissue="review_change(review_reference=the original reference)")
     replay_look_head(ledger_root(ctx), record)  # a settled replay writes no record that would place its head
     return {**_with_run_answers(ctx, attempt, record, result)[1],
@@ -257,7 +257,7 @@ def _row_deferred(detail, reason="review_state_busy"):
         "a retained, writable attempt row can reconcile without a fresh review.")}
 
 
-def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False):
+def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False, skill_lifecycle=False):
     """Join one recorded wave's original operations at $0 onto its record and attempt row; ``read_only`` projects and
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779)."""
     from ouroboros import review_pause
@@ -283,6 +283,11 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         record = revise_record(ledger_root(ctx), record["record_id"], retain_input) or record
     record, attempt, continuation = (record, attempt, None) if read_only else continue_or_repair(
         ctx, root, attempt, record, continue_seats)
+    if skill_lifecycle and continue_seats is not None:
+        # Only an accepted choice belongs to this lifecycle job. Its physical send follows below.
+        from ouroboros.skill_review_runner import checkpoint_review_wave
+        checkpoint_review_wave(ctx, record["record_id"], record.get("review_wave_id") or "",
+                               skill_name=record["subject"]["skill"])
     ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
     from ouroboros.review_waiting import select_helpers
     select_helpers(ctx)  # Synchronous collectors also restore the saved selection.
@@ -336,9 +341,16 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         row_deferred = _row_deferred(exc, "source_attempt_unavailable")
     ctx._review_detached_operations = collector._review_detached_operations
     surface = reference_for(record, attempt)["surface"]
-    wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
-        attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
-        attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "")
+    handoff = {"record_id": record["record_id"], "state": settled.get("state")}
+    if skill_lifecycle and surface == "skill":
+        from ouroboros.review_continuation import continued_operations
+
+        wait = review_pause.bind_wave_settlement(ctx, handoff, surface=surface, retry_key=attempt.review_retry_key,
+            durable=True, skill_lifecycle=True, continued=continued_operations(settled))
+    else:
+        wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
+            attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
+            attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "")
     if wait is None:
         ctx._left_review_wait = None
     try:  # A concurrent settlement may have advanced the ledger while the attempt row was busy.
@@ -346,6 +358,8 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     except (OSError, StoreError, ValueError):
         latest = None  # this call already has a durable canonical readback
     result = review_result(latest or settled, reused=not continuation)
+    if "settlement" in handoff and result["state"] == "pending":
+        result["settlement"] = handoff["settlement"]
     result.update(offered_now(ctx, root, attempt, latest or settled) if result["continuable_seats"] else {})
     if row_deferred:
         result["attempt_row"] = row_deferred
@@ -664,17 +678,40 @@ def disclose_subject_delta(ctx, pre_fingerprint):
     return fact
 
 
+def subject_moves(repo, targets) -> bool:
+    """Whether staging TARGETS would change the index: one differs from its working file, or the release sync
+    would write. Asked before the lock (``collected_open_peer``) and again under it, before staging."""
+    from ouroboros.commit_admission import _version_sync_due
+    from ouroboros.tools.git_vcs_ops import _scope_changes
+    from ouroboros.tools.release_sync import sync_release_metadata
+
+    moved = bool(targets) and any(state[1] != " " for state, _path in _scope_changes(
+        repo, [f":(literal){name}" for name in targets]))
+    return moved or (_version_sync_due(repo, targets) and bool(sync_release_metadata(str(repo), write=False)))
+
+
+def moved_peer_refusal(attribution, staged):
+    """Under the lock, a pre-lock peer whose subject moved lends no retained composition (``_selection_changed``): a
+    call relying on it, an uncertain staged path it did not name, is refused before any sync or staging, its index
+    as the open wave left it; ``None`` lets any other call stage as a new subject under the ordinary rules."""
+    selection = (attribution or {}).get("selection") or {}
+    unnamed = sorted((set((attribution or {}).get("uncertain") or []) & set(staged))
+                     - set(selection.get("explicit_uncertain") or []))
+    return {"status": "blocked", "block_reason": "review_binding", "message": (
+        "⚠️ REVIEW_SELECTION_CHANGED_BLOCKED: a selected file changed after this call matched its retained open "
+        f"review, and this call did not explicitly select its uncertain paths: {', '.join(unnamed)}. Nothing was "
+        "synced, staged or dispatched and no commit was created; the index stays as that review left it and the "
+        "files remain. Name the paths you intend to review.")} if unnamed else None
+
+
 def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths):
     """The open frozen attempt this call collects exactly, known before any effect: the index already
     holds its subject under this intent (``commit_gate.exact_open_peer``) and staging changes nothing
     (each path to stage, the retained ones when omitted, equals its working file; the release sync
     writes nothing). Only that collection keeps a retained composition; a distinct intent, or newer
     bytes under the same intent, is a new subject under the ordinary selection rules."""
-    from ouroboros.commit_admission import _version_sync_due
     from ouroboros.tools import git as git_mod
     from ouroboros.tools.commit_gate import exact_open_peer
-    from ouroboros.tools.git_vcs_ops import _scope_changes
-    from ouroboros.tools.release_sync import sync_release_metadata
 
     if not getattr(ctx, "_review_open_peers", None):
         return None
@@ -687,12 +724,10 @@ def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths
             return None
         targets = ([git_mod.safe_relpath(path) for path in paths if str(path).strip()] if paths is not None
                    else sorted(git_mod._staged_index(repo)))
-        moved = bool(targets) and any(state[1] != " " for state, _path in _scope_changes(
-            repo, [f":(literal){name}" for name in targets]))
-        synced = _version_sync_due(repo, targets) and bool(sync_release_metadata(str(repo), write=False))
+        moved = subject_moves(repo, targets)
     except Exception:
         return None
-    return None if moved or synced else peer
+    return None if moved else peer
 
 
 def _selection_changed(ctx, retry_key):

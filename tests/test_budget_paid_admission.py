@@ -294,6 +294,25 @@ def test_at_the_limit_the_queue_pauses_only_work_that_needs_paid_admission(
         assert sent == [] and workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
 
 
+def test_at_the_limit_a_row_its_admission_holds_is_neither_paused_nor_given_a_card(tmp_path, monkeypatch):
+    """#2799: a row whose admission's receipt is unknown (``ADMISSION_RECEIPT_HOLD``) stays as its admission left it
+    at the money limit: no pause and no card stand in for its receipt, while an ordinary paid row beside it pauses."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.PENDING.append({"id": "held", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1,
+                            ADMISSION_RECEIPT_HOLD: "an-admission"})
+    workers.assign_tasks()
+    rows = {row["id"]: row for row in workers.PENDING}
+    assert sent == [] and rows["root"]["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert "_budget_pause" not in rows["held"] and rows["held"][ADMISSION_RECEIPT_HOLD] == "an-admission"
+    assert load_task_result(tmp_path, "held") is None
+
+
 def _scheduled_child(kind, target, parent_route, tid="child", root="root"):
     """A configured child exactly as the scheduler queues it (``build_scheduled_task_payload``): its frozen row and
     the parent's frozen cognition, no resolved model (dispatch resolves it later)."""

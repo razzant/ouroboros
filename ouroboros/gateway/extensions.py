@@ -850,8 +850,9 @@ async def api_skill_review(request: Request) -> JSONResponse:
         skill_name,
         source="skills",
         review_impl=review_impl,
+        requested_reference=body["review_reference"] if selections else None,
     )
-    return JSONResponse(payload)
+    return JSONResponse(payload, status_code=409 if payload.get("code") == "skill_review_busy" else 200)
 
 
 async def api_owner_skill_attest_review(request: Request) -> JSONResponse:

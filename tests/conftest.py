@@ -916,6 +916,8 @@ def _isolate_restart_generation(monkeypatch):
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
+    monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
+    monkeypatch.setattr(queue, "WITHDRAWING", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})

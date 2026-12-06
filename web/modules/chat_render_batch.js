@@ -86,9 +86,9 @@ export function createHistoryControls(messagesDiv, {
             const archiveNote = archive?.refusalNote(retry);
             const error = archiveNote ? retry : recent?.error || snapshot.error;
             const migrating = isStoreMigrating(error);
-            const hydrating = Boolean(recent?.loading);
-            const loading = hydrating || Boolean(snapshot.loading);
-            const changedView = error?.body?.reason_code === 'history_view_changed';
+            const hydrating = Boolean(recent?.loading), loading = hydrating || Boolean(snapshot.loading);
+            const reanchors = Boolean(error) && error === snapshot.error && snapshot.reanchors;  // a re-anchoring read's own failure too
+            const changedView = reanchors || error?.body?.reason_code === 'history_view_changed';  // told at its edge alone, beside its Retry
             const incomplete = coverage.gaps === true;
             const emptyLoading = hydrating && feedIsEmpty(messagesDiv);
             const gapText = incomplete ? tr('history.gap', GAP_NOTE) : '';
@@ -97,20 +97,20 @@ export function createHistoryControls(messagesDiv, {
             const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && coverage.complete ? 'Beginning of saved history' : '');
             const stateText = migrating ? 'Saved history is being upgraded…' : archiveNote || edgeState;
             const failed = Boolean(error) && !migrating && !archiveNote;
-            if (failed || !loading) settle(episodes.failed, failed);  // an upgrade or the archive's refusal ends it too
+            if (failed || !loading) settle(episodes.failed, failed && !changedView);  // an upgrade or the archive's refusal ends it too
             settle(episodes.approximate, Boolean(approximate));
             showNotice();
             // The edge keeps the event's explanation while it is true, beside its Retry.
             const edgeText = (failed ? [tx(FAILED_NOTICE), approximate && tx(APPROXIMATE_NOTICE)]  // translated where made,
                 : [approximate && tx(APPROXIMATE_NOTICE), stateText]).filter(Boolean).join(' ');  // as the notice's words are
-            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText);
+            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText) && !(failed && changedView);
             // A grown room's exhausted chain offers the way on (it rebases to the present); a chain a navigation
             // began ends at its older end: ↓ is the way to the present.
             const buttonHidden = migrating || (!retry && !snapshot.canOlder
                 && !(coverage.horizonGap && !snapshot.away) && !hydrating);
             const fields = [
                 [button, { textContent: hydrating ? 'Loading saved history…' : loading ? 'Loading…'
-                    : changedView ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
+                    : changedView && !reanchors ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
                     disabled: loading, hidden: buttonHidden }],
                 [note, { textContent: edgeText, hidden: !edgeText }],
                 [gapNote, { textContent: separateGap ? gapText : '', hidden: !separateGap }],
