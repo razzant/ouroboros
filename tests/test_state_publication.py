@@ -117,7 +117,7 @@ def test_the_answer_keeps_the_client_shape_and_names_its_generation(serving):
 def test_clock_startup_changes_the_publication_even_without_a_panic_queue(tmp_path, monkeypatch):
     for name in ("probe", "_direct_turns_source", "checkout_identities"):
         monkeypatch.setattr(publication, name, lambda *args, **kwargs: ((), None))
-    monkeypatch.setattr(publication, "_panic_queue_ready", lambda *_: False)
+    monkeypatch.setattr(publication, "_panic_queue_state", lambda *_: "queue_unowned")
     publisher = publication.Publisher(str(tmp_path))
 
     def produce(*_):
