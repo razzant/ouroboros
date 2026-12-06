@@ -239,7 +239,7 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
 
 async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_event: Any = None,
                           repo_dir: Any = None) -> None:
-    """Start the dedicated peer letters door on the ASGI loop (POSIX only; failure logs and leaves main server up)."""
+    """Start the dedicated peer letters door on the ASGI loop (failure logs and leaves main server up)."""
     from ouroboros.peer_door import serve_peer_door as _serve_peer_door
 
     await _serve_peer_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
@@ -249,11 +249,15 @@ async def stop_embedded_services(boot: Any) -> None:
     """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
 
+    alive: list = []
     with suppress(Exception):
         from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
-        await asyncio.to_thread(stop_all_for_shutdown, 3.0)
+        alive = await asyncio.to_thread(stop_all_for_shutdown, 3.0)
+    # A Windows door is a loopback TCP port: keep it bound while an owned ssh.exe may still forward to it.
+    from ouroboros.platform_layer import IS_WINDOWS
 
+    hold_door = bool(IS_WINDOWS and alive)
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)
         task = getattr(boot, f"{prefix}_task", None)
@@ -268,7 +272,7 @@ async def stop_embedded_services(boot: Any) -> None:
                 task.cancel()
                 with suppress(asyncio.CancelledError, asyncio.TimeoutError):
                     await asyncio.wait_for(task, timeout=2)
-        if listener is not None:
+        if listener is not None and not (prefix == "peer_door" and hold_door):
             with suppress(Exception):
                 listener.close()
 

@@ -345,7 +345,7 @@ def test_ssh_connect_dual_codes_and_channel_reconnect_flow(direct_server_with_da
             # The channel's raw reply behind the shared Details part (ui.css .ui-disclosure, .ui-result-details).
             channel_raw = row.locator(".own-body details.ui-disclosure > .ui-result-details")
             assert channel_raw.count() == 1 and not channel_raw.is_visible()
-            assert "Unlock your SSH key in Terminal, then try again." in row.inner_text()
+            assert "Unlock your SSH key (ssh-agent), then try again." in row.inner_text()
             _maybe_shot(page, f"row-waiting-{engine}-{theme}-{width}")
             row.locator(".own-body details.ui-disclosure > summary").click()
             assert "Permission denied (publickey)." in channel_raw.inner_text()

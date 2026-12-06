@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Callable
 
@@ -300,3 +301,141 @@ def test_real_openssh_forwarding_isolation_reconnect_and_signed_letters(
         if sshd_owner is not None:
             _stop_sshd()
         short_base.cleanup()
+
+
+def _serve_once_http(listener: socket.socket, seen: list[bytes]) -> threading.Thread:
+    """Answer each connection's request with one tiny HTTP 200 (the peer door's role in the Option A probe)."""
+
+    def run() -> None:
+        listener.settimeout(8.0)
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(3.0)
+                try:
+                    data = conn.recv(4096)
+                    seen.append(data)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _http_over(connect: Callable[[], socket.socket]) -> bytes:
+    with connect() as sock:
+        sock.settimeout(5.0)
+        sock.sendall(b"HEAD / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n")
+        return sock.recv(64)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the disposable sshd and the peer's Unix door are POSIX")
+def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """The Windows opener's exact argv (``build_windows_tunnel_argv``) against real OpenSSH: ``-L`` TCP to the peer's
+    Unix door and ``-R`` peer Unix socket to a local TCP door, the ``-v`` lines the holder audits, and the stale
+    remote socket that forces a fresh session after ``ssh`` dies (sshd's default ``StreamLocalBindUnlink no``)."""
+    from ouroboros.peer_ssh_argv import build_windows_tunnel_argv
+    from ouroboros.peer_win_ssh import audit_windows_ssh_stderr_forwards
+
+    ssh_bin = shutil.which("ssh")
+    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
+    keygen_bin = shutil.which("ssh-keygen")
+    if not (ssh_bin and sshd_bin and keygen_bin):
+        _require_or_skip("ssh / sshd / ssh-keygen not all available")
+    base = pathlib.Path(tempfile.mkdtemp(prefix="oa-", dir=default_temp_parent()))
+    os.chmod(base, 0o700)
+    remote = base / "peer door"  # the remote path keeps a space, as Gate 0 G0-a does
+    remote.mkdir(mode=0o700)
+    keys = base / "k"
+    keys.mkdir(mode=0o700)
+    host_key, user_key = keys / "host", keys / "user"
+    for key in (host_key, user_key):
+        subprocess.run([keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    (keys / "authorized_keys").write_text(user_key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
+    port = _free_tcp_port()
+    host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").split()[:2]
+    (keys / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_pub[0]} {host_pub[1]}\n", encoding="utf-8")
+    (keys / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nAuthorizedKeysFile {keys / 'authorized_keys'}\n"
+        "PidFile none\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\nPasswordAuthentication no\n"
+        "KbdInteractiveAuthentication no\nAllowStreamLocalForwarding yes\nAllowTcpForwarding yes\n", encoding="utf-8")
+    (keys / "config").write_text(
+        f"Host peerhost\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n  IdentityFile {user_key}\n"
+        f"  IdentitiesOnly yes\n  UserKnownHostsFile {keys / 'known_hosts'}\n", encoding="utf-8")
+    owner = ProcessContainer(lifeline=True)
+    tunnels: list[subprocess.Popen] = []
+    servers: list = []
+    door_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    local_door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sshd = owner.spawn([sshd_bin, "-D", "-e", "-f", str(keys / "sshd_config")], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if not _wait_until(lambda: sshd.poll() is None and socket.socket().connect_ex(("127.0.0.1", port)) == 0, 4.0):
+            _require_or_skip("the disposable sshd did not listen")
+        door_sock.bind(str(remote / "door.sock"))
+        door_sock.listen(4)
+        local_door.bind(("127.0.0.1", 0))
+        local_door.listen(4)
+        door_seen: list[bytes] = []
+        local_seen: list[bytes] = []
+        servers += [_serve_once_http(door_sock, door_seen), _serve_once_http(local_door, local_seen)]
+        door_port = local_door.getsockname()[1]
+
+        def tunnel(session: str) -> tuple[subprocess.Popen, int, str]:
+            local_port = _free_tcp_port()
+            r_sock = f"{remote}/r-0123456789abcdef-{session}.sock"
+            argv = build_windows_tunnel_argv(ssh_bin, alias="peerhost", local_port=local_port,
+                                             remote_door_sock=str(remote / "door.sock"), remote_return_sock=r_sock,
+                                             local_door_port=door_port)
+            argv[1:1] = ["-F", str(keys / "config")]  # the test's own config; every product option stays
+            proc = owner.spawn(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            tunnels.append(proc)
+            return proc, local_port, r_sock
+
+        first, p1, r1 = tunnel("0000000000a1")
+        assert _wait_until(lambda: socket.socket().connect_ex(("127.0.0.1", p1)) == 0 or first.poll() is not None)
+        assert _wait_until(lambda: pathlib.Path(r1).exists(), 6.0), "the reverse forward socket never appeared"
+        assert _http_over(lambda: socket.create_connection(("127.0.0.1", p1))).startswith(b"HTTP/1.1 200")
+
+        def via_reverse() -> socket.socket:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(r1)
+            return sock
+
+        assert _http_over(via_reverse).startswith(b"HTTP/1.1 200")
+        assert door_seen and local_seen
+        first.kill()
+        first.wait(timeout=5)
+        stderr = first.stderr.read().decode("utf-8", "replace")
+        assert "remote forward success for: listen" in stderr  # the reply the Windows holder waits for
+        assert audit_windows_ssh_stderr_forwards(stderr, local_port=p1, remote_return_sock=r1) == ""
+        assert _wait_until(lambda: pathlib.Path(r1).exists(), 1.0), "sshd removed the dead session's socket"
+        again, _p2, _r2 = tunnel("0000000000a1")  # the same remote path as the dead session
+        _wait_until(lambda: again.poll() is not None, 3.0)  # ExitOnForwardFailure=no: it stays up and reports
+        again.kill()
+        again.wait(timeout=5)
+        refused = again.stderr.read().lower()
+        assert b"remote port forwarding failed" in refused or b"remote forward failure" in refused
+    finally:
+        for proc in tunnels:
+            if proc.poll() is None:
+                proc.kill()
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+        for listener in (door_sock, local_door):
+            try:
+                listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            listener.close()
+        for server in servers:
+            server.join(timeout=10)
+        error = owner.reap()
+        owner.close()
+        shutil.rmtree(base, ignore_errors=True)
+        assert not error, error

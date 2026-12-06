@@ -232,7 +232,7 @@ class PeerGateway:
                 connect_timeout_sec=_CONNECT_TIMEOUT_SEC,
             )
 
-    def _resolve_active_channel_socket(self) -> str:
+    def _resolve_active_channel_socket(self) -> Any:
         from ouroboros import peer_channel, peer_links
 
         bound = getattr(self._channel_tls, "socket_path", "")
@@ -241,6 +241,8 @@ class PeerGateway:
         link = self._link
         now = peer_links.outgoing_link(link.place_id, drive_root=link.drive_root) or peer_links.stopping_link(
             link.place_id, drive_root=link.drive_root)
+        if peer_channel.IS_WINDOWS:  # the opener's live descriptor, verified again on connect
+            return peer_channel.resolve_channel_endpoint(now or link) or ""
         return str(peer_channel.channel_socket_for_link(now or link))
 
     def handshake(self, **_kw: Any) -> Dict[str, Any]:
@@ -292,16 +294,15 @@ class PeerGateway:
         if not ok:
             raise _unavailable(err_code, err_msg)
         channel = peer_channel.is_channel_link(now)
-        target_str = ""
+        target_str: Any = ""
         if channel:
-            target_sock = peer_channel.channel_socket_for_link(now)
-            if not target_sock.exists():
-                exc = _unavailable("channel_unavailable",
-                                   f"the channel socket to the linked Ouroboros is not present ({target_sock.name})")
+            target_sock = peer_channel.resolve_channel_endpoint(now)
+            if target_sock is None:
+                exc = _unavailable("channel_unavailable", "the channel end to the linked Ouroboros is not present")
                 exc.channel_connect_failed = True
                 exc.channel_transport_error = True
                 raise exc
-            target_str = str(target_sock)
+            target_str = target_sock if peer_channel.IS_WINDOWS else str(target_sock)
         try:  # read at this request: the secret stays in its file between sends
             headers = {**now.auth_headers(), "Content-Type": "application/json"}
         except PeerLinkError as exc:
@@ -587,10 +588,8 @@ class PeerGateway:
         if not ok:
             raise _unavailable(err_code, err_msg)
         if peer_channel.is_channel_link(now):
-            target_sock = peer_channel.channel_socket_for_link(now)
-            if not target_sock.exists():
-                exc = _unavailable("channel_unavailable",
-                                   f"the channel socket to the linked Ouroboros is not present ({target_sock.name})")
+            if peer_channel.resolve_channel_endpoint(now) is None:
+                exc = _unavailable("channel_unavailable", "the channel end to the linked Ouroboros is not present")
                 exc.channel_connect_failed = True
                 exc.channel_transport_error = True
                 raise exc

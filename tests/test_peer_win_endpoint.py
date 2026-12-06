@@ -1,0 +1,204 @@
+"""Windows opener channel descriptor and its pre-first-byte verified transports (``peer_win_endpoint``).
+
+The Win32 calls (owner-only DACL, kernel TCP table) are replaced by recorders here so the descriptor
+rules and the "nothing is sent to an unproven port" guarantee are exercised on every platform;
+``test_platform_tcp_owner`` covers the live Win32 side on Windows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import socket
+import threading
+
+import httpx
+import pytest
+
+from ouroboros import peer_channel, peer_win_endpoint, platform_layer
+from ouroboros.peer_links import PeerLinkError
+from ouroboros.peer_win_endpoint import WindowsChannelEndpoint
+
+LINK = "link_win_desc"
+BIRTH = "win-filetime:1337"
+
+
+@pytest.fixture()
+def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """A data root whose owner-only checks and process identities are recorded, not Win32."""
+    root = tmp_path / "data"
+    root.mkdir()
+    births: dict[int, str] = {}
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir",
+                        lambda path, **_k: (pathlib.Path(path).mkdir(parents=True, exist_ok=True), pathlib.Path(path))[1])
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: births.get(pid, ""))
+    return root, births
+
+
+def _endpoint(port: int = 50101, pid: int = 4242, session: str = "0000000000a1") -> WindowsChannelEndpoint:
+    return WindowsChannelEndpoint(LINK, session, session, port, pid, BIRTH)
+
+
+def test_descriptor_is_published_atomically_and_live_only_while_its_ssh_runs(win_state) -> None:
+    root, births = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint())
+    assert path.name == f"l-{peer_channel.link_tag(LINK)}.json"
+    assert json.loads(path.read_text())["generation"] == "0000000000a1"
+    assert not list(path.parent.glob(".l-*.tmp"))
+    assert peer_win_endpoint.read_descriptor(root, LINK) == _endpoint()
+    assert peer_win_endpoint.live_endpoint(root, LINK) is None  # pid 4242 has no birth: not running
+    births[4242] = BIRTH
+    assert peer_win_endpoint.live_endpoint(root, LINK) == _endpoint()
+    births[4242] = "win-filetime:reused-pid"
+    assert peer_win_endpoint.live_endpoint(root, LINK) is None
+
+
+@pytest.mark.parametrize("field,value", [("generation", "0000000000b2"), ("host", "0.0.0.0"), ("port", 0),
+                                         ("ssh_pid", -1), ("ssh_birth", ""), ("version", 2), ("link_id", "other")])
+def test_malformed_descriptors_are_absent(win_state, field: str, value) -> None:
+    root, _ = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint())
+    raw = json.loads(path.read_text())
+    raw[field] = value
+    path.write_text(json.dumps(raw))
+    assert peer_win_endpoint.read_descriptor(root, LINK) is None
+
+
+def test_removal_is_guarded_by_generation_and_sweep_keeps_live_ones(win_state) -> None:
+    root, births = win_state
+    peer_win_endpoint.write_descriptor(root, _endpoint(session="0000000000a2"))
+    assert peer_win_endpoint.remove_descriptor(root, LINK, generation="0000000000a1") is False  # a later rise owns it
+    assert peer_win_endpoint.read_descriptor(root, LINK) is not None
+    assert peer_win_endpoint.remove_descriptor(root, LINK, generation="0000000000a2") is True
+    peer_win_endpoint.write_descriptor(root, _endpoint(session="0000000000a3"))
+    other = WindowsChannelEndpoint("link_other", "0000000000c1", "0000000000c1", 50102, 5151, BIRTH)
+    peer_win_endpoint.write_descriptor(root, other)
+    births[5151] = BIRTH
+    removed = peer_win_endpoint.sweep_dead_descriptors(root)
+    assert removed == [f"l-{peer_channel.link_tag(LINK)}.json"]
+    assert peer_win_endpoint.read_descriptor(root, "link_other") == other
+    assert peer_win_endpoint.remove_descriptor(root, "link_other") is True  # revoke: unconditional
+
+
+def test_descriptor_symlink_is_not_followed(win_state, tmp_path: pathlib.Path) -> None:
+    root, _ = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint())
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(path.read_text())
+    path.unlink()
+    try:
+        path.symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert peer_win_endpoint.read_descriptor(root, LINK) is None
+
+
+class _RecordingServer:
+    """A loopback TCP listener that records every byte it receives and answers one HTTP 200."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.received = bytearray()
+        self._stop = False
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        self.sock.settimeout(0.1)
+        while not self._stop:
+            try:
+                conn, _ = self.sock.accept()
+            except (TimeoutError, socket.timeout, OSError):
+                continue
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    while b"\r\n\r\n" not in self.received:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        self.received += chunk
+                    if self.received:
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop = True
+        self._thread.join(timeout=2)
+        self.sock.close()
+
+
+@pytest.fixture()
+def recording_server():
+    server = _RecordingServer()
+    yield server
+    server.close()
+
+
+def _proof(monkeypatch: pytest.MonkeyPatch, verdict: bool) -> list[dict]:
+    calls: list[dict] = []
+
+    def verify(**kw):
+        calls.append(kw)
+        return (True, "") if verdict else (False, "the channel port is held by [777], not the SSH process")
+
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "verify_windows_loopback_tcp_peer", verify)
+    return calls
+
+
+def test_unproven_port_receives_zero_bytes(recording_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _proof(monkeypatch, False)
+    endpoint = _endpoint(port=recording_server.port)
+    with httpx.Client(transport=peer_win_endpoint.sync_transport(endpoint), base_url="http://peer.localhost") as client:
+        with pytest.raises(httpx.ConnectError, match="not verified"):
+            client.post("/api/letters", content=b"secret letter body", headers={"X-Ouroboros-Link": "link.key"})
+    assert calls and calls[0]["remote_port"] == recording_server.port and calls[0]["expected_pid"] == 4242
+    assert bytes(recording_server.received) == b""
+
+
+def test_proven_port_carries_the_request_and_ignores_the_url_host(recording_server,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    _proof(monkeypatch, True)
+    endpoint = _endpoint(port=recording_server.port)
+    with httpx.Client(transport=peer_win_endpoint.sync_transport(endpoint), base_url="http://peer.localhost:1") as client:
+        assert client.get("/api/letters/x").text == "ok"
+    assert recording_server.received.startswith(b"GET /api/letters/x HTTP/1.1")
+    assert b"host: peer.localhost" in recording_server.received.lower()
+
+
+def test_async_transport_refuses_before_the_first_byte(recording_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    _proof(monkeypatch, False)
+    endpoint = _endpoint(port=recording_server.port)
+
+    async def send() -> None:
+        async with httpx.AsyncClient(transport=peer_win_endpoint.async_transport(endpoint),
+                                     base_url="http://peer.localhost") as client:
+            await client.post("/api/letters", content=b"body")
+
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(send())
+    assert bytes(recording_server.received) == b""
+
+
+def test_windows_opener_resolution_reads_only_live_descriptors(win_state, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, births = win_state
+    monkeypatch.setattr(peer_channel, "IS_WINDOWS", True)
+    with pytest.raises(PeerLinkError) as missing:
+        peer_channel.verify_opener_endpoint(root, LINK)
+    assert missing.value.code == "channel_end_missing"
+    peer_win_endpoint.write_descriptor(root, _endpoint())
+    births[4242] = BIRTH
+    assert peer_channel.verify_opener_endpoint(root, LINK) == _endpoint()
+
+    class Link:
+        drive_root, link_id, channel_role = str(root), LINK, peer_channel.ROLE_OPENER
+
+    assert peer_channel.resolve_channel_endpoint(Link()) == _endpoint()
+    Link.channel_role = peer_channel.ROLE_RECEIVER  # a Windows receiver has no channel end
+    assert peer_channel.resolve_channel_endpoint(Link()) is None

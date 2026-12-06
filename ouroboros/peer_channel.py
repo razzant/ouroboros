@@ -1,8 +1,10 @@
-"""Channel transport and POSIX letters-door custody for linked Ouroboroses.
+"""Channel transport and letters-door custody for linked Ouroboroses.
 
-A cross-machine link speaks only to its own derived POSIX Unix-domain socket inside an owner-only (0700)
-door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). Queue storage,
-channel fault classification, and event-driven flushing live in ``ouroboros/peer_channel_queue.py``.
+On POSIX a cross-machine link speaks only to its own derived Unix-domain socket inside an owner-only (0700)
+door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). A Windows installation
+is an opener only: its channel end is the verified loopback listener of its own ``ssh.exe``, published as an
+owner-only descriptor (``ouroboros/peer_win_endpoint.py``); hosting a v2 invitation stays POSIX-only. Queue
+storage, channel fault classification, and event-driven flushing live in ``ouroboros/peer_channel_queue.py``.
 """
 from __future__ import annotations
 
@@ -47,8 +49,13 @@ _CONNECT_ERRNOS = frozenset({errno.ENOENT, errno.ECONNREFUSED, errno.EACCES})
 
 
 def is_door_supported() -> bool:
-    """Whether this platform supports the POSIX Unix-domain letters door."""
+    """Whether this platform supports the POSIX Unix-domain letters door (and so hosts v2 invitations)."""
     return not IS_WINDOWS and hasattr(socket, "AF_UNIX") and hasattr(os, "getuid")
+
+
+def is_channel_supported() -> bool:
+    """Whether this installation can open cross-machine channels: the POSIX door, or a Windows opener."""
+    return IS_WINDOWS or is_door_supported()
 
 
 def _canonical_root(root: Any) -> str:
@@ -216,6 +223,10 @@ def _ensure_door_dir(root: Any, *, create: bool) -> tuple[pathlib.Path, os.stat_
 
 def ensure_door_dir(root: Any, *, create: bool = True) -> pathlib.Path:
     """Resolve, optionally create (0700), and lstat-verify this installation's letters-door directory."""
+    if IS_WINDOWS:
+        from ouroboros import peer_win_endpoint
+
+        return peer_win_endpoint.ensure_descriptor_dir(root)
     return _ensure_door_dir(root, create=create)[0]
 
 
@@ -255,12 +266,12 @@ def verify_channel_socket(root: Any, sock_path: pathlib.Path, *, require_exists:
 
 
 def register_door_status(root: Any, *, listening: bool, door_dir: str = "", socket_path: str = "",
-                         error_code: str = "", error: str = "") -> None:
+                         error_code: str = "", error: str = "", port: int = 0) -> None:
     global _DOOR_STATUS
     row = {
         "listening": bool(listening), "door_dir": str(door_dir or ""),
         "socket_path": str(socket_path or ""), "error_code": str(error_code or ""),
-        "error": str(error or ""),
+        "error": str(error or ""), **({"port": int(port), "transport": "win_tcp"} if port else {}),
     }
     with _DOOR_STATUS_LOCK:
         _DOOR_STATUS = {**_DOOR_STATUS, _canonical_root(root): (os.getpid(), row)}
@@ -279,7 +290,7 @@ def door_status(root: Any) -> dict[str, Any]:
     registration = _DOOR_STATUS.get(_canonical_root(root))
     if registration is not None and registration[0] == os.getpid():
         return {**registration[1], "registered": True}
-    code = "peer_door_unsupported" if not is_door_supported() else "peer_door_not_running"
+    code = "peer_door_unsupported" if not is_channel_supported() else "peer_door_not_running"
     msg = ("the letters door is supported on POSIX systems only" if code == "peer_door_unsupported"
            else "the letters door is not running on this installation")
     return {"registered": False, "listening": False, "door_dir": "", "socket_path": "", "error_code": code, "error": msg}
@@ -290,7 +301,8 @@ def require_door_running(root: Any) -> tuple[str, str]:
     from ouroboros.peer_links import PeerLinkError
 
     if not is_door_supported():
-        raise PeerLinkError("peer_door_unsupported", "the letters door is supported on POSIX systems only", 501)
+        raise PeerLinkError("peer_door_unsupported", _HOSTING_UNSUPPORTED if IS_WINDOWS
+                            else "the letters door is supported on POSIX systems only", 501)
     status = door_status(root)
     if not status.get("listening"):
         code = str(status.get("error_code") or "peer_door_not_running")
@@ -305,6 +317,52 @@ def require_door_running(root: Any) -> tuple[str, str]:
     if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
         raise PeerLinkError("peer_door_dir_invalid", "the letters door socket is invalid", 503)
     return str(verified_dir), str(sock)
+
+
+_HOSTING_UNSUPPORTED = ("hosting a cross-machine invitation requires macOS or Linux; "
+                        "start Connect from this Windows computer instead")
+
+
+def require_local_door_running(root: Any) -> tuple[str, str]:
+    """Require this installation's live letters door before opening a channel: the POSIX socket door, or on
+    Windows the loopback TCP door registered by this server; return ``(door_dir, door_endpoint)``."""
+    from ouroboros.peer_links import PeerLinkError
+
+    if not IS_WINDOWS:
+        return require_door_running(root)
+    status = door_status(root)
+    if not status.get("listening") or not status.get("port"):
+        code = str(status.get("error_code") or "peer_door_not_running")
+        raise PeerLinkError(code, str(status.get("error") or "the letters door is not running on this installation"),
+                            501 if code == "peer_door_unsupported" else 503)
+    return str(ensure_door_dir(root)), f"127.0.0.1:{int(status['port'])}"
+
+
+def verify_opener_endpoint(root: Any, link_id: str) -> Any:
+    """This opener's verified channel end for ``link_id``: the owned ``l-<link16>.sock`` on POSIX, the live
+    descriptor of its ``ssh.exe`` on Windows; refused ``channel_end_missing`` when absent."""
+    from ouroboros.peer_links import PeerLinkError
+
+    if not IS_WINDOWS:
+        return verify_channel_socket(root, opener_socket_path(root, link_id), require_exists=True)
+    from ouroboros import peer_win_endpoint
+
+    endpoint = peer_win_endpoint.live_endpoint(root, link_id)
+    if endpoint is None:
+        raise PeerLinkError("channel_end_missing", "the SSH channel of this link is not running", 400)
+    return endpoint
+
+
+def resolve_channel_endpoint(link: Any) -> Any:
+    """The present local end of a channel ``OutgoingLink`` (socket path or Windows endpoint), else ``None``."""
+    if IS_WINDOWS:
+        from ouroboros import peer_win_endpoint
+
+        if str(getattr(link, "channel_role", "") or "") != ROLE_OPENER:
+            return None
+        return peer_win_endpoint.live_endpoint(link.drive_root, link.link_id)
+    sock = channel_socket_for_link(link)
+    return sock if sock.exists() else None
 
 
 def is_channel_link(link: Any) -> bool:
@@ -360,6 +418,10 @@ def link_target_valid(link: Any) -> tuple[bool, str, str]:
     if is_channel_link(link):
         if str(getattr(link, "peer_url", "") or "").strip():
             return False, "peer_channel_refused", "a channel link must not also carry an HTTP URL; nothing was sent"
+        if IS_WINDOWS:  # an opener end is checked as a live descriptor at send time (channel_unavailable)
+            if str(getattr(link, "channel_role", "") or "") == ROLE_OPENER:
+                return True, "", ""
+            return False, "peer_door_unsupported", f"{_HOSTING_UNSUPPORTED}; nothing was sent"
         try:
             sock = channel_socket_for_link(link)
             verify_channel_socket(link.drive_root, sock, require_exists=False)
@@ -394,13 +456,19 @@ def _make_channel_transport(resolver: Callable[[], str | pathlib.Path]) -> Any:
 
     class _DynamicChannelTransport(httpx.BaseTransport):
         def handle_request(self, request: httpx.Request) -> httpx.Response:
-            sock_path = str(resolver() or "")
-            if not sock_path:
-                raise FileNotFoundError("channel socket path is empty")
-            transport = httpx.HTTPTransport(
-                uds=sock_path,
-                limits=httpx.Limits(max_keepalive_connections=0),
-            )
+            target = resolver()
+            if IS_WINDOWS and target and not isinstance(target, (str, pathlib.Path)):
+                from ouroboros import peer_win_endpoint
+
+                transport = peer_win_endpoint.sync_transport(target)
+            else:
+                sock_path = str(target or "")
+                if not sock_path:
+                    raise FileNotFoundError("channel socket path is empty")
+                transport = httpx.HTTPTransport(
+                    uds=sock_path,
+                    limits=httpx.Limits(max_keepalive_connections=0),
+                )
             try:
                 response = transport.handle_request(request)
             except BaseException:
@@ -412,15 +480,16 @@ def _make_channel_transport(resolver: Callable[[], str | pathlib.Path]) -> Any:
     return _DynamicChannelTransport()
 
 
-def peer_http_client(*, peer_url: str = "", channel_path: str | pathlib.Path = "",
-                     channel_resolver: Callable[[], str | pathlib.Path] | None = None,
+def peer_http_client(*, peer_url: str = "", channel_path: Any = "",
+                     channel_resolver: Callable[[], Any] | None = None,
                      timeout_sec: float = 20.0, connect_timeout_sec: float = 5.0) -> Any:
-    """Create a synchronous ``httpx.Client`` for a loopback URL or a per-request Unix-domain channel socket."""
+    """Create a synchronous ``httpx.Client`` for a loopback URL or a per-request channel end (Unix socket path, or a
+    Windows endpoint whose owner is verified before the first byte)."""
     import httpx
 
     timeout = httpx.Timeout(timeout_sec, connect=connect_timeout_sec)
     if channel_resolver is not None or channel_path:
-        resolver = channel_resolver or (lambda fixed=str(channel_path): fixed)
+        resolver = channel_resolver or (lambda fixed=channel_path: fixed)
         return httpx.Client(transport=_make_channel_transport(resolver), base_url=CHANNEL_BASE_URL,
                             trust_env=False, follow_redirects=False, timeout=timeout)
     return httpx.Client(base_url=str(peer_url).rstrip("/"), trust_env=False,
@@ -540,6 +609,11 @@ def set_channel_session(root: Any, link_id: str, session: Any) -> dict[str, Any]
 
 def remove_link_channel_sockets(root: Any, link_id: str, row: Mapping[str, Any]) -> None:
     """Best-effort cleanup of this link's derived sockets in our verified door dir on revocation."""
+    if IS_WINDOWS and is_channel_link(row):
+        from ouroboros import peer_win_endpoint
+
+        peer_win_endpoint.remove_descriptor(root, link_id)
+        return
     if not is_door_supported() or not is_channel_link(row):
         return
     try:
@@ -562,11 +636,16 @@ _CHANNEL_ANSWER_OVERALL_DEADLINE_SEC = 10.0
 _CHANNEL_RETURN_DEADLINE_SEC = 3.0  # must leave time for the outer check to deliver the observation
 
 
-async def _read_channel_answer(sock_path: pathlib.Path, headers: dict[str, str], body: dict[str, str]) -> tuple[int, bytes]:
-    """One UDS HTTP round trip without an executor, redirects, or response decompression."""
+async def _read_channel_answer(sock_path: Any, headers: dict[str, str], body: dict[str, str]) -> tuple[int, bytes]:
+    """One channel HTTP round trip without an executor, redirects, or response decompression."""
     import httpx
 
-    transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
+    if IS_WINDOWS and not isinstance(sock_path, (str, pathlib.Path)):
+        from ouroboros import peer_win_endpoint
+
+        transport = peer_win_endpoint.async_transport(sock_path)
+    else:
+        transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
     async with httpx.AsyncClient(transport=transport, base_url=CHANNEL_BASE_URL, timeout=None, trust_env=False) as client:
         async with client.stream("POST", "/api/letters/channel", json=body, headers=headers) as response:
             if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -591,10 +670,13 @@ async def _bounded_channel_answer(target: tuple[pathlib.Path, dict[str, str]], b
         raise PeerLinkError("channel_body_unreadable", detail, 503 if check else 502) from exc
 
 
-def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[pathlib.Path, dict[str, str]]:
+def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[Any, dict[str, str]]:
     from ouroboros import peer_links
 
-    own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
+    if IS_WINDOWS and row.get("channel_role") == ROLE_OPENER:
+        own_sock = verify_opener_endpoint(root, link_id)
+    else:
+        own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
     secret = peer_links._read_secret(root, link_id)
     if not secret:
         raise peer_links.PeerLinkError("link_unknown", "this link has no key here", 401)

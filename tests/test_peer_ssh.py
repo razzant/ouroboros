@@ -662,7 +662,12 @@ def test_process_custody_stop_and_panic_terminate_holder(ssh_stand: Dict[str, An
 
 
 def test_windows_platform_unsupported(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The POSIX ControlMaster holder still refuses Windows (its opener is ``WindowsPeerSshHolder``); a one-shot
+    command there resolves Win32 OpenSSH and reports a missing client instead of refusing the platform."""
+    from ouroboros import peer_win_ssh
+
     monkeypatch.setattr(peer_ssh, "IS_WINDOWS", True)
+    monkeypatch.setattr(peer_win_ssh, "resolve_windows_ssh", lambda *_a, **_k: None)
     holder = PeerSshHolder(
         link_id="link_win_check", alias="peer-a1", local_dir=tmp_path / "peer",
         remote_door_dir="/tmp/remote-peer", next_session=_monotonic_session_counter(1),
@@ -672,7 +677,7 @@ def test_windows_platform_unsupported(tmp_path: pathlib.Path, monkeypatch: pytes
     snap = holder.status()
     assert snap.state == STATE_FAILED and snap.reason == REASON_PLATFORM_UNSUPPORTED
     assert holder.run_command(["ouroboros", "link", "show"]).reason == REASON_PLATFORM_UNSUPPORTED
-    assert run_ssh_command("peer-a1", "true", drive_root=tmp_path / "data").reason == REASON_PLATFORM_UNSUPPORTED
+    assert run_ssh_command("peer-a1", "true", drive_root=tmp_path / "data").reason == REASON_SSH_NOT_FOUND
 
 
 def _start_custom_door(door_path: pathlib.Path, handler: Callable[[socket.socket], None]) -> Callable[[], None]:

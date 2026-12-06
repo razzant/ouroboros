@@ -1003,7 +1003,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
         if remote:
             if _start_channel is not None:
                 validated_session = peer_channel.validate_session(_start_channel())
-            own_end = peer_channel.verify_channel_socket(root, peer_channel.opener_socket_path(root, link_id), require_exists=True)
+            own_end = peer_channel.verify_opener_endpoint(root, link_id)
         _write_secret(root, link_id, secret, attempt)
         place_id = _connect_peer_place(root, peer_install_id=payload["install_id"], link_id=link_id,
                                        label=label, note=note, mine=True, may_start=may_start)

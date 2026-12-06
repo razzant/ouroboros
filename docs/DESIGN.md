@@ -2513,7 +2513,7 @@ circle; the rule edit keeps the draft and shows the saved rule if it changed els
 latest accepted work’s record names. Introduce has one optional SSH name: filled, it connects over
 the owner's own ssh and shows both computers' codes, They match confirming both only while they agree (a code it
 cannot read there holds They match); I have an invitation asks for it when the invitation comes from
-another computer. A cross-machine row adds Channel above Link, with Reconnect when the channel is not up or its
+another computer. A Windows computer always opens the channel: it connects, never hosts the invitation. A cross-machine row adds Channel above Link, with Reconnect when the channel is not up or its
 last check failed. Channel reports transport, not permission or a Stop receipt; a receiver
 says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
 launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one

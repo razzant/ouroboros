@@ -27,6 +27,7 @@ from ouroboros.peer_ssh_argv import (
     validate_ssh_alias,
 )
 from ouroboros.platform_layer import (
+    IS_WINDOWS,
     kill_process_group_id,
     observe_child_exit,
     process_group_id,
@@ -68,6 +69,8 @@ REASON_SOCKET_PATH_TOO_LONG, REASON_INVALID_CONFIG, REASON_SESSION_NOT_UP, REASO
     "session_not_up",
     "command_timeout",
 )
+REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_REMOTE_IS_WINDOWS = (
+    "ssh_config_forwards", "ssh_containment_failed", "remote_is_windows")
 
 _SESSION12_RE = re.compile(r"^[0-9a-f]{12}$")
 _LINK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -206,10 +209,14 @@ def select_control_socket_path(local_dir: pathlib.Path, link16: str) -> pathlib.
 
 
 def check_socket_path_lengths(
-    *, local_dir: pathlib.Path, remote_door_dir: str, link16: str, session: str, control_socket: pathlib.Path
+    *, local_dir: pathlib.Path, remote_door_dir: str, link16: str, session: str,
+    control_socket: Optional[pathlib.Path],
 ) -> Optional[PeerSshFailure]:
-    """Verify every Unix socket path fits OpenSSH's 103-byte macOS limit before spawn."""
-    for label, raw in (("local_dir", str(local_dir)), ("remote_door_dir", remote_door_dir)):
+    """Verify every Unix socket path fits OpenSSH's 103-byte macOS limit before spawn.
+
+    Without ``control_socket`` (a Windows opener: loopback TCP locally) only the remote paths are checked."""
+    local = control_socket is not None
+    for label, raw in ((("local_dir", str(local_dir)),) if local else ()) + (("remote_door_dir", remote_door_dir),):
         if any(bad in raw for bad in (":", "\x00", "\n", "\r")):
             return PeerSshFailure(
                 REASON_INVALID_CONFIG, "invalid_socket_dir", f"invalid {label}", occurred_at=utc_now_iso()
@@ -217,12 +224,13 @@ def check_socket_path_lengths(
     local_end, local_door = str(local_dir / f"l-{link16}.sock"), str(local_dir / "door.sock")
     remote_end, remote_door = f"{remote_door_dir}/r-{link16}-{session}.sock", f"{remote_door_dir}/door.sock"
     ctl_str = str(control_socket)
-    for label, byte_len, path_text in (
+    for label, byte_len, path_text in ((
         ("local_end", len(os.fsencode(local_end)), local_end),
         ("local_door", len(os.fsencode(local_door)), local_door),
+        ("control_socket_temp", len(os.fsencode(ctl_str)) + CONTROL_SOCKET_TEMP_SUFFIX_BYTES, ctl_str),
+    ) if local else ()) + (
         ("remote_end", len(remote_end.encode("utf-8")), remote_end),
         ("remote_door", len(remote_door.encode("utf-8")), remote_door),
-        ("control_socket_temp", len(os.fsencode(ctl_str)) + CONTROL_SOCKET_TEMP_SUFFIX_BYTES, ctl_str),
     ):
         if byte_len > MAX_UNIX_SOCKET_PATH_BYTES:
             return PeerSshFailure(
@@ -464,6 +472,11 @@ def _default_uds_probe(local_end: pathlib.Path, timeout_sec: float) -> Tuple[boo
 def _build_ssh_env(drive_root: pathlib.Path) -> Dict[str, str]:
     from ouroboros.process_scope import SCOPE_VALUE, installation_marker, shed_scopes
 
+    if IS_WINDOWS:
+        from ouroboros.peer_win_ssh import build_windows_ssh_env
+
+        return build_windows_ssh_env(drive_root)
+
     in_pytest = "OUROBOROS_PYTEST_ACTIVE" in os.environ or "PYTEST_CURRENT_TEST" in os.environ
     base = {
         k: v
@@ -497,6 +510,11 @@ def _read_bounded_command_output(
     stopping: Callable[[], bool],
 ) -> PeerSshCommandResult:
     """Drain both pipes while the bounded command still belongs to a running channel."""
+    if IS_WINDOWS:
+        from ouroboros.peer_win_ssh import read_bounded_windows_output
+
+        return read_bounded_windows_output(proc, argv, timeout_sec, stopping=stopping,
+                                           stdout_max=_STDOUT_MAX_BYTES, stderr_max=_STDERR_MAX_BYTES)
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
     out, err = bytearray(), bytearray()
     err_bytes = 0
@@ -560,6 +578,10 @@ def request_owned_ssh_stop(proc: subprocess.Popen, *, graceful: bool = False) ->
     concurrent poll owns it, do not wait on the Panic path or signal a number
     without its witness; leave settlement to the holder and durable stop.
     """
+    if IS_WINDOWS:  # Job-contained children: TerminateJobObject, no waitpid/process-group witness
+        from ouroboros.peer_win_ssh import request_windows_ssh_stop
+
+        return request_windows_ssh_stop(proc)
     row = {"pid": proc.pid, "requested": False}
     if proc.returncode is not None:
         return {**row, "exited": True}
@@ -606,6 +628,10 @@ def unsupported_command() -> PeerSshCommandResult:
 
 def retire_custody_row(drive_root: pathlib.Path, proc: subprocess.Popen) -> None:
     row = getattr(proc, "_ouroboros_custody", None)
+    if IS_WINDOWS and proc.poll() is not None:
+        from ouroboros.peer_win_ssh import release_windows_job
+
+        release_windows_job(proc)
     if proc.poll() is not None and isinstance(row, dict):
         try:
             from ouroboros.owned_shutdown import forget_ledgered_rows
@@ -635,6 +661,10 @@ def _run_ssh_subproc(
         nonlocal spawned
         spawned = child
         child._peer_ssh_holder = owner
+        if IS_WINDOWS:  # suspended → kill-on-close Job → resumed, or never run
+            from ouroboros.peer_win_ssh import contain_suspended_ssh
+
+            contain_suspended_ssh(child, lambda: shutdown_begun(False))
         # Panic may have snapped its registries while Popen was in flight.
         if shutdown_begun(False):
             request_owned_ssh_stop(child)
@@ -658,6 +688,7 @@ def _run_ssh_subproc(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_build_ssh_env(drive_root),
+            **(_windows_spawn_kwargs() if IS_WINDOWS else {}),
         )
     except RuntimeError as exc:
         if spawned is not None:
@@ -675,6 +706,12 @@ def _run_ssh_subproc(
         proc.stderr.close()
         retire_custody_row(drive_root, proc)
         _forget_ssh_subproc(proc)
+
+
+def _windows_spawn_kwargs() -> Dict[str, Any]:
+    from ouroboros.peer_win_ssh import windows_suspended_spawn_kwargs
+
+    return windows_suspended_spawn_kwargs()
 
 
 def _forget_ssh_subproc(proc: subprocess.Popen) -> None:

@@ -1,10 +1,15 @@
-"""Dedicated ASGI letters door on a POSIX Unix-domain socket.
+"""Dedicated ASGI letters door: a POSIX Unix-domain socket, or an exclusive Windows loopback TCP port.
 
 The letters door exposes only peer-authenticated letter routes (``/api/letters*`` and
 ``POST /api/letters/channel``) and one-time invitation introduction (``POST /api/peer-links/introduce``).
 It runs as its own Starlette ASGI application wrapped in ``PeerDoorAuthGate``, with no owner branch:
 requests without a valid link key or invitation token, requests for any other path, and all WebSocket
 connections are refused regardless of network password or owner cookies.
+
+On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the door binds ``127.0.0.1:0`` with
+``SO_EXCLUSIVEADDRUSE``, never the main port, serves without proxy headers, and additionally requires a direct
+numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
+While any of this installation's ``ssh.exe`` might still deliver to the port, the socket stays bound.
 """
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ import os
 import pathlib
 import socket
 import stat
+import threading
 from typing import Any
 
 import uvicorn
@@ -23,7 +29,8 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ouroboros import peer_channel
-from ouroboros.server_auth import authenticate_peer_scope
+from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.server_auth import _peer_refusal, authenticate_peer_scope, recall_peer_admitted
 
 log = logging.getLogger(__name__)
 
@@ -35,24 +42,55 @@ def peer_door_routes() -> list[Route]:
     return peer_door_letter_routes()
 
 
+PEER_DOOR_HOST = "peer.localhost"
+
+
+def _tcp_door_refusal(scope: Scope) -> str:
+    """Why a request on the Windows TCP door is not from our own SSH forward ("" when admissible)."""
+    headers = [(bytes(name).lower(), bytes(value)) for name, value in scope.get("headers") or []]
+    hosts = [value for name, value in headers if name == b"host"]
+    if len(hosts) != 1 or hosts[0].decode("latin-1").strip().lower() != PEER_DOOR_HOST:
+        return "this door answers only Host: peer.localhost"
+    if any(name == b"origin" for name, _value in headers):
+        return "browser requests are not admitted on the letters door"
+    if not recall_peer_admitted(scope):
+        return "this door accepts only a direct loopback connection"
+    return ""
+
+
 class PeerDoorAuthGate:
     """Peer-only ASGI gate for the dedicated letters door: never has an owner branch."""
 
-    def __init__(self, app: ASGIApp, *, drive_root: pathlib.Path) -> None:
+    def __init__(self, app: ASGIApp, *, drive_root: pathlib.Path, tcp_mode: bool = False,
+                 client_verifier: Any = None) -> None:
         self.app = app
         self._drive_root = pathlib.Path(drive_root)
+        self._tcp_mode = bool(tcp_mode)
+        self._client_verifier = client_verifier  # Windows: (client_port) -> (ok, why), blocking
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
+        if self._tcp_mode:
+            why = _tcp_door_refusal(scope)
+            if not why and self._client_verifier is not None:
+                client = scope.get("client") or ("", 0)
+                ok, detail = await asyncio.to_thread(self._client_verifier, int(client[1] or 0))
+                why = "" if ok else f"the client is not an SSH channel of this installation ({detail})"
+            if why:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 4403})
+                else:
+                    await _peer_refusal("peer_route_forbidden", 403, why)(scope, receive, send)
+                return
         await authenticate_peer_scope(
             scope,
             receive,
             send,
             app=self.app,
             root=self._drive_root,
-            require_direct=False,
+            require_direct=self._tcp_mode,
             door_only=True,
         )
 
@@ -62,6 +100,8 @@ def create_peer_door_app(
     *,
     supervisor_ready_event: Any = None,
     repo_dir: Any = None,
+    tcp_mode: bool = False,
+    client_verifier: Any = None,
 ) -> PeerDoorAuthGate:
     """Build the dedicated letters-door ASGI application for ``drive_root``."""
     root = pathlib.Path(drive_root)
@@ -71,12 +111,19 @@ def create_peer_door_app(
         starlette_app.state.supervisor_ready_event = supervisor_ready_event
     if repo_dir is not None:
         starlette_app.state.repo_dir = pathlib.Path(repo_dir)
-    return PeerDoorAuthGate(starlette_app, drive_root=root)
+    return PeerDoorAuthGate(starlette_app, drive_root=root, tcp_mode=tcp_mode, client_verifier=client_verifier)
 
 
 @contextlib.contextmanager
-def bound_peer_door_socket(root: Any):
-    """Verify the 0700 door directory, remove any stale own door socket, bind AF_UNIX, and yield ``(sock, door_dir, sock_path)``."""
+def bound_peer_door_socket(root: Any, *, main_port: int | None = None):
+    """Verify the 0700 door directory, remove any stale own door socket, bind AF_UNIX, and yield ``(sock, door_dir, sock_path)``.
+
+    On Windows: verify the owner-only ``state/peer``, bind ``127.0.0.1:0`` exclusively (never ``main_port``) and
+    yield ``(sock, door_dir, "127.0.0.1:<port>")``."""
+    if IS_WINDOWS:
+        with _bound_windows_socket(root, main_port=main_port) as bound:
+            yield bound
+        return
     door_dir, owned = peer_channel._ensure_door_dir(root, create=True)
     try:
         with _bound_socket(door_dir) as bound:
@@ -87,6 +134,26 @@ def bound_peer_door_socket(root: Any):
                 current = door_dir.lstat()
                 if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
                     door_dir.rmdir()  # empty only; a peer's nonempty directory is untouched
+
+
+@contextlib.contextmanager
+def _bound_windows_socket(root: Any, *, main_port: int | None):
+    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.platform_layer import windows_tcp_owner
+
+    from ouroboros.peer_win_endpoint import sweep_dead_descriptors
+
+    door_dir = peer_channel.ensure_door_dir(root, create=True)
+    sweep_dead_descriptors(root)  # boot: a crashed server's descriptors name ssh.exe its Job already ended
+    sock = windows_tcp_owner.bind_windows_exclusive_loopback(0)
+    try:
+        port = int(sock.getsockname()[1])
+        if main_port is not None and port == int(main_port):
+            raise PeerLinkError("peer_door_bind_failed", "the letters door must never share the main port", 503)
+        yield sock, door_dir, f"127.0.0.1:{port}"
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
 
 
 @contextlib.contextmanager
@@ -140,7 +207,7 @@ async def serve_peer_door(
     from ouroboros.peer_links import PeerLinkError
     from ouroboros.server_process import _embedded_uvicorn_server
 
-    if not peer_channel.is_door_supported():
+    if not peer_channel.is_channel_supported():
         peer_channel.register_door_status(
             root,
             listening=False,
@@ -151,21 +218,36 @@ async def serve_peer_door(
         return
 
     try:
-        door_socket, door_dir, sock_path = boot.peer_door_listener.enter_context(bound_peer_door_socket(root))
+        door_socket, door_dir, sock_path = boot.peer_door_listener.enter_context(
+            bound_peer_door_socket(root, main_port=main_server_port(root)))
     except (PeerLinkError, OSError) as exc:
         code = getattr(exc, "code", "") or "peer_door_bind_failed"
         peer_channel.register_door_status(root, listening=False, error_code=code, error=str(exc))
         log.warning("Peer letters door did not start (%s): %s", code, exc)
         return
 
-    door_app = create_peer_door_app(root, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
-    config = uvicorn.Config(door_app, log_level="warning", log_config=None)
+    port = int(door_socket.getsockname()[1]) if IS_WINDOWS else 0
+    verifier = None
+    if IS_WINDOWS:
+        from ouroboros.peer_win_ssh import door_client_verifier
+
+        verifier = door_client_verifier(port)
+    door_app = create_peer_door_app(root, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir,
+                                    tcp_mode=IS_WINDOWS, client_verifier=verifier)
+    config = uvicorn.Config(door_app, log_level="warning", log_config=None, proxy_headers=False)
     boot.peer_door_server = _embedded_uvicorn_server(config)
-    peer_channel.register_door_status(root, listening=True, door_dir=str(door_dir), socket_path=str(sock_path))
+    peer_channel.register_door_status(root, listening=True, door_dir=str(door_dir), socket_path=str(sock_path),
+                                      port=port)
 
     def _on_done(_task: Any) -> None:
         peer_channel.unregister_door_status(root)
-        boot.peer_door_listener.close()
+        if not IS_WINDOWS:
+            boot.peer_door_listener.close()
+            return
+        # An ssh.exe -R still alive could hand the next binder of this port the peer's link key: stop every
+        # owned SSH child first and keep the port bound if any stop stays unconfirmed (until process exit).
+        threading.Thread(target=_close_after_ssh_settled, args=(boot,), name="peer-door-ssh-settle",
+                         daemon=True).start()
 
     boot.peer_door_task = asyncio.create_task(
         boot.peer_door_server.serve(sockets=[door_socket]),
@@ -173,3 +255,28 @@ async def serve_peer_door(
     )
     boot.peer_door_task.add_done_callback(_on_done)
     log.info("Peer letters door listening on %s", sock_path)
+
+
+def main_server_port(root: Any) -> int | None:
+    """The main server port this installation published, when readable (the door must never equal it)."""
+    try:
+        from ouroboros.config import resolve_port_file
+
+        text = pathlib.Path(resolve_port_file(pathlib.Path(root), hosting_data_dir=pathlib.Path(root))).read_text()
+        return int(text.strip())
+    except Exception:  # noqa: BLE001 - port 0 never yields the bound main port; this is a structural belt
+        return None
+
+
+def _close_after_ssh_settled(boot: Any) -> None:
+    from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+
+    try:
+        alive = stop_all_for_shutdown(3.0)
+    except Exception:  # noqa: BLE001
+        log.warning("Peer letters door: SSH channel stop failed; keeping the door port bound", exc_info=True)
+        return
+    if alive:
+        log.warning("Peer letters door: SSH processes %s are not confirmed stopped; keeping the door port bound", alive)
+        return
+    boot.peer_door_listener.close()

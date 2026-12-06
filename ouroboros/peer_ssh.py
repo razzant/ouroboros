@@ -102,8 +102,14 @@ def run_ssh_command(
     allow_identity_agent: bool = True,
 ) -> PeerSshCommandResult:
     """Execute one standalone SSH command without agent or port/socket forwardings."""
-    if IS_WINDOWS:
-        return _exec.unsupported_command()
+    if IS_WINDOWS:  # Win32 OpenSSH only, resolved and contained like the channel's own ssh.exe
+        from ouroboros.peer_win_ssh import resolve_windows_ssh
+
+        ssh_executable = resolve_windows_ssh(pathlib.Path(drive_root), explicit=ssh_executable,
+                                             shutdown_begun=_helper_shutdown_begun)
+        if ssh_executable is None:
+            return PeerSshCommandResult(255, "", "Windows OpenSSH Client (ssh.exe) was not found", False,
+                                        REASON_SSH_NOT_FOUND)
     return _exec.run_oneshot_command(
         alias,
         command,
@@ -118,6 +124,8 @@ def run_ssh_command(
 
 class PeerSshHolder:
     """Supervises one SSH ``ControlMaster`` and its two Unix-socket letter forwards."""
+
+    WINDOWS_CAPABLE = False  # the Windows opener is ``peer_win_ssh.WindowsPeerSshHolder``
 
     def __init__(
         self,
@@ -246,7 +254,7 @@ class PeerSshHolder:
     def start(self) -> bool:
         """Start supervising the SSH session. Returns False on immediate preflight refusal."""
         global _ACTIVE_HOLDERS
-        if IS_WINDOWS:
+        if IS_WINDOWS and not self.WINDOWS_CAPABLE:
             self._set_terminal_failure(
                 PeerSshFailure(
                     REASON_PLATFORM_UNSUPPORTED,
@@ -534,6 +542,7 @@ class PeerSshHolder:
 
         def on_spawn(proc: subprocess.Popen) -> None:
             self._current_proc = proc
+            self._contain_spawned(proc)
             if self._should_exit():
                 _exec.request_owned_ssh_stop(proc)
 
@@ -551,7 +560,14 @@ class PeerSshHolder:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=env,
+            **self._spawn_kwargs(),
         )
+
+    def _spawn_kwargs(self) -> Dict[str, Any]:
+        return {}
+
+    def _contain_spawned(self, proc: subprocess.Popen) -> None:
+        """Hook run on the new master before custody I/O (the Windows holder's Job containment)."""
 
     def _cleanup_local_sockets(self) -> None:
         if self._link16:
@@ -774,7 +790,6 @@ class PeerSshHolder:
         stderr_thread: threading.Thread,
     ) -> Tuple[PeerSshFailure, bool]:
         """Watch an established session; return ``(failure, immediate_retry)`` on drop."""
-        assert self._control_socket is not None
         local_end = pathlib.Path(session_obj.local_end)
         prev_wall, prev_mono = self._clock_fn()
         next_check_mono = prev_mono + self._check_interval_sec
@@ -848,6 +863,8 @@ class PeerSshHolder:
             REASON_INVALID_CONFIG,
             REASON_SOCKET_PATH_TOO_LONG,
             REASON_PLATFORM_UNSUPPORTED,
+            _exec.REASON_SSH_CONFIG_FORWARDS,
+            _exec.REASON_REMOTE_IS_WINDOWS,
         ) or (failure.reason == REASON_FORWARDING_REFUSED and failure.subreason == "disabled")
         state = STATE_WAITING_OWNER if failure.reason == REASON_AUTH_REQUIRED else STATE_FAILED
         with self._lock:

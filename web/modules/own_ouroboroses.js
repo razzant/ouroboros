@@ -251,7 +251,7 @@ export function channelStatusWords(place) {
     }
     if (ch?.state === 'waiting_owner') {
         return { word: alias ? fmt('SSH to {alias} needs sign-in', { alias }) : tr('peer.channel.auth', 'SSH needs sign-in'), tone: 'warn', detail: ch.detail || '', reconnect: true,
-            next: tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key in Terminal, then try again.') };
+            next: tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key (ssh-agent), then try again.') };
     }
     if (ch?.state === 'failed') {
         const returnWord = returnFailure(ch);
@@ -271,6 +271,9 @@ export function channelStatusWords(place) {
                 : ch.reason === 'host_unreachable' ? (alias ? fmt('Cannot reach {alias}', { alias }) : tr('peer.channel.unreachable', 'Cannot reach host'))
                     : ch.reason === 'ssh_not_found' ? tr('peer.channel.ssh_missing', 'ssh not found')
                         : ch.reason === 'socket_path_too_long' ? tr('peer.channel.socket_long', 'Socket path too long')
+                            : ch.reason === 'ssh_config_forwards' ? tr('peer.channel.config_forwards', 'SSH config adds forwards')
+                            : ch.reason === 'ssh_containment_failed' ? tr('peer.channel.containment', 'ssh.exe not contained')
+                            : ch.reason === 'remote_is_windows' ? fmt('{alias} cannot host the channel', { alias: who })
                             : tr('peer.channel.failed', 'Channel offline');
         return { word, tone: 'error', detail: ch.detail || '', reconnect: true };
     }
@@ -297,7 +300,7 @@ export function reconnectRefusal(error, place) {
         link_unconfirmed: tr('peer.channel.refused.unconfirmed', 'Check the code before reconnecting.'),
         peer_channel_refused: tr('peer.channel.refused.busy', 'The channel is already starting or stopping. Try again in a moment.'),
         peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
-        peer_door_unsupported: tr('peer.door.unsupported', 'Cross-machine links require macOS or Linux.'),
+        peer_door_unsupported: tr('peer.door.unsupported', 'Hosting a cross-machine invitation requires macOS or Linux; start Connect from Windows instead.'),
     }[code];
     // Panic, an unreadable switch, a removed or forgotten link wait for the owner's own step (amber); a door that does not run fails.
     const failed = code === 'peer_door_not_running' || code === 'peer_door_unsupported';

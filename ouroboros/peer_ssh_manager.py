@@ -44,7 +44,13 @@ from ouroboros.peer_ssh import (
     PeerSshHolder,
     PeerSshSession,
 )
-from ouroboros.peer_ssh_exec import REASON_COMMAND_TIMEOUT, REASON_HOST_UNREACHABLE
+from ouroboros.peer_ssh_exec import (
+    REASON_COMMAND_TIMEOUT,
+    REASON_HOST_UNREACHABLE,
+    REASON_REMOTE_IS_WINDOWS,
+    REASON_SSH_CONFIG_FORWARDS,
+    REASON_SSH_CONTAINMENT_FAILED,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +73,7 @@ def _canonical_root(root: Any) -> str:
 
 def _door_ready_for_holder(root: Any) -> bool:
     # A socket's inode/UID identifies neither its owning process nor a live listener here.
-    return peer_channel.is_door_supported() and bool(peer_channel.door_status(root).get("listening"))
+    return peer_channel.is_channel_supported() and bool(peer_channel.door_status(root).get("listening"))
 
 
 def _remote_cli_cmd(subargs: Sequence[str]) -> str:
@@ -119,10 +125,23 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
     """Map a ``PeerSshHolder`` or ``run_ssh_command`` failure into a plain owner sentence + raw ``ssh_detail``."""
     who = alias or "remote host"
     raw = (detail or "").strip()
+    shell, known_hosts = ("PowerShell", r"%USERPROFILE%\.ssh\known_hosts") if peer_channel.IS_WINDOWS else (
+        "Terminal", "~/.ssh/known_hosts")
     if reason == REASON_PLATFORM_UNSUPPORTED:
-        return PeerLinkError("peer_door_unsupported", "Cross-machine SSH links require macOS or Linux.", 501, raw_detail=raw)
+        return PeerLinkError("peer_door_unsupported", "This system cannot open cross-machine SSH links.", 501,
+                             raw_detail=raw)
     if reason == REASON_SSH_NOT_FOUND:
-        return PeerLinkError("ssh_not_found", "The ssh command was not found on this computer.", 503, raw_detail=raw)
+        return PeerLinkError("ssh_not_found", "Install the Windows OpenSSH Client (ssh.exe), then try again."
+                             if peer_channel.IS_WINDOWS else "The ssh command was not found on this computer.",
+                             503, raw_detail=raw)
+    if reason == REASON_SSH_CONFIG_FORWARDS:
+        return PeerLinkError("ssh_config_forwards", f"Your SSH config adds port forwards for {who}; use a host entry "
+                             "without LocalForward, RemoteForward or DynamicForward.", 400, raw_detail=raw)
+    if reason == REASON_SSH_CONTAINMENT_FAILED:
+        return PeerLinkError("ssh_containment_failed", "Windows could not contain ssh.exe, so it was not started.",
+                             503, raw_detail=raw)
+    if reason == REASON_REMOTE_IS_WINDOWS:
+        return _remote_is_windows(who, raw)
     if reason == REASON_SOCKET_PATH_TOO_LONG:
         return PeerLinkError("socket_path_too_long", "Data folder path exceeds the 103-byte SSH Unix socket limit.", 400, raw_detail=raw)
     if reason == REASON_INVALID_CONFIG:
@@ -132,7 +151,8 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
     if reason == REASON_AUTH_REQUIRED:
         return PeerLinkError(
             "auth_required",
-            f"SSH to {who} needs your sign-in. Run `ssh {who}` in Terminal to unlock your key, then try again.",
+            f"SSH to {who} needs your sign-in. Run `ssh {who}` in {shell} to unlock your key, then try again."
+            + (" A key with a passphrase needs the ssh-agent service running." if peer_channel.IS_WINDOWS else ""),
             401,
             raw_detail=raw,
         )
@@ -140,13 +160,13 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
         if subreason == "changed":
             return PeerLinkError(
                 "host_key_failed",
-                f"SSH host key for {who} changed — stopped for safety. Check ~/.ssh/known_hosts, then try again.",
+                f"SSH host key for {who} changed — stopped for safety. Check {known_hosts}, then try again.",
                 502,
                 raw_detail=raw,
             )
         return PeerLinkError(
             "host_key_failed",
-            f"{who} is not in ~/.ssh/known_hosts yet. Connect once with `ssh {who}` in Terminal, then try again.",
+            f"{who} is not in {known_hosts} yet. Connect once with `ssh {who}` in {shell}, then try again.",
             502,
             raw_detail=raw,
         )
@@ -178,6 +198,11 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
     return PeerLinkError(reason or "host_unreachable", f"SSH to {who} failed.", 502, raw_detail=raw)
 
 
+def _remote_is_windows(who: str, raw: str = "") -> PeerLinkError:
+    return PeerLinkError(REASON_REMOTE_IS_WINDOWS, f"{who} runs Windows, which cannot host the channel. "
+                         "Start Connect from that Windows computer instead.", 422, raw_detail=raw)
+
+
 def _remote_code_unreadable(alias: str) -> PeerLinkError:
     return PeerLinkError("remote_code_unreadable", f"Ouroboros on {alias} did not return a readable code.", 502)
 
@@ -201,6 +226,10 @@ def _parse_remote_cli_result(
         sub = failure.subreason if failure is not None and failure.reason == res.reason else ""
         detail = (failure.detail if failure is not None else "") or stderr
         raise _ssh_failure_to_link_error(res.reason, sub, detail[-2000:], alias=alias)
+    from ouroboros.peer_win_ssh import classify_windows_ssh_failure
+
+    if classify_windows_ssh_failure(res.stderr).reason == REASON_REMOTE_IS_WINDOWS:  # cmd/PowerShell refused /bin/sh
+        raise _remote_is_windows(alias, stderr)
     if res.returncode == 127 or "ouroboros_cli_not_found" in (res.stderr or ""):
         raise PeerLinkError(
             "remote_cli_not_found",
@@ -219,6 +248,8 @@ def _parse_remote_cli_result(
         )
     if refusal == "server_unreachable":
         raise PeerLinkError("remote_server_unreachable", f"Ouroboros on {alias} is not running.", 502)
+    if refusal == "peer_door_unsupported":  # only a Windows Ouroboros runs without the POSIX door
+        raise _remote_is_windows(alias, str(data.get("detail") or data.get("error") or ""))
     if refusal == "peer_door_not_running":
         raise PeerLinkError("remote_door_not_running", f"The letters door on {alias} is not running.", 502)
     if refusal:
@@ -424,7 +455,7 @@ class _PeerSshManager:
 
     def _start_pairing_holder(self, *, link_id: str, ssh_alias: str, remote_door_dir: str,
                               wait_timeout_sec: float = PAIRING_WAIT_TIMEOUT_SEC) -> tuple[_ManagedHolder, str]:
-        peer_channel.require_door_running(self.root)
+        peer_channel.require_local_door_running(self.root)
         holder = self._new_holder(link_id, ssh_alias, remote_door_dir)
         entry = _ManagedHolder(link_id, ssh_alias, remote_door_dir, holder, pairing=True)
         with self._lock:
@@ -466,7 +497,10 @@ class _PeerSshManager:
     def _new_holder(self, link_id: str, alias: str, remote_door_dir: str) -> PeerSshHolder:
         from ouroboros.place_projection import queue_peer_channel_change
 
-        holder = PeerSshHolder(link_id=link_id, alias=alias, remote_door_dir=remote_door_dir,
+        holder_cls = PeerSshHolder
+        if peer_channel.IS_WINDOWS:  # one contained ssh.exe with both forwards; no ControlMaster
+            from ouroboros.peer_win_ssh import WindowsPeerSshHolder as holder_cls
+        holder = holder_cls(link_id=link_id, alias=alias, remote_door_dir=remote_door_dir,
                                local_dir=peer_channel.ensure_door_dir(self.root, create=True),
                                next_session=self._next_session_allocator(link_id), drive_root=self.root,
                                ssh_executable=self._effective_ssh(),
@@ -620,7 +654,7 @@ class _PeerSshManager:
         from ouroboros.places import place_records
 
         if reconnect:
-            peer_channel.require_door_running(self.root)
+            peer_channel.require_local_door_running(self.root)
         with self._lock:
             entry = self._holders.get(link_id)
         registry = peer_links.read_registry(self.root)
@@ -687,7 +721,7 @@ class _PeerSshManager:
         if self._stopped:
             # A manager that stopped serving holds nothing it can supervise: refuse before the door read.
             raise PeerLinkError("peer_door_not_running", "The letters door is shutting down.", 503)
-        peer_channel.require_door_running(self.root)
+        peer_channel.require_local_door_running(self.root)
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         if type(may_start) is not bool:
             raise PeerLinkError("invalid_request", "may_start must be a boolean", 400)
@@ -785,7 +819,7 @@ class _PeerSshManager:
         note: str = "",
     ) -> dict[str, Any]:
         """Manual v2 acceptance with ``ssh_alias``: start pairing holder, then accept over its channel."""
-        peer_channel.require_door_running(self.root)
+        peer_channel.require_local_door_running(self.root)
         label, own_label, note = _ssh_intro_text(label, own_label, note)
         payload = peer_links.parse_invite(invite)
         if "door_dir" not in payload:
@@ -1169,7 +1203,7 @@ def _manager_for_pairing(root: Any) -> _PeerSshManager:
     mgr = get_manager(root, create=True)
     if mgr is not None:
         return mgr
-    peer_channel.require_door_running(root)  # use the existing typed unsupported / not-running refusals
+    peer_channel.require_local_door_running(root)  # use the existing typed unsupported / not-running refusals
     raise PeerLinkError("peer_door_not_running", "The letters door is not available for SSH pairing now.", 503)
 
 
@@ -1250,7 +1284,7 @@ def revoke_with_remote(root: Any, link_id: str, *, revoke_remote: bool = False, 
 
 
 def reconnect_link(root: Any, link_id: str, *, wait_sec: float = 5.0) -> dict[str, Any]:
-    peer_channel.require_door_running(root)
+    peer_channel.require_local_door_running(root)
     mgr = get_manager(root)
     if mgr is None:  # the serving registration may disappear after the first check
         raise PeerLinkError("peer_door_not_running", "the letters door is not running on this installation", 503)

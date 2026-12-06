@@ -169,3 +169,71 @@ def build_oneshot_command_argv(
         f"ConnectTimeout={max(1, int(round(connect_timeout_sec)))}",
     )
     return [ssh_bin, *_ssh_opts(*opts), alias, "--", remote_command]
+
+
+def _windows_remote_path(path: str, label: str) -> str:
+    # The remote end stays a POSIX path on the Linux/macOS peer; a colon would split the forward spec.
+    if not isinstance(path, str) or not path.startswith("/") or any(ch == ":" or ord(ch) < 32 or ord(ch) == 127
+                                                                   for ch in path):
+        raise ValueError(f"{label} must be an absolute POSIX path without ':' or control characters")
+    return path
+
+
+def build_windows_tunnel_argv(
+    ssh_bin: str,
+    *,
+    alias: str,
+    local_port: int,
+    remote_door_sock: str,
+    remote_return_sock: str,
+    local_door_port: int,
+    allow_identity_agent: bool = True,
+    connect_timeout_sec: float = 10.0,
+    server_alive_interval_sec: float = 15.0,
+    server_alive_count_max: int = 3,
+) -> List[str]:
+    """Windows opener: one foreground ``ssh.exe`` carrying exactly the two letter forwards on its command line.
+
+    ``-L 127.0.0.1:<local_port>:<remote door.sock>`` and ``-R <remote r-<link16>-<session>.sock>:127.0.0.1:<door>``
+    (Win32 OpenSSH has no ControlMaster). ``ClearAllForwardings=no`` keeps these two; forwards from the owner's
+    config are refused beforehand (``ssh -G``) and audited from ``-v`` output. ``ExitOnForwardFailure=no`` lets the
+    holder classify a refused ``-R`` after probing ``-L``; no ``StreamLocalBindUnlink`` (client-only, ignored by
+    sshd's ``-R``), so every rise uses a fresh remote session path. ``-v`` (debug1) is what prints the forward
+    lines and ``remote forward success/failure`` the holder audits; ``LogLevel=VERBOSE`` would hide them.
+    """
+    validate_ssh_alias(alias)
+    for port in (local_port, local_door_port):
+        if type(port) is not int or not 0 < port < 65536:
+            raise ValueError("forward ports must be integers in 1..65535")
+    if local_port == local_door_port:
+        raise ValueError("the channel port must differ from the letters door port")
+    opts = (
+        *_foreground_opts("none"),
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "ClearAllForwardings=no",
+        "ForwardAgent=no",
+        *(("IdentityAgent=none",) if not allow_identity_agent else ()),
+        "ForwardX11=no",
+        "Tunnel=no",
+        "PermitLocalCommand=no",
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "ExitOnForwardFailure=no",
+        f"ConnectTimeout={max(1, int(round(connect_timeout_sec)))}",
+        f"ServerAliveInterval={max(1, int(round(server_alive_interval_sec)))}",
+        f"ServerAliveCountMax={max(1, int(server_alive_count_max))}",
+    )
+    return [
+        ssh_bin, "-N", "-T", "-v", *_ssh_opts(*opts),
+        "-L", f"127.0.0.1:{local_port}:{_windows_remote_path(remote_door_sock, 'remote_door_sock')}",
+        "-R", f"{_windows_remote_path(remote_return_sock, 'remote_return_sock')}:127.0.0.1:{local_door_port}",
+        alias,
+    ]
+
+
+def build_ssh_config_dump_argv(ssh_bin: str, *, alias: str) -> List[str]:
+    """``ssh -G``: print the owner's effective configuration for ``alias`` without connecting."""
+    validate_ssh_alias(alias)
+    return [ssh_bin, "-G", "-o", "BatchMode=yes", alias]
