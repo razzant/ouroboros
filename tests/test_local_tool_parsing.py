@@ -2047,11 +2047,13 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
      "</tool_call>", True),
     ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
     (QCALL, True),
+    ("<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>\n" + QCALL, False),
     ("    <think>\nThe example ends with </think> here.\n" + QCALL, False),
     ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, False),
     ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
 ], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
-        "only-a-call-where-the-template-opened-the-thought", "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
+        "only-a-call-where-the-template-opened-the-thought", "a-refused-call-holding-a-closing-line-then-get_time",
+        "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
         "a-tab-before-a-fence-marker-is-a-code-line"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
@@ -2059,7 +2061,8 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a call written
     after words inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15),
     and a reply that is only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17
-    (Astra's Setup probes): a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
+    (Astra's Setup probes): a package whose first call is refused is no call though a ``</think>`` line stands in that
+    call's argument; a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
     sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
@@ -2547,6 +2550,7 @@ _Q = ("get_time", {})
 _THOUGHT_SHUT = "A call looks like this:\n" + QCALL
 _XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
                   "</function>\n</tool_call>")
+_NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>"
 _FENCES = (("tilde", "~~~"), ("backtick", "```"))
 # reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
 # (None where they are the same); _AS_TEXT: the reply stays its text.
@@ -2588,6 +2592,10 @@ THOUGHT_AND_CODE = {
     "an-opener-in-the-words": ("Plan.\n</think>\nThe tag <think> opens a thought.\n" + QCALL, _AS_TEXT, _AS_TEXT),
     "a-pair-in-the-words": ("Plan.\n</think>\nSo <think>x</think> it is.\n" + QCALL,
                             ("So  it is.", "Plan.\n\nx", [_Q]), None),
+    # Review nv-r17, Astra 1: whole calls, one of a tool the request does not offer: all of it is text, and the
+    # closing line in that call's argument starts no second reading.
+    "a-refused-call-holding-a-closing-line-then-a-call": (_NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-refused-call-then-a-call": (_NOTE_THINK_ARG.replace("</think>", "Example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
     # Astra 2: a fence's marker stands behind at most three spaces; behind a tab or four it is a code line.
     **{f"{name}-marker-after-{gap_name}-opens-no-fence": (
         f"Markdown example:\n\n{gap}{marker}xml\n\n</think>\n" + QCALL,

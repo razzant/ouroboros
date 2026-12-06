@@ -661,7 +661,8 @@ class LLMClient(
         """Read a local reply's calls: the ``<tool_call>`` blocks it ends with, after any words of its own.
 
         A reply that is nothing but whole calls, from its first visible character to its end, is those calls: its
-        arguments are no reasoning, whatever they hold. Any other is read as written after its reasoning
+        arguments are no reasoning, whatever they hold, and a call refused there (a name outside
+        ``allowed_tool_names``) leaves all of it text, never read again past a tag in an argument. Any other is read as written after its reasoning
         (``_strip_reasoning_wrappers``): its calls start at the first ``<tool_call>`` that opens a line outside
         Markdown code (``_first_call_line``) and run to its end, nothing but whole blocks (``_tool_call_bodies``) of
         tools in ``allowed_tool_names``; anything else, or a thought opened before them outside code and never closed,
@@ -675,34 +676,37 @@ class LLMClient(
         content = str(msg.get("content", "") or "")
         allowed = {name for name in (allowed_tool_names or set()) if name}
 
-        def calls_from(text: str, at: int) -> List[Dict[str, Any]]:
+        def calls_from(text: str, at: int) -> Optional[List[Dict[str, Any]]]:
+            """The calls ``text[at:]`` is made of; [] where it is whole calls and one is refused (a name outside
+            ``allowed``, no name, arguments that are no object): that ends the reading; None where it is not whole
+            calls at all."""
             tool_calls = []
             for i, raw in enumerate(_tool_call_bodies(text, at) or ()):
                 try:
                     name, args = _parse_tool_call_block(raw, tool_schemas, schema_lookup)
-                    if not name:
-                        raise ValueError("tool_call missing function name")
-                    if allowed and name not in allowed:
-                        raise ValueError(f"unknown tool '{name}'")
-                    if not isinstance(args, dict):
-                        raise ValueError("tool_call arguments must be an object")
-                    tool_calls.append({
-                        "id": f"call_local_{i}",
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": json.dumps(args),
-                        },
-                    })
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
                     log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], exc)
+                    return None
+                refusal = ("tool_call missing function name" if not name else f"unknown tool '{name}'"
+                           if allowed and name not in allowed else "" if isinstance(args, dict)
+                           else "tool_call arguments must be an object")
+                if refusal:
+                    log.warning("Rejected local <tool_call> block: %s (%s)", raw[:200], refusal)
                     return []
-            return tool_calls
+                tool_calls.append({
+                    "id": f"call_local_{i}",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(args),
+                    },
+                })
+            return tool_calls or None
 
         visible, reasoning, at = content, "", _first_call_line(content)
         whole = at >= 0 and not content[:at].strip()
-        tool_calls = calls_from(content, at) if whole else []
-        if not tool_calls:
+        tool_calls = calls_from(content, at) if whole else None
+        if tool_calls is None:
             thought = leading_thought(content)
             if thought is None and (whole or think_opened is True):
                 return msg
