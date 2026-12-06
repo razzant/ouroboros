@@ -193,8 +193,9 @@ def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dic
     return {}  # Legacy/pending-without-source is not permission to make a new one.
 
 
-def materialize_commit_review_session_view(evidence: dict, repo_dir: Any) -> dict:
-    """Put exact canonical bytes inside this review's already-ignored project."""
+def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, private: bool = False) -> dict:
+    """Put exact canonical bytes inside this review's already-ignored project. ``private``: a seat's host-made copy,
+    whose capture leaves ``.review-drive/`` out: no ignore rule is consulted, and a linked placement refuses."""
     if not evidence or not evidence.get("source_ref"):
         return evidence or {}
     from ouroboros.artifacts import read_actor_source_bytes
@@ -209,8 +210,11 @@ def materialize_commit_review_session_view(evidence: dict, repo_dir: Any) -> dic
         raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
         relative = pathlib.Path(".review-drive") / task_id / (digest + ".txt")
         repo = pathlib.Path(repo_dir).resolve()
-        run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
+        if not private:
+            run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
         path = repo / relative
+        if private and any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
+            raise OSError(f"{relative.as_posix()} is linked in the private copy")  # never written through
         if not path.is_file() or path.read_bytes() != raw:
             write_bytes_atomic(path, raw)
         result.update(session_path=str(path), session_relative_path=relative.as_posix(), session_source_status="ready")

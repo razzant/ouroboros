@@ -417,9 +417,10 @@ def test_an_admission_decides_every_file_and_opens_only_own_stores_beneath_a_den
 
 
 def test_an_own_store_file_seen_in_part_is_retained_from_the_bytes_its_part_was_read_from(tmp_path):
-    """#2756: ``retain`` receives exactly the bytes an own-store file's head or selection and its hash were read
-    from, its result rides that row (``ref``, ``file``); a part that does not fit the budget, a file seen whole,
-    a workspace file and a refused one are never retained, and a failure keeps the part and names the absence."""
+    """Retention covers the admitted scope from the same source read, including workspace files.
+
+    An explicit selector never retains its surrounding bytes. When retention fails, the preview stays and
+    names the gap. A refused file and a file beyond the preview budget are not retained."""
     import hashlib
 
     data = tmp_path / "data"
@@ -446,16 +447,17 @@ def test_an_own_store_file_seen_in_part_is_retained_from_the_bytes_its_part_was_
         locators, active_root=tmp_path, allowed_roots=[tmp_path], deny_paths=[data], per_item_bytes=64,
         total_bytes=64 + 5 + 6 + 64 + 64, own_stores=[("task_drive", store)], retain=retain,
         admit=lambda _root, path: "read_blocked:RESOURCE_POLICY_BLOCKED" if path.name == "refused.md" else "")
-    assert kept == [long_raw, lines_raw, b"F" * 80]
+    assert kept == [long_raw, b"two\r\n", b"F" * 80, b"W" * 90]
     rows = {row["locator"]: row for row in manifest["attached"]}
     assert list(rows) == [str(store / "long.md"), f"{store / 'lines.md'}::lines=2-2", str(store / "short.md"),
                           str(store / "fails.md"), "ws.md"]
-    for locator, raw, file in ((str(store / "long.md"), long_raw, "/held/1"),
-                               (f"{store / 'lines.md'}::lines=2-2", lines_raw, "/held/2")):
+    for locator, raw, retained, file in ((str(store / "long.md"), long_raw, long_raw, "/held/1"),
+                                          (f"{store / 'lines.md'}::lines=2-2", lines_raw, b"two\r\n", "/held/2"),
+                                          ("ws.md", b"W" * 90, b"W" * 90, "/held/4")):
         assert (rows[locator]["sha256"], rows[locator]["bytes"]) == (hashlib.sha256(raw).hexdigest(), len(raw))
-        assert (rows[locator]["ref"]["sha256"], rows[locator]["file"]) == (rows[locator]["sha256"], file)
+        assert (rows[locator]["ref"]["sha256"], rows[locator]["file"]) == (hashlib.sha256(retained).hexdigest(), file)
     assert rows[f"{store / 'lines.md'}::lines=2-2"]["text"] == "two\r\n"
-    assert not any("ref" in rows[name] or "file" in rows[name] for name in (str(store / "short.md"), "ws.md"))
+    assert "ref" not in rows[str(store / "short.md")]
     assert "ref" not in rows[str(store / "fails.md")] and rows[str(store / "fails.md")]["text"] == "F" * 64
     assert manifest["omissions"] == [
         {"locator": str(store / "long.md"), "reason": "truncated_to_64"},
@@ -465,6 +467,37 @@ def test_an_own_store_file_seen_in_part_is_retained_from_the_bytes_its_part_was_
         {"locator": str(store / "blob.bin"), "reason": "binary"},
         {"locator": "ws.md", "reason": "truncated_to_64"},
         {"locator": str(store / "late.md"), "reason": "budget_exhausted"}]
+
+
+def test_a_cut_text_with_a_non_utf8_tail_attaches_its_head_and_a_selection_reads_within_its_bound(tmp_path, monkeypatch):
+    """A head that decodes attaches although bytes past it are not UTF-8: the source is named unretained at the first
+    such byte, never refused whole as binary (#4195 review). An explicit selection is sized on its open file and read
+    at most one byte past the bound, so a source over it, or one growing past it while read, refuses unheld."""
+    from types import SimpleNamespace
+
+    line = b"plain line" + bytes([10])
+    log = line * 800 + b"latin-1 " + bytes([0xE9]) + b" tail" + bytes([10])  # past the 8 KiB binary sniff
+    _write(tmp_path / "run.log", log)
+    _write(tmp_path / "big.log", b"x" * 128)
+    kept = []
+
+    def retain(raw):
+        kept.append(raw)
+        return {"ref": {"sha256": "unused"}, "file": "/held"}
+
+    manifest = plan_evidence.resolve_evidence(["run.log"], active_root=tmp_path, allowed_roots=[tmp_path],
+                                              per_item_bytes=64, retain=retain)
+    row, = manifest["attached"]
+    assert row["text"] == log[:64].decode() and "ref" not in row and kept == []
+    assert manifest["omissions"] == [{"locator": "run.log", "reason": "truncated_to_64"},
+                                     {"locator": "run.log", "reason": "source_unretained:not_utf8_at_8808"}]
+    selection = dict(active_root=tmp_path, allowed_roots=[tmp_path], hash_bytes_limit=100)
+    over = plan_evidence.resolve_evidence(["big.log::bytes=0-9"], **selection)
+    assert over["omissions"] == [{"locator": "big.log::bytes=0-9", "reason": "too_large:128"}]
+    with monkeypatch.context() as patched:
+        patched.setattr(plan_evidence.os, "fstat", lambda _fd: SimpleNamespace(st_size=10))  # sized before it grew
+        grown = plan_evidence.resolve_evidence(["big.log::bytes=0-9"], **selection)
+    assert grown["omissions"] == [{"locator": "big.log::bytes=0-9", "reason": "too_large:101"}]
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
