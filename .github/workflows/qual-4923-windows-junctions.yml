@@ -1,0 +1,190 @@
+# Verification only, never merged: PR #4923 part B on native Windows. A junction inside evidence is a link, never
+# walked, copied or witnessed through; a junction in place of a tracked folder or gitlink is a named gap of the Git
+# capture, with no Python capture traversal into its target; Git's own metadata listing is a separate limitation.
+# Legs: the interpreter fresh installs run (python-build-standalone 3.12.15, scripts/download_python_standalone.ps1)
+# and setup-python 3.10 (the requires-python floor) and 3.11; a 3.12 leg would repeat the shipped minor version.
+#
+# Use, in the owner's order for public OSS deliveries (independent review, then a separate verification branch with
+# the code meant for publication and synthetic data, then merge):
+#   1. The candidate history exactly as it is meant to merge (its tip's tree 61c894c5, on 9a94dd93), then ONE commit
+#      on top adding only this file as .github/workflows/qual-4923-windows-junctions.yml and, in .github/qual-4923/,
+#      windows_junction_facts.py, qual_read_runs.py, probe_scale_root_junction.py and prior/delegate_named_evidence.py
+#      (the first part-B candidate's file, blob dcf5c2ac). Push that to branch qual/4923-windows-junctions; the branch
+#      is never merged, opens no PR, and carries no commit of the first candidate.
+#   2. Read each leg's artifact: bytes.txt, facts.json, probe.log, candidate.log, prior.log, verdict.json. A red is a
+#      finding.
+# It reads the checkout and writes only runner temp and one artifact per leg: no secret, write token or publication.
+name: qual-4923-windows-junctions
+on:
+  push:
+    branches: ['qual/4923-windows-junctions']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  BASE_REF: 9a94dd9346f9962a9aa79184b85f2f166600179d
+  SUBJECT_TREE: 61c894c538b564e646051d95c50ae6b9c40865d6
+  CHANGED: >-
+    ouroboros/delegate_named_evidence.py ouroboros/review_checking.py ouroboros/workspace_file_outputs.py
+    supervisor/state.py tests/_scale_root.py tests/_stand_cache.py tests/test_cost_meter.py
+    tests/test_delegate_capture_generations.py tests/test_delegated_verification_scratch.py
+    tests/test_evolution_status.py tests/test_headless_workspace_patch.py tests/test_review_checking.py
+    tests/test_review_checking_raw_capture.py
+  # The control's four repair files at the first part-B candidate's blobs (our change before its review and
+  # correction): the last three are the base's own, the first is vendored in .github/qual-4923/prior/.
+  FIRST_B_BLOBS: |
+    dcf5c2ac953391960ce24ae2892d88120f5d17fa ouroboros/delegate_named_evidence.py
+    ba5051b2ddfb58b1ad873198cd790dbf26af2ccf ouroboros/workspace_file_outputs.py
+    f269a58aee230599c9b442c007deab4d4f111434 ouroboros/review_checking.py
+    bd68f50e096ab2a634a0603c9c8e15775c5c6cc4 tests/_stand_cache.py
+jobs:
+  windows:
+    name: Windows ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: [shipped, '3.10', '3.11']
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Test temp on the runner's work disk (D:, beside the checkout), as the full CI matrix puts it.
+      - name: Test temp on the work disk
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qual"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: matrix.python != 'shipped'
+        with:
+          python-version: ${{ matrix.python }}
+      - name: The setup-python interpreter
+        if: matrix.python != 'shipped'
+        run: echo "QUAL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: The interpreter fresh installs run
+        if: matrix.python == 'shipped'
+        shell: pwsh
+        run: |
+          & scripts/download_python_standalone.ps1 -Dest "$env:RUNNER_TEMP\shipped-python" -InterpreterOnly
+          "QUAL_PYTHON=$env:RUNNER_TEMP\shipped-python\python.exe" >> $env:GITHUB_ENV
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          activate-environment: true
+      - name: Locked environment
+        run: |
+          uv sync --locked --extra browser --group dev --python "$QUAL_PYTHON"
+          python -c "import sqlite3, sys; print(sys.executable, sys.version, 'SQLite', sqlite3.sqlite_version)" | tee "$RUNNER_TEMP/qual/interpreter.txt"
+      # Fails closed: every later step but the upload needs the reviewed subject and the control's four blobs.
+      - name: Name the bytes under test
+        id: bytes
+        run: |
+          {
+            echo "qualification $(git rev-parse HEAD)"
+            echo "subject       $(git rev-parse 'HEAD^') tree $(git rev-parse 'HEAD^^{tree}')"
+            echo "base          $(git rev-parse "$BASE_REF^{commit}")"
+            for path in $CHANGED; do echo "$(git rev-parse "HEAD:$path")  $path"; done
+            git ls-tree -r HEAD .github/qual-4923 .github/workflows/qual-4923-windows-junctions.yml
+          } | tee "$RUNNER_TEMP/qual/bytes.txt"
+          if [ "$(git rev-parse 'HEAD^^{tree}')" != "$SUBJECT_TREE" ]; then
+            echo "::error::HEAD^ is not the reviewed tree $SUBJECT_TREE"; exit 1
+          fi
+          extra=$(git diff --name-only 'HEAD^' HEAD -- . ':(exclude).github/qual-4923' \
+            ':(exclude).github/workflows/qual-4923-windows-junctions.yml')
+          if [ -n "$extra" ]; then echo "::error::the qualification commit also changes $extra"; exit 1; fi
+          while read -r blob path; do
+            [ -n "$blob" ] || continue
+            if ! git cat-file -e "$blob^{blob}"; then echo "::error::no blob $blob ($path) in this checkout"; exit 1; fi
+          done <<< "$FIRST_B_BLOBS"
+      - name: Facts of a real junction on this Python
+        if: ${{ !cancelled() && steps.bytes.outcome == 'success' }}
+        run: |
+          older="$RUNNER_TEMP/qual/older"
+          mkdir -p "$older"
+          git show "$BASE_REF:ouroboros/delegate_named_evidence.py" > "$older/base_9a94dd9.py"
+          git cat-file blob dcf5c2ac953391960ce24ae2892d88120f5d17fa > "$older/first_part_b.py"
+          python .github/qual-4923/windows_junction_facts.py "$GITHUB_WORKSPACE" "$RUNNER_TEMP/facts-scratch" \
+            "base=$older/base_9a94dd9.py" "first_part_b=$older/first_part_b.py" \
+            > "$RUNNER_TEMP/qual/facts.json"
+          cat "$RUNNER_TEMP/qual/facts.json"
+      # tests/_scale_root.py makes its junction only where os.symlink is refused (WinError 1314); a hosted runner may
+      # hold the privilege, so the probe forces that branch.
+      - name: The checkout's junction without the symlink privilege
+        if: ${{ !cancelled() && steps.bytes.outcome == 'success' }}
+        run: |
+          python .github/qual-4923/probe_scale_root_junction.py "$GITHUB_WORKSPACE" "$RUNNER_TEMP/probe-scratch" \
+            2>&1 | tee "$RUNNER_TEMP/qual/probe.log"
+      # The tests of both compact macOS runs (part B, then its _git_delta continuation), one worker: 49 tests. Without
+      # tests/test_smoke.py (the size manifest is no platform fact, and this branch carries files the PR does not) and
+      # without the two that skip on Windows (the symlink control and the unlistable-folder capture): a skip here would
+      # read as no qualification.
+      - name: Candidate, targeted, one worker
+        if: ${{ !cancelled() && steps.bytes.outcome == 'success' }}
+        run: |
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qual/candidate" -o addopts= -n 0 -rfE \
+            tests/test_delegated_verification_scratch.py::test_a_reparse_point_naming_nothing_else_is_the_file_it_is \
+            tests/test_delegated_verification_scratch.py::test_a_junction_is_a_recorded_link_never_walked_copied_or_witnessed_through \
+            tests/test_delegated_verification_scratch.py::test_a_summary_retained_while_a_junction_was_walked_never_stands_for_its_gap \
+            tests/test_delegated_verification_scratch.py::test_a_misshaped_evidence_root_is_a_recorded_gap_and_never_product \
+            tests/test_delegated_verification_scratch.py::test_unretainable_links_are_recorded_and_never_hold_the_copy \
+            tests/test_delegated_verification_scratch.py::test_baseline_evidence_symlinks_are_product_and_do_not_block_unrelated_work \
+            tests/test_delegated_verification_scratch.py::test_a_baseline_root_link_is_never_walked_for_evidence_or_its_witness \
+            tests/test_delegated_verification_scratch.py::test_a_run_that_named_no_evidence_records_empty_retention \
+            tests/test_delegate_capture_generations.py \
+            tests/test_headless_workspace_patch.py::test_a_direct_folders_evidence_junction_is_named_and_never_listed \
+            tests/test_headless_workspace_patch.py::test_a_direct_folders_evidence_folder_is_retained_once_beside_its_direct_capture \
+            tests/test_review_checking.py::test_a_junction_a_reviewer_made_is_a_link_whose_target_is_never_read \
+            tests/test_review_checking.py::test_an_ordinary_folder_is_read_in_place_and_a_view_keeps_links_modes_and_empty_dirs \
+            tests/test_review_checking.py::test_directory_link_delta_compares_only_copyable_times \
+            tests/test_review_checking.py::test_terminal_evidence_keeps_patch_named_files_and_ignored_listing_then_releases \
+            tests/test_review_checking_raw_capture.py::test_a_junction_in_place_of_a_tracked_folder_is_a_named_gap_whose_target_is_never_read \
+            tests/test_review_checking_raw_capture.py::test_baseline_gitlink_is_preserved_and_populated_nested_worktree_is_a_named_gap \
+            tests/test_cost_meter.py::test_a_stand_keeps_its_junction_a_junction_whose_target_no_copy_enters \
+            tests/test_cost_meter.py::test_a_stand_is_built_once_and_each_consumer_finds_it_back_in_place \
+            tests/test_cost_meter.py::test_a_stand_in_use_makes_nobody_wait_and_a_killed_build_publishes_nothing \
+            tests/test_evolution_status.py::test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_mismatch \
+            tests/test_evolution_status.py::test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_reread_under_any_other \
+            2>&1 | tee "$RUNNER_TEMP/qual/candidate.log"
+      # The candidate's tree with only its four repair files at the first part-B candidate's blobs: each new test must
+      # fail on its assertion.
+      - name: 'Negative control: the new tests on the first part-B candidate'
+        if: ${{ !cancelled() && steps.bytes.outcome == 'success' }}
+        run: |
+          prior="$RUNNER_TEMP/prior-tree"
+          git worktree add --detach "$prior" HEAD
+          while read -r blob path; do
+            [ -n "$blob" ] || continue
+            git cat-file blob "$blob" > "$prior/$path"
+          done <<< "$FIRST_B_BLOBS"
+          git -C "$prior" status --short | tee "$RUNNER_TEMP/qual/prior-tree-status.txt"
+          cd "$prior"
+          set +e
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qual/prior-run" -o addopts= -n 0 -rfE \
+            tests/test_delegated_verification_scratch.py::test_a_reparse_point_naming_nothing_else_is_the_file_it_is \
+            tests/test_delegated_verification_scratch.py::test_a_junction_is_a_recorded_link_never_walked_copied_or_witnessed_through \
+            tests/test_delegated_verification_scratch.py::test_a_summary_retained_while_a_junction_was_walked_never_stands_for_its_gap \
+            tests/test_delegate_capture_generations.py::test_a_receipt_retained_while_a_junction_was_walked_is_not_the_receipt_of_its_gap \
+            tests/test_headless_workspace_patch.py::test_a_direct_folders_evidence_junction_is_named_and_never_listed \
+            tests/test_review_checking.py::test_a_junction_a_reviewer_made_is_a_link_whose_target_is_never_read \
+            tests/test_cost_meter.py::test_a_stand_keeps_its_junction_a_junction_whose_target_no_copy_enters \
+            tests/test_review_checking_raw_capture.py::test_a_junction_in_place_of_a_tracked_folder_is_a_named_gap_whose_target_is_never_read \
+            2>&1 | tee "$RUNNER_TEMP/qual/prior.log"
+          echo "prior run exit ${PIPESTATUS[0]} (its new tests are expected to fail)" | tee -a "$RUNNER_TEMP/qual/prior.log"
+      - name: Read both runs
+        if: ${{ !cancelled() && steps.bytes.outcome == 'success' }}
+        run: python .github/qual-4923/qual_read_runs.py "$RUNNER_TEMP/qual" | tee "$RUNNER_TEMP/qual/verdict.json"
+      - name: Keep this leg's evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4923-windows-${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual
+          retention-days: 14
+          if-no-files-found: error
