@@ -8193,6 +8193,8 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
    paintPageModuleCases), the owner's dot before its words. */
 .skills-page-modules { margin-bottom: var(--space-3); }
 .skills-page-modules .ui-row-title > .status-mark { margin-inline-end: var(--space-2); vertical-align: middle; }
+/* A case says what happened whatever its name's length: its words wrap whole, as on Ouroboros's card in Settings. */
+.skills-page-modules .ui-row-title { display: block; overflow: visible; }
 .skills-org-requirements { margin-bottom: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
 .skills-org-requirements-lead { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 .skills-org-requirements-list { margin: var(--space-1) 0 0; padding-left: var(--space-5); color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); overflow-wrap: anywhere; }

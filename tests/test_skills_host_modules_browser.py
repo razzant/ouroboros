@@ -254,3 +254,38 @@ def test_an_unchanged_case_keeps_its_node_and_focus_through_a_repaint(skills_bro
             skills.close(browser)
         else:
             browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_a_long_name_never_cuts_away_what_happened(skills_browser, browser_name):
+    """On the Skills card a case of a 120-character name keeps "stopped working" in view, and its Open in reach."""
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+        skills = open_skills(page, extensions=[DEMO_SKILL], catalog=CATALOG)
+        page.goto(URL, wait_until="networkidle")
+        for width in (390, 320):
+            page.set_viewport_size({"width": width, "height": 844})
+            seen = page.evaluate("""async () => {
+                const { paintPageModuleCases } = await import('/static/modules/skill_card_renderer.js');
+                document.getElementById('long-case')?.remove();
+                const card = document.createElement('section');
+                card.id = 'long-case';
+                card.className = 'ui-card skills-page-modules';
+                document.getElementById('skills-pane-installed').prepend(card);
+                const label = 'Continuous background recorder with speaker separation';
+                const skillLabel = 'Meeting transcription assistant for very long multilingual calls';
+                paintPageModuleCases(card, { held: [], faults: [{ key: 'meeting:recorder', revision: 'r1', skill: 'meeting',
+                    skill_label: skillLabel, label, reason: 'boom', current: true }] });
+                const title = card.querySelector('.ui-row-title');
+                const button = card.querySelector('button').getBoundingClientRect();
+                return { name: `${label} (${skillLabel})`.length, whole: title.scrollHeight <= title.clientHeight + 1,
+                    said: title.textContent.endsWith('stopped working'), reach: button.left >= 0 && button.right <= innerWidth };
+            }""")
+            assert seen == {"name": 121, "whole": True, "said": True, "reach": True}, (width, seen)
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
