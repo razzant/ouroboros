@@ -448,7 +448,12 @@ def test_a_closed_door_admits_nothing_and_the_next_generation_admits_the_same_cl
     assert load_task_result(q.root, claim["task_id"]) is None
     monkeypatch.setattr(occurrences, "prepare", real_prepare)
     workers.open_repo_writer_admission()
-    q.queue.init_queue_refs(q.pending, {}, {"value": 0})  # the next generation starts open
+    q.queue.init_queue_refs(q.pending, {}, {"value": 0})  # a rebind in this process ends no Restart door's list
+    if door == "planned_restart":
+        automatic_pass()
+        assert q.pending == [] and q.queue.RETURNS_NAMED == {"door": door}
+        assert _rows(q)["s1"]["occurrence"]["phase"] == "claimed", "the claim still waits"
+        monkeypatch.setattr(q.queue, "RETURNS_NAMED", {})  # the next generation is a new process: it starts open
     automatic_pass()
     [task] = q.pending
     assert task["id"] == claim["task_id"]

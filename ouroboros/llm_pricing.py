@@ -431,20 +431,19 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
             else:
                 seen.add(tag)
                 bound[tag] = endpoint
-        from ouroboros.utils import utc_now_iso
-
-        fetched_at = utc_now_iso()
+        # Observations ``route_inspection`` shows beside each tariff. The read's own date is the catalogue
+        # snapshot's (``pricing.read_openrouter_endpoint_catalog`` ``observed_at``), never a per-row stamp.
         _EXTRA_META_KEYS = (
             "provider_name",
             "quantization",
             "supports_implicit_caching",
-            "supported_parameters",
             "uptime_last_5m",
             "uptime_last_30m",
             "uptime_last_1d",
             "latency_last_30m",
             "throughput_last_30m",
             "is_zdr",
+            "supported_parameters",  # what a ``require_parameters`` send can be served by (``admitted_endpoints``)
         )
 
         def _endpoint_source(ep_tag: str, ep: dict[str, Any], *, mode: Optional[str],
@@ -452,7 +451,7 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
             native = ep.get("service_tier")
             return {
                 "provider": "openrouter", "model": model, "endpoint_tag": ep_tag, "url": url,
-                "status": ep.get("status"), "fetched_at": fetched_at,
+                "status": ep.get("status"),
                 **({"service_tier": native} if "service_tier" in ep and (
                     native is None or isinstance(native, str)) else {}),
                 **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
@@ -480,7 +479,6 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
                 "pricing": ep.get("pricing") if isinstance(ep.get("pricing"), dict) else {},
                 "context_length": ep.get("context_length"),
                 "max_completion_tokens": ep.get("max_completion_tokens"),
-                "fetched_at": fetched_at,
             }
             for ep in duplicate_rows
         )

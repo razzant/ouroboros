@@ -117,7 +117,8 @@ def decode_frame(data: bytes) -> AudioFrame | VideoFrame:
 #   {"type": "hello", "protocol": 1, "role": "owner"|"meeting", "mic": bool, "speaker": bool,
 #    "rate": int, "video": bool, "label": str}
 #   {"type": "mute", "muted": bool}
-#   {"type": "played", "item_id": str, "played_ms": int}     # playback acknowledgement
+#   {"type": "played", "item_id": str, "played_ms": int, "played_samples": int}  # playback acknowledgement;
+#        played_samples (optional) counts the item's rendered samples at the peer's rate
 #   {"type": "context", "text": str, "source": str}           # a peer-observed fact for the mind
 #   {"type": "participant", "label": str, "speaking": bool}   # who the platform says is speaking
 #   {"type": "share", "sharing": bool, "kind": "screen"|"camera"}  # first frame sent / capture stopped
@@ -275,6 +276,12 @@ class CallHub:
     def flush(self) -> int:
         """Bump the output epoch, tell peers to drop older playback now; returns the epoch."""
         raise NotImplementedError
+
+    def offered_samples(self, peer_id: str, item_id: str, fed: int) -> int | None:
+        """The output samples of ``item_id`` sent ``peer_id`` when they are all that item's audio its page credits to
+        it: ``fed`` (all its engine samples) since its first chunk, no flush between chunks, no other item bound.
+        None when unknown."""
+        return None
 
     def send_state(self, state: str, reason: str = "", *, phase: str = "", detail: str = "",
                    action: str = "") -> None:

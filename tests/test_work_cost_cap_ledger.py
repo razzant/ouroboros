@@ -48,7 +48,7 @@ def test_frozen_admission_can_be_amended_and_reopened_before_any_attempt(data_ro
 
 
 def test_normal_host_admission_freezes_the_group_in_its_receipt_before_the_worker_starts(world, monkeypatch):  # noqa: F811
-    from supervisor.task_admission import enqueue_with_admission_receipt
+    from supervisor.queue import enqueue_with_admission_receipt
 
     _ctx, root, _pending = world
     task_id = "quiet-pooled"

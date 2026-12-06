@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import contextlib
+import functools
 import contextvars
 import hashlib
 import json
@@ -156,28 +157,32 @@ def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
             **_or_provider_value(connection_routing)}
 
 
-def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *,
-                            drive_root: Any = None) -> Dict[str, Any]:
+def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *, drive_root: Any = None,
+                            tools: Any = None, reply_tokens: int = 0, parameters: frozenset = frozenset(),
+                            mind: bool = True) -> Dict[str, Any]:
     """Chat provider filters composed through the single OpenRouter composer.
 
     Authority precedence:
     - Outside Cyber Pro: ``host protocol pins > owner Settings floor > owner_words > mind``
       (work-local replaces standing within mind authority).
     - Inside Cyber Pro: ``host protocol pins > owner_words > mind`` over inherited Settings defaults.
-    - Fork 2B: standing preferences in ``state/serving_preferences.json`` apply to every call
-      matching exact ``(connection, model)``.
+    - Fork 2B: standing preferences in ``state/serving_preferences.json`` apply to every call matching exact ``(connection, model)``.
 
     A pricing projection without a transcript (None) bounds both possible sends: a continuity
     pin can widen Flex's price pool unless this family can replay even sealed reasoning anywhere.
-    The adapter always supplies its actual send copy, including an empty list when appropriate.
+    The adapter supplies its send copy with its tools, sent ``parameters`` and reply allowance: a mind layer whose
+    pool serves that request worse than the owner's route yields for it (``openrouter_serving_fit.serving_shortfall``,
+    counted and bounded as the send counts and bounds them). ``mind=False``: the owner's route a budget is planned on.
     OpenRouter publishes the accepted fields per endpoint at ``/api/v1/models/{author}/{slug}/endpoints``.
     The ``anthropic/`` ``require_parameters`` pin rests on that list (undated; declared in
     ``tests/test_model_name_invariance.py``). If stale: excess filtering narrows failover; a
     missing filter lets an endpoint drop or refuse fields.
     """
     from ouroboros.config import get_runtime_mode
+    from ouroboros.llm_helper_window import wire_input_tokens, wire_reply_ceiling
     from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch, merge_owner_words_layers
+    from ouroboros.response_limits import response_limit_for_target
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import canonical_route_key, resolve_standing_layers
 
@@ -200,10 +205,20 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         work_by = str(target.get("work_route_options_by") or "mind").strip() or "mind"
     else:
         work_opts, work_by = ctx_work_opts, ctx_work_by
+    if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
+        standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None
     if not owner_words_opts and not standing_opts and work_opts is None:
-        # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte.
+        # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte; its provenance is the
+        # composer's (a Settings value the pin repeats keeps its name beside the pin).
+        provenance = {key: "host_pin" for key in pins}
         for key, value in owner_floor.items():
+            if key not in pins:
+                provenance[key] = "owner_settings"
+            elif pins[key] == value:
+                provenance[key] = "owner_settings+host_pin"
             pins.setdefault(key, value)
+        if isinstance(target, dict):
+            target["_routing_provenance"] = provenance
         return pins
 
     # Work-scoped verified owner_words merge with non-conflicting standing owner_words (Fork 1A/2B)
@@ -215,22 +230,16 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         eff_owner_words = owner_words_opts
         eff_work_mind = work_opts
     effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
-    proc_mode = (
-        str(target["processing_preference"] or "").strip()
-        if isinstance(target, Mapping) and "processing_preference" in target
-        else str(resolve_processing_preference() or "").strip()
-    )
+    proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target
+                     else resolve_processing_preference()) or "").strip()
+    limit = functools.cache(lambda: response_limit_for_target(target))  # read once, if a check prices a reply
     composed = compose_openrouter_routing_for_dispatch(
-        route_model=route_model,
-        route_key=route_key,
-        host_pins=pins,
-        owner_floor=owner_floor,
-        owner_words_options=eff_owner_words,
-        standing_options=standing_opts,
-        work_options=eff_work_mind,
-        cyber_pro=mode_has_unrestricted_agency(effective_mode),
-        processing_mode=proc_mode,
-    )
+        route_model=route_model, route_key=route_key, host_pins=pins, owner_floor=owner_floor,
+        owner_words_options=eff_owner_words, standing_options=standing_opts, work_options=eff_work_mind,
+        cyber_pro=mode_has_unrestricted_agency(effective_mode), processing_mode=proc_mode,
+        request_input=(lambda: wire_input_tokens(target, messages, tools)) if messages else None, reply_tokens=reply_tokens,
+        request_parameters=parameters,
+        reply_for=(lambda routing: wire_reply_ceiling(reply_tokens, limit(), target, routing)) if messages and reply_tokens else None)
     if isinstance(target, dict):
         target["_routing_provenance"] = dict(composed.provenance)
     return composed.provider

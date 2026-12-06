@@ -1040,7 +1040,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
-        context = SimpleNamespace(safe_restart=git_ops.safe_restart,
+        context = SimpleNamespace(safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
                                   RUNNING=workers.RUNNING, kill_workers=workers.kill_workers)
         if reply is not None:
             reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")

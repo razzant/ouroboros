@@ -851,8 +851,9 @@ def roots_text(rows) -> str:
 def first_reply_at(drive_root, task_id: str) -> str | None:
     """Earliest confirmed receipt or automatic release, using this task's dialogue index.
 
-    Authored mode-0 replies prove release, not provider delivery. Failed/uncertain
-    receipts, drafts and task summaries prove neither. Read pages, never a global log.
+    Authored mode-0 replies prove release, not provider delivery; a call's spoken row a meeting
+    peer reported played is ``delivered`` on its own row. Failed/uncertain receipts, drafts
+    and task summaries prove neither. Read pages, never a global log.
     """
     from ouroboros import dialogue_store
     from ouroboros.deadline_utils import parse_deadline_ts
@@ -865,7 +866,7 @@ def first_reply_at(drive_root, task_id: str) -> str | None:
             delivery = transport.get("delivery") or {}
             receipt = row.get("type") == "presence_delivery" and delivery.get("state") in {"accepted", "delivered"}
             released = (row.get("direction") == "out" and str(row.get("source") or "").startswith("presence:")
-                        and delivery.get("state") == "authored")
+                        and delivery.get("state") in {"authored", "delivered"})
             if row.get("task_id") != task_id or not (receipt or released):
                 continue
             stamp = str(delivery.get("reported_at") or row.get("ts") or "")

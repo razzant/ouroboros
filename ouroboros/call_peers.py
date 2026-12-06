@@ -33,6 +33,7 @@ OUTPUT_QUEUE_FRAMES = 30_000
 CONTROL_QUEUE_MESSAGES = 128
 MAX_PEERS = 32
 MAX_STREAMS = 16
+OFFERED_ITEMS = 64  # speech items whose per-peer output counts a late playback report may still need
 MIX_FRAME_MS = 20
 MIN_RATE = 8000
 MAX_RATE = 192000
@@ -186,6 +187,7 @@ class _Peer:
     video_seq: int | None = None
     output_seq: int = 0
     failure: str = ""
+    bound: str = ""  # the item the page credits stream-0 audio to: the last non-final ouroboros caption sent it
     speaking: dict = field(default_factory=dict)  # a meeting platform's active label -> the report that began it
 
 
@@ -219,6 +221,11 @@ class LiveCallHub(cp.CallHub):
         # Placeholder rates before capture begins; the selected provider must declare both at Ready.
         self._input_rate, self._output_rate = _rate(rates[0]), _rate(rates[1])
         self._epoch = 0
+        # Each item's engine samples fed since its record began, and its output samples converted per peer: None where
+        # they are not all the item's audio that peer's page credits to it (it began before the peer joined, a flush
+        # fell between its chunks, the page binds another item).
+        self._offered: OrderedDict[str, tuple[list, dict[str, int | None]]] = OrderedDict()
+        self._fed = self._spliced = ""  # the item ``play`` last converted; the one a flush cut while converting
         self._mix_at = 0.0
         self._input_dropped_samples = 0
         self._input_dropped_ms = 0.0
@@ -559,25 +566,49 @@ class LiveCallHub(cp.CallHub):
         with self._condition:
             if self._closed:
                 return
+            begun = item_id in self._offered
+            fed, counts = self._offered.setdefault(item_id, ([0], {}))
+            fed[0] += len(pcm) // 2
             for peer in self._peers.values():
-                if not peer.info.speaker or peer.failure:
+                if not peer.info.speaker:
+                    continue
+                count = counts.get(peer.info.peer_id, None if begun else 0)
+                if peer.bound != item_id:  # the next answer's partial words came first, or the peer joined mid-item:
+                    # the page credits audio to the item its last partial caption named, so name this one before its PCM
+                    self._send(peer, cp.encode_control(dict(type="caption", speaker="ouroboros", text="", final=False,
+                                                            item_id=item_id, replace=False)))
+                    peer.bound = item_id
+                if peer.failure:
+                    counts[peer.info.peer_id] = None
                     continue
                 converted = peer.converter.feed(pcm)
+                spliced = item_id == self._spliced
+                counts[peer.info.peer_id] = None if count is None or spliced else count + len(converted) // 2
                 size = min(cp.MAX_FRAME_PAYLOAD, peer.rate * MIX_FRAME_MS // 1000 * 2)
                 for offset in range(0, len(converted), size):
                     frame = cp.AudioFrame(cp.FRAME_AUDIO_OUT, self._epoch, peer.output_seq,
                                           peer.rate, 0, converted[offset:offset + size])
                     peer.output_seq = (peer.output_seq + 1) & 0xFFFFFFFF
                     self._send(peer, cp.encode_frame(frame))
+            self._fed = item_id
+            while len(self._offered) > OFFERED_ITEMS:
+                self._offered.popitem(last=False)
+
+    def offered_samples(self, peer_id: str, item_id: str, fed: int) -> int | None:
+        with self._condition:  # a record that missed the item's first chunks (one evicted and resumed) proves nothing
+            record = self._offered.get(item_id)
+            return record[1].get(peer_id) if record and record[0][0] == fed else None
 
     def flush(self) -> int:
         with self._condition:
             self._epoch = (self._epoch + 1) & 0xFFFF
+            self._spliced = self._fed  # fed again after this, its converter's carried sample is gone with the queue
             for peer in self._peers.values():
                 # The queue holds only this hub's own encoded messages, never peer input.
                 peer.outgoing = deque(m for m in peer.outgoing if isinstance(m, str)
                                       and json.loads(m)["type"] != "flush")
                 peer.converter = LinearResampler(self._output_rate, peer.rate)
+                peer.bound = ""  # the page forgets its stream's item at a flush (call.js): ``play`` names it again
                 peer.outgoing.appendleft(cp.encode_control({"type": "flush", "epoch": self._epoch}))
                 peer.queued_audio, peer.queued_controls = 0, len(peer.outgoing)
             return self._epoch
@@ -633,6 +664,9 @@ class LiveCallHub(cp.CallHub):
         with self._condition:
             self._broadcast(dict(type="caption", speaker=speaker, text=text, final=final,
                                  item_id=item_id, replace=replace))
+            if speaker == "ouroboros" and item_id and not final:  # the page binds its stream 0 to it (call.js)
+                for peer in self._peers.values():
+                    peer.bound = item_id
 
     def peers(self) -> tuple[cp.PeerInfo, ...]:
         with self._condition:

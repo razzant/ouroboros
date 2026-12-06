@@ -38,7 +38,6 @@ _MOVED_OWNERS = {
     "_protected_paths_block_message": git_plumbing,
     "_release_git_lock": git_plumbing,
     "_sanitize_git_error": git_plumbing,
-    "_unstage_binaries": git_plumbing,
     "_finalize_blocked_review": git_review_cycle,
     "_fingerprint_staged_diff": git_review_cycle,
     "_handle_revalidation_failure": git_review_cycle,

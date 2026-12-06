@@ -1157,7 +1157,8 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     task["root_task_id"] = str(task["id"])
     admitted = queue.enqueue_with_admission_receipt(task, durable=True)
     blocked = (admitted or {}).get("_admission_blocked") or ""
-    if blocked:
+    unknown = str((admitted or {}).get("_admission_uncertain") or "")
+    if blocked and not unknown:
         _pool().send_with_budget(chat_id, "This turn was not accepted.", role="system", system_type="task_not_started",
                                  **with_notice(_host_operation_failure(metadata), "turn_not_accepted",
                                                step="send_after_restart", details=blocked))
@@ -1168,6 +1169,13 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     ack = host_operation_reply_kwargs(meta.get("origin_message_ref") if meta.get("_host_operation") else None,
                                      client_message_id=str(meta.get("client_message_id") or ""),
                                      transport=meta.get("exact_reply_transport"))  # chat_references.TURN_ADDRESS
+    if unknown:  # neither saved nor refused as far as the host can tell: its id in words (Telegram has no Details)
+        said = "Could not confirm that this turn was saved for after Restart (task {task_id})."
+        values = {"task_id": task["id"]}
+        notice = with_notice(ack, "restart_turn_save_unconfirmed", details=unknown, template=said, values=values)
+        _pool().send_with_budget(chat_id, said.format(**values), task_id=str(task["id"]), role="system",
+                                 system_type="task_start_unconfirmed", **notice)
+        return
     _pool().send_with_budget(chat_id, "Saved for execution after Restart.",
                             **ack, role="system", system_type="restart_notice")
 

@@ -62,7 +62,7 @@ from ouroboros.usage_accounting import UsageAccountingError, last_physical_attem
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
-    text_token_counts,
+    stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -795,16 +795,17 @@ class _AnthropicLaneMixin:
                     nonlocal t_dispatch
                     t_dispatch = time.monotonic()
                     from ouroboros.net_transport import requests_verify_kwargs
-                    out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)}, json=candidate,
-                                         timeout=physical_dispatch_timeout(request_timeout),
-                                         **({"allow_redirects": False} if single_send else {}),
-                                         **requests_verify_kwargs(),
-                                         **({"stream": True} if candidate.get("stream") else {})))
+                    try:
+                        out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
+                                             json=candidate, timeout=physical_dispatch_timeout(request_timeout),
+                                             **({"allow_redirects": False} if single_send else {}),
+                                             **requests_verify_kwargs(),
+                                             **({"stream": True} if candidate.get("stream") else {})))
+                    except Exception as error:
+                        stamp_physical_timing(error, t_dispatch)  # a refused send's measured time rides its error
+                        raise
                     if not candidate.get("stream"):
-                        try:
-                            object.__setattr__(out, "_physical_timing", {"duration_ms": round(max(0.0, time.monotonic() - t_dispatch) * 1000)})
-                        except Exception:
-                            pass
+                        stamp_physical_timing(out, t_dispatch)
                     return out
 
                 if no_proxy:

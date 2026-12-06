@@ -66,6 +66,10 @@ log = logging.getLogger("ouroboros.llm")
 
 _FALSE_LIKE_ENV_VALUES = {"", "0", "false", "no", "off"}
 
+# The Chat body fields OpenRouter's ``require_parameters`` matches by name against an endpoint's
+# ``supported_parameters`` (``extra_body.reasoning`` as ``reasoning``); stream and routing carriers are no parameters.
+_REQUIRE_MATCHED = frozenset({"max_tokens", "temperature", "response_format", "tools", "tool_choice"})
+
 
 def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The OpenAI-family send copy of a declared leading system message.
@@ -496,10 +500,7 @@ class _OpenAICompatibleLaneMixin:
             # OpenRouter request fields; session_id provides sticky routing.
             extra_body["session_id"] = cache_identity
 
-        routing = openrouter_chat_routing(target, messages)
-        if routing:
-            extra_body["provider"] = routing
-
+        server_web_tool = self._openrouter_main_web_search_tool() if (tools and allow_server_web_search) else None
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
             "messages": normalize_replayed_tool_call_arguments(
@@ -519,11 +520,6 @@ class _OpenAICompatibleLaneMixin:
             kwargs["temperature"] = temperature
         if response_format:
             kwargs["response_format"] = dict(response_format)
-        server_web_tool = (
-            self._openrouter_main_web_search_tool()
-            if (tools and allow_server_web_search)
-            else None
-        )
         if tools or server_web_tool:
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
@@ -545,6 +541,7 @@ class _OpenAICompatibleLaneMixin:
 
         # The public /models catalogue doesn't describe another API namespace,
         # even when both use OpenRouter's dialect and the same model id.
+        dropped: List[str] = []
         if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
             # A no-proxy worker uses only its already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
@@ -554,8 +551,17 @@ class _OpenAICompatibleLaneMixin:
             elif self._SUPPORTED_PARAMS_FETCHED:
                 supported = self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
             if supported is not None:
-                note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
-                                                    if param not in supported and param in kwargs])
+                dropped = [param for param in _OPTIONAL_DROPPABLE_PARAMS if param not in supported and param in kwargs]
+                note_provider_metadata_drop_fields(dropped)
+        # The pool check prices this request as sent: its tool list with the server tool, and the fields a
+        # ``require_parameters`` filter matches against an endpoint's ``supported_parameters``: those this body
+        # carries to the wire (``_REQUIRE_MATCHED``), its reasoning object always, a field dropped just above never.
+        routing = openrouter_chat_routing(
+            target, messages, tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])],
+            reply_tokens=max_tokens, parameters=frozenset({"reasoning", *_REQUIRE_MATCHED.intersection(kwargs)}
+                                                          - set(dropped)))
+        if routing:
+            extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
@@ -616,22 +622,12 @@ class _OpenAICompatibleLaneMixin:
             usage["service_tier"] = resp_dict["service_tier"]
         attach_processing_receipt(target, usage)
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
+        # Physical timings are ledger facts (settlement reads the attempt's own), never returned usage.
         usage.pop("duration_ms", None)
         usage.pop("ttft_ms", None)
         if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
                 resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
-            for timing_key in ("duration_ms", "ttft_ms"):
-                if isinstance(usage["stream_receipt"].get(timing_key), (int, float)):
-                    usage[timing_key] = int(usage["stream_receipt"][timing_key])
-        phys_timing = (
-            wire_completion.get("_physical_timing")
-            if isinstance(wire_completion, dict)
-            else getattr(wire_completion, "_physical_timing", None)
-        )
-        if isinstance(phys_timing, dict) and "duration_ms" not in usage:
-            if isinstance(phys_timing.get("duration_ms"), (int, float)):
-                usage["duration_ms"] = int(phys_timing["duration_ms"])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
             # provider usage extensions must not spoof their provenance.
