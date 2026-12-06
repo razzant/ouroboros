@@ -161,6 +161,8 @@ def plan_account(plan: Any, target: dict, role: str, *, require_window_proof: bo
         getattr(plan, "window_record", None), scope) is not None else {}
 
 
+# The issuer stays in saved history. Neither the send copy nor its witness includes this host-only field.
+CONTINUATION_ENGINE_KEY = "_host_engine"
 _ACCOUNT = ("source", "credentialProfileId", "accountFingerprint")  # what the engine compares before a dispatch
 # By source, the message continuation whose account the engine compares before any dispatch, refusing another
 # (``invalid_continuation``): its contract at the build this host ships pinned (its docs/MODEL_CAPABILITY_ROUTING.md,
@@ -189,8 +191,6 @@ def continuation_witness(message: Any, *, sought: str = "") -> str:
     names (``route_account``) and a digest of the whole continuation, its form, model and payload too. "" where the row
     carries no continuation (the engine reads a null one as none) or names its account incompletely. Only this module
     reads its parts: given the witness ``sought``, the row of another account is not read whole ("")."""
-    from ouroboros.llm_claudexor import CONTINUATION_ENGINE_KEY
-
     native = message.get("nativeContinuation") if isinstance(message, dict) and message.get("role") == "assistant" else None
     if not isinstance(native, dict):
         return ""

@@ -33,8 +33,8 @@ from ouroboros.llm_attempt import (
 from ouroboros.llm_capability_policy import model_catalog as model_catalog, catalog_admits_model as catalog_admits_model
 from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
-    AccountRotation, CapabilityRetry, SubstitutionBudget, binds_continuations, capability_refusal_text,
-    sought_continuation, substitution_fact, send_account)
+    CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
+    binds_continuations, capability_refusal_text, sought_continuation, substitution_fact, send_account)
 from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
@@ -378,9 +378,6 @@ def turn_engine_identity(gateway) -> str:
     return json.dumps([str(ref.get(key) or "") for key in keys])
 
 
-# The host's own record, in a remote answer's continuation route, of the engine that issued it (its identity's parts):
-# it stays with the transcript and its checkpoints and is removed from every send copy (``_request``).
-CONTINUATION_ENGINE_KEY = "_host_engine"
 # The round's own scratch on its target (as its requested effort is), never part of a send copy: the identity that issued
 # the newest continuation its messages carry on the target's connection, proven before any upload whether or not the
 # caller keeps a turn slot (a reviewer's tool rounds keep none: ``_ModelInvocation.bind_engine_identity``).

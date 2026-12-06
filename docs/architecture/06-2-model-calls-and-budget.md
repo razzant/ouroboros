@@ -22,7 +22,7 @@ When typed facts leave no account for the model, `model_wait.announce_capability
 
 #### The live turn slot
 
-Caller-owned `llm_claudexor.ModelTurnState` carries the opaque live-turn token through `LLMClient.chat`, outside history, so neither compaction nor failed bodies rebuild it from old envelopes. A durable result replaces it, `invalid_continuation` repair clears it, other outcomes keep it; one `run_llm_loop` invocation spans rounds, steering, review and quota waits, and the next loop or cold restart starts empty; leaving this transport ends it. Opt-in needs the last successful handshake at `config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION`. The token grants no generation and stays out of usage, events, progress and cards.
+Caller-owned `llm_claudexor.ModelTurnState` carries the opaque live-turn token through `LLMClient.chat`, outside history, so neither compaction nor failed bodies rebuild it from old envelopes. A durable result replaces it, `invalid_continuation` repair clears it, other outcomes keep it; one `run_llm_loop` invocation spans rounds, steering, review and quota waits, and the next loop or cold restart starts empty; leaving this transport ends it. Opt-in needs the last successful handshake at `config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION`. The token grants no generation and stays out of usage, events, progress and cards. The issuer key (`llm_substitution.CONTINUATION_ENGINE_KEY`) stays in saved remote continuations; the send copy and its witness omit it.
 
 #### Roles, accounts and context
 
