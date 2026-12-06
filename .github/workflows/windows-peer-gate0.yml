@@ -1,6 +1,7 @@
 # Gate 0 probe: facts about Win32-OpenSSH forwarding before native Windows peers are designed.
 # Lives only on the orphan QA branch qa/windows-peer-gate0; nothing here is part of the product.
 # Results: artifact gate0-<runner> (report.json and logs/) and a table in the job summary.
+# Checks: Q1..Q7 (gate0/probe_windows.py) and the extension G0-a..G0-i (gate0/probe_ext.py, EXTENSION.md).
 name: windows-peer-gate0
 
 on:
@@ -26,7 +27,7 @@ jobs:
   probe:
     name: gate0 ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -56,10 +57,11 @@ jobs:
           set-as-default: 'true'
           use-cache: 'false'  # leave the shared repository's Actions cache alone
 
-      # All checks. report.json is rewritten after each one, so a timeout keeps what was learned.
+      # All checks (Q1..Q7, then G0-a..G0-i). report.json is rewritten after each one, so a timeout
+      # keeps what was learned.
       - id: probe
         continue-on-error: true
-        timeout-minutes: 25
+        timeout-minutes: 42
         shell: pwsh
         env:
           GATE0_RUNNER: ${{ matrix.runner }}
@@ -84,7 +86,7 @@ jobs:
           retention-days: 14
           overwrite: true  # a re-run of one leg replaces its artifact instead of failing
 
-      # Red job = the Linux peer never became usable (Q2..Q7 then hold no facts) or the probe crashed.
+      # Red job = the Linux peer never became usable (Q2..Q7 and G0-* then hold no facts) or the probe crashed.
       - name: Verdict
         if: steps.probe.outcome != 'success'
         shell: pwsh

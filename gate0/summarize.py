@@ -4,10 +4,33 @@
 Usage: python summarize.py gate0-out/report.json
 Prints the table and appends it to the file named by GITHUB_STEP_SUMMARY, if set.
 The full facts stay in report.json; each row shows only the check's one-line summary.
+A second table lists the extension checks (G0-a..G0-i, probe_ext.py) with the PLAN.md §2
+item each one answers and its `facts`, the few values the decision table needs.
 """
 import json
 import os
 import sys
+
+# Extension sections -> the PLAN.md §2 check and decision-table rows they answer.
+PLAN_ITEMS = {
+    "g0_setup": "shared setup (user config, spaced door)",
+    "g0i_env_bisect": "G0-i, row 7 (env allowlist)",
+    "g0a_production_argv": "G0-a, rows 1 and 3",
+    "g0b_default_config_agent": "G0-b, row 7",
+    "g0c_nested_return": "G0-c, row 1",
+    "g0d_tcp_attribution": "G0-d, row 6",
+    "g0e_suspended_job": "G0-e, row 8",
+    "g0f_ssh_G": "G0-f, row 5",
+    "g0g_remote_cli": "G0-g, row 9",
+    "g0h_negatives": "G0-h, rows 2 and 3",
+}
+
+
+def facts_text(facts) -> str:
+    if not isinstance(facts, dict):
+        return str(facts or "")
+    return "; ".join(f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}"
+                     for k, v in facts.items())
 
 
 def cell(text, limit: int = 400) -> str:
@@ -32,9 +55,18 @@ def render(report: dict) -> str:
         "|---|---|---|",
     ]
     # Sections appear in the order the probe ran them. A section without a status was cut off.
-    for name, sec in (report.get("sections") or {}).items():
+    sections = report.get("sections") or {}
+    for name, sec in sections.items():
         note = sec.get("summary") or sec.get("reason") or sec.get("error") or ""
         lines.append(f"| {name} | {sec.get('status', 'unfinished')} | {cell(note)} |")
+    ext = [(name, sec) for name, sec in sections.items() if name in PLAN_ITEMS]
+    if ext:
+        lines += ["", "#### Extension checks: decision facts (PLAN.md §2)", "",
+                  "| Check | Plan item | Status | Facts |", "|---|---|---|---|"]
+        for name, sec in ext:
+            facts = sec.get("facts") or sec.get("reason") or sec.get("error") or ""
+            lines.append(f"| {name} | {PLAN_ITEMS[name]} | {sec.get('status', 'unfinished')} | "
+                         f"{cell(facts_text(facts), 900)} |")
     lines += ["", f"Full facts: artifact `gate0-{report.get('runner')}`, files report.json and logs/."]
     return "\n".join(lines) + "\n"
 

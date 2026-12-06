@@ -3,6 +3,8 @@
 # with two variables prepended:
 #   GATE0_PUBKEY    public half of the ed25519 key generated on the Windows side
 #   GATE0_DOOR_B64  base64 of linux_door.py
+# It also installs the G0-g argv printer (~peer/.local/bin/ouroboros). The second sshd of G0-h
+# (port 2223, AllowStreamLocalForwarding no) needs no file: probe_ext.py passes it -o options.
 # A failing step exits with its own code, so the report shows where provisioning stopped.
 set -u
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
@@ -49,5 +51,18 @@ step "door script"
 install -d -m 755 /opt/gate0
 printf '%s' "$GATE0_DOOR_B64" | base64 -d > /opt/gate0/linux_door.py || exit 16
 chmod 644 /opt/gate0/linux_door.py
-rm -rf /tmp/obgate   # the door recreates it as peer, mode 0700
+rm -rf /tmp/obgate "/tmp/obgate sp"   # the doors recreate them as peer, mode 0700
+
+step "G0-g stand-in for the ouroboros CLI: ~peer/.local/bin/ouroboros prints its argv as JSON"
+# _remote_cli_cmd puts $HOME/.local/bin first on PATH and runs `command -v ouroboros`, so this
+# script receives exactly the argv the product's remote /bin/sh produced.
+install -d -m 755 -o peer -g peer /home/peer/.local /home/peer/.local/bin
+cat > /home/peer/.local/bin/ouroboros <<'EOF'
+#!/usr/bin/env python3
+# Gate 0 G0-g: print the received argv (without argv[0]) as one JSON line.
+import json, sys
+print(json.dumps(sys.argv[1:]))
+EOF
+chown peer:peer /home/peer/.local/bin/ouroboros
+chmod 755 /home/peer/.local/bin/ouroboros
 step "done"

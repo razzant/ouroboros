@@ -5,10 +5,12 @@ Runs on a GitHub-hosted Windows runner (.github/workflows/windows-peer-gate0.yml
 Linux peer is the WSL distribution installed by Vampire/setup-wsl. This script provisions
 it (linux_setup.sh), runs sshd on 127.0.0.1:2222 and a Unix-socket HTTP door inside it
 (linux_door.py), serves a TCP door on Windows, and answers Q1..Q7 of BRIEF-gate0.md.
+After Q7 it runs the extension checks G0-a..G0-i of probe_ext.py (see EXTENSION.md).
 Every question is one section of <out>/report.json; a check that fails records its error
 and the next check still runs.
 
-Not for workstations: it installs packages into WSL and starts sshd there.
+Not for workstations: it installs packages into WSL and starts sshd there; the extension
+also writes %USERPROFILE%\\.ssh\\config (restored at the end) and creates a temporary local account.
 """
 from __future__ import annotations
 
@@ -35,6 +37,8 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
+
+import probe_ext  # G0-a..G0-i; same directory, which is sys.path[0] when this file is the script
 
 HERE = Path(__file__).resolve().parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -211,7 +215,7 @@ class Report:
 
     def __init__(self, out: Path, runner: str):
         self.path = out / "report.json"
-        self.data = {"schema": "windows-peer-gate0/1", "runner": runner,
+        self.data = {"schema": "windows-peer-gate0/2", "runner": runner,
                      "started_utc": now_utc(), "sections": {}}
 
     def section(self, name: str) -> dict:
@@ -305,10 +309,24 @@ class Ssh:
 
 class WinDoor:
     """HTTP door on 127.0.0.1:<P2> on Windows: GET answers `windows-door`; POST echoes the body and
-    remembers its sha256, so a Linux-to-Windows round trip can be checked on both ends."""
+    remembers its sha256, so a Linux-to-Windows round trip can be checked on both ends.
+    Every request is noted in `requests` (path, client address); if `inspect` is set (G0-d), it is
+    called with the client address before the reply, while the connection is still open."""
 
     def __init__(self):
         received = self.received = []
+        self.requests = []
+        self.inspect = None
+        door = self
+
+        def note(handler) -> None:
+            entry = {"t": time.monotonic(), "path": handler.path, "client": list(handler.client_address)}
+            if door.inspect is not None:
+                try:
+                    entry["inspect"] = door.inspect(handler.client_address)
+                except Exception as e:  # attribution is data; the door must still answer
+                    entry["inspect_error"] = f"{type(e).__name__}: {e}"
+            door.requests.append(entry)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -322,9 +340,11 @@ class WinDoor:
                 self.wfile.write(body)
 
             def do_GET(self):
+                note(self)
                 self._reply(b"windows-door")
 
             def do_POST(self):
+                note(self)
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 received.append(sha(body))
                 self._reply(body)
@@ -347,12 +367,14 @@ class Ctx:
         self.handover = None  # (Q2's live ssh.exe, its -L port), killed on purpose in Q3
         self.procs = []
 
-    def spawn_ssh(self, argv, label: str, stdin=DEVNULL, stdout=DEVNULL) -> subprocess.Popen:
-        """Starts ssh.exe hidden (CREATE_NO_WINDOW); its stderr goes to logs/ssh-<label>.log."""
+    def spawn_ssh(self, argv, label: str, stdin=DEVNULL, stdout=DEVNULL, env: dict | None = None,
+                  creationflags: int = 0) -> subprocess.Popen:
+        """Starts ssh.exe hidden (CREATE_NO_WINDOW, plus any extra flags such as CREATE_SUSPENDED);
+        its stderr goes to logs/ssh-<label>.log. env=None inherits the probe's environment."""
         path = self.logs / f"ssh-{label}.log"
         with open(path, "wb") as err:
             p = subprocess.Popen([str(a) for a in argv], stdin=stdin, stdout=stdout, stderr=err,
-                                 creationflags=NO_WINDOW)
+                                 env=env, creationflags=NO_WINDOW | creationflags)
         p.gate0_log = path
         self.procs.append(p)
         return p
@@ -452,7 +474,8 @@ def wait_legs(ctx: Ctx, proc, p1: int, r_sock: str, t0: float, timeout: float = 
 
     def poll_r():  # WSL: curl over the -R socket must reach the Windows door
         while time.monotonic() < deadline and proc.poll() is None:
-            r = ctx.wsl.run(f"curl -sS --max-time 3 --unix-socket {r_sock} http://x/", user="peer", timeout=20)
+            r = ctx.wsl.run(f"curl -sS --max-time 3 --unix-socket {shlex.quote(r_sock)} http://x/",
+                            user="peer", timeout=20)
             if r["rc"] == 0:
                 res["r_leg"] = {"ok": r["stdout"].strip() == "windows-door", "answer": r["stdout"].strip()[:60],
                                 "seconds": round(time.monotonic() - t0, 3)}
@@ -493,7 +516,7 @@ def post_from_linux(ctx: Ctx, r_sock: str) -> dict:
         'f=$(mktemp); r=$(mktemp)\n'
         f'head -c {MIB} /dev/urandom > "$f"\n'
         'echo "sent_sha256=$(sha256sum < "$f" | cut -d" " -f1)"\n'
-        f'echo "curl=$(curl -sS --max-time 120 --unix-socket {r_sock} -H Expect: '
+        f'echo "curl=$(curl -sS --max-time 120 --unix-socket {shlex.quote(r_sock)} -H Expect: '
         '-H Content-Type:application/octet-stream --data-binary @"$f" -o "$r" '
         "-w '%{http_code} %{time_total}s %{size_download}B' http://x/echo 2>&1)\"\n"
         'echo "back_sha256=$(sha256sum < "$r" | cut -d" " -f1)"\n'
@@ -740,7 +763,8 @@ def restart_r_only(ctx: Ctx, r_sock: str, extra: list, label: str, wait: float =
         rc = None
     res = {"extra_options": extra, "exit_code": rc, "seconds": round(time.monotonic() - t0, 2)}
     if rc is None:
-        r = ctx.wsl.run(f"curl -sS --max-time 3 --unix-socket {r_sock} http://x/", user="peer", timeout=20)
+        r = ctx.wsl.run(f"curl -sS --max-time 3 --unix-socket {shlex.quote(r_sock)} http://x/",
+                        user="peer", timeout=20)
         res["still_running"] = True
         res["r_leg_answer"] = r["stdout"].strip() or first_line(r["stderr"])
         kill_and_wait(proc)
@@ -1029,6 +1053,10 @@ def run_check(report: Report, ctx: Ctx, name: str, fn, args) -> None:
 def teardown(ctx: Ctx) -> None:
     """Stops what this run started; the runner VM is discarded afterwards anyway."""
     ctx.kill_ssh()
+    try:  # extension state: user SSH files, extra door/sshd, agent keys, temporary account
+        probe_ext.teardown(ctx)
+    except Exception as e:
+        log(f"probe_ext teardown: {type(e).__name__}: {e}")
     if ctx.handover:
         kill_and_wait(ctx.handover[0])
         ctx.handover = None
@@ -1041,7 +1069,8 @@ def teardown(ctx: Ctx) -> None:
 
 CHECKS = (("q1_inventory", q1_inventory), ("setup", setup), ("q2_mixed_forwarding", q2_mixed_forwarding),
           ("q3_drop_reconnect", q3_drop_reconnect), ("q4_controlmaster", q4_controlmaster),
-          ("q5_stdio", q5_stdio), ("q6_environment", q6_environment), ("q7_job_object", q7_job_object))
+          ("q5_stdio", q5_stdio), ("q6_environment", q6_environment), ("q7_job_object", q7_job_object),
+          *probe_ext.CHECKS)
 
 
 def main() -> int:
@@ -1063,6 +1092,7 @@ def main() -> int:
         "ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH", "GITHUB_RUN_ID", "GITHUB_SHA", "USERNAME")}
     report.save()
     ctx = Ctx(out)
+    probe_ext.init(sys.modules[__name__])  # the extension reuses this module's helpers and state
     try:
         for name, fn in CHECKS:
             run_check(report, ctx, name, fn, args)
