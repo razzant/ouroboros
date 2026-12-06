@@ -1,0 +1,45 @@
+name: Work previews follow-up - two regression tests
+on:
+  push:
+    branches: ['qual/4693-postmerge-tests-e164c102']
+permissions:
+  contents: read
+jobs:
+  regression-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Bind the repair under test
+        run: |
+          test "$(git rev-parse HEAD^)" = '810a67fee32c440bb3228e0faf257520033acfee'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/g42-4693-targeted.yml'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Exercise both original regressions
+        run: |
+          node --version
+          python -c "import locale, sys; print('subprocess default encoding:', locale.getpreferredencoding(False)); assert sys.flags.utf8_mode == 0"
+          python -m pytest -o addopts= -vv --junitxml="$RUNNER_TEMP/g42-cases.xml" \
+            tests/test_consciousness_client_fixture.py::test_browser_fixture_matches_the_producers \
+            tests/test_mcp_api.py::test_settings_mcp_flags_survive_browser_json
+          python -c "from xml.etree import ElementTree as E; import sys; xs = E.parse(sys.argv[1]).findall('.//testcase'); assert len(xs) == 2 and all(c.find(k) is None for c in xs for k in ('failure', 'error', 'skipped')); print('Both named regression tests passed')" "$RUNNER_TEMP/g42-cases.xml"
