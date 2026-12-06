@@ -1497,10 +1497,10 @@ def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False
         return result
     if not strict and len(result) < 20:
         return result
-    from ouroboros.secret_masking import MaskingFailed
+    from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys
 
     replace = walk.substitute if walk is not None else (lambda pattern, repl, text: pattern.sub(repl, text))
-    redacted = replace(_SECRET_PATTERNS, "***REDACTED***", result)
+    redacted = replace(_SECRET_PATTERNS, "***REDACTED***", redact_pem_private_keys(result, walk=walk))
     redacted = replace(_SECRET_URL_CREDENTIAL_RE,
                        lambda match: match.group(0).split("://", 1)[0] + "://***REDACTED***@", redacted)
     try:
@@ -1550,11 +1550,11 @@ def sanitize_tool_args_for_log(
             return {"_repr": sanitize_tool_result_for_log(repr(value))}
 
     try:
-        from ouroboros.observability import redact_projection
+        from ouroboros.redaction import redact_call_projection
 
-        # Redact with the complete nested key context before limiting depth,
-        # list length or field size; a value alone loses DB_PASSWORD's meaning.
-        projected = redact_projection(args).value
+        # Redact with the complete nested key context and the tool's own field rules before limiting
+        # depth, list length or field size; a value alone loses DB_PASSWORD's (or a form fill's) meaning.
+        projected = redact_call_projection(args, tool=fn_name).value
         return {k: _sanitize_value(k, v, 0) for k, v in projected.items()}
     except Exception:
         log.debug("Failed to sanitize tool arguments for logging", exc_info=True)

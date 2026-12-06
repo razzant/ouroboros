@@ -81,11 +81,20 @@ function renderImageReference({ href, title, tokens, text }) {
         + `<span class="md-image-label">Image${alt ? ': ' : ''}</span>${alt}</span>`;
 }
 
+// `[words](row:<chat>@<ts>#<hex>)`: a saved row by memory_read's address (chat_chain.parse_address), kept as written:
+// a longer digest names one once the host's read matched it all (chat_history_reveal.js `exact`); only a room follows it.
+const ROW_LINK = /^row:-?\d+@[^\s#]*#[0-9a-f]{12,64}$/;
+
+function renderRowLink({ href, tokens, text }) {
+    const address = String(href ?? '').trim();  // any other destination is marked's own link (`false`)
+    return ROW_LINK.test(address) && `<span data-md-row-href="${attributeText(address)}">${tokens ? this.parser.parseInline(tokens) : attributeText(text)}</span>`;
+}
+
 function getMarkdownParser(breaks = true) {
     if (markdownParsers.has(breaks)) return markdownParsers.get(breaks);
     const Marked = globalThis.marked?.Marked;
     if (typeof Marked !== 'function') return null;
-    const parser = new Marked({ gfm: true, breaks, renderer: { image: renderImageReference } });
+    const parser = new Marked({ gfm: true, breaks, renderer: { image: renderImageReference, link: renderRowLink } });
     markdownParsers.set(breaks, parser);
     return parser;
 }
@@ -240,7 +249,8 @@ function validDownloadPath(path) {
     return segments.every((segment) => segment && segment !== '.' && segment !== '..');
 }
 
-/** Chat-only URL policy: external links plus the exact relative file-download route. */
+/** Chat-only URL policy: external links, the exact relative file-download route and a task's delivered file as send_file
+ * names it (core_artifacts.py): `/api/tasks/<task>/artifacts/<name>`, both quoted, with no selector, one plain file name. */
 export function chatMarkdownUrl(value) {
     const text = String(value ?? '').trim();
     if (!text) return '';
@@ -248,9 +258,11 @@ export function chatMarkdownUrl(value) {
         try {
             const parsed = new URL(text, 'https://chat.invalid');
             const params = [...parsed.searchParams.entries()];
-            if (parsed.origin !== 'https://chat.invalid'
-                || parsed.pathname !== '/api/files/download'
-                || parsed.hash
+            const file = /^\/api\/tasks\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\/artifacts\/([^/]+)$/.exec(parsed.pathname);
+            const name = file && !parsed.search && decodeURIComponent(file[2]);  // the task id as the server accepts it
+            if (parsed.origin !== 'https://chat.invalid' || parsed.hash) return '';
+            if (file) return name && validDownloadPath(name) && !name.includes('/') ? `/api/tasks/${file[1]}/artifacts/${encodeURIComponent(name)}` : '';
+            if (parsed.pathname !== '/api/files/download'
                 || params.length !== 1
                 || params[0][0] !== 'path'
                 || !validDownloadPath(params[0][1])) return '';
@@ -383,7 +395,7 @@ function createCodeBlock(source, language = '') {
     return block;
 }
 
-function transformRenderedMarkdown(fragment, literal) {
+function transformRenderedMarkdown(fragment, literal, rowLinks = false) {
     // Levels 4+ carry the smallest label class, as the compact renderMarkdown
     // demotes them; chat bubbles still size h4-h6 by element (DESIGN.md §5).
     fragment.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((heading) => {
@@ -396,7 +408,7 @@ function transformRenderedMarkdown(fragment, literal) {
         // A refused address stays plain text, never a link-styled anchor without
         // a destination. Inside an authored link, or around one in its own words,
         // that link is already the destination: anchors never nest.
-        if (!address || reference.closest('a') || reference.querySelector('a')) return;
+        if (!address || reference.closest('a, [data-md-row-href]') || reference.querySelector('a')) return;
         const link = document.createElement('a');
         link.className = 'md-image-ref';
         link.setAttribute('href', address);
@@ -406,10 +418,18 @@ function transformRenderedMarkdown(fragment, literal) {
     });
     fragment.querySelectorAll('a').forEach((link) => {
         const safe = chatMarkdownUrl(link.getAttribute('href') || '');
-        if (safe) link.setAttribute('href', safe); else link.removeAttribute('href');
+        if (!safe) { link.replaceWith(...link.childNodes); return; }  // refused: its words, as a refused image reference's
+        link.setAttribute('href', safe);
         link.classList.add('md-link');
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
+        Object.assign(link, { target: '_blank', rel: 'noopener noreferrer' });
+    });
+    fragment.querySelectorAll('[data-md-row-href]').forEach((reference) => {
+        // Not a URL (`#` names a page here): keyboard and pointer reach it as a link, answered by its room's jump.
+        const control = Object.assign(document.createElement('a'), { className: 'md-link md-row-link', tabIndex: 0 });
+        control.setAttribute('role', 'link');
+        control.dataset.rowLink = reference.getAttribute('data-md-row-href');
+        control.append(...reference.childNodes);
+        reference.replaceWith(...(rowLinks ? [control] : control.childNodes));  // anywhere else, its words alone
     });
     fragment.querySelectorAll('code:not(pre code)').forEach((code) => {
         code.textContent = literal(code.textContent);
@@ -446,9 +466,9 @@ function transformRenderedMarkdown(fragment, literal) {
     });
 }
 
-/** Return sanitized, presentation-ready HTML for a chat message, or with
- * `softBreaks` for a delivered document (DESIGN "Document reading"). */
-export function renderChatMarkdown(text, { softBreaks = false, onPlain = null } = {}) {
+/** Return sanitized, presentation-ready HTML for a chat message, or with `softBreaks` for a delivered document
+ * (DESIGN "Document reading"); `rowLinks`: a room's own message, whose links to saved rows are its jumps. */
+export function renderChatMarkdown(text, { softBreaks = false, onPlain = null, rowLinks = false } = {}) {
     // Without the parser the message reads as the author's exact text; `onPlain` tells the caller it was not rendered.
     const plain = () => { onPlain?.(); return escapeText(text).replace(/\n/g, '<br>'); };
     const parser = getMarkdownParser(!softBreaks);
@@ -468,7 +488,7 @@ export function renderChatMarkdown(text, { softBreaks = false, onPlain = null } 
         template.innerHTML = safe;
         // Code text still holds `lessThan` where the author wrote `<` and
         // `escapedLessThan` where they wrote `\<`, and only there.
-        transformRenderedMarkdown(template.content, (value) => authorText(value).split(lessThan).join('<'));
+        transformRenderedMarkdown(template.content, (value) => authorText(value).split(lessThan).join('<'), rowLinks);
         return template.innerHTML;
     } catch (error) {
         console.warn('renderChatMarkdown: markdown render failed', error);

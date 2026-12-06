@@ -216,10 +216,9 @@ def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, c
         return True
 
 
-# The kinds of row a Project read through the index may lack (``read_gaps``): the history window
-# names them per stream (``chat_appearances_deriving``), memory and evidence coverage by kind.
+# Appearance gaps: history names them per stream, memory, evidence and recall by kind.
 APPEARANCES_DERIVING, REPLY_TARGET_UNREADABLE = "appearances_deriving", "reply_target_unreadable"
-GAP_DETAILS = {APPEARANCES_DERIVING: "Rows this Project shows but that were written elsewhere are still being indexed",
+GAP_DETAILS = {APPEARANCES_DERIVING: "Rows this room shows but that were written elsewhere are still being indexed",
                REPLY_TARGET_UNREADABLE: "A Reply whose saved target cannot be read may belong to this Project"}
 
 

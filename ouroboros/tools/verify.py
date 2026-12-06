@@ -42,7 +42,8 @@ from ouroboros.tool_access import (
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry, active_repo_dir_for
 from ouroboros.tools.process_facts import (
-    active_resolved_runtime, check_output_views, masked_process_or_withheld, process_environment_tool, publish_process_facts,
+    SETTINGS_FILE_FIELD, SETTINGS_FILE_TOOL_SCHEMA, active_resolved_runtime, check_output_views,
+    masked_process_or_withheld, process_environment_tool, publish_process_facts,
     receipt_line_safe, redact_process_data, record_runtime_selection, selected_process_environment,
 )
 from ouroboros.tools.shell_process import CommandStopped, _oom_note, command_start_refusal, command_timeout_for_call, start_refused_result, turn_stop_reader
@@ -82,8 +83,8 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
     the text captured at Stop (an observed exit does not prove it is all the process wrote); a timeout's is what its
     wait handed back with it (``TimeoutExpired.stdout/.stderr``, decoded). A wait that returned neither stream (the
     Stop-aware wait, Windows) gives ``None``: whether the check wrote anything is unknown, never "no output".
-    The receipt and the reply show the captured text masked and bounded (``check_output_views``). The process facts
-    are published once, as for a completed run."""
+    The receipt and the reply show the captured ``(stdout, stderr)`` masked and bounded (``check_output_views``).
+    The process facts are published once, as for a completed run."""
     stopped = isinstance(ended, CommandStopped)
     why = (f"check ended by Stop now; its exit was {'observed' if ended.exit_observed else 'NOT observed'}"
            if stopped else f"check timed out after {timeout}s") + _oom_note(ended)
@@ -91,7 +92,7 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
                [b.decode("utf-8", errors="replace") if isinstance(b, (bytes, bytearray)) else b
                 for b in (getattr(ended, "stdout", None), getattr(ended, "stderr", None))])
     out, err = (str(s or "") for s in streams)
-    output = None if not stopped and streams == [None, None] else out + (("\n" + err) if err else "")
+    output = None if not stopped and streams == [None, None] else (out, err)  # each stream masked on its own
     facts = publish_process_facts(started_ts=started_ts, resolved_runtime=resolved_runtime,
                                   timed_out=not stopped, killed_by_host=not stopped or ended.exit_observed, memory_oom=getattr(ended, "memory_oom", None))  # kernel OOM count beside the host kill
     return why, output, facts
@@ -182,7 +183,8 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
         return ("⚠️ TOOL_ARG_ERROR (verify_and_record): "
                 f"contract_kind must be one of {', '.join(_CONTRACT_KINDS)}.")
     # Before Settings selection, caller text that would need masking cannot be echoed.
-    error = _verification_command(kind, args.get("check"), echo_check=not args.get("env_from_settings"))[1]
+    echo = not (args.get("env_from_settings") or args.get(SETTINGS_FILE_FIELD))
+    error = _verification_command(kind, args.get("check"), echo_check=echo)[1]
     return (_readonly_verification_refusal(ctx, kind) or error) if error else ""
 
 
@@ -427,7 +429,7 @@ def _compare_files_bytes_equal(
         except (TypeError, ValueError):
             return None, f"bytes_equal: executor cmp returned no exit status for {a_name} vs {b_name}"
         # only this diagnostic note can be lost to a mask that cannot complete; the cmp exit and verdict below cannot
-        out = masked_process_or_withheld((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+        out = masked_process_or_withheld((res.stdout or "", res.stderr or "")).strip()  # each stream masked on its own
         if rc == 0:
             return True, f"bytes_equal: {a_name} == {b_name} (executor cmp)"
         if rc != 1:
@@ -875,11 +877,11 @@ def _verify_and_record(
             matched, _cmp_detail = _compare_files_bytes_equal(
                 ctx, artifact_paths, pathlib.Path(work_dir), use_executor=use_executor
             )
-            _cmp_detail = masked_process_or_withheld(_cmp_detail)  # one masked text for the metadata detail and the shown note
+            _cmp_detail = masked_process_or_withheld(_cmp_detail, stream=False)  # one masked text for the metadata detail and the shown note
         else:
             matched = (not expected_s) or _expected_matches(out, expected_s, match_mode)
         passed = (rc == 0) and matched
-        shown_summary, shown, retention = check_output_views(ctx, out)  # the process output only: summary, reply, retained source
+        shown_summary, shown, retention = check_output_views(ctx, (res.stdout or "", res.stderr or ""))  # process output only
         if match_mode == "bytes_equal":  # the comparison message is shown and recorded beside it, in neither the summary nor the source
             receipt["comparison_detail"] = _cmp_note = _bounded(receipt_line_safe(_cmp_detail), 1000)
             shown = "\n\n".join(part for part in (shown, "[bytes_equal] " + _cmp_note) if part)
@@ -989,6 +991,7 @@ def get_tools() -> List[ToolEntry]:
                 "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Match expected as substring (default), exact (whole stripped output), exact_line (one stripped output line), or json_equals (parsed JSON equality, ignoring key order). bytes_equal compares artifact_paths=[a, b] byte-for-byte after check, recording a bounded hexdump of the first divergence (golden files/migration parity). Prefer stricter matching for worked examples/exact output."},
                 "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "Deliverable paths. artifact_observation checks existence/size, never content, in the active workspace and the ACTIVE profile's readable resource roots. Orchestrating parents include subagent_projects/deliverables and can confirm child deliverables; child/readonly profiles lack those roots. Outside paths return non-fatal refused_out_of_scope. Run kinds (visible_verifier/explicit_command/explicit_metric) also check after execution that paths RELATIVE to cwd still exist; advisory artifact_lifecycle flags expose checks that delete their deliverables."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: environment variable → saved setting key mapping; existing Settings-selection authority and secret masking apply."},
+                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
                 "cwd": {
                     "type": "string",
                     "default": "",

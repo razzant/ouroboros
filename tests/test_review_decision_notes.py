@@ -42,6 +42,12 @@ def text_paths(value, needle, path=()):
     return []
 
 
+def _inspection_entries(ctx, menu):
+    from tests._tool_result_delivery_shared import read_menu_json
+
+    return (read_menu_json(ctx, menu['source']) if 'remaining_entries' in menu else menu)['entries']
+
+
 def notes_for(ctx, *, kind=None, reason='The tested route already covers the requirement.'):
     options = view.review_note_options(ctx)
     return [{'bound_decision': e['bound_decision'], 'remark': 'Keep the exact source route.', 'reason': reason}
@@ -213,7 +219,7 @@ def test_structured_critic_answer_shrinks_known_mirrors_but_keeps_typed_ids(stag
             assert shown['addresses'][row['source']]['what'].startswith(f"answer of seat {old['seat_id']}")
     record_context_view(ctx, after, [])
     inspected = json.loads(_compact_context(ctx, inspect=True))
-    assert all(e['representation'] == 'actor_review_note' for e in inspected['review_decisions']['entries'])
+    assert all(e['representation'] == 'actor_review_note' for e in _inspection_entries(ctx, inspected['review_decisions']))
 
 
 def test_two_decisions_partial_selection_stale_entry_and_new_finding_stay_local(harness):
@@ -328,9 +334,9 @@ def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reas
     inspect_pair = deepcopy(messages[-2:])
     assert inspect_pair[0]['tool_calls'][0]['id'] == 'inspect'
     assert inspect_pair[1]['tool_call_id'] == 'inspect'
-    notes = [{'bound_decision': e['bound_decision'], 'remark': 'The source route remains.',
+    notes = [{'bound_decision': e['decision_ref'], 'remark': 'The source route remains.',
               'reason': 'The original concern is already covered.'}
-             for e in inspection['review_decisions']['entries'] if e['bound_decision']]
+             for e in _inspection_entries(ctx, inspection['review_decisions']) if e['decision_ref']]
     after, receipt, _ = _apply(ctx, messages, review_notes=notes,
                               expected_view_revision=inspection['view_revision'])
     assert receipt['status'] == 'applied', receipt
@@ -371,12 +377,8 @@ def test_discarded_answer_uses_exact_producer_mirror_unknown_renderer_stays_full
         assert any(e['reason'] == 'unbound_verdict_mirror' for e in view.preserved_review_fields(history))
 
 
-def test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_the_actual_view(harness):
-    """Through the real compaction tool, on a plan the organ recorded: an open objection takes
-    the actor's note (the resident index shows the account), a withdrawn one folds into the
-    actor's group, an open one is never grouped, and the plan record does not change."""
-    from ouroboros import plan_record
-    from tests.test_plan_task_tool import _call, _reply, _write
+def _two_objections(harness):
+    from tests._plan_tool_calls import _call, _reply, _write
 
     ctx = harness.make_ctx()
     sub = harness.install({'s1': _reply('Two gaps.', objections=[('o1', 'no export path'), ('o2', 'no title slide')]),
@@ -384,10 +386,19 @@ def test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_th
     _write(ctx, ask='council')
     sub.answers['s1'] = _reply('The title is there now.', withdrawn=[('o2', 'revision 2 added a title slide')])
     _call(ctx, plan='Outline first, add a title slide, then draft each slide.', ask=['s1'], message='title added')
+    return ctx
+
+
+def test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_the_actual_view(harness):
+    """Through the real compaction tool, on a plan the organ recorded: an open objection takes
+    the actor's note (the resident index shows the account), a withdrawn one folds into the
+    actor's group, an open one is never grouped, and the plan record does not change."""
+    from ouroboros import plan_record
+    ctx = _two_objections(harness)
     record = deepcopy(plan_record.load_plan_record(harness.drive, ctx.task_id))
     observed = _capture(ctx)
     record_context_view(ctx, observed, [])
-    entries = json.loads(_compact_context(ctx, inspect=True))['review_decisions']['entries']
+    entries = _inspection_entries(ctx, json.loads(_compact_context(ctx, inspect=True))['review_decisions'])
     objections = {e['objection_id']: e for e in entries if e['decision_kind'] == 'plan_objection'}
     assert set(objections) == {'o1', 'o2'} and all(e['bound_decision'] for e in objections.values())
     assert objections['o1']['groupable'] is False and objections['o2']['groupable'] is True
@@ -406,3 +417,87 @@ def test_the_organs_objections_take_an_actor_note_and_withdrawn_ones_group_in_th
     assert not any(r.get('objection_id') == 'o2' for r in rows)
     assert any(g['reason'] == 'current_or_unresolved_decision_stays_explicit' for g in receipt['review_notes']['unshortened'])
     assert plan_record.load_plan_record(harness.drive, ctx.task_id) == record
+
+
+def test_the_inspector_counts_decisions_by_the_producer_role_not_by_the_author_note(harness):
+    """#4470: a large menu counts current/historical/open from the producers' own role.
+
+    The role is the standing the producer wrote on the row; the author's note is a separate
+    fact and never changes it, and a row whose producer named no role stays unknown."""
+    from collections import Counter
+
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.context_review_menu import bounded_review_menu, review_menu_preview
+    ctx = _two_objections(harness)
+
+    plan_history, _ = view.current_plan_history(ctx)
+    root = getattr(ctx, 'budget_drive_root', None) or ctx.drive_root
+    change_history = review_dispute_history(drive_root=root, repo_root=None, task_id=str(ctx.task_id),
+                                            attempts_root=ctx.drive_root, discover=True)
+    produced = [row.get('history_role') for row in plan_history['decision_rows']]
+    produced += [row.get('history_role') for row in change_history.get('decision_rows') or []]
+    assert produced[:2] == ['open', 'historical']  # the plan organ's own roles, before any note
+    expected = dict(Counter(role or 'unknown' for role in produced))
+
+    options = view.review_note_options(ctx)
+    assert [e['history_role'] for e in options['entries']] == [role or 'unknown' for role in produced]
+
+    source = {'kind': 'task_source', 'root': 'artifact_store', 'path': 'menu.json', 'size': 1, 'sha256': 'a' * 64}
+    menu = review_menu_preview(options, 100000, source=source, source_status="retained")
+    assert menu['counts']['by_history_role'] == expected
+    assert menu['counts']['total'] == len(options['entries'])
+    assert all(e['history_role'] in ('current', 'historical', 'open', 'unknown') for e in menu['entries'])
+    # The retained large menu keeps the same counts beside its reader.
+    bounded = bounded_review_menu(ctx, options, limit=400)
+    assert bounded['counts']['by_history_role'] == expected
+    assert bounded['counts']['total'] == len(options['entries'])
+
+    # A note changes what the author said, not the decisions' standing.
+    noted = next(e for e in options['entries'] if e['decision_kind'] == 'plan_objection' and not e['groupable'])
+    after, receipt, _ = _apply(ctx, _capture(ctx), review_notes=[
+        {'bound_decision': noted['bound_decision'], 'remark': 'Export is still open.',
+         'reason': 's1 holds it; I answer it in the next revision.'}])
+    assert receipt['status'] == 'applied', receipt
+    again = view.review_note_options(ctx)
+    assert [e['history_role'] for e in again['entries']] == [role or 'unknown' for role in produced]
+    assert any(e['representation'] == 'actor_review_note' for e in again['entries'])
+    assert bounded_review_menu(ctx, again, limit=400)['counts']['by_history_role'] == expected
+
+    # A row whose producer named no role is unknown, never current.
+    unknown = review_menu_preview(
+        {'entries': [{'decision_ref': 'decision:x', 'decision_kind': 'plan_finding', 'representation': 'full',
+                      'reason': 'not_selected', 'groupable': False}]}, 100000, source=source, source_status='retained')
+    assert unknown['counts']['by_history_role'] == {'unknown': 1}
+
+
+@pytest.mark.parametrize(('binding', 'reachable'), [
+    ({'start_char': 9000}, False), ({'start_line': 2}, False),
+    ({'start_char': 0, 'max_chars': 71}, False), ({'start_line': 1, 'max_chars': 71}, True),
+    ({}, True), ({'start_char': 0}, True), ({'start_char': 0, 'max_chars': 9000}, True),
+])
+def test_review_menu_reader_must_cover_the_json_after_argument_binding(tmp_path, binding, reachable):
+    from ouroboros.context_review_menu import bounded_review_menu
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._tool_result_delivery_shared import read_ceiling, read_menu_json
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="menu-coverage",
+                      task_contract={"capability_ceiling": read_ceiling(bindings=binding.items())})
+    decisions = {"entries": [{"decision_ref": f"decision:{i}", "label": "file preview"} for i in range(45)]}
+    menu = bounded_review_menu(ctx, decisions, 1800)
+    assert menu["counts"]["total"] == 45 and menu["remaining_entries"] > 0
+    if reachable:
+        fixed = 'start_char' in binding
+        assert menu['source_status'] == ('retained_fixed_cursor' if fixed else 'retained')
+        assert read_menu_json(ctx, menu['source'], multipage=not fixed) == decisions
+        if fixed:
+            from ouroboros.tool_result_delivery import render_result_view
+            from ouroboros.tools.core_file_tools import _read_file
+
+            result = _read_file(ctx, **menu['source']['read']['arguments'])
+            assert 'decision:22' in result and 'next start_char=' not in result
+            shown, view = render_result_view(result, head_chars=60, tail_chars=60, tool_name='read_file')
+            assert view and view['omitted_ranges'] and 'decision:22' not in shown
+            assert 'cannot advance' in menu['rule'] and '[Current review decisions]' in menu['rule']
+    else:
+        assert menu["source_status"] == "reader_unavailable" and "source" not in menu
+        assert "[Current review decisions]" in menu["rule"]

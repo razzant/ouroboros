@@ -13,11 +13,11 @@ engine can answer with the stored receipt.
 """
 
 import json
-import queue as stdqueue
 
 import pytest
 
 from ouroboros.delegate_reply import addressed_questions
+from tests._delegate_start_shared import _OPS_WITH_ROUTE, _Stub, _ctx, _install, _row
 
 
 @pytest.fixture(autouse=True)
@@ -27,19 +27,6 @@ def _fresh_custody_memo():
     custody._CUSTODY.clear()
     yield
     custody._CUSTODY.clear()
-
-
-def _ctx(tmp_path, task_id="t-nanny"):
-    from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tools.registry import ToolContext
-
-    repo = tmp_path / "repo"
-    repo.mkdir(exist_ok=True)
-    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path,
-                      task_constraint=TaskConstraint(mode="local_readonly_subagent"))
-    ctx.task_id = task_id
-    ctx.event_queue = stdqueue.Queue()
-    return ctx
 
 
 def _own_run(run_id="run-1", *, task_id="t-nanny", route_id="some-route", settled=False):
@@ -66,63 +53,6 @@ def _retained_message(ctx, mid, text="steer", rid="run-1"):
     with patch.object(delegate_message_store.uuid, "uuid4", return_value=SimpleNamespace(hex=mid)):
         delegate_message_store.prepare(ctx, entry, "starter", text, "", None)
     return mid
-
-
-def _row(route_id="some-route", live_input="mid_turn"):
-    row = {"id": route_id, "enabled": True, "accessProfilesSupported": ["readonly"]}
-    if live_input is not None:
-        row["liveInput"] = live_input
-    return row
-
-
-_OPS_WITH_ROUTE = [{"id": "run.message", "method": "POST", "path": "/v2/runs/:id/messages"}]
-
-
-class _Stub:
-    """The gateway as the verb sees it; every wire call is RECORDED."""
-
-    engine_version = "3.16.0"
-
-    def __init__(self, *, result=None, error=None, operations=None, harnesses=None,
-                 capability_error=None):
-        self.result = result
-        self.error = error
-        self.operations_rows = _OPS_WITH_ROUTE if operations is None else operations
-        self.harnesses = [_row()] if harnesses is None else harnesses
-        self.capability_error = capability_error
-        self.posts = []
-        self.reads = []
-
-    def handshake(self, **_kw):
-        return {}
-
-    def operations(self, **_kw):
-        self.reads.append("operations")
-        if self.capability_error is not None:
-            raise self.capability_error
-        return list(self.operations_rows)
-
-    def agent_capabilities(self, **_kw):
-        self.reads.append("agent_capabilities")
-        return {"harnesses": list(self.harnesses)}
-
-    def send_run_message(self, rid, text, *, idempotency_key, expected_attempt_id="",
-                         timeout_sec=None):
-        self.posts.append({"run_id": rid, "text": text, "key": idempotency_key,
-                           "timeout_sec": timeout_sec})
-        if self.error is not None:
-            raise self.error
-        return dict(self.result)
-
-    def close(self):
-        pass
-
-
-def _install(monkeypatch, stub):
-    from ouroboros.gateways import claudexor as gw
-
-    monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: stub)
-    return stub
 
 
 def _events(tmp_path):
@@ -1399,14 +1329,11 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
     assert len(frames.placed_words(ctx, "run-open")) == before + 1 and len(frames.placed_words(ctx, "run-deaf")) == 6
 
 
-def test_placement_runs_from_the_round_top_drain_alone_and_skips_the_rows_a_start_body_holds(tmp_path, monkeypatch):
+def test_placement_runs_from_the_round_top_alone(tmp_path, monkeypatch):
     """The one caller that places is the loop's round-top drain (``place_live_runs=True`` on that line alone);
-    a drain at a delivery close, a completed stop, a forced finalization or a live call places nothing. A row
-    whose stamp stands in a START body of the run's line is never placed, under either reference it has printed
-    (its room reference now, its pre-update mailbox ``msg <id>`` before); the others are, and the fact lines
-    reach the starter's own context."""
+    a drain at a delivery close, a completed stop, a forced finalization or a live call places nothing. The fact
+    lines reach the starter's own context."""
     import queue
-    from ouroboros import delegate_continuation
     from ouroboros.loop_round_limits import _drain_incoming_messages
 
     _durable_run(tmp_path, "run-open")
@@ -1415,18 +1342,16 @@ def test_placement_runs_from_the_round_top_drain_alone_and_skips_the_rows_a_star
     ctx._owner_directives = [{"source": "owner_mailbox", "content": "Keep the API", "msg_id": "mail-c", "chat_id": "1",
                               "client_message_id": "msg-c", "ts": "2026-10-04T04:00:00+00:00"}]  # prints chat 1 / msg-c now
     stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
-    monkeypatch.setattr(delegate_continuation, "line_start_bodies", lambda _root, _run: [
-        "OBJECTIVE\nx\n\n[2026-10-04T05:00:00+00:00 · owner · owner_mailbox of task t-root · chat 1 / msg-a]\nBuild it\n"
-        "[2026-10-04T04:00:00+00:00 · owner · owner_mailbox of task t-nanny · msg mail-c]\nKeep the API"])
     messages = [{"role": "user", "content": "the assignment"}]
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx)
     assert stub.posts == [] and len(messages) == 1  # a drain without the flag: a delivery close, a live call
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx,
                              place_live_runs=True)
-    assert [line for _run, _addr, line in _placed(stub)] and len(stub.posts) == 1
-    assert json.loads(stub.posts[0]["text"])["text"].split("\n")[1] == b["text"]  # a's and c's stamps stand in the body
-    assert len(messages) == 2 and "for session run run-open: delivered]" in str(messages[1]["content"])
-    assert "Build it" not in str(messages[1]["content"]) and "Keep the API" not in str(messages[1]["content"])
+    assert [line for _run, _addr, line in _placed(stub)] and len(stub.posts) == 3
+    assert {json.loads(post["text"])["text"].split("\n")[1] for post in stub.posts} == {a["text"], b["text"], "Keep the API"}
+    assert len(messages) == 4
+    assert all("for session run run-open: delivered]" in msg["content"] for msg in messages[1:])
+    assert all("Build it" not in msg["content"] and "Keep the API" not in msg["content"] for msg in messages[1:])
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx,
                              place_live_runs=True)
-    assert len(stub.posts) == 1 and len(messages) == 2  # once
+    assert len(stub.posts) == 3 and len(messages) == 4  # one frame each

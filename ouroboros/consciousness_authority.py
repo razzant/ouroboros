@@ -240,6 +240,32 @@ def is_declared_own(metadata: Any) -> bool:
             and isinstance(metadata, Mapping) and metadata.get(OWN_DECLARED) is True)
 
 
+def is_own_work(metadata: Any) -> bool:
+    """Work positively recorded as the mind's own: a consciousness origin of consciousness kind, declared or not.
+    The fact the Off/Panic dispatch hold reads (``consciousness_carriers.is_autonomous_work``); anything else,
+    unknown provenance included, is not the mind's own."""
+    return is_consciousness_origin(metadata) and work_kind(metadata) == WORK_KIND_CONSCIOUSNESS
+
+
+def schedule_author(record: Any) -> str:
+    """Assignment provenance, never the text supplier or a legacy last editor."""
+    if not isinstance(record, Mapping):
+        return "unknown"
+    origin = record.get("writer_origin")
+    if is_declared_own(origin):
+        return "own"  # legacy explicit declarations already meant assignment, not edit
+    from ouroboros.peer_letters import letter_origin
+
+    letter = letter_origin(origin)
+    if letter and letter.get("place_id") and letter.get("letter_id"):
+        return "owner" if origin.get("owner_adopted") is True else "peer"  # the host stamped letters before the writer flag
+    if record.get("assignment_writer_recorded") is not True:
+        return "unknown"
+    if record.get("writer_kind") == WORK_KIND_OWNER:
+        return "owner"
+    return "own" if is_own_work(origin) else "unknown"
+
+
 def schedule_owner_corpus(record: Mapping[str, Any]) -> list:
     """The one durable home of a schedule's owner words: its next occurrence's ``task.metadata.owner_corpus`` (a
     note's template holds only that metadata). The lifecycle stamp and the Off disclosure read nothing else."""
@@ -249,53 +275,89 @@ def schedule_owner_corpus(record: Mapping[str, Any]) -> list:
 
 def stamp_schedule_writer(record: Dict[str, Any], writer_kind: str, writer_metadata: Any,
                           *, started_root: bool, same_work: bool = False, agent: bool = False,
-                          declare: bool = False) -> None:
+                          declare: bool = False, adopt: bool = False) -> None:
     """Persist the next occurrence's origin from host writer facts, never the template: the one rule of who a
     schedule row belongs to, which every writer calls (``record`` still holds the row's prior origin).
 
     Declared own work (``own_declared``): only ``declare`` (``mine``, at creation or re-assignment) declares a row,
     with the stamp ``declared_own_origin`` builds alone and no ``continuation_of`` (its runs take a task slot). An
-    editor's inherited mark is never copied onto a row. A declared row stays declared through every write of an
-    agent tool (``agent``) until my human re-authors it: a verified cite, or a new assignment an owner-kind writer
-    makes; the owner's own door (not ``agent``) re-authors it as every row. A same-assignment write keeps the
-    recorded origin; a new assignment the mind writes carries its current writer's. Undeclared rows: the rule below.
-
-    Independent schedules use root-start semantics: a consciousness writer's schedule is its own work
-    unless the writer passed the host-verified cite of my human's words (``owner_basis`` in its
-    writer metadata). A lifecycle operation of the same work (``same_work``: pause, resume, restore,
-    an edit that leaves objective and context as they are) keeps the cite stored on the record's next
-    occurrence (``schedule_owner_corpus``); a creation or an authored replacement of the assignment
-    takes only the cite passed with that write, else the writer's kind: the host carries no old
-    declaration onto new work. A related continuation keeps its caller's kind and cause.
+    editor's inherited mark is never copied onto a row. A same-assignment operation keeps its exact stored
+    provenance (including absence), for either door, even when the owner requested that step. The explicit owner action and a
+    genuinely new agent assignment stamp a new origin. An agent replacing a declared row without an owner
+    basis keeps the declaration with its current autonomy. The owner door's explicit ``adopt`` can change
+    future assignment ownership without dropping a related letter's origin; that origin is not owner consent.
     """
     source = {key: value for key, value in (writer_metadata.items() if isinstance(writer_metadata, Mapping) else ())
               if key != OWN_DECLARED}  # an editor's inherited mark is never copied onto a row
     if declare:
         record.pop("continuation_of", None)
-        record.update(writer_kind=WORK_KIND_CONSCIOUSNESS, writer_origin=declared_own_origin(source))
+        record.update(writer_kind=WORK_KIND_CONSCIOUSNESS, writer_origin=declared_own_origin(source),
+                      assignment_writer_recorded=True)
+        return
+    basis = source.get("owner_basis") if started_root else None
+    if same_work:
         return
     recorded = record.get("writer_origin")
     if agent and is_declared_own(recorded) and not source.get("owner_basis") and (
-            same_work or writer_kind != WORK_KIND_OWNER):  # the same assignment keeps its origin; the mind's new one
-        record.update(writer_kind=WORK_KIND_CONSCIOUSNESS,  # carries its current writer's (level, cap, tools)
-                      writer_origin=dict(recorded) if same_work else declared_own_origin(source))
+            writer_kind != WORK_KIND_OWNER):
+        record.update(writer_kind=WORK_KIND_CONSCIOUSNESS, writer_origin=declared_own_origin(source),
+                      assignment_writer_recorded=True)
         return
+    if adopt:
+        from ouroboros.peer_letters import CARRIED, letter_origin
+
+        if letter_origin(recorded) is not None:
+            source.update({key: recorded[key] for key in CARRIED if key in recorded})
     kind = WORK_KIND_OWNER if writer_kind == WORK_KIND_OWNER else WORK_KIND_CONSCIOUSNESS
-    basis = source.get("owner_basis") if started_root else None
-    if basis is None and same_work and started_root and record.get("writer_kind") == WORK_KIND_OWNER:
-        basis = next((row for row in schedule_owner_corpus(record) if row.get("basis") == "cited"), None)
     origin = consciousness_origin_metadata({**source, "work_kind": kind}, started_root=started_root, owner_basis=basis)
-    record.update(writer_kind=origin["work_kind"], writer_origin=origin)
+    if adopt and "peer_letter" in origin:
+        origin["owner_adopted"] = True
+    record.update(writer_kind=origin["work_kind"], writer_origin=origin, assignment_writer_recorded=True)
 
 
-def stamp_scheduled_work(task: Dict[str, Any], record: Mapping[str, Any], raw_metadata: Mapping[str, Any]) -> None:
-    """Apply the last host writer's origin; template stamps are never authority."""
+def _scheduled_writer_kind(record, raw_metadata) -> str:
     from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS
+
     writer_kind = record.get("writer_kind")
     if writer_kind not in {"owner", "consciousness"}:
         legacy = {k: v for k, v in raw_metadata.items() if k not in RESERVED_TEMPLATE_FIELDS}
         writer_kind = work_kind({"owner_ingress": record.get("source") == "owner", **legacy})
+    return writer_kind
+
+
+def schedule_requires_own_time(record: Mapping[str, Any]) -> bool:
+    """The future admission rule, separate from who authored a legacy schedule.
+
+    A timed task with positive, stored autonomous execution facts would already wait at the worker gate.
+    Hold it before consuming its firing instead. Notes have no worker gate to carry forward.
+    """
+    origin = record.get("writer_origin")
+    if is_declared_own(origin):
+        return True
+    if record.get("assignment_writer_recorded") is True:
+        if record.get("writer_kind") == WORK_KIND_OWNER:
+            return False
+        if is_own_work(origin):
+            return True
+    if record.get("kind") == "notify":
+        return False
+    raw = (record.get("task") or {}).get("metadata")
+    if not isinstance(raw, Mapping):
+        raw = {}
+    if "writer_origin" not in record and not is_consciousness_origin(raw):
+        return False
+    from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS
+
+    metadata = {key: value for key, value in raw.items() if key not in RESERVED_TEMPLATE_FIELDS}
+    stamp_scheduled_work({"metadata": metadata}, record, raw)
+    return is_own_work(metadata)
+
+
+def stamp_scheduled_work(task: Dict[str, Any], record: Mapping[str, Any], raw_metadata: Mapping[str, Any]) -> None:
+    """Apply the stored host execution origin, distinct from assignment authorship on legacy rows."""
     from copy import deepcopy
+
+    writer_kind = _scheduled_writer_kind(record, raw_metadata)
     task["metadata"].pop(OWN_DECLARED, None)  # only the host writer's origin may declare the fired work
     if "writer_origin" in record:
         for key in ("initiator", "usage_category", "consciousness_autonomy", "consciousness_cause",
@@ -403,11 +465,12 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
         )
     if (tool == "switch_model" and is_consciousness_origin(metadata)
             and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL
-            and str(values.get("scope") or "") in {"room", "new", "main"}):
+            and (str(values.get("scope") or "") in {"room", "new", "main"}
+                 or str(values.get("route_scope") or "").strip().lower() == "standing")):
         return (
             "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake does not change Main, "
-            "a room's model or the model new work starts on; your human changes them in the "
-            "Model capsule or by a word in Main, a Full wake may carry the cite."
+            "a room's model, the model new work starts on, or standing route preferences; your human "
+            "changes them in Settings/Costs or by a word in Main, a Full wake may carry the change."
         )
     if not is_observe_origin(task_metadata):
         return ""

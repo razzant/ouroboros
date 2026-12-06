@@ -334,3 +334,46 @@ def test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_misma
     stale = {"limit_usd": 5.0, "remaining_known_usd": 4.25}
     assert state.budget_remaining({}, projection=stale) == 3.75
     assert calls == {"projection": 1}
+
+
+def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_reread_under_any_other(tmp_path, monkeypatch):
+    """#4834: the real GET /api/state renders one global projection under the live limit and the
+    evolution snapshot reuses it, also under the k100 stand's non-terminating 100 * (100 / 30): one
+    global usage_projection call per fresh state publication, the same remaining as a read of its own.
+    A projection rendered under any other limit, however close, is read again: it may show room the
+    live limit no longer has."""
+    import asyncio
+    import types
+
+    from starlette.requests import Request
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.gateway.state import api_state
+    from supervisor import queue, state
+    from tests.test_evolution_redesign import _owner_campaign, _settle
+
+    _owner_campaign(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100 * (100 / 30))
+    _settle(tmp_path, "earlier-work", 0.5)
+    real, reads, handed = ua.usage_projection, [], []
+    monkeypatch.setattr(ua, "usage_projection", lambda *a, **k: reads.append(k) or real(*a, **k))
+    snapshot = queue.get_evolution_status_snapshot
+    monkeypatch.setattr(queue, "get_evolution_status_snapshot",
+                        lambda **k: handed.append(k.get("budget_projection")) or snapshot(**k))
+    request = Request({"type": "http", "method": "GET", "path": "/api/state", "headers": [], "query_string": b"",
+                       "scheme": "http", "server": ("test", 80), "client": ("test", 1),
+                       "app": types.SimpleNamespace(state=types.SimpleNamespace(drive_root=tmp_path, app_start=0.0))})
+
+    asyncio.run(api_state(request))
+    assert [k for k in reads if not k.get("root_task_id")] == [
+        {"global_limit_usd": 100 * (100 / 30), "include_roots": False, "allow_stale": True}], "no second read"
+
+    def remaining(projection):
+        reads.clear()
+        return state.budget_remaining({}, strict=True, projection=projection, allow_stale=True), len(reads)
+
+    own = remaining(None)
+    assert own[0] > 0 and remaining(handed[0]) == (own[0], 0)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.5)  # a settings reload after the poll rendered
+    closer = real(tmp_path, global_limit_usd=0.5000001, include_roots=False, allow_stale=True)
+    assert closer["remaining_known_usd"] > 0 and remaining(closer) == remaining(None) == (0.0, 2)

@@ -350,6 +350,7 @@ from supervisor.events_worker_reports import (  # noqa: E402, F401 -- intentiona
     _handle_task_heartbeat,
     _handle_task_metrics,
     _handle_ui_i18n_updated,
+    _handle_ui_preferences_changed,
     _handle_update_progress_changed,
 )
 from supervisor.queue_transitions import (  # noqa: E402, F401 -- intentional public re-exports
@@ -420,6 +421,7 @@ EVENT_HANDLERS = {
     "task_dispatch_resolved": _handle_task_dispatch_resolved,
     "task_focus_updated": _handle_task_focus_updated,
     "ui_i18n_updated": _handle_ui_i18n_updated,
+    "ui_preferences_changed": _handle_ui_preferences_changed,
     "mcp_signed_in": _handle_mcp_signed_in,
     "update_progress_changed": _handle_update_progress_changed,
     "typing_start": _handle_typing_start,

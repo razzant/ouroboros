@@ -6,8 +6,8 @@ import threading
 
 import pytest
 
-from ouroboros.context_timing import (adopt, another_pass, apart, collector_rests, counted, measured_sections,
-                                      section_spans, timed, timed_section)
+from ouroboros.context_timing import (adopt, another_pass, apart, calibration, collector_rests, counted,
+                                      measured_sections, section_spans, timed, timed_section)
 
 
 @timed_section("demo")
@@ -132,6 +132,27 @@ def test_a_pass_repeated_by_design_counts_again_only_what_one_pass_repeats():
         assert section_spans()["work"] == {"reads": 6, "reads_again": 3}
     with another_pass():  # outside a measured window it counts nothing and fails nothing
         counted("reads", key="k")
+    assert section_spans() == {}
+
+
+def test_calibration_keeps_its_work_in_the_window_under_its_own_names():
+    """Astra and Opus r12: work on this thread that calibrates the pass beside it (a cold local count, a minimum view's
+    count) stands in the window's receipt as ``calibration.<verb>``: its totals, a nested one's named once and a
+    failed one's too, while none of its repeats reads as the pass done again."""
+    with measured_sections():
+        counted("view_renders", key="story")
+        with calibration():
+            counted("view_renders", key="story")  # the pass's key: no repeat of the pass
+            counted("view_renders", key="story")  # its own repeat: in its total only
+            with calibration():
+                counted("request_serializations", key="sample")
+        with pytest.raises(OSError, match="the count failed"), calibration():
+            counted("request_serializations", key="sample")
+            raise OSError("the count failed")
+        assert section_spans()["work"] == {"view_renders": 1, "calibration.view_renders": 2,
+                                           "calibration.request_serializations": 2}
+    with calibration():  # outside a measured window it counts nothing and fails nothing
+        counted("view_renders", key="story")
     assert section_spans() == {}
 
 

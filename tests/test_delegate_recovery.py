@@ -733,3 +733,21 @@ def test_second_crash_keeps_the_same_pending_reservations_deferred_wait(
     assert json.loads(replay.text)["supervision_wake_id"] == "kept"
     assert ds._load_state(ctx, "bound-run")["journal_cursor"] == 17
     assert set(stub_delegate_engines) <= {"gateway"}
+
+
+def test_authority_fingerprint_reads_metadata_executor_ref_fallback(tmp_path):
+    from ouroboros import delegate_recovery as recovery
+
+    ws = tmp_path / "ws"
+    ref = {"type": "docker_exec", "container_name": "box-1", "network": "none",
+           "workspace_host_path": str(ws), "workspace_backend_path": "/workspace"}
+    base = {"id": "t1", "workspace_root": str(ws), "workspace_mode": "external",
+            "drive_root": str(tmp_path), "task_constraint": {}}
+    fp_top = recovery.authority_fingerprint_from_task({**base, "executor_ref": ref})
+    fp_meta = recovery.authority_fingerprint_from_task({**base, "metadata": {"executor_ref": ref}})
+    fp_empty = recovery.authority_fingerprint_from_task(base)
+    ctx = SimpleNamespace(task_id="t1", drive_root=str(tmp_path), workspace_root=str(ws),
+                          workspace_mode="external", task_constraint={}, task_contract={},
+                          task_metadata={"executor_ref": ref}, executor_ref={})
+    assert fp_top == fp_meta == recovery.authority_fingerprint_from_context(ctx)
+    assert fp_top != fp_empty

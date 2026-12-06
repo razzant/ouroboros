@@ -234,10 +234,11 @@ def test_independent_owner_delete_keeps_its_published_lifecycle(world, monkeypat
 def test_published_owner_row_fires_once_as_independent_work_with_its_own_wallet(world, monkeypatch, trigger):  # noqa: F811 - pytest fixture
     world, workers, sent = _assignment_world(world, monkeypatch)
     _, root, pending = world
+    # As the owner's door stored it before v7.6.0: no source, relationship, origin or resource intent.
     published = {'id': 'owner-legacy', 'name': 'Nightly check', 'enabled': True, 'timezone': '',
                  'trigger': ({'type': 'once', 'run_at': PAST} if trigger == 'once'
                              else {'type': 'cron', 'expr': '0 3 * * *'}),
-                 'task': {'type': 'task', 'text': 'check', 'metadata': {'resource_intent': {'kind': 'system_repo'}}},
+                 'task': {'type': 'task', 'text': 'check'},
                  **({'next_run_at': PAST} if trigger == 'cron' else {})}
     schedules._write_scheduled_tasks({'tasks': [published]}, root)
     stop(root)  # an unrelated Stop elsewhere never touches an owner schedule
@@ -245,6 +246,7 @@ def test_published_owner_row_fires_once_as_independent_work_with_its_own_wallet(
     current = row(root, 'owner-legacy')
     assert not current.get('followup_hold') and not current.get('followup_wait')
     [task] = pending
+    assert task['metadata']['resource_intent'] == {'kind': 'system_repo', 'recovered_from': 'owner_door'}
     receipt = load_task_result(root, task['id'])['schedule_admission']
     assert receipt['token'] == task['metadata']['schedule_occurrence']['token']
     assert _claim_worker_launch(queue, task, _worker(sent)) and len(sent) == 1

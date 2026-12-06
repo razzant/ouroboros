@@ -282,6 +282,39 @@ def test_directory_link_delta_compares_only_copyable_times(tmp_path, monkeypatch
     assert ("mtime_ns" in change["after"]) is link_times_supported
 
 
+@pytest.mark.parametrize("where", ["entry", "area"])
+def test_a_junction_a_reviewer_made_is_a_link_whose_target_is_never_read(tmp_path, monkeypatch, where):
+    """Windows lists a junction as a folder, and ``os.walk`` enters it. A writable copy's delta records one the reviewer
+    made by its own lstat, a link to its target, never listed, beside the reviewer's ordinary file; a copy replaced
+    by one is refused as a copy replaced by a symlink is, its target unread."""
+    from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
+
+    folder, data, outside = tmp_path / "plain", tmp_path / "data", tmp_path / "outside"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "sub" / "kept.txt").write_bytes(b"as reviewed\n")
+    (outside / "nested").mkdir(parents=True)
+    (outside / "nested" / "marker.log").write_bytes(b"not the reviewer's\n")
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", directory_source(folder, data)))
+    if where == "area":
+        shutil.rmtree(area)
+        link = area
+    else:
+        (area / "sub" / "report.txt").write_bytes(b"checked\n")
+        link = area / "sub" / "linked"
+    _Junctions(monkeypatch).make(outside, link)
+    target, listed = os.readlink(link), _listed(monkeypatch)
+    evidence = rc.capture_seat_evidence(data, "task", "op-1")
+    assert _through(listed, link) == [], "its target was listed"
+    if where == "area":
+        assert evidence == {"status": "capture_failed", "area": str(area),
+                            "error": "checking area was replaced by a symlink; target was not read"}
+        return
+    assert (evidence["status"], evidence["gaps"], evidence["changed"]) == ("retained", [], ["sub/linked", "sub/report.txt"])
+    assert [f["path"] for f in evidence["files"]] == ["sub/report.txt"]
+    after = evidence["entries"]["sub/linked"]["after"]
+    assert (after["kind"], after["target"]) == ("symlink", target)
+
+
 def test_a_payload_copy_must_carry_the_reviewed_hash(tmp_path):
     folder = tmp_path / "skill"
     folder.mkdir()

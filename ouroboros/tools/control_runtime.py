@@ -151,6 +151,7 @@ def _restart_receipt_failure(ctx: ToolContext, receipt: dict, text: str) -> str:
         status="blocked" if refused else "unavailable",
         code="LEGACY_BLOCKED" if refused else "LEGACY_UNAVAILABLE", text=text,
         meta={"request_id": receipt["request_id"], "restart_status": receipt["status"],
+              **({"operation_outcome": "unknown"} if not refused else {}),
               **({"refusal": receipt["refusal"]} if receipt.get("refusal") else {})},
     ))
 
@@ -1207,7 +1208,8 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
 
 
 def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: str = "",
-                  owner_words: str = "", scope: str = "work", project_id: str = "", model_as_typed: bool = False) -> str:
+                  owner_words: str = "", scope: str = "work", project_id: str = "", model_as_typed: bool = False,
+                  route_options: object = None, route_scope: str = "work", route: str = "", why: str = "") -> str:
     """LLM-driven model/effort switch (Constitution P5: LLM-first).
 
     Stored in ToolContext, applied on the next LLM call in the loop. ``primary``
@@ -1224,6 +1226,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     """
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.llm import LLMClient
+    from ouroboros.tools.control_route_options import (
+        commit_route_options, run_cited_switch_with_route_options, switch_model_route_options_args_error,
+    )
     available = LLMClient().available_models()
     changes = []
 
@@ -1234,42 +1239,44 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
     from ouroboros.tools.control_models import cited_switch, refuse, tactical_switch_refusal
 
+    if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
+        return refuse(ctx, ro_arg_err)
     if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
         return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
     if (owner_words or scope != "work") and primary:
         return refuse(ctx, "primary return/wait acts on this work; omit owner_words, scope and project_id.")
+    ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
     if owner_words or scope != "work":
-        return cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                            effort=requested_effort, model_as_typed=model_as_typed)
+        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw)
     requested_primary = str(primary or "").strip().lower()
-    route = getattr(ctx, "primary_route", None)
+    route_rec = getattr(ctx, "primary_route", None)
     if requested_primary and (requested_primary not in ("return", "wait") or model):
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "⚠️ primary must be 'return' or 'wait', without model.")))
-    if requested_primary and not (isinstance(route, dict) and route.get("model")):
-        return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
-            "⚠️ This turn has no recorded primary route to return to.")))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ primary must be 'return' or 'wait', without model.")))
+    if requested_primary and not (isinstance(route_rec, dict) and route_rec.get("model")):
+        return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("⚠️ This turn has no recorded primary route to return to.")))
 
     from ouroboros import route_choice
+    ro_note = ""
     if requested_primary:
         from ouroboros.owner_model import primary_action, primary_target
         t_model, t_local, t_role = primary_target(ctx)
         if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
             return refuse(ctx, refusal)
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
         changes.append(primary_action(ctx, requested_primary))
         ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label
-
         # Main's or Light's local route as `resolve_model` prints it (`X (local)`) names that role's own lane: an
         # empty Light on the local runtime shares Main's id, so only the label tells the two apart. A bare id is
         # read as before.
-        printed = {local_lane_label(*route): route for route in map(route_choice.following_route, ("light", "main"))
-                   if route[1]}
+        printed = {local_lane_label(*rt): rt for rt in map(route_choice.following_route, ("light", "main")) if rt[1]}
         if model not in available and model not in printed:
             offered = [*available, *(label for label in printed if label not in available)]  # every name it takes
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(offered)}")))
-
         use_local = False
         if model in printed:
             model, use_local = printed[model]
@@ -1281,20 +1288,27 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             from ouroboros.config import get_fallback_models
             if model in get_fallback_models() and runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1"):
                 use_local = True
-
         if refusal := tactical_switch_refusal(ctx, model, use_local):
             return refuse(ctx, refusal)
-        ctx.active_model_override = model
-        ctx.active_use_local_override = use_local
+        # Commit fallible route_options BEFORE mutating model/effort so a refused write never half-applies.
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=model, target_local=use_local, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
+        ctx.active_model_override, ctx.active_use_local_override = model, use_local
         ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
         ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
         from ouroboros.provider_models import claudexor_engine
-        judged = str(route.get("role") or "") if isinstance(route, dict) else ""
-        ctx._switch_role = judged if judged and not use_local and claudexor_engine(model) else None
-        changes.append(f"model={model}{' (local)' if use_local else ''}")
+        judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
+        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        changes.append(f"model={local_lane_label(model, use_local)}")
+    elif route_options is not None:
+        ro_note, ro_err = commit_route_options(ctx, **ro_kw)
+        if ro_err:
+            return refuse(ctx, ro_err)
 
     effort_note = ""
     if requested_effort:
@@ -1302,16 +1316,15 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         if applied:
             ctx.active_effort_override = applied
             changes.append(f"effort={applied}")
-
     if not changes:
-        if effort_note:
-            return effort_note
-        return (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
-                "or primary='return'/'wait' to go back to this turn's primary route.")
-
+        if ro_note:
+            return f"{effort_note}\n{ro_note}".strip() if effort_note else ro_note
+        return effort_note or (f"Current available models: {', '.join(available)}. Pass model and/or effort to switch, "
+                               "or primary='return'/'wait' to go back to this turn's primary route.")
     if (requested_primary or model) and ctx.active_model_override != getattr(ctx, "active_model", None):
         ctx._pending_handover_reason = "mind_switch"
-    return f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")
+    summary = f"OK: switching to {', '.join(changes)} on next round." + (f" {effort_note}" if effort_note else "")
+    return f"{summary}\n{ro_note}" if ro_note else summary
 
 
 def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:

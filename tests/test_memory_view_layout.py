@@ -927,11 +927,12 @@ def test_resident_memory_keeps_its_breakpoint_where_another_work_agrees_with_it(
     """A new work's first request reads another work's start as far as a breakpoint both ended on the same bytes
     (#3231). B's head (identity, the catalogue, the maps) holds nothing of my story, so works whose stories were cut
     differently still agree on it; the story after it is one text only while no work had it narrowed for its window.
-    So B goes as its head and its story, and its one breakpoint ends the story while that is whole and the head once
-    it was narrowed: another work usually repeats the head and seldom a narrowed story. Nothing is added: four
-    breakpoints, A' and C keep theirs, the texts are B's."""
+    So B goes as its head and its story, and a narrowed story waits until C's own opening, my overview and the global
+    index, has gone: every work repeats that too. The one shared breakpoint ends a whole story; for a narrowed one it
+    ends the head on the first request and the opening on later ones, when the history's breakpoint already holds it.
+    Nothing is added: four breakpoints, A' and C keep theirs, the texts are B's and C's."""
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_messages import SHARED_HEAD_KEY
+    from ouroboros.llm_messages import COMMON_HEAD_KEY, SHARED_HEAD_KEY
     from tests.test_review_prompt_caching import _deep_markers
 
     messages, cap = _story_start(tmp_path, monkeypatch, window, workspace_root=str(foreign_tree(tmp_path / "project")))
@@ -941,30 +942,37 @@ def test_resident_memory_keeps_its_breakpoint_where_another_work_agrees_with_it(
     head, story = b["text"][:declared["chars"]], b["text"][declared["chars"]:]
     assert declared["story_whole"] is whole and (_STORY_PAGE in story) is whole  # whole: the page's every word is in it
     assert head.endswith("\n\n") and story.startswith("## My story\n") and "## My story" not in head
-    system, payload = _anthropic_system(monkeypatch, provider, messages)
-    assert [block["text"] for block in system] == [a["text"], head, story, c["text"]]
-    assert ["cache_control" in block for block in system] == [True, not whole, whole, True]
-    assert len(LLMClient._payload_cache_breakpoints(payload)) == len(_deep_markers(payload)) == 4
-    leaked = SHARED_HEAD_KEY in json.dumps(payload)  # a bare bool: a failure must not draw the whole payload
-    assert not leaked, "the declaration is the host's own"
-    assert messages == canonical
+    at = c[COMMON_HEAD_KEY]["chars"]
+    opening, rest = c["text"][:at], c["text"][at:]
+    assert opening.startswith("## Shared understanding\n") and "\n\n## Knowledge base\n" in opening
+    assert opening.endswith("\n\n")
+    assert "## This room" not in opening and rest.startswith("## ")
+    for later in (False, True):
+        if later:
+            messages += [{"role": "assistant", "content": "Read."}, {"role": "user", "content": "Go on."}]
+            canonical = copy.deepcopy(messages)
+        system, payload = _anthropic_system(monkeypatch, provider, messages)
+        assert [block["text"] for block in system] == (
+            [a["text"], head, story, c["text"]] if whole else [a["text"], head, opening, story, rest])
+        assert ["cache_control" in block for block in system] == (
+            [True, False, True, True] if whole else [True, not later, later, False, True])
+        assert len(LLMClient._payload_cache_breakpoints(payload)) == len(_deep_markers(payload)) == 4
+        leaked = any(key in json.dumps(payload) for key in (SHARED_HEAD_KEY, COMMON_HEAD_KEY))  # a bare bool
+        assert not leaked, "the declarations are the host's own"
+        assert messages == canonical
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openrouter"])
-@pytest.mark.parametrize("case", ["handbook", "unsealed", "child"])
+@pytest.mark.parametrize("case", ["handbook", "child"])
 def test_resident_memory_stays_one_block_where_the_allocator_does_not_act(tmp_path, monkeypatch, provider, case):
-    """The other direction: the full handbook's own block leaves no spare breakpoint, an unsealed prompt buys no
-    write, and a declared child's B holds no story to cut. Each is sent block for block as it was built."""
+    """The other direction: the full handbook's own block leaves no spare breakpoint, and a declared child's B holds
+    no story to cut. Each is sent block for block as it was built."""
     from ouroboros.llm_messages import SHARED_HEAD_KEY
 
     child = {"delegation_role": "subagent", "parent_task_id": "bound", "root_task_id": "bound",
              "task_contract": {"input_sources": "declared"}, "configured_subagent": {"route": {"kind": "api_model"}}}
-    window, mode, task = {"handbook": (1_000_000, "max", REQUIRED), "child": (160_000, "low", child),
-                          "unsealed": (160_000, "low", {"workspace_root": str(foreign_tree(tmp_path / "project"))})}[case]
+    window, mode, task = {"handbook": (1_000_000, "max", REQUIRED), "child": (160_000, "low", child)}[case]
     messages, _cap = _story_start(tmp_path, monkeypatch, window, mode, **task)
-    if case == "unsealed":
-        for message in messages:
-            message.pop("cache_control", None)
     content = messages[0]["content"]
     assert sum(SHARED_HEAD_KEY in block for block in content) == (case != "child")
     assert any(block["text"].startswith("## DEVELOPMENT.md\n") for block in content) == (case == "handbook")

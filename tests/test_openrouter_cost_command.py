@@ -3,7 +3,6 @@ import json
 import os
 import queue
 import subprocess
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -14,6 +13,7 @@ import pytest
 from ouroboros import openrouter_cost as cost, usage_accounting as usage, usage_store
 from ouroboros.task_results import load_task_result, write_task_result
 from scripts import reconcile_openrouter_cost as command
+from tests._shared import suite_python
 from tests._store_shared import release_store_handles
 
 TARGET = {"provider": "openrouter", "base_url": "https://router.example/api/v1", "api_key": "test-original-key"}
@@ -538,7 +538,7 @@ def test_standalone_cli_observes_selected_data_root_custody(env, snapshot):
     write_queue_document(configured / "state" / "queue_snapshot.json", {
         "ts": utc_now_iso(), "running": [{"id": "child"}] if applicable else [], "pending": []})
     child_env["OUROBOROS_DATA_DIR"] = str(configured)
-    process = subprocess.run([sys.executable, str(command.REPO_ROOT / "scripts" / "reconcile_openrouter_cost.py"),
+    process = subprocess.run([suite_python(), str(command.REPO_ROOT / "scripts" / "reconcile_openrouter_cost.py"),
         "--data-root", str(selected), "--attempt-id", row["attempt_id"], "--apply"],
         cwd=command.REPO_ROOT, env=child_env, capture_output=True, text=True, timeout=60)
     assert process.stdout.strip(), process.stderr

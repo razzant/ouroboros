@@ -118,8 +118,10 @@ def _collect_log_analysis_checks(env: Any, checks: List[str]) -> None:
         for ev in _iter_recent_jsonl(events_path):
             evt_type = str(ev.get("type") or "")
             model = str(ev.get("model") or "unknown")
+            resp_prov = str(ev.get("response_provider") or "").strip()
+            err_label = f"{model} via {resp_prov}" if resp_prov else model
             if evt_type in {"llm_api_error", "review_model_error", "provider_incomplete_response"}:
-                llm_error_models[model] += 1
+                llm_error_models[err_label] += 1
             elif evt_type == "local_context_overflow":
                 local_overflow_models[model] += 1
             elif evt_type == "remote_context_overflow":

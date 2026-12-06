@@ -176,23 +176,24 @@ def test_facts_row_failure_is_contained(tmp_path, monkeypatch, caplog):
 
 
 def test_consolidation_route_uses_configured_light_model_when_openrouter_present(monkeypatch):
-    from ouroboros.consolidator import _consolidation_route
+    from ouroboros.consolidator import _light_dispatch_binding
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     # Unprefixed provider/model ids use OpenRouter, so this Light model is
     # credentialed by the key above and MUST be kept verbatim. An ``openai::``
     # id would select the direct OpenAI transport instead — uncredentialed here
     # (no OPENAI_API_KEY) — and the documented provider-independence fallback in
-    # resolve_credentialed_model() would then rewrite it to the first credentialed
+    # credentialed_slot() would then replace it with the first credentialed
     # slot, making the assertion depend on ambient OUROBOROS_MODEL* env leaked by
     # earlier tests in the same worker (the chronic v6.64.2..v6.65.4 CI red).
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/gpt-5.5-mini")
 
-    assert _consolidation_route() == ("openai/gpt-5.5-mini", False)
+    binding = _light_dispatch_binding()
+    assert (binding["model"], binding["use_local"]) == ("openai/gpt-5.5-mini", False)
 
 
 def test_consolidation_route_accepts_openai_compatible_when_legacy_base_url_is_present(monkeypatch):
-    from ouroboros.consolidator import _consolidation_route
+    from ouroboros.consolidator import _light_dispatch_binding
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
@@ -204,7 +205,8 @@ def test_consolidation_route_accepts_openai_compatible_when_legacy_base_url_is_p
     monkeypatch.setenv("OUROBOROS_MODEL", "anthropic/claude-opus-4.6")
     monkeypatch.setenv("OUROBOROS_MODEL_HEAVY", "anthropic/claude-opus-4.6")
 
-    assert _consolidation_route() == ("openai-compatible::custom-model", False)
+    binding = _light_dispatch_binding()
+    assert (binding["model"], binding["use_local"]) == ("openai-compatible::custom-model", False)
 
 
 def test_build_trace_summary_shows_structured_failure_facts():

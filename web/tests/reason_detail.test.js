@@ -303,7 +303,7 @@ test('a stored rationale never reaches the row, however it is written', () => {
 // reason_code whenever a delegated run was unreconciled at the terminal; new rows
 // keep their own cause. The debt heals from the WRITE side while the stored code may
 // not be rewritten, so the host renderer selects on the row's own debt list
-// (project_dialogue._custody_debt_reason); these cases mirror
+// (project_dialogue._completion_verdict); these cases mirror
 // tests/test_terminal_truth_projection_p5.py so the card and the plain rows
 // name the same cause on the same record.
 
@@ -338,7 +338,7 @@ test('a real debt beside a real execution cause is one card line', () => {
 // (agent_task_pipeline._custody_debt_event_fields), so the card reads the SAME
 // list the durable row holds and the stamped code is never a second source. A
 // record that carries no readable list therefore states nothing about the debt,
-// exactly as project_dialogue._custody_debt_reason reads the same record.
+// exactly as project_dialogue._completion_verdict reads the same record.
 
 test('a live event carrying an open debt list names the debt through the list', () => {
     assert.equal(taskReasonDetail({

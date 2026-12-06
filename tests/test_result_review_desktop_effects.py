@@ -68,7 +68,8 @@ def invoke(ctx, skill, short, handler, args, *, warning="", allowed=True, fit=No
 
     descriptor = {"name": name, "skill": skill, "handler": bound, "wants_ctx": False, "timeout_sec": 20,
                   "extension_generation": "fixture-generation"}
-    registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), execute_result=lambda fn, call_args: (
+    registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), get_schema_by_name=lambda _name: None,
+                               execute_result=lambda fn, call_args: (
         extension_dispatch._dispatch_extension_tool_result(ctx, fn, descriptor, call_args)))
     call = {"id": f"call-{next(CALL_IDS)}", "function": {"name": name, "arguments": json.dumps(args)}}
     with mock.patch("ouroboros.safety.check_safety", lambda *_a, **_kw: (allowed, warning)):

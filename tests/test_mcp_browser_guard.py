@@ -624,6 +624,7 @@ def _packed_checkpoint(data, task_id, raw):
     pack, sidecar = evidence_packs.write_pack(data, task_id, 1, [{
         "sha256": ref["sha256"], "size": len(raw), "kind": evidence_packs.CHECKPOINT, "path": ref["path"],
         "source": loose}])
+    evidence_packs.ensure_index(data)  # the pass's one rebuild, before its writer (``index_upsert``)
     evidence_packs.index_upsert(data, pack, sidecar)
     loose.unlink()
     return loose, pack

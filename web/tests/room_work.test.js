@@ -10,6 +10,7 @@ import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { createTaskEpisodes } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
 
@@ -1500,6 +1501,40 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, expected);
         assert.equal(list.children[0].querySelector('.rw-focus').hidden, !expected);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('a settled row of a work named by its closing sentence says the longer line once, as its name; another name keeps its line', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.';
+    const cut = 'Проверил оба формата, в т.';
+    for (const [name, shown, focus] of [[cut, line, ''], ['Проверил оба формата', 'Проверил оба формата', line]]) {
+        const { prior, mount } = installDom();
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount), header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge', node('app-page-actions', header));
+            const messages = node('chat-messages', page);
+            const record = { root: node('chat-live-card', messages), groupId: 't-run', phase: 'working', isSubagent: false,
+                suggestedName: '', titleEl: { textContent: '' } };
+            const records = new Map([['t-run', record]]);
+            const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+            let works = [running('t-run')];
+            shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+                reading: { cancel() {}, scroll() {} }, works: () => workState(works), liveCardRecords: records,
+                pendingSubmissions: new Map() });
+            titleRow.children.find(el => el.classList.contains('rw-trigger')).click();
+            const list = header.children.find(el => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+            // The ending lands as chat.js lands it: the name, then its closing sentence and episode facts.
+            episodes.rename(record, name);
+            Object.assign(record, { finished: true, phase: 'done', wakeSummary: cut, wakeLine: line });
+            episodes.note(record, { suggested_name: name, wake_summary: cut, wake_line: line });
+            works = [];
+            shade.update();
+            assert.equal(list.children[0].querySelector('.rw-name').textContent, shown);
+            assert.equal(list.children[0].querySelector('.rw-focus').textContent, focus);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
 });
 
 test('Back to reading and bookmark serialization keep a straddling top card when a temporary neighbour below it disappears', async () => {

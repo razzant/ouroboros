@@ -80,6 +80,12 @@ test('the card offers Continue only as the server says, and otherwise points to 
         { kind: 'offer', cause: 'owner_restart' });
     assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, refusal: 'stopped_by_owner' } }),
         { kind: 'none' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: true, cause: 'subscription_window_exhausted' } }),
+        { kind: 'offer', cause: 'subscription_window_exhausted' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, cause: 'resource_refusal_no_resend',
+        refusal: 'resource_refusal_continue_unconfirmed' } }), { kind: 'none' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered',
+        refusal: 'final_answer_delivered' } }), { kind: 'none' });
     assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, successor_task_id: 's-1' } }),
         { kind: 'successor', successorId: 's-1' });
     assert.deepEqual(continueOfferView({}), { kind: 'none' });

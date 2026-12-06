@@ -713,7 +713,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
     assert "saved/first.txt" not in json.dumps(outcome) and "Second answer" not in json.dumps(outcome)
     if debt == "same-answer":
         path.write_text("{", encoding="utf-8")
-        assert outcomes()["terminal_delivery"] == {"state": "unknown"}
+        assert outcomes()["terminal_delivery"] == {"state": "unknown", "registry": "unreadable"}
         path.write_text(json.dumps(_registry_document({}, [], {})), encoding="utf-8")
         assert outcomes()["outcome_phase"] == "done"
 

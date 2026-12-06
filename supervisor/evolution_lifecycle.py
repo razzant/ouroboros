@@ -154,7 +154,7 @@ def enqueue_evolution_task_if_needed() -> None:
     q._deliver_pending_owner_report()
     if q.PENDING or q.project_running():
         return
-    from supervisor.state import StateUnavailable, control_is, update_state
+    from supervisor.state import control_is
 
     st = q.load_state()
     # Autonomy needs KNOWN current controls (#1307): an unknown flag is not "enabled".
@@ -179,6 +179,8 @@ def enqueue_evolution_task_if_needed() -> None:
     if active_tx and (
         str(active_tx.get("commit_sha") or "").strip()
         or str(active_tx.get("dispatch_status") or "") == "reaping"
+        # Out of the queue, still decided: no second task yet. A refusal proved it has no row: nothing else decides it.
+        or (not active_tx.get("admission_refused") and q.taken_out(str(active_tx.get("task_id") or "")))
     ):
         return
 
@@ -231,7 +233,16 @@ def enqueue_evolution_task_if_needed() -> None:
             row["metadata"]["evolution_transaction"] = refreshed
         return bool(refreshed)
 
-    admitted = q.enqueue_with_admission_receipt(task, prepare_admission=prepare_admission)
+    admitted = q.enqueue_with_admission_receipt(  # a row it kept, unread too, is marked; a durable one is already saved
+        task, prepare_admission=prepare_admission, mark="evolution_task_enqueued")
+    if isinstance(admitted, dict) and admitted.get("_admission_uncertain"):
+        # Neither admitted nor refused: no cycle is counted and nothing retries it; its transaction keeps this task id,
+        # and the row its admission kept holds the next pass (``q.PENDING`` above) until it runs once its own receipt
+        # reads accepted (``q.release_read_receipts`` counts it then), or a restart holds it; out of the queue while a
+        # Stop or its withdrawal still decides it, it holds the pass all the same (``q.taken_out``).
+        log.warning("evolution cycle %s: admission unconfirmed (%s); its transaction keeps this task id",
+                    tid, admitted["_admission_uncertain"])
+        return
     if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
         # Preserve positive no-handoff evidence, never infer it from an idle queue.
         if admitted.get("_admission_never_admitted") is True:
@@ -251,6 +262,14 @@ def enqueue_evolution_task_if_needed() -> None:
                                  details=f"{reason}{': ' + detail if detail else ''}"),
             role="system", system_type="evolution_notice")
         return
+    record_evolution_cycle(cycle, tid)
+
+
+def record_evolution_cycle(cycle: int, tid: str) -> None:
+    """Count an admitted cycle once its receipt is confirmed: here after its admission, or once its own receipt read
+    back unknown later reads accepted (``queue.release_read_receipts``, its transaction's cycle). Unknown counts no
+    cycle."""
+    from supervisor.state import StateUnavailable, update_state
 
     def _record_cycle(live: Dict[str, Any]) -> None:
         live["evolution_cycle"] = cycle

@@ -771,7 +771,7 @@ def test_my_humans_reactivation_of_a_links_place_returns_only_what_that_link_is_
     monkeypatch.setattr(peer_replies, "_resume_quietly",
                         lambda root, owed, sending: (started.append((owed, list(sending))), done.set()))
     switch = {"now": "off"}
-    monkeypatch.setattr("ouroboros.place_projection.switch_state", lambda root: switch["now"])
+    monkeypatch.setattr("ouroboros.place_projection.linked_speech_switch_state", lambda root: switch["now"])
     peer_replies.resume_returned(tmp_path, link_id="link-0001-test")
     assert done.wait(5) and started == [([("link-0001-test", "turn-1")], [])] and asked == ["link-0001-test"]
     done.clear()

@@ -92,6 +92,7 @@ def _pack(root, task_id, raw):
 
     _task(root, task_id, blobs=1, payloads=[raw], handle=raw)
     pack_path, sidecar = packs.write_pack(root, task_id, 1, packs.loose_members(root, task_id))
+    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(root, pack_path, sidecar)
     digest = hashlib.sha256(raw).hexdigest()
     (root / "observability/blobs" / f"{digest}.json.gz").unlink()

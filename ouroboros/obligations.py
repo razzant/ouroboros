@@ -35,21 +35,16 @@ _FACT_COLUMNS = ("task_id", "headless_child_drive_root", "child_drive_root", "dr
 
 
 def task_written(txn, task_id, columns=None, *, current=None, document=None):
-    """Publish duty inputs in the task writer's transaction. The terminal-write counter moves on
-    closing/closed writes, never on a live task's writes, and stamps the row's ``terminal_seq`` with
-    its new value, so a pass keyed on the counter reads only the rows written since (``task_store``).
+    """Publish duty inputs in the task writer's transaction, its terminal write among them (``terminal_written``).
     ``current`` and ``document`` are the store's pristine and new documents when ``Txn.store_task``
     holds both: the retirement half reads an unfinished work's write for the saved state it moved past."""
     from ouroboros.store_hot_facts import note_written
-    from ouroboros.task_status import SETTLED_STATUSES
     note_written(columns)  # a control fact's writer moves the dispatcher's kept C2 admissions (dispatch_choice)
     if columns is None:
         row = txn.conn.execute("SELECT status, write_seq, updated_at, plan_collection_pending, drive_retention_at "
                                "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         columns = dict(row) if row is not None else {}
-    if columns.get("status") in SETTLED_STATUSES:
-        txn.set_meta(store.TERMINAL_WRITES, count := int(txn.meta(store.TERMINAL_WRITES) or 0) + 1)
-        txn.conn.execute("UPDATE tasks SET terminal_seq=? WHERE task_id=?", (count, task_id))
+    terminal_written(txn, task_id, columns.get("status"))
     if columns and txn.conn.execute("SELECT 1 FROM obligations WHERE set_name=? AND id=? "
                         "AND json_type(facts, '$.signature')='null'",
                         (REST_SET, "cost_projection:" + task_id)).fetchone():
@@ -59,6 +54,17 @@ def task_written(txn, task_id, columns=None, *, current=None, document=None):
     plan_written(txn, task_id, columns)
     from ouroboros.maintenance_retirement import task_written as retirement_written
     retirement_written(txn, task_id, columns, current=current, document=document)
+
+
+def terminal_written(txn, task_id, status):
+    """The terminal-write counter moves on a closing or closed row's write (STATUS settled), never on a live
+    task's, and stamps the row's ``terminal_seq`` with its new value, so a pass keyed on the counter reads only
+    the rows written since (``task_store.terminal_writes_since``). A task's write (``task_written``) is one; a
+    closed row's review flag cleared in place (``task_store.reclassify_review_collection``) is another."""
+    from ouroboros.task_status import SETTLED_STATUSES
+    if status in SETTLED_STATUSES:
+        txn.set_meta(store.TERMINAL_WRITES, count := int(txn.meta(store.TERMINAL_WRITES) or 0) + 1)
+        txn.conn.execute("UPDATE tasks SET terminal_seq=? WHERE task_id=?", (count, task_id))
 
 
 def review_collection_pending(row: dict) -> bool:

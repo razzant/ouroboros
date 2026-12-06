@@ -259,6 +259,114 @@ def _active_cap_state(root: str, parent: Any, pending: list, running: dict,
     return blocked, ""
 
 
+def _validated_event_executor_ref(evt: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
+    """Validate any carried executor_ref; a malformed or conflicting carrier refuses admission."""
+    from ouroboros.workspace_executor_paths import extract_event_executor_ref
+
+    try:
+        return extract_event_executor_ref(evt), ""
+    except ValueError as exc:
+        return {}, f"Subagent rejected: invalid executor_ref: {exc}"
+
+
+def _admit_event_executor_ref(
+    evt: Dict[str, Any], ctx: Any, reject: Any, meta: Dict[str, Any],
+) -> tuple[Dict[str, Any], bool]:
+    """Validate event executor_ref before provisioning; reject never-admitted when malformed."""
+    executor_ref, exec_err = _validated_event_executor_ref(evt)
+    if not exec_err:
+        return executor_ref, True
+    reject(ctx, **meta, detail=exec_err, reason_code="invalid_executor_ref",
+           extra_fields={"admission_outcome": "never_admitted"})
+    return {}, False
+
+
+def _resolve_admitted_subagent_constraint(
+    ctx: Any, handle_out: Optional[Dict[str, Any]] = None, *, evt: Dict[str, Any], tid: str,
+    requested_constraint: Any, workspace_root: str, workspace_mode: str, parent_id: Any,
+    executor_ref: Dict[str, Any],
+) -> tuple:
+    """Guard Docker executor acting-surface coverage before and after constraint provisioning."""
+    from ouroboros.tool_capabilities import LOCAL_READONLY_SUBAGENT_MODE
+    from ouroboros.workspace_executor_paths import docker_acting_target_refusal, normalize_executor_ref
+
+    readonly = {"mode": LOCAL_READONLY_SUBAGENT_MODE, "allow_enable": False, "allow_review": False}
+    executor = normalize_executor_ref(executor_ref) if executor_ref else None
+    if executor is not None and isinstance(requested_constraint, dict) and requested_constraint.get("mode") == ACTING_SUBAGENT_MODE:
+        surface = str(requested_constraint.get("surface") or "").strip().lower()
+        target = (str(requested_constraint.get("write_root") or workspace_root or "").strip()
+                  if surface == "external_workspace" else "")
+        if refusal := docker_acting_target_refusal(executor, surface=surface, write_root=target):
+            return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
+    constraint, resolved_ws, resolved_mode, reject_detail = _resolve_subagent_constraint(
+        ctx, tid=tid, requested_constraint=requested_constraint, workspace_root=workspace_root,
+        workspace_mode=workspace_mode, base_sha=str(evt.get("base_sha") or ""),
+        parent_task_id=str(parent_id or ""), handle_out=handle_out)
+    if not reject_detail and executor is not None and isinstance(constraint, dict) and constraint.get("mode") == ACTING_SUBAGENT_MODE:
+        if refusal := docker_acting_target_refusal(
+            executor, surface=str(constraint.get("surface") or ""),
+            write_root=str(constraint.get("write_root") or resolved_ws or ""),
+        ):
+            _cleanup_rejected_worktree(tid, {"task_constraint": constraint})
+            return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
+    return constraint, resolved_ws, resolved_mode, reject_detail
+
+
+def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
+                            parent_id: Any) -> tuple[str, Optional[dict], Optional[tuple[str, str]], list]:
+    """The room a requested child is admitted to with its basis, or the typed refusal ``(reason, detail)``, and
+    the lineage rechecked at queue admission (``enqueue_task``'s ``_prepared_lineage``).
+
+    Its producer prepared drive and inputs for the room its parent is in now: the room a binding of its lineage
+    names, else the scope the parent runs in (``_child_project``). Any other room, or none where the parent has
+    one, refuses it: a move since, an older producer or a request naming another. Once the parent left RUNNING its
+    record, read strictly, names its room by a positive id (its own or its basis's) or, attested by its host
+    (``host_unscoped``), none; a record that only lacks one proves no scope. A parent's basis is the child's only
+    for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
+    for new work, and an absence it recorded gives way to the room a binding of this lineage names now (the
+    parent's lease stays). The lineage is the parent's own: its retry ids, parent and root from its running row or
+    stored record. Without a record only the parent id is known; an event's suggested root establishes no room."""
+    from ouroboros.project_admission import ProjectAdmissionError, host_unscoped, lineage_project
+    from ouroboros.projects_registry import project_admission_view, validate_project_admission
+    from ouroboros.task_results import load_task_result
+
+    def gated(read: Any, *args: Any, **kwargs: Any) -> Any:  # a store read; on a preparation lane, through its gate
+        call = functools.partial(read, ctx.DRIVE_ROOT, *args, **kwargs)
+        return call() if preparation is None else preparation.store_gate(call)
+
+    project_id = str(evt.get("project_id") or "").strip()
+    parent = (getattr(ctx, "RUNNING", {}).get(str(parent_id)) or {}).get("task") or {}
+    lineage = [parent_id] if parent_id else []
+    try:
+        facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
+        meta = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
+        own = [facts.get(key) if facts.get(key) not in (None, "") else meta.get(key) for key in (
+            "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id")]  # as its worker reads them
+        if facts:
+            lineage = [parent_id, *own[:3], own[3] or parent_id]
+        bound = gated(lineage_project, lineage)
+        basis = facts.get("_project_admission") if isinstance(facts.get("_project_admission"), dict) else {}
+        # The parent's room now, as its producer read it: a binding of its lineage, else its own assigned one.
+        current = bound or str(facts.get("project_id") or basis.get("project_id") or "").strip()
+        if (current or parent or host_unscoped(facts)) and current != project_id:
+            raise ProjectAdmissionError("project_routing_fence_changed", "The Project of this work changed while the "
+                                        "subagent was prepared; scheduling it again prepares it for the current one.")
+        if not project_id:
+            return "", None, None, lineage
+        inherited = facts.get("_project_admission")  # a running row's, else the record a finished parent left
+        if "_project_admission" in facts:
+            validate_project_admission(inherited)
+        if (isinstance(inherited, dict) and inherited.get("project_id") == project_id
+                and not inherited.get("legacy_basis") and not (inherited["project"] is None and bound == project_id)):
+            return project_id, dict(inherited), None, lineage
+        return project_id, project_admission_view(ctx.DRIVE_ROOT, project_id, allow_unregistered=bound != project_id,
+                                                  frozen=True), None, lineage
+    except (OSError, ValueError, RuntimeError) as exc:
+        reason = exc.reason if isinstance(exc, ProjectAdmissionError) else "project_routing_fence_lookup_failed"
+        words = str(exc) if reason == "project_routing_fence_changed" else f"Project state could not be checked: {exc}"
+        return project_id, None, (reason, f"Task not scheduled: {words}"), lineage
+
+
 def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None) -> None:
     """Admit one ``schedule_subagent`` request (the dispatcher's two-argument entry).
 
@@ -355,45 +463,30 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     ]
     workspace_root = str(evt.get("workspace_root") or "").strip()
     workspace_mode = str(evt.get("workspace_mode") or "").strip()
-    project_id = str(evt.get("project_id") or "").strip()
-    project_basis = None
-    if project_id:
-        from ouroboros.projects_registry import project_admission_view, project_binding_for_task, validate_project_admission
-
-        try:
-            parent = (getattr(ctx, "RUNNING", {}).get(str(parent_id)) or {}).get("task") or {}
-            inherited_basis = parent.get("_project_admission")
-            if "_project_admission" in parent:
-                validate_project_admission(inherited_basis)
-            binding = project_binding_for_task(ctx.DRIVE_ROOT, root_task_id, strict=True) or {}
-            project_basis = (dict(inherited_basis) if isinstance(inherited_basis, dict)
-                             and inherited_basis.get("project_id") == project_id else
-                             project_admission_view(ctx.DRIVE_ROOT, project_id,
-                                                    allow_unregistered=binding.get("project_id") != project_id,
-                                                    frozen=True))
-        except (OSError, ValueError, RuntimeError) as exc:
-            reject(
-                ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
-                parent_id=parent_id, root_task_id=root_task_id, role=role,
-                result_fields={"project_id": project_id, "child_drive_root": child_drive_root,
-                               "configured_subagent": configured_subagent,
-                               "parent_cognitive_route": parent_cognitive_route},
-                detail=f"Task not scheduled: Project state could not be checked: {exc}",
-                reason_code=getattr(exc, "reason", "project_routing_fence_lookup_failed"),
-                extra_fields={"admission_outcome": "never_admitted"})
-            return
+    project_id, project_basis, project_refusal, lineage = _admitted_child_project(
+        evt, ctx, preparation, parent_id)
+    if project_refusal:
+        reject(
+            ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
+            parent_id=parent_id, root_task_id=root_task_id, role=role,
+            result_fields={"project_id": project_id, "child_drive_root": child_drive_root,
+                           "configured_subagent": configured_subagent,
+                           "parent_cognitive_route": parent_cognitive_route},
+            detail=project_refusal[1], reason_code=project_refusal[0],
+            extra_fields={"admission_outcome": "never_admitted"})
+        return
+    executor_ref, exec_ok = _admit_event_executor_ref(evt, ctx, reject, {
+        "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role, "parent_id": parent_id,
+        "root_task_id": root_task_id, "role": role, "result_fields": {
+            "child_drive_root": child_drive_root, "configured_subagent": configured_subagent,
+            "parent_cognitive_route": parent_cognitive_route}})
+    if not exec_ok:
+        return
     acting_reject_detail = ""
     if delegation_role == "subagent":
-        requested_constraint = task_constraint
-
-        def resolve(handle_out: Optional[Dict[str, Any]] = None) -> tuple:
-            return _resolve_subagent_constraint(
-                ctx, tid=tid, requested_constraint=requested_constraint, workspace_root=workspace_root,
-                workspace_mode=workspace_mode, base_sha=str(evt.get("base_sha") or ""),
-                parent_task_id=str(parent_id or ""), handle_out=handle_out)
-
-        # The copy runs on the caller's thread: the preparation lane, or (no
-        # generation executor) the historical inline path.
+        resolve = functools.partial(
+            _resolve_admitted_subagent_constraint, ctx, evt=evt, tid=tid, requested_constraint=task_constraint,
+            workspace_root=workspace_root, workspace_mode=workspace_mode, parent_id=parent_id, executor_ref=executor_ref)
         resolved = resolve() if preparation is None else preparation.prepare(resolve)
         if resolved is None:
             return  # a control, a closed generation or lost ownership already settled it
@@ -445,7 +538,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         "context": task_context,
         "workspace_root": workspace_root,
         "workspace_mode": workspace_mode, "project_id": project_id,
-        "parent_workspace": evt.get("parent_workspace"),
+        "parent_workspace": evt.get("parent_workspace"), **({"executor_ref": executor_ref} if executor_ref else {}),
         **({"workspace_copy": workspace_copy} if workspace_copy else {}),
         **{key: evt[key] for key in ("directory_strategy", "scope_paths", "execution_timeout_sec") if key in evt},
         "allowed_resources": allowed_resources,
@@ -652,8 +745,9 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         task_group_id=task_group_id, task_group=task_group, subagent_envelope=subagent_envelope,
         configured_subagent=configured_subagent, parent_cognitive_route=parent_cognitive_route,
         required_capabilities=required_capabilities, project_id=project_id, project_basis=project_basis,
-        parent_budget=parent_budget, count_roots=count_roots, direct_child_count=direct_child_count,
-        reconciliation_inputs=reconciliation_inputs, reject=reject)
+        prepared_lineage=lineage, parent_budget=parent_budget, count_roots=count_roots,
+        direct_child_count=direct_child_count, reconciliation_inputs=reconciliation_inputs, reject=reject,
+        executor_ref=executor_ref)
     step = functools.partial(_admit_scheduled_payload, ctx, preparation, request)
     if preparation is None:
         step()
@@ -714,6 +808,7 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
         "root_cost_ceiling_usd": r.root_cost_ceiling_usd, "task_constraint": r.task_constraint,
         "workspace_root": r.workspace_root, "workspace_mode": r.workspace_mode,
         "parent_workspace": evt.get("parent_workspace"),
+        **({"executor_ref": r.executor_ref} if r.executor_ref else {}),
         **({"workspace_copy": r.workspace_copy} if r.workspace_copy else {}),
         **{key: evt[key] for key in ("directory_strategy", "scope_paths", "execution_timeout_sec") if key in evt},
         "project_id": r.project_id, "allowed_resources": r.allowed_resources,
@@ -739,6 +834,7 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
     ) if delegation_role == "subagent" else r.desc
     if r.project_basis is not None:
         task["_project_admission"] = r.project_basis
+    task["_prepared_lineage"] = [str(i) for i in r.prepared_lineage if i]  # under Q: refuses a move, keeps its room
     direct_child_count = r.direct_child_count
     scheduled_failure_reason = scheduled_failure_detail = ""
     persist_scheduled_failure = False

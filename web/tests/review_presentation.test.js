@@ -1578,3 +1578,197 @@ test('history and live chat intercept owner-bound lifecycle before generic progr
     assert.ok(live.indexOf('attachReviewFromRow(msg') >= 0);
     assert.ok(live.indexOf('attachReviewFromRow(msg') < live.indexOf('if (msg.is_progress)'));
 });
+
+test('saved history after task detail retains the same review record and group verdict', () => {
+    const store = new Map();
+    function show(record_id, revision, counted_answers, aggregate_signal, witnessed = true) {
+        const panel = { record_id, revision, panel_answers: { counted_answers }, aggregate_signal,
+            models_from_receipts: witnessed, reason: aggregate_signal };
+        const [group] = reviewGroupsFromTaskDetail({ task_id: 'completed', status: 'done', review_projection: { panels: [panel] } });
+        const merged = mergeReviewGroup(store, group);
+        const shown = merged.attempts.find(attempt => attempt.id === 'record:' + record_id);
+        return [shown.panel.revision, shown.panel.panel_answers.counted_answers, shown.verdict, merged.verdict, merged.tone];
+    }
+    assert.deepEqual(show('a', 1, 1, 'NOT_PERFORMED'), [1, 1, 'NOT_PERFORMED', 'NOT_PERFORMED', 'warn']);
+    const settled = [2, 2, 'FAIL', 'FAIL', 'error'];
+    assert.deepEqual(show('a', 2, 2, 'FAIL'), settled);
+    assert.deepEqual(show('a', 1, 1, 'NOT_PERFORMED'), settled);
+    assert.deepEqual(show('a', 2, 1, 'NOT_PERFORMED', false), settled);
+    assert.deepEqual(show('b', 1, 1, 'PASS'), [1, 1, 'PASS', 'PASS', 'done']);
+    assert.deepEqual(show('a', 1, 1, 'NOT_PERFORMED'), [2, 2, 'FAIL', 'PASS', 'done']);
+});
+
+test('a delayed live task can improve same-revision model evidence without reopening a pending record', () => {
+    for (const revision of [3, undefined]) {
+        const store = new Map();
+        function show(status, revision, model) {
+            const actors = [{ operation_state: 'in_flight' }, { observed_model: model, parse_status: 'valid' }];
+            const panel = { record_id: 'pending', record_state: 'pending', revision,
+                aggregate_signal: 'NOT_PERFORMED', models_from_receipts: Boolean(model), actors };
+            const [group] = reviewGroupsFromTaskDetail({ task_id: 'task', status, review_projection: { panels: [panel] } });
+            return mergeReviewGroup(store, group);
+        }
+        const done = show('completed', revision, '');
+        for (const model of ['reply-model', '']) {
+            const replay = show('running', revision, model);
+            const [attempt] = replay.attempts;
+            assert.equal(attempt.state, 'terminal');
+            assert.equal(attempt.live, false);
+            assert.equal(attempt.progress, done.attempts[0].progress);
+            assert.equal(attempt.panel.actors[1].observed_model, 'reply-model');
+            assert.equal(replay.state, 'terminal');
+            assert.equal(replay.activeCount, 0);
+        }
+        if (revision !== undefined) {
+            const reopened = show('running', revision + 1, 'later-model');
+            assert.equal(reopened.attempts[0].state, 'running');
+            assert.equal(reopened.state, 'running');
+            assert.equal(reopened.activeCount, 1);
+        }
+    }
+});
+
+test('Earlier reviews without a task status do not invent terminal liveness at the same revision', () => {
+    const store = new Map();
+    const panel = { record_id: 'pending-look', record_state: 'pending', revision: 2,
+        aggregate_signal: 'NOT_PERFORMED', actors: [{ operation_state: 'in_flight' }] };
+    const show = status => reviewGroupsFromTaskDetail({ task_id: 'task', ...(status ? { status } : {}),
+        review_projection: { panels: [panel] } })[0];
+    const history = show('');
+    assert.equal(history.attempts[0].state, 'unknown');
+    assert.doesNotMatch(history.attempts[0].progress, /no verdict/i);
+    mergeReviewGroup(store, show('running'));
+    assert.equal(mergeReviewGroup(store, history).attempts[0].state, 'running');
+    mergeReviewGroup(store, show('completed'));
+    assert.equal(mergeReviewGroup(store, history).attempts[0].state, 'terminal');
+});
+
+test('Earlier reviews advance late seat facts without superseding a known finished task', () => {
+    const store = new Map();
+    const waiting = { operation_state: 'in_flight' };
+    const answer = { operation_state: 'settled', response_status: 'responded', parse_status: 'valid', observed_model: 'late-reply' };
+    function show(revision, actors, status, settled = false) {
+        const panel = { record_id: 'record', revision, actors, record_state: settled ? 'settled' : 'pending',
+            aggregate_signal: settled ? 'PASS' : 'NOT_PERFORMED' };
+        const [group] = reviewGroupsFromTaskDetail({ task_id: 'task', ...(status ? { status } : {}),
+            review_projection: { panels: [panel] } });
+        return mergeReviewGroup(store, group);
+    }
+    assert.equal(show(1, [waiting, waiting], 'completed').attempts[0].progress, 'no verdict · 0 of 2 answered');
+    const late = show(2, [answer, waiting]);
+    assert.equal(late.activeCount, 0);
+    const [attempt] = late.attempts;
+    assert.equal(attempt.state, 'terminal');
+    assert.equal(attempt.progress, 'no verdict · 1 of 2 answered');
+    assert.equal(attempt.panel.actors[0].observed_model, 'late-reply');
+    const final = show(3, [answer, answer], '', true);
+    assert.equal(final.attempts[0].progress, '');
+    assert.equal(final.verdict, 'PASS');
+    assert.equal(final.state, 'terminal');
+});
+
+// The task's own read names its status; an Earlier reviews page does not. Shared by the tests below.
+const answered = { operation_state: 'settled', parse_status: 'valid' };
+const owed = { operation_state: 'in_flight' };
+const savedRecord = (record_id, record_state, actors, revision = 1) => ({ record_id, revision, record_state, actors,
+    aggregate_signal: record_state === 'pending' ? 'NOT_PERFORMED' : 'PASS' });
+const pendingRecord = (id, revision) => savedRecord(id, 'pending', [answered, owed], revision);
+const settledRecord = (id) => savedRecord(id, 'settled', [answered, answered]);
+const readRecords = (store, status, panels) => mergeReviewGroup(store, reviewGroupsFromTaskDetail({ task_id: 'task',
+    ...(status ? { status } : {}), review_projection: { panels, review_records_omitted: '1+' } })[0]);
+const shownRecord = (group, id) => group.attempts.find((attempt) => attempt.id === `record:${id}`);
+const phaseOf = (group, id) => {
+    const { state, live, taskPhase, progress } = shownRecord(group, id);
+    return [state, live, taskPhase, progress];
+};
+const NO_VERDICT = ['terminal', false, 'terminal', 'no verdict · 1 of 2 answered'];
+const AS_READ = ['unknown', false, '', 'awaiting answers · 1 of 2 answered'];
+
+test('Earlier reviews: an older record first shown for a task known finished says no verdict, not awaiting answers', () => {
+    // The task read running with one record, then explicitly completed on a small page of other settled records that no
+    // longer lists it; the first Earlier reviews read then discloses another pending id, with no status of its own.
+    const store = new Map();
+    readRecords(store, 'running', [pendingRecord('live')]);
+    const finished = readRecords(store, 'completed', [settledRecord('newer')]);
+    assert.deepEqual(finished.attempts.map((attempt) => attempt.id), ['record:live', 'record:newer']);
+    const page = readRecords(store, '', [pendingRecord('older')]);
+    assert.deepEqual(phaseOf(page, 'older'), NO_VERDICT);
+    assert.equal(page.taskPhase, 'terminal');
+    // The record the small page dropped keeps what it was last shown with: the omission control is untouched.
+    assert.equal(shownRecord(page, 'live').state, 'running');
+    // Whatever the newest record beside it shows, the explicit finished read is what the older record follows.
+    for (const newer of [settledRecord('newer'), pendingRecord('newer')]) {
+        const known = new Map();
+        readRecords(known, 'completed', [newer]);
+        const shown = readRecords(known, '', [pendingRecord('older')]);
+        assert.deepEqual(phaseOf(shown, 'older'), NO_VERDICT);
+        assert.equal(shown.activeCount, 0);
+    }
+    // Any terminal status counts, and every page disclosed after it follows the same fact.
+    const direct = new Map();
+    readRecords(direct, 'failed', [settledRecord('newer')]);
+    for (const id of ['older', 'oldest']) assert.deepEqual(phaseOf(readRecords(direct, '', [pendingRecord(id)]), id), NO_VERDICT);
+});
+
+test('Earlier reviews: with no finished status behind it, a record first shown stays as read', () => {
+    // Nothing known of the task, or only reads without a status before it: no phase or verdict is borrowed.
+    for (const before of [[], [settledRecord('newer')]]) {
+        const store = new Map();
+        if (before.length) readRecords(store, '', before);
+        const page = readRecords(store, '', [pendingRecord('older')]);
+        assert.deepEqual(phaseOf(page, 'older'), AS_READ);
+        assert.equal(page.taskPhase, '');
+    }
+    // A running task is not carried either: no later read lists an older record to end it when the task ends.
+    const running = new Map();
+    readRecords(running, 'running', [settledRecord('newer')]);
+    assert.deepEqual(phaseOf(readRecords(running, '', [pendingRecord('older')]), 'older'), AS_READ);
+});
+
+test('Earlier reviews: only a read that shows something newer reopens a finished task for records disclosed after it', () => {
+    const store = new Map();
+    readRecords(store, 'completed', [pendingRecord('held')]);
+    // A delayed running read of what the group already holds leaves the task finished.
+    const delayed = readRecords(store, 'running', [pendingRecord('held')]);
+    assert.deepEqual([phaseOf(delayed, 'held'), delayed.taskPhase, delayed.activeCount], [NO_VERDICT, 'terminal', 0]);
+    assert.deepEqual(phaseOf(readRecords(store, '', [pendingRecord('older')]), 'older'), NO_VERDICT);
+    // A newer revision of a held record is a newer explicit status: it reopens, and a record disclosed now is not finished.
+    const reopened = readRecords(store, 'running', [pendingRecord('held', 2)]);
+    assert.deepEqual(phaseOf(reopened, 'held').slice(0, 3), ['running', true, 'running']);
+    assert.equal(reopened.taskPhase, 'running');
+    assert.deepEqual(phaseOf(readRecords(store, '', [pendingRecord('oldest')]), 'oldest'), AS_READ);
+    // The task ends again: pages disclosed after that say no verdict again.
+    readRecords(store, 'completed', [pendingRecord('held', 2)]);
+    assert.deepEqual(phaseOf(readRecords(store, '', [pendingRecord('earliest')]), 'earliest'), NO_VERDICT);
+    // A record new to the group that reads running reopens it as well, and keeps the status it read.
+    const fresh = readRecords(store, 'running', [pendingRecord('fresh')]);
+    assert.deepEqual(phaseOf(fresh, 'fresh').slice(0, 3), ['running', true, 'running']);
+    assert.equal(fresh.taskPhase, 'running');
+    assert.deepEqual(phaseOf(readRecords(store, '', [pendingRecord('beyond')]), 'beyond'), AS_READ);
+});
+
+test('Earlier reviews: a delayed completion does not replace a newer running task phase', () => {
+    const store = new Map();
+    readRecords(store, 'completed', [pendingRecord('a', 1)]);
+    const running = readRecords(store, 'running', [pendingRecord('a', 2)]);
+    const replay = readRecords(store, 'completed', [pendingRecord('a', 1)]);
+    assert.equal(replay.taskPhase, 'running');
+    assert.deepEqual(phaseOf(replay, 'a'), phaseOf(running, 'a'));
+    assert.equal(shownRecord(replay, 'a').panel.revision, 2);
+    assert.deepEqual(phaseOf(readRecords(store, '', [pendingRecord('older')]), 'older'), AS_READ);
+});
+
+test('Earlier reviews: a returning record omitted at completion takes the known finished phase', () => {
+    for (const revision of [2, 1]) {
+        const store = new Map();
+        const held = { ...pendingRecord('a', 2), models_from_receipts: true };
+        readRecords(store, 'running', [held]);
+        const finished = readRecords(store, 'completed', [settledRecord('newer')]);
+        assert.equal(shownRecord(finished, 'a').state, 'running');
+        const page = readRecords(store, '', [pendingRecord('a', revision)]);
+        assert.deepEqual(phaseOf(page, 'a'), NO_VERDICT);
+        assert.equal(shownRecord(page, 'a').panel, held);
+        assert.equal(shownRecord(page, 'a').verdict, 'NOT_PERFORMED');
+        assert.equal(page.activeCount, 0);
+    }
+});

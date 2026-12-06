@@ -116,8 +116,10 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
 
     row = {
         "task_id": "t1", "status": "completed", "result": "Final answer kept for CLI",
+        "artifacts": [{"name": "out.txt", "bytes": 12}],
+        "swarm_receipt": {"kind": "summary", "members": 2},
         "artifact_bundle": {"status": "complete", "records": [{"path": "a.txt", "sha256": "x" * 50000}]},
-        "swarm_receipt": {"huge": "a" * 50000}, "promotion_intent": {"huge": "b" * 50000},
+        "promotion_intent": {"huge": "b" * 50000},
         "mutation_evidence": {"huge": "c" * 50000}, "plan_record": {"huge": "d" * 50000},
         "held_owner_messages": [{"text": "e" * 50000}], "work_order_room_words": "f" * 50000,
         "park_task": {"text": "g" * 50000},
@@ -130,11 +132,13 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     }
     compact = compact_list_row(row)
     assert compact["result"] == "Final answer kept for CLI"
+    assert compact["artifacts"] == [{"name": "out.txt", "bytes": 12}]
+    assert compact["swarm_receipt"] == {"kind": "summary", "members": 2}
     assert compact["artifact_bundle"] == {"status": "complete"}
     assert compact["metadata"]["wake_cause"] == "own_clock"
     assert compact["metadata"]["continuation"] == {"predecessor_task_id": "p0"}
     assert "park_task" not in compact["budget_pause"] and "input_manifest" not in compact["metadata"]
-    for dropped in ("swarm_receipt", "promotion_intent", "mutation_evidence", "plan_record",
+    for dropped in ("promotion_intent", "mutation_evidence", "plan_record",
                     "held_owner_messages", "work_order_room_words", "park_task"):
         assert dropped not in compact
     assert "wake_observation" not in compact["metadata"] and "task_contract" not in compact["metadata"]
@@ -215,6 +219,24 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     assert own_clock_spending_stop(cap_only_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
     assert own_clock_spending_stop(cap_only_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is True
     assert own_clock_spending_stop(user_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is False
+    # An allowance wake resumed under a renewed per_task_cap keeps parking (effective renewed source governs).
+    from ouroboros.consciousness_allowance import RESUMED_ALLOWANCE_KEY
+    write_task_result(tmp_path, "w-renewed-cap", "running", metadata=own_meta,
+                      **{RESUMED_ALLOWANCE_KEY: {"additional_usd": 2.0, "ceiling_usd": 4.0, "source": "per_task_cap"}})
+    renewed_ctx = SimpleNamespace(task_id="w-renewed-cap", root_task_id="w-renewed-cap",
+                                  drive_root=tmp_path, task_metadata=own_meta)
+    assert own_clock_spending_stop(renewed_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
+    # Policy-unverified ceiling (bare or suffixed) and unreadable task record fail closed (park instead of stopping).
+    from ouroboros.task_pacing import COST_BASIS_POLICY_UNVERIFIED
+    for bad_basis in (COST_BASIS_POLICY_UNVERIFIED, f"{COST_BASIS_POLICY_UNVERIFIED}(producer_allowance)"):
+        assert own_clock_spending_stop(
+            own_ctx, bp.RAIL_GRACEFUL_CEILING, "root",
+            cost_ceiling=SimpleNamespace(root_cap_usd=None, ceiling_usd=2.0, basis=bad_basis),
+        ) is False
+    from ouroboros import task_results as tr_mod
+    with monkeypatch.context() as mp:
+        mp.setattr(tr_mod, "load_task_result", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("StoreBusy")))
+        assert own_clock_spending_stop(renewed_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
 
     # End-to-end production pipeline: derive_loop_outcome -> _durable_terminal_status -> _store_task_result -> _settle_wake.
     from ouroboros.agent_task_pipeline import _durable_terminal_status

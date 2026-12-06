@@ -64,7 +64,10 @@ def test_the_hold_keys_readers_judge_are_the_ones_the_dispatcher_writes_and_refu
     assert [key for key in written if key.endswith("_hold")] == ["_project_admission_restore_hold"]
     assert dispatch_held(written) and "_project_admission_restore_hold" in DISPATCH_HOLDS
     assert workers._CANCEL_INTENT_AUTHORITY_HOLD_FIELD in DISPATCH_HOLDS
-    for key in ("_owner_hold", "_project_admission_restore_hold"):  # the dispatcher refuses exactly these rows
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    # The dispatcher refuses exactly these rows; a host admission writes the last while its receipt is undecided.
+    for key in ("_owner_hold", "_project_admission_restore_hold", ADMISSION_RECEIPT_HOLD):
         with queue._queue_lock:
             assert worker_assignment._candidate_ineligible(queue, {"id": "queued", key: {"reason": "x"}}, 5.0, {}) is True
         assert key in DISPATCH_HOLDS
@@ -81,7 +84,8 @@ def test_restored_direct_root_stays_addressable_but_queued_root_does_not_read(tm
     assert _addressable_root_tasks(ctx, 1)[0]["room_reader"] is True
 
 
-@pytest.mark.parametrize("hold", ["_owner_hold", "_project_admission_restore_hold", "_cancel_intent_authority_hold"])
+@pytest.mark.parametrize("hold", ["_owner_hold", "_project_admission_restore_hold", "_cancel_intent_authority_hold",
+                                  "_admission_receipt_hold"])
 def test_the_routing_roster_names_a_held_root_no_room_reader(tmp_path, hold):
     task = {"id": "held", "chat_id": 1, "drive_root": str(tmp_path), hold: {"reason": "x"}}
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"held": {"task": task}}, PENDING=[], BUDGET_ROOT_FENCES={})

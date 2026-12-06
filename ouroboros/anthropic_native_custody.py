@@ -20,12 +20,14 @@ import hashlib
 import json
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY
 from ouroboros.openai_responses_custody import (
     RESPONSES_CUSTODY_PROJECTION_KEY,
     RESPONSES_PRIVATE_KEYS,
     RESPONSES_RECEIPT_KEY,
     receipt_projection,
     receipt_size_bytes,
+    responses_tool_unit_active,
 )
 from ouroboros.request_wire_contract import canonical_sha256, normalize_endpoint
 
@@ -231,6 +233,12 @@ def native_content_for_replay(
     return copy.deepcopy(content)
 
 
+def native_content_for_exposure(message: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """The bound assistant blocks for read-only comparison against the actual send, never a replay."""
+    validated = _validated_receipt(message)
+    return validated[1] if validated is not None else None
+
+
 def is_replayed_native_content(content: Any) -> bool:
     """Whether this exact physical block list came from a replay receipt."""
     if not isinstance(content, list):
@@ -432,8 +440,15 @@ def anthropic_tool_unit_active(
     if validated is None:
         return False
     digest = str(validated[0]["content_sha256"])
-    for later in messages[result_end_index + 1:]:
+    for later in (messages[position] for position in range(result_end_index + 1, len(messages))):
         consumed = later.get(ANTHROPIC_CONSUMED_RECEIPTS_KEY)
         if isinstance(consumed, list) and digest in consumed:
             return False
     return True
+
+
+def native_tool_unit_active(messages: Sequence[Mapping[str, Any]], start: int, end: int) -> bool:
+    """A native exchange is not foldable before consumption, even after its route loses replay rights."""
+    return (messages[start].get(NATIVE_TOOL_FOLD_HOLD_KEY) is True
+            or anthropic_tool_unit_active(messages, start, end)
+            or responses_tool_unit_active(messages, start, end))

@@ -728,7 +728,7 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
     from ouroboros.review_ledger import PART_SKILL
     from ouroboros.reviewer_slot_config import commit_triad_delivery, row_plan_retrieves
     from ouroboros.tools.governance_context import governance_context
-    from ouroboros.tools.review_admission import seat_vectors
+    from ouroboros.tools.review_admission import seat_vectors, skill_credential_admission
     from ouroboros.tools.review_helpers import REVIEW_PROMPT_TOKEN_BUDGET, review_drive_root
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
     from ouroboros.utils import estimate_tokens
@@ -743,8 +743,15 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
     except (OSError, ValueError) as exc:
         ctx._last_review_block_reason = "infra_failure"
         return None, f"⚠️ REVIEW_BLOCKED: the Skill Review Checklist section could not be loaded — {exc}", True
-    count = len(row_plan.get("models") or [])
-    row_plan["parts"] = [(PART_SKILL,)] * count
+    row_plan["parts"] = [(PART_SKILL,)] * len(row_plan["models"])
+    assigned_plan = row_plan
+    row_plan, withheld, refusal = skill_credential_admission(assigned_plan)
+    ctx._triad_withheld_seat_records = withheld
+    if refusal:
+        ctx._last_triad_raw_results = withheld
+        ctx._last_review_block_reason = refusal["kind"]
+        return {"row_plan": row_plan, "assigned_plan": assigned_plan, "dispatch_refusal": refusal}, refusal["message"], True
+    count = len(row_plan["models"])
     row_plan["severity_policy"] = dict(subject.severity_policy)
     data_root = review_drive_root(ctx)
     governance_root = pathlib.Path(subject.spec.governance_root)
@@ -814,7 +821,7 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
         checking = skill_checking_source(data_root, skill, {**row_plan, "routes": routes}, subject.tree_sha) if skill else None
     return {
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
-        "models": row_plan["models"], "routes": routes, "row_plan": row_plan,
+        "models": row_plan["models"], "routes": routes, "row_plan": row_plan, "assigned_plan": assigned_plan,
         "session_task": "", "target_repo": str(governance_root),
         "task_evidence": {}, "preflight_execution": {}, "layer": SKILL_LAYER,
         "governance_manifest": governance_manifest, "governance_packet_slots": [str(slot_ids[i]) for i in packet],
@@ -862,23 +869,58 @@ def manual_lane_ceiling(ctx: Any, wave: Any) -> Optional[Dict[str, Any]]:
 
 # --- From the record to the gate's projection ---------------------------------------------------
 
+def reviewer_access_refusal(result: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Blocking access code, explanation and Settings page for the first counted refusal."""
+    if result.get("state") == "pending" or result.get("aggregate") in {"PASS", "FAIL"}:
+        return "", "", ""
+    refusal = result.get("dispatch_refusal") or {}
+    reasons = [(refusal.get("kind"), refusal.get("message"))]
+    reasons.extend((row.get("failure_code"), row.get("reported_cause")) for row in result.get("rows") or []
+                   if not row.get("additional"))
+    for code, message in reasons:
+        if str(code).startswith("remote_engine_") or code == "remote_ssh_missing":
+            message = str(message or "The reviewer’s remote engine is unavailable.")
+            if "Claudexor engines" not in message:
+                message += " Check it in Settings › Claudexor engines, then run Review."
+            return "connection_unavailable", message, "engines"
+        if code in {"auth_required", "missing_credential"}:
+            recovery = ("A reviewer needs credentials. Add an API key or sign in under "
+                        "Settings › Accounts and keys, then run Review.")
+            if refusal.get("kind") == "missing_credential" and "Accounts and keys" in str(message):
+                recovery = refusal["message"]
+            return "missing_credential", recovery, "accounts"
+        if code == "connection_unavailable":
+            reason = str(message or "")
+            if "Accounts and keys" not in reason:
+                reason = (reason + " Check the reviewer connection in Settings › Accounts and keys, then run Review.").strip()
+            return code, reason, "accounts"
+    return "", "", ""
+
+
 def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], str]:
     """The post-map of one wave result (``review_change.review_result``) to the gate's status: FAIL → ``blockers``;
     PASS with an assigned finding → ``warnings``, without → ``clean``; QUORUM_FAILED / NOT_PERFORMED /
     NOT_DISPATCHED / a pending record → ``pending`` with the reason kept. Findings keep the ledger's attribution
     (seat, part) and an adviser's are tagged ``additional`` (heard, never counted)."""
+    from ouroboros.review_execution_projection import ledger_seat_model
     from ouroboros.skill_review_status import STATUS_BLOCKERS, STATUS_CLEAN, STATUS_PENDING, STATUS_WARNINGS
 
     found = dict(result.get("findings") or {})
     findings = [{**f, "verdict": "FAIL"} for f in [*(found.get("critical_findings") or []), *(found.get("advisory_findings") or [])]
                 if isinstance(f, dict)]
     findings += [{**f, "verdict": "FAIL", "additional": True} for f in (found.get("additional_findings") or []) if isinstance(f, dict)]
+    observed = {row.get("seat_id"): ledger_seat_model(row) for row in result.get("rows") or [] if isinstance(row, dict)}
+    for finding in findings:
+        if (seat_id := finding.get("slot_id") or finding.get("seat_id")) in observed:
+            finding["model"] = observed[seat_id]
     aggregate, state = str(result.get("aggregate") or ""), str(result.get("state") or "")
     if state == "pending" or aggregate not in ("PASS", "FAIL"):
         refusal = result.get("dispatch_refusal") or {}
+        if reason := reviewer_access_refusal(result)[1]:
+            return STATUS_PENDING, findings, reason
         reason = (str(refusal.get("message") or "") if aggregate == "NOT_DISPATCHED" else "") or (
-            "the review is still running (an addressed message reached you, or a seat is still answering); "
-            "the same skill_review call collects it at $0" if state == "pending" else
+            "the review is still running. Read its current result at $0 with skill_review by passing the returned "
+            "reference as review_reference" if state == "pending" else
             f"no verdict was formed ({aggregate or 'unknown'}: {str(result.get('per_question') or '')})")
         return STATUS_PENDING, findings, reason
     if aggregate == "FAIL":
@@ -889,14 +931,15 @@ def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], s
 def seat_facts(result: Dict[str, Any], delivery: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Per-seat facts of one wave for the projection (F5): who sat, how the payload reached the seat, what it
     read and what it cost — from the record's rows and the prepare step's delivery facts."""
+    from ouroboros.review_execution_projection import ledger_seat_model
+
     seats = []
     for row in result.get("rows") or []:
         seat_id = str(row.get("seat_id") or "")
         requested = dict(row.get("requested") or {})
-        model = str(row.get("observed_model") or "")
         facts = dict((delivery.get("seats") or {}).get(seat_id) or {})
         prompt_ref = next((ref for ref in row.get("source_refs") or [] if ref.get("role") == "prompt"), {})
-        seats.append({"seat_id": seat_id, "model": model if model and model != "unknown" else requested.get("model", ""),
+        seats.append({"seat_id": seat_id, "model": ledger_seat_model(row), "requested_model": requested.get("model", ""),
                       "route": requested.get("route", ""), "delivery": facts.get("delivery") or requested.get("delivery", ""),
                       "payload_form": facts.get("form", ""), "brief_chars": int(facts.get("brief_chars") or prompt_ref.get("chars") or 0),
                       "status": str(row.get("status") or ""), "coverage": str(row.get("coverage") or ""),
@@ -908,34 +951,37 @@ def seat_facts(result: Dict[str, Any], delivery: Dict[str, Any]) -> List[Dict[st
 def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The record's rows in the shape today's readers of ``raw_actor_records`` expect (the history detail, the
     card's executions, the author finish's feedback check)."""
+    from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_model
     from ouroboros.review_ledger import PART_SKILL
 
     out = []
     for row in result.get("rows") or []:
         requested = dict(row.get("requested") or {})
-        model = str(row.get("observed_model") or "")
-        model = model if model and model != "unknown" else str(requested.get("model") or "")
         answer = dict((row.get("answers") or {}).get(PART_SKILL) or {})
-        usage = {"resolved_model": model}
-        if str(requested.get("route") or "") == "agent_session":
-            usage["delegated_route"] = str(requested.get("session_target") or requested.get("route") or "")
-        out.append({"model_id": model, "status": str(row.get("status") or ""), "slot_id": str(row.get("seat_id") or ""),
+        out.append({"model_id": ledger_seat_model(row), "requested_model": str(requested.get("model") or ""),
+                    "status": str(row.get("status") or ""), "slot_id": str(row.get("seat_id") or ""),
+                    "operation_id": str(row.get("operation_id") or ""),
                     "additional": bool(row.get("additional")), "parsed_items": list(answer.get("findings") or []),
                     "operation_state": str(row.get("operation_state") or ""),
-                    "late_result_pending": bool(row.get("late_result_pending")), "usage": usage,
+                    "late_result_pending": bool(row.get("late_result_pending")), "executions": ledger_seat_executions(row),
                     "cost_usd": row.get("usd"), "cost_kind": str(row.get("cost_kind") or "unknown")})
     return out
 
 
 def reviewer_models(result: Dict[str, Any]) -> List[str]:
     """The assigned seats that answered, named as today's ``reviewer_models`` (``model [seat]``)."""
+    from ouroboros.review_execution_projection import ledger_seat_model
+
     names = []
     for row in result.get("rows") or []:
         if row.get("additional") or str(row.get("status") or "") not in ("responded", "partial"):
             continue
-        model = str(row.get("observed_model") or "")
-        model = model if model and model != "unknown" else str((row.get("requested") or {}).get("model") or "")
-        names.append(f"{model} [{row.get('seat_id')}]")
+        model = ledger_seat_model(row)
+        requested = (row.get("requested") or {}).get("model")
+        label = model or "model not reported"
+        if requested and requested != model:
+            label += f" (requested {requested})"
+        names.append(f"{label} [{row.get('seat_id')}]")
     return names
 
 

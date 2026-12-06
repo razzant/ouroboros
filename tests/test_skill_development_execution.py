@@ -34,6 +34,7 @@ def development(tmp_path, monkeypatch):
     from tests.review_pool_rosters import set_review_pool
 
     set_review_pool(monkeypatch, shared.golden_pool())
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-review-fixture")
 
     def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
         if slot.slot_id == "t1":

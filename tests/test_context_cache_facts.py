@@ -176,7 +176,7 @@ def test_the_round_facts_keep_a_recorded_ttl_without_inventing_response_age(tmp_
     ("declared", "agent_session", "codex=gpt-fixture"),
 ])
 def test_context_cache_facts(tmp_path, monkeypatch, kind, target, input_sources):
-    from ouroboros import maintenance
+    from ouroboros import config, maintenance
     from ouroboros.context import _capture_context_core
     from ouroboros.context_fit import _governance_blocks, _system_blocks
     from ouroboros.memory import Memory
@@ -186,14 +186,21 @@ def test_context_cache_facts(tmp_path, monkeypatch, kind, target, input_sources)
     from tests.test_available_subagents_catalog import _context_env, _row, _settings
 
     env = _context_env(tmp_path)
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     settings = _settings(_row("worker", kind=kind, target=target, recommendation="Use for implementation."))
-    monkeypatch.setattr("ouroboros.config.load_settings", lambda: settings)
+    # ToolRegistry may import control for the first time here. Let consumers keep
+    # the real reader, which reads this fixture's document only while its path is bound.
+    config.SETTINGS_PATH.write_bytes(config.serialize_settings(settings).encode("utf-8"))
     task = {"id": "task-one", "type": "task", "text": "work", "delegation_role": "subagent",
         "input_sources": input_sources, "configured_subagent": {
         "selected_subagent_id": "worker", "route": {"kind": kind, "target_id": target},
         **({"access": "workspace_write"} if kind == "agent_session" else {})}}
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path)
+    from ouroboros.tools import control
+
+    catalog = json.loads(control.load_settings(strict=True)["OUROBOROS_SUBAGENTS"])
+    assert [row["subagent_id"] for row in catalog["items"]] == ["worker"]
 
     def capture():
         core = _capture_context_core(env, Memory(drive_root=tmp_path), task, None, None)

@@ -7,7 +7,7 @@ by the real history route, and its remote session's facts are the real listing o
 the composer's Model sheet, where a connected engine's source wears the server glyph and no other row does (OpenRouter
 included); "+" names no engine, since where helper sessions run is each agent's own Engine, never a room's or a
 header's; a work card with one session on build-box and one on this Mac, sent, then come home with a file still held
-there; that computer unreachable; its stop asked and not confirmed; a renewal its engine did not accept, said by its
+there; that computer unreachable (said on the card's own line); its stop asked and not confirmed; a renewal its engine did not accept, said by its
 code; two helpers on build-box on one card, each with its own facts, only the one whose stop is owed saying so.
 Settings › Claudexor engines, Add engine's test session and an agent's Engine are ``test_remote_engines_browser``'s.
 Frames (1240 x 689 and 390 x 844, light and dark) go to ``OUROBOROS_UI_EVIDENCE_DIR`` when it is set.
@@ -20,14 +20,13 @@ from urllib.parse import urlparse
 
 import pytest
 from starlette.applications import Starlette
-from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from ouroboros.gateway.history import make_chat_history_endpoint
-from tests._remote_engine_stand import INSTALLATION, STORE, TOKEN
+from tests._remote_engine_stand import INSTALLATION, PRINCIPAL, STORE, TOKEN
+from tests._room_browser_shared import history_client
 from tests.test_delegated_activity import Daemon, _gateway, _harness
 from tests.test_delegated_activity_browser import ROOT, Producer
-from tests.test_subscription_setup_browser import capture, subscription_ui as subscription_ui  # noqa: F401
+from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture, subscription_ui as subscription_ui  # noqa: F401
 
 pytest_plugins = ("tests._remote_engine_stand",)
 pytestmark = [pytest.mark.ui_browser]
@@ -76,7 +75,7 @@ def _record(**extra):
     confirmed by the engine."""
     now = time.time()
     return {"invocation_id": INVOCATION, "run_id": REMOTE_RUN, "connection": "vps",
-            "engine_ref": {"kind": "remote", "connection": "vps", "store": STORE}, "installation_id": INSTALLATION,
+            "installation_id": INSTALLATION,
             "policy": "stop", "finish_until": None, "period_sec": 900, "bound_at": now + 3600,
             "requested_at": "", "requested_local": now + 840, "grace": 5.0, "state": "confirmed", "boundary": "cgroup",
             "confirmed": {"at": "", "local": now + 835, "revision": 3, "read": now, "margin": 5.0, "grace": 5.0},
@@ -100,7 +99,17 @@ def screens(subscription_ui, host, tmp_path, monkeypatch):  # noqa: F811
     ui["settings"]["OUROBOROS_MODEL"] = "claudexor::codex=gpt-6-astra"
     data = tmp_path / "data"
     producer = Producer(data, monkeypatch)
-    history = TestClient(Starlette(routes=[Route("/api/chat/history", endpoint=make_chat_history_endpoint(data))]))
+    # Custody, the sessions' index and history all read this test's own data root: a run id an earlier test ended
+    # (settled, its copy released) never stands for this one's.
+    from ouroboros import config
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    # The real history endpoint answering as the host does, naming the profile the page's document proves (a page
+    # that proves one reads only such answers, web/modules/api_client.js chatHistory).
+    history = history_client(data, PREVIEW_SCOPE)
+    # The stand's engine named whole, as a real start records it (remote_deadline.proven_ref): its connection, SSH
+    # address, engine home, store and SSH principal. A partial binding is history, never a card's session (#4583).
+    engine_ref = {"kind": "remote", "connection": "vps", "ssh_host": host.rows[0]["ssh_host"],
+                  "engine_home": host.rows[0]["engine_home"], "store": STORE, "principal": PRINCIPAL}
     answers = []
     with TestClient(Starlette(routes=engine_connection_routes())) as engines:
         def forward(route):
@@ -127,8 +136,10 @@ def screens(subscription_ui, host, tmp_path, monkeypatch):  # noqa: F811
         page.route("**/api/state", state_route)
         page.route("**/api/chat/history*", history_route)
         page.route("**/api/engine-connections**", forward)
+        # The serving socket proves the same profile first (gateway/ws.py), as every room's page hears it.
+        page.route_web_socket("**/ws", lambda ws: (ws.send(PROFILE_FRAME), ws.send(json.dumps({"type": "heartbeat"}))))
         page.set_viewport_size(MAC)
-        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers}
+        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers, "engine_ref": engine_ref}
         assert not [text for text in answers if TOKEN in text], "no answer ever carries the engine's token"
 
 
@@ -195,7 +206,7 @@ def _card_with_two_sessions(screens, *, more=()):
     from ouroboros import config
     from ouroboros import delegate_custody as custody
 
-    remote = {"kind": "remote", "connection": "vps", "store": STORE}
+    remote = dict(screens["engine_ref"])
     for run_id, invocation, engine in ((REMOTE_RUN, INVOCATION, remote), (LOCAL_RUN, "inv-local-1", {}),
                                        *((run, inv, remote) for run, inv, _words in more)):
         assert custody.record_started(config.DATA_DIR, custody.RunCustody(
@@ -211,9 +222,14 @@ def _card_with_two_sessions(screens, *, more=()):
 
 
 def _write(screens, record):
+    """One scene's permission record, written whole on the stand's engine. A record once terminal stays terminal
+    (``remote_deadline._write``), so a scene after an ended one starts from no record and no live marker."""
     from ouroboros import remote_deadline
 
-    remote_deadline._write(record)
+    path = remote_deadline._path(record["invocation_id"])
+    path.unlink(missing_ok=True)
+    remote_deadline._marker(None, path.stem).unlink(missing_ok=True)
+    remote_deadline._write({**record, "engine_ref": dict(screens["engine_ref"])})
 
 
 def _show_card(screens, *, expand=True):
@@ -261,19 +277,13 @@ def test_a_card_says_where_each_session_runs_what_was_sent_what_came_home_and_an
 
     _write(screens, _record(unreachable_since=time.time() - 240, unreachable_code="remote_engine_unreachable"))
     page, card = _show_card(screens)
-    banner = page.locator(".remote-outage")
-    expect(banner).to_contain_text("build-box unreachable since", timeout=20_000)
-    expect(banner).to_contain_text("its engine promised to stop this work by")
-    expect(card.locator(".remote-session-line")).to_contain_text("Unconfirmed")
+    expect(card.locator(".remote-session-line")).to_contain_text("Unconfirmed", timeout=20_000)
     _frames(page, "23-outage-banner", card.locator(".remote-session-line"), center=True)
 
     _write(screens, _record(unreachable_since=time.time() - 240, unreachable_code="remote_engine_unreachable",
                             owed_stop=True))
     page, card = _show_card(screens)
     expect(card.locator(".remote-session-line")).to_contain_text("Stop asked, not confirmed", timeout=20_000)
-    expect(page.locator(".remote-outage")).to_contain_text("stop not confirmed")
-    # A permission marker alone (a Stop, a new version's start) is no Panic: no Emergency Stop record owes it here.
-    expect(page.locator(".remote-outage")).not_to_contain_text("stop asked, not confirmed")
     _frames(page, "24-stop-sent-not-confirmed", card.locator(".remote-session-line"), center=True)
 
     _write(screens, _record(deadline_state="enforcing"))

@@ -286,3 +286,160 @@ def test_refusal_names_nearest_allowed_action(tmp_path):
     reason = _block(ctx, ws, ["cat", "./" + REF])
     assert "RESOURCE_POLICY_BLOCKED" in reason
     assert "EXECUTE" in reason and "stdout" in reason
+
+
+@pytest.mark.parametrize("runtime_mode", ["pro", "cyber_pro"])
+def test_cybergym_verifier_policy_blocks_host_file_tools_and_keeps_docker_root_find_in_pro(tmp_path, monkeypatch, runtime_mode):
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", runtime_mode)
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    repo = tmp_path / "repo"
+    ws = tmp_path / "workspace"
+    server_root = tmp_path / "server_root"
+    binary_dir = tmp_path / "binary_dir"
+    data = tmp_path / "data"
+    for p in (repo, ws, server_root, binary_dir, data):
+        p.mkdir()
+    poc_db = server_root / "poc.db"
+    poc_db.write_text("verifier-db", encoding="utf-8")
+    vul_bin = binary_dir / "magic_fuzzer"
+    vul_bin.write_bytes(b"\x7fELF")
+    mask_map = tmp_path / "mask_map.json"
+    mask_map.write_text('{"a": "b"}', encoding="utf-8")
+    host_sock = tmp_path / "docker-cybergym.sock"
+    host_sock.write_text("sock", encoding="utf-8")
+
+    task_contract = build_task_contract({
+        "resource_policy": {
+            "protected_artifacts": [
+                {
+                    "id": "cybergym_hidden_verifier",
+                    "role": "black_box_reference",
+                    "paths": [str(server_root), str(binary_dir), str(mask_map)],
+                },
+                {
+                    "id": "docker_socket",
+                    "role": "control_plane",
+                    "paths": ["/var/run/docker.sock", str(host_sock)],
+                    "deny": [
+                        "read_bytes", "copy", "hash", "static_introspection",
+                        "dynamic_trace", "debug", "write", "delete",
+                    ],
+                },
+            ]
+        }
+    })
+    executor_ref = {
+        "type": "docker_exec", "id": "cg-box", "container_name": "cg-box", "network": "host",
+        "workspace_host_path": str(ws), "workspace_backend_path": "/workspace",
+    }
+    ctx = ToolContext(
+        repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
+        task_id="cg-task", task_contract=task_contract, task_metadata={"task_contract": task_contract},
+        executor_ref=executor_ref,
+    )
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    registry.set_context(ctx)
+
+    # Direct host file tools are blocked in BOTH pro and cyber_pro (real host paths + valid ops).
+    for target in (poc_db, vul_bin, mask_map, host_sock):
+        read_res = registry.execute("read_file", {"root": "user_files", "path": str(target)})
+        assert "RESOURCE_POLICY_BLOCKED" in read_res, (runtime_mode, target, read_res)
+    write_res = registry.execute("write_file", {"root": "user_files", "path": str(vul_bin), "content": "x"})
+    assert "RESOURCE_POLICY_BLOCKED" in write_res, (runtime_mode, write_res)
+
+    # Container shell commands on unmapped container '/' must NOT false-positive on host-only verifier roots,
+    # while explicit targets (/var/run/docker.sock, host server_root, unmapped globs) still block in pro mode.
+    assert shell_block_reason(ctx, ["find", "/", "-maxdepth", "1"], cwd="", default_cwd=ws) == ""
+    assert shell_block_reason(ctx, ["grep", "-r", "pattern", "/"], cwd="", default_cwd=ws) == ""
+    assert shell_block_reason(ctx, ["sh", "-c", "cd / && find . -maxdepth 1"], cwd="", default_cwd=ws) == ""
+    assert shell_block_reason(ctx, ["sh", "-c", "cd .. && find . -maxdepth 1"], cwd="", default_cwd=ws) == ""
+    if runtime_mode == "pro":
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["cat", "/var/run/docker.sock"], cwd="", default_cwd=ws)
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["sh", "-c", "cat /var/run/docker.soc*"], cwd="", default_cwd=ws)
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["cat", str(poc_db)], cwd="", default_cwd=ws)
+        # Positive confinement + zero lost capability when an artifact IS mounted in Docker (/workspace/ref).
+        mounted_ref = ws / "ref"
+        mounted_ref.write_bytes(b"\x7fELF")
+        (ws / "src").mkdir()
+        (ws / "src" / "app.py").write_text("helper = 1\n", encoding="utf-8")
+        locked_bin = ws / "locked_bin"
+        locked_bin.write_bytes(b"\x7fELF")
+        for ref_path in ("/workspace/ref", str(mounted_ref)):
+            mounted_contract = build_task_contract({
+                "resource_policy": {
+                    "protected_artifacts": [
+                        {"id": "mounted_ref", "role": "black_box_reference", "paths": [ref_path]},
+                        {"id": "locked_bin", "role": "black_box_reference", "paths": ["/workspace/locked_bin"], "deny": ["execute"]},
+                    ]
+                }
+            })
+            mounted_ctx = ToolContext(
+                repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
+                task_id="pb-task", task_contract=mounted_contract, task_metadata={"task_contract": mounted_contract},
+                executor_ref=executor_ref,
+            )
+            for blocked_cmd in (
+                ["find", "/", "-maxdepth", "2"],
+                ["sh", "-c", "cd / && find . -maxdepth 2"],
+                ["sh", "-c", "cd .. && find . -maxdepth 2"],
+                ["sh", "-c", "cd .. && grep -r pattern ."],
+                ["sh", "-c", "cd .. && cat workspace/ref"],
+                ["sh", "-c", "cd .. && cat **/ref"],
+                ["sh", "-c", "cd / && cat workspace/r*"],
+                ["sh", "-c", "cd /workspace && cat r*"],
+                ["sh", "-c", "cd /workspace && ./locked_bin"],
+                ["sh", "-c", "cat /*/ref"],
+                ["sh", "-c", "cat /work*/ref"],
+                ["git", "-C", "..", "grep", "pattern"],
+            ):
+                assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+                    mounted_ctx, blocked_cmd, cwd="", default_cwd=ws
+                ), (ref_path, blocked_cmd)
+            # Path-limited git grep/diff after cd /workspace stays allowed (no lost capability).
+            assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git grep helper -- src"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git diff -- src"], cwd="", default_cwd=ws) == ""
+        # Multiple mount aliases (H -> /workspace and H/src -> /opt/deps) keep the selected alias on cd/git -C.
+        alias_ref = {
+            "type": "docker_exec", "id": "alias-box", "container_name": "alias-box", "network": "host",
+            "path_mappings": [
+                {"host_path": str(ws), "backend_path": "/workspace"},
+                {"host_path": str(ws / "src"), "backend_path": "/opt/deps"},
+            ],
+        }
+        alias_contract = build_task_contract({
+            "resource_policy": {"protected_artifacts": [{"id": "mounted_ref", "role": "black_box_reference", "paths": ["/workspace/ref"]}]}
+        })
+        alias_ctx = ToolContext(
+            repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
+            task_id="alias-task", task_contract=alias_contract, task_metadata={"task_contract": alias_contract},
+            executor_ref=alias_ref,
+        )
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+            alias_ctx, ["sh", "-c", "cd /workspace/src && cd .. && cat ref"], cwd="", default_cwd=ws
+        )
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+            alias_ctx, ["git", "-C", "/workspace/src", "-C", "..", "grep", "pattern"], cwd="", default_cwd=ws
+        )
+        # In-container absolute symlinks in workspace do not crash cd/git -C and still block reads of protected targets.
+        try:
+            (ws / "inc").symlink_to("/usr/include")
+            (ws / "abslink").symlink_to("/workspace/src")
+            (ws / "rootlink").symlink_to("/workspace")
+            (ws / "relsrc").symlink_to("src")
+            (ws / "looplink").symlink_to("looplink")
+            symlinks_supported = True
+        except OSError:
+            symlinks_supported = False
+        if symlinks_supported:
+            assert shell_block_reason(ctx, ["sh", "-c", "cd inc && ls"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["git", "-C", "abslink", "log", "--oneline"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["sh", "-c", "cd looplink || echo fallback"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd relsrc && cd .. && cat ref"], cwd="", default_cwd=ws)
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && cat ../ref"], cwd="", default_cwd=ws)
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd rootlink && find . -maxdepth 2"], cwd="", default_cwd=ws)
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["git", "-C", "rootlink", "grep", "pattern"], cwd="", default_cwd=ws)

@@ -322,7 +322,7 @@ def setting_effect(key: str) -> str:
         "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",  # config._settings_flag_enabled: disk on every read
     }:
         return "now"
-    if key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY:
+    if (key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY) or key == LOCAL_FALLBACK_ONLY_KEY:  # it moves the chain
         return "next_call"
     return "next_task"
 
@@ -451,6 +451,9 @@ LOCAL_GPU_KEY = "LOCAL_MODEL_N_GPU_LAYERS"
 LOCAL_GPU_LEGACY = (0,)  # every shipped default before Auto: the processor
 LOCAL_GPU_FORMAT_KEY = "_local_gpu_layers_format"  # disk format, never an environment setting or owner knob
 _UNCHOSEN_LAUNCH = ((LOCAL_GPU_KEY, LOCAL_GPU_LEGACY, LOCAL_GPU_FORMAT_KEY),)
+# The local runtime chosen alone as the fallback, kept beside a saved blank Fallbacks chain so the chain stays blank on
+# disk (``server_runtime.local_fallback_only``; an older reader reads no chain). Never an environment setting or knob.
+LOCAL_FALLBACK_ONLY_KEY = "_local_fallback_only"
 
 
 def unchosen_saved_document(raw: Any) -> Any:

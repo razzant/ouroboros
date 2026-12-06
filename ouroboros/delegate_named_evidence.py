@@ -23,6 +23,14 @@ from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
 from ouroboros.utils import atomic_write_json
 
 
+def _linked_stat(info):
+    """A source that is a link by its own lstat: a symlink, or a Windows junction or other name-surrogate reparse
+    point, which ``Path.is_symlink`` and ``os.walk(followlinks=False)`` never report as links on any Python. Since 3.8
+    lstat opens only those; another reparse point (a deduplicated file) it resolves as stat does: the file it is."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400
+                                              and getattr(info, "st_reparse_tag", 0) & 0x20000000)
+
+
 def linked(path):
     """Include Windows junction/reparse parents, which Path.is_symlink misses on 3.10."""
     info = pathlib.Path(path).lstat()
@@ -196,7 +204,8 @@ def retain_files(area, paths, files_dir, *, gaps, preserve_mode=True):
 
 
 def _evidence_entries(area, declared, work):
-    """Relative names and kinds below the evidence directory, without following links."""
+    """Relative names and kinds below the evidence directory, without following links: a junction is a
+    link here and is never walked, although ``os.walk`` lists it as a directory and would descend."""
     from ouroboros import work_domain
 
     if work:
@@ -205,10 +214,16 @@ def _evidence_entries(area, declared, work):
                 yield (pathlib.Path(folder) / name).relative_to(area).as_posix(), kind
     else:
         for folder, dirs, files in os.walk(declared, onerror=_raise, followlinks=False):
+            links = set()
             for name in sorted(dirs + files):
                 path = pathlib.Path(folder) / name
-                kind = "link" if path.is_symlink() else "file" if path.is_file() else "dir" if name in dirs else "other"
+                info = os.lstat(path)
+                if _linked_stat(info):
+                    links.add(name)
+                kind = ("link" if name in links else "file" if stat.S_ISREG(info.st_mode)
+                        else "dir" if name in dirs else "other")
                 yield path.relative_to(area).as_posix(), kind
+            dirs[:] = [name for name in dirs if name not in links]
 
 
 def named_evidence_witness(area):
@@ -219,14 +234,17 @@ def named_evidence_witness(area):
     work = work_domain.is_work(area)
     observe = work_domain.lstat if work else os.lstat
 
-    def stamp(name):
-        seen = observe(area / name)
-        return f"{name}\0{seen.st_mode}\0{seen.st_size}\0{seen.st_mtime_ns}\0{seen.st_ctime_ns}"
+    def stamp(name, seen):
+        row = f"{name}\0{seen.st_mode}\0{seen.st_size}\0{seen.st_mtime_ns}\0{seen.st_ctime_ns}"
+        # A junction's mode says folder, and an empty one listed nothing even when it was walked: its own mark
+        # keeps a summary retained before it became a recorded link from standing for its gap.
+        return row + "\0link" if _linked_stat(seen) and not stat.S_ISLNK(seen.st_mode) else row
 
     try:
-        rows = [stamp(EVIDENCE_DIRNAME)]
-        if stat.S_ISDIR(observe(declared).st_mode):
-            rows.extend(stamp(name) for name, _ in _evidence_entries(area, declared, work))
+        root = observe(declared)
+        rows = [stamp(EVIDENCE_DIRNAME, root)]
+        if stat.S_ISDIR(root.st_mode) and not _linked_stat(root):
+            rows.extend(stamp(name, observe(area / name)) for name, _ in _evidence_entries(area, declared, work))
     except OSError:
         return ""
     return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", "surrogateescape")).hexdigest()
@@ -242,9 +260,10 @@ def retain_named_evidence(area, files_dir, gaps, *, product_paths=(), preserve_m
         info = work_domain.lstat(declared) if work else declared.lstat()
     except FileNotFoundError:
         return []
-    if not stat.S_ISDIR(info.st_mode):
+    link = _linked_stat(info)
+    if link or not stat.S_ISDIR(info.st_mode):
         if EVIDENCE_DIRNAME not in product_paths:
-            reason = "evidence_symlink" if stat.S_ISLNK(info.st_mode) else "evidence_root_not_directory"
+            reason = "evidence_symlink" if link else "evidence_root_not_directory"
             gaps.append({"path": EVIDENCE_DIRNAME, "reason": reason})
         return []
     paths = []

@@ -541,12 +541,19 @@ def test_the_real_restart_producer_reaches_the_owner_line_as_one_sentence(tmp_pa
     kills the real pool; the running row's result carries that origin and the
     owner line is the Restart sentence alone -- not the raw source, not the
     producer's own label repeated beside it."""
+    import threading
+
     import supervisor.queue as queue
     import supervisor.workers as workers
     from ouroboros import delegate_custody, server_restart
     from ouroboros.project_dialogue import _completion_verdict
 
+    worker_mark, worker_returning = server_restart._OWNER_STOP_BEGAN, server_restart._LAST_RETURNING
+    before = worker_mark.is_set(), set(worker_returning)
+    restart_mark = threading.Event()
     monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", restart_mark)
+    monkeypatch.setattr(server_restart, "_LAST_RETURNING", set())
     monkeypatch.setattr(delegate_custody, "reconcile_orphaned_runs", lambda *_a, **_kw: None)
     monkeypatch.setattr(server_restart, "_stop_owned_daemon", lambda _label: None)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
@@ -567,6 +574,8 @@ def test_the_real_restart_producer_reaches_the_owner_line_as_one_sentence(tmp_pa
         workers.RUNNING.update(saved[1])
         workers.PENDING[:] = saved[2]
 
+    assert restart_mark.is_set(), "the restart set its own latch"
+    assert (worker_mark.is_set(), worker_returning) == before, "the restart changed the worker's own stop state"
     run = read_result(tmp_path, "run1")
     assert run["status"] == "cancelled"
     assert {key: run["cancel_origin"].get(key) for key in ("source", "reason", "requested_by")} == {

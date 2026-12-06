@@ -800,9 +800,9 @@ def deliver_until_idle(run_pass: Callable[[], float | None], wake: threading.Eve
 
 
 def outgoing_switch_hold(root: Any) -> tuple[str, str] | None:
-    from ouroboros.place_projection import switch_state
+    from ouroboros.place_projection import linked_speech_switch_state
 
-    switch = switch_state(root)
+    switch = linked_speech_switch_state(root)
     if switch == "panic":
         return "panic_hold", "a Panic awaits my human's return here"
     if switch not in {"on", "off"}:

@@ -76,7 +76,8 @@ def host_sections(root, monkeypatch):
     from ouroboros.agent_task_pipeline import build_review_context
     monkeypatch.setattr('ouroboros.review_state.load_state', lambda *_: review_state(root))
     monkeypatch.setattr('ouroboros.review_ledger.latest_preflight_record',
-                        lambda *_a, **_kw: {'ts': '2026-10-23T11:00:00Z'})
+                        lambda *_a, **_kw: {'ts': '2026-10-23T11:00:00Z', 'state': 'settled',
+                                             'verdict': {'aggregate': 'PASS'}})
     continuity = build_review_context(SimpleNamespace(drive_root=root, repo_dir=root))
     return (runtime_host_section(runtime_data()), review_pool_host_section(pool()), continuity,
             subagent_catalog_section(catalog()), skills_section(root, monkeypatch))

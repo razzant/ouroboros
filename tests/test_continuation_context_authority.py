@@ -339,6 +339,97 @@ def test_main_projection_shows_a_line_broken_assignment_once():
 
 
 
+@pytest.mark.parametrize("case, printed, kept", [
+    ("physical", 1, 0), ("unnamed", 1, 1), ("disambiguated", 1, 0), ("view_without_words", 0, 1),
+    ("declared", 1, 0), ("declared_before_words", 0, 0),
+])
+def test_a_helpers_inherited_opening_points_only_at_the_row_its_own_view_printed(
+        tmp_path, monkeypatch, case, printed, kept):
+    """A native helper of a Project's Continue root inherits the predecessor's brief through its contract and is
+    scheduled with its root's field. Its whole request holds the opening in its view's block of my human's words
+    (``printed``) and in its Runtime brief (``kept``). The brief is projected beside the rows that very block printed
+    (``capture_memory_view``'s ``rendered``), never by reading anything again: where one of them prints the opening's
+    own physical row whole, the brief names its stamp as printed, a ``row:`` address where two physical rows share one
+    chat reference, not the stamp the field itself names. Without that proof the brief keeps the text: a reference
+    naming no physical row, a view printing no words, a builder without the rows. A declared helper's brief leaves the
+    opening out by its selection, sized in ``omitted_fields``; its view prints the field only when it was scheduled with
+    ``DECLARED_WORDS_FACT``, an older declared helper holds none. Nothing stored changes."""
+    import types
+
+    from ouroboros.agent import Env
+    from ouroboros.agent_startup_checks import validate_task_authority_sources
+    from ouroboros.context import _capture_memory_view, _task_authority_projection, build_llm_messages
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.memory import Memory
+    from ouroboros.memory_view_legacy import INDENT
+    from ouroboros.owner_words import FIELD, governing_words_for_schedule, task_governing_words, words_stamp
+    from ouroboros.project_dialogue import _text_sha256
+    from ouroboros.projects_registry import create_project
+    from ouroboros.subagent_work_order import DECLARED_WORDS_FACT, WORK_ORDER_PROJECTION
+    from ouroboros.tools.control_scheduling import _build_child_subagent_contract
+    from ouroboros.tools.tool_context import ToolContext
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _interrupted
+    from tests.test_cache_optimization import _make_env_and_memory
+
+    opening, declared = "Write the Friday report", case.startswith("declared")
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    project = create_project(tmp_path, "friday-report", name="Friday report")
+    room = int(project["chat_id"])
+    ref = {"chat_id": room, "client_message_id": "owner-original", "ts": "2026-12-01T10:00:00+00:00",
+           "text_sha256": _text_sha256(opening), **({"row_sha256": "ab" * 32} if case != "unnamed" else {})}
+    _interrupted(tmp_path, chat_id=room, project_id=project["id"], origin_message_ref=ref)
+    ack = admit_continuation("pred-1", action_nonce=NONCE)
+    root = copy.deepcopy(next(task for task in workers.PENDING if task["id"] == ack["successor_task_id"]))
+    env = types.SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path)
+    assert validate_task_authority_sources(env, root) == {}
+    root["task_contract"] = build_task_contract(root)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, current_chat_id=room, task_id=root["id"],
+                      task_metadata=copy.deepcopy(root["metadata"]), task_contract=root["task_contract"])
+    _initialize_owner_directives(ctx, [{"role": "user", "content": root["text"]}])
+    field = {**governing_words_for_schedule(ctx), WORK_ORDER_PROJECTION: True,
+             **({DECLARED_WORDS_FACT: True} if case == "declared" else {})}
+    if case == "disambiguated":  # another physical row under the same chat reference
+        field[FIELD].append({**field[FIELD][0], "source": "owner_mailbox", "text": "Add the charts too",
+                             "ts": "2026-12-01T11:00:00+00:00", "row_sha256": "cd" * 32})
+    selection = "declared" if declared else "shared"
+    contract = _build_child_subagent_contract({"tid": "helper", "objective": "Check the charts.", "input_sources": selection,
+                                               "parent_contract": {**root["task_contract"], "input_sources": "shared"}})
+    helper = {"id": "helper", "type": "task", "text": "Check the charts.", "delegation_role": "subagent",
+              "parent_task_id": root["id"], "root_task_id": root["id"], "input_sources": selection,
+              "configured_subagent": {"route": {"kind": "api_model"}}, "budget_drive_root": str(tmp_path),
+              "project_id": project["id"], "task_contract": contract, **copy.deepcopy(field), "metadata": copy.deepcopy(field),
+              **({"memory_view": {"owner_words": False}} if case == "view_without_words" else {})}
+    before = copy.deepcopy(helper)
+
+    rows = []
+    view = _capture_memory_view(helper, tmp_path, None, declared=declared, rendered=rows)[1].owner_words
+    brief = _task_authority_projection(env, helper, rows)["task_contract"]["predecessor_authority"]
+    alone = _task_authority_projection(env, helper)["task_contract"]["predecessor_authority"]  # a builder without them
+    stamp = words_stamp(task_governing_words(helper)[0][0])  # the stamp the field itself names
+    assert stamp == f"[2026-12-01T10:00:00+00:00 · owner · origin_message of task {root['id']} · chat {room} / owner-original]"
+    shown = stamp.replace(f"chat {room} / owner-original", f"row:{room}@2026-12-01T10:00:00+00:00#{'ab' * 6}"
+                          ) if case == "disambiguated" else stamp
+
+    assert helper == before and contract["predecessor_authority"].get("origin_message_text") == (None if declared else opening)
+    assert (view.count(opening), json.dumps(brief).count(opening)) == (printed, kept), (view, brief)
+    assert (f"{shown}\n{INDENT}{opening}" in view) is bool(printed) and (stamp in view) is (shown == stamp and bool(printed))
+    pointed = bool(printed) and not kept and not declared
+    assert brief.get("origin_message_text") == (f"(Host: full text in this input under {shown}.)" if pointed else
+                                                None if declared else opening), brief
+    assert alone.get("origin_message_text") == (None if declared else opening)
+    assert declared is ("origin_message_text" in brief["omitted_fields"]), brief
+    governance, _memory = _make_env_and_memory(tmp_path / "governance")
+    native = Env(repo_dir=governance.repo_dir, drive_root=tmp_path, budget_drive_root=tmp_path)
+    messages, _cap = build_llm_messages(env=native, memory=Memory(drive_root=tmp_path, repo_dir=native.repo_dir),
+                                        task=copy.deepcopy(helper))
+    texts = [block.get("text") if isinstance(block, dict) else block for message in messages
+             for block in (message["content"] if isinstance(message["content"], list) else [message["content"]])]
+    assert sum(text.count(opening) for text in texts if isinstance(text, str)) == printed + kept, "the whole request"
+
+
 def test_main_projection_shows_an_equal_task_context_once():
     """A contract context byte-identical to the task block's own ``context`` (an API or recovery root's packet,
     20.10: 2 x 96,893 chars in every round) becomes a typed reference; a different or absent row context, and

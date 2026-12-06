@@ -1,12 +1,14 @@
 """Configuration refusals, pending custody and reliable counted-completion notices."""
+import copy
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import owner_mailbox, task_custody
-from ouroboros.review_records import ReviewActorRecord
+from ouroboros import owner_mailbox, plan_record, task_custody
+from ouroboros.review_records import ReviewActorRecord, ReviewRequest
 from ouroboros.tools import plan_ask
+from tests._plan_tool_calls import _call, _reply
 from tests._skill_review_shared import _build_skill, _make_ctx
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_plan_review_event_route import _mailbox_entries
@@ -15,6 +17,38 @@ from tests.test_skill_source_tools import _typed_call
 
 
 PENDING = {"status": "pending", "raw_text": "", "operation_state": "pending_dispatch", "late_result_pending": True}
+EARLIER_KEY = "plan_ask:task-1:a1"  # an ask dispatched before its key named its ledger record
+
+
+def _lose_plan_record(root, task_id="task-1"):
+    """#4928's loss: the task row stays, its plan record is gone, so the next ask is again ``a1``."""
+    from ouroboros import task_store
+
+    task_store.patch_document(root, task_id, lambda doc: {k: v for k, v in doc.items() if k != "plan_record"})
+
+
+def _replace_lost_a1(root, task_id="task-1"):
+    """That loss, then a later council recorded as ``a1``: its own ledger record, its seat running under its receipt."""
+    _lose_plan_record(root, task_id)
+    plan_record.append_ask(root, task_id, {
+        "ask_id": "a1", "revision": None, "record_id": "rl-replacement", "retry_key": f"plan_ask:{task_id}:a1:rl-replacement",
+        "participants": [{"seat_id": "s9", "model": "m/replacement", "status": "pending", "dispatched": True, "owner_marked": True,
+                          "operation_id": "op-replacement", "delegated_run_id": "run-replacement"}]})
+
+
+def _answer(slot, prose, **fields):
+    return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", raw_text=_reply(prose),
+                             operation_state="settled", **fields)
+
+
+def _earlier_version_ask(ctx, seat=None):
+    """An ``a1`` asked before this version: its row and its released request carry the bare dispatch key."""
+    _write(ctx)
+    plan_record.append_ask(plan_ask.state_location(ctx)[0], "task-1", {
+        "ask_id": "a1", "revision": 1, "retry_key": EARLIER_KEY,
+        "participants": [{"seat_id": "s1", "model": "m/a", "status": "pending", "dispatched": True, **(seat or {})}]})
+    return ReviewRequest(surface="plan_review", goal="review", task_id="task-1", retry_key=EARLIER_KEY,
+                         reconciliation_identity={"subject_hash": "f" * 64, "plan_ask_id": "a1"})
 
 
 def _adviser(harness):
@@ -118,6 +152,437 @@ def test_later_adviser_callback_retries_only_an_undelivered_completion(harness, 
     assert ask["completion_announced"]
     assert all(p["status"] == "answered" and p["reply"]["prose"] == "Looks sound to me." for p in ask["participants"])
     [frame] = _mailbox_entries(harness.drive, ctx.task_id)
-    assert frame["msg_id"] == f"plan-complete:{ctx.task_id}:{ask['ask_id']}"
+    assert frame["msg_id"] == f"plan-complete:{ctx.task_id}:{ask['ask_id']}:{ask['record_id']}"
     assert results == {"available": [True], "refused": [False, True], "raised": ["raised", True]}[initial_lock]
     assert attempts == [frame["msg_id"]] * len(results)
+
+
+@pytest.mark.parametrize("prior", ["earlier_version", "own_record"])
+@pytest.mark.parametrize("layout", ["canonical", "fork"])
+def test_a_reused_ask_number_wakes_the_original_warm_worker(harness, monkeypatch, layout, prior):
+    """#4928: after a lost plan record the next council is again ``a1``. It is a dispatch of its own (the ledger
+    record minted before its send in its key and frame id), so the worker parked warm on any mail wakes, however
+    the earlier ``a1`` frame was spelled and acknowledged; the read then collects the answer at $0."""
+    import os
+    import pathlib
+    import queue
+    import time
+
+    from ouroboros import owner_wait
+    from ouroboros.review_custody import _attempt_key
+    from supervisor import worker_owner_wait
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_model_sleep import _ctx as _sleeping
+    from tests.worker_pool_support import ParkedWorkerInbox
+
+    ctx = harness.make_ctx()
+    if layout == "fork":  # the record in the canonical root, the mail in the task's own execution drive
+        ctx.drive_root, ctx.budget_drive_root = harness.drive / "task_drives" / "task-1", str(harness.drive)
+        ctx.task_metadata.update(budget_drive_root=str(harness.drive))
+    mail = pathlib.Path(ctx.drive_root)
+    if prior == "earlier_version":
+        first, slot = _earlier_version_ask(ctx), _slots(("s1", "m/a"))[0]
+    else:
+        sub = harness.install({"s1": PENDING})
+        _write(ctx, ask=["s1"])
+        first, slot = sub.calls[0]["request"], sub.calls[0]["slots"][0]
+    plan_ask.settle_released_reply(ctx, request=first, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
+                                   settled_wave={"s1": "ok"})
+    first_ask = _record(harness)["asks"][0]
+    [earlier] = [frame["msg_id"] for frame in _mailbox_entries(mail, "task-1")]
+    # Delivered by the loop: an earlier version's acknowledgement is global, an attempt's own is scoped to it.
+    assert owner_mailbox.acknowledge_task_messages(mail, "task-1", [earlier], wake_id="w0",
+                                                   **({} if prior == "earlier_version" else {"attempt_key": 1}))
+    _lose_plan_record(harness.drive)
+    second = harness.install({"s1": PENDING})
+    assert _write(ctx, ask=["s1"])[1].meta["plan_pending_asks"] == 1
+    request, later_slot = second.calls[0]["request"], second.calls[0]["slots"][0]
+
+    _queue, _state, workers = _install_queue(harness.drive, monkeypatch)
+    monkeypatch.setattr(worker_owner_wait, "_resume_memory_allowed", lambda *_a: True)
+    monkeypatch.setattr(worker_owner_wait, "_resume_authority_allowed", lambda *_a: True)
+    sleeper = _sleeping(harness.drive, "task-1", root="task-1")
+    sleeper.drive_root, sleeper._loop_mailbox_seen_ids = mail, {earlier}
+    meta = {"task": {"id": "task-1", "root_task_id": "task-1"}, "worker_id": 0, "attempt": 1, "started_at": time.time() - 10}
+
+    def later_council_settles():  # while the worker is parked
+        plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", slot=later_slot,
+                                       actor=_answer(later_slot, "Second council."), settled_wave={"s1": "ok"})
+
+    commands = queue.Queue()
+    worker = SimpleNamespace(wid=0, proc=SimpleNamespace(pid=os.getpid(), is_alive=lambda: True), busy_task_id="task-1",
+                             reaping=False, active_capacity=True, in_q=commands)
+    workers.WORKERS[0], workers.RUNNING["task-1"] = worker, meta
+    pool = SimpleNamespace(RUNNING=workers.RUNNING, WORKERS=workers.WORKERS, DRIVE_ROOT=harness.drive)
+    checkpoint = {"wait_id": "w1", "task_attempt": 1, "source_ref": {"x": 1}, "reason": "sleep", "budget_paused_sec": 0.0,
+                  "sleep_started_at": time.time(), "sleep": {"any_mail": True}}
+    out_q = SimpleNamespace(put=lambda event: worker_owner_wait.handle_owner_wait(event, pool))
+    inbox = ParkedWorkerInbox(commands, "task-1", meta, worker, arrive=later_council_settles)
+    assert owner_wait.worker_owner_wait(0, inbox, out_q, sleeper, checkpoint) == "mail:task-1"
+    assert inbox.phases == ["parked", "resume_granted"]
+
+    ask = _record(harness)["asks"][0]
+    assert ask["ask_id"] == "a1" and ask["retry_key"] == request.retry_key == f"plan_ask:task-1:a1:{ask['record_id']}"
+    assert request.reconciliation_identity["plan_record_id"] == ask["record_id"] != first_ask.get("record_id")
+    assert _attempt_key(first, slot) != _attempt_key(request, later_slot)  # custody replays nothing of the first
+    assert [frame["msg_id"] for frame in _mailbox_entries(mail, "task-1")] == [f"plan-complete:task-1:a1:{ask['record_id']}"]
+    assert earlier == "plan-complete:task-1:a1" + ("" if prior == "earlier_version" else f":{first_ask['record_id']}")
+    assert _call(ctx)[1].meta["plan_pending_asks"] == 0 and len(second.calls) == 1
+    assert ask["participants"][0]["reply"]["prose"] == "Second council."
+
+
+@pytest.mark.parametrize("second_read", ["readable", "busy"])
+@pytest.mark.parametrize("displaced", ["own_dispatch", "earlier_version", "read_before_the_replacement"])
+def test_a_displaced_councils_callback_writes_nothing_into_the_ask_now_holding_its_number(harness, monkeypatch, displaced,
+                                                                                         second_read):
+    """The council the lost record held still has a reply in custody: its callback (its own key, an earlier
+    version's bare key, or one whose record read still saw it just before the later ``a1`` replaced it) writes no
+    seat, claim or frame there. That read's answer stands: no second read follows, so a store busy after it never
+    becomes the unreadable-store fallback's frame. The paid reply settles into the ledger record captured at its
+    send, never the later council's; the later council still completes as its own."""
+    from ouroboros.review_ledger import load_record
+    from ouroboros.store import StoreBusy
+
+    ctx = harness.make_ctx()
+    if displaced == "earlier_version":  # outstanding across the upgrade
+        old, slot = _earlier_version_ask(ctx), _slots(("s1", "m/a"))[0]
+    else:
+        first = harness.install({"s1": PENDING})
+        _write(ctx, ask=["s1"])
+        old, slot = first.calls[0]["request"], first.calls[0]["slots"][0]
+    stale, reads = _record(harness), []
+    _lose_plan_record(harness.drive)
+    second = harness.install({"s1": PENDING})
+    _write(ctx, ask=["s1"])
+    current, real = _record(harness), plan_record.load_plan_record
+
+    def read(root, task_id):  # the callback's own read, then any later one
+        reads.append(task_id)
+        if len(reads) > 1 and second_read == "busy":
+            raise StoreBusy("the plan record is busy after the callback's read")
+        return copy.deepcopy(stale) if len(reads) == 1 and displaced == "read_before_the_replacement" else real(root, task_id)
+
+    announcements = []
+    with monkeypatch.context() as race:
+        race.setattr(plan_record, "load_plan_record", read)
+        race.setattr(plan_ask, "_announce_reply", lambda _ctx, _participant, facts: announcements.append(facts["status"]))
+        plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
+                                       settled_wave={"s1": "ok"})
+    assert announcements == []  # a guarded write that lands nowhere never announces an answer
+    assert reads == ["task-1"]
+    assert _record(harness) == current and _mailbox_entries(harness.drive, "task-1") == []
+
+    def ledger_seat(record_id):
+        return next(row for row in load_record(harness.drive, record_id)["rows"] if row["seat_id"] == "s1")["status"]
+
+    assert ledger_seat(current["asks"][0]["record_id"]) == "pending"
+    if displaced != "earlier_version":  # an earlier version's request captured no ledger record id
+        assert ledger_seat(old.reconciliation_identity["plan_record_id"]) == "responded"
+    request, later_slot = second.calls[0]["request"], second.calls[0]["slots"][0]
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(later_slot, "Second council."),
+                                   slot=later_slot, settled_wave={"s1": "ok"})
+    ask = _record(harness)["asks"][0]
+    assert ask["participants"][0]["reply"]["prose"] == "Second council." and ask["completion_announced"]
+    assert [frame["msg_id"] for frame in _mailbox_entries(harness.drive, "task-1")] == [f"plan-complete:task-1:a1:{ask['record_id']}"]
+
+
+def test_a_displaced_councils_unwritten_frame_releases_no_claim_of_the_later_council(harness, monkeypatch):
+    """The earlier council claimed its frame; while that write is under way the record is lost and the later ``a1``
+    settles and announces itself; the earlier write then fails. Releasing the unwritten claim for a retry must not
+    reopen the later council's announced completion."""
+    first = harness.install({"s1": PENDING})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1"])
+    old, slot = first.calls[0]["request"], first.calls[0]["slots"][0]
+    real_write, writes = owner_mailbox.write_task_message, []
+
+    def replaced_meanwhile(*args, **kwargs):
+        writes.append(kwargs["msg_id"])
+        if len(writes) > 1:  # the later council's own frame
+            return real_write(*args, **kwargs)
+        _lose_plan_record(harness.drive)
+        second = harness.install({"s1": PENDING})
+        _write(ctx, ask=["s1"])
+        request, later_slot = second.calls[0]["request"], second.calls[0]["slots"][0]
+        plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(later_slot, "Second council."),
+                                       slot=later_slot, settled_wave={"s1": "ok"})
+        raise OSError("completion writer unavailable")
+
+    monkeypatch.setattr(owner_mailbox, "write_task_message", replaced_meanwhile)
+    plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
+                                   settled_wave={"s1": "ok"})
+    ask = _record(harness)["asks"][0]
+    assert ask.get("completion_announced") and ask["participants"][0]["reply"]["prose"] == "Second council."
+    assert [frame["msg_id"] for frame in _mailbox_entries(harness.drive, "task-1")] == [f"plan-complete:task-1:a1:{ask['record_id']}"]
+
+
+def test_a_council_displaced_between_its_read_and_its_locked_claim_claims_nothing(harness, monkeypatch):
+    """Its reply lands and its read still sees its own ask; the record is then lost and the later ``a1`` recorded before
+    its completion claim takes the record lock. The claim compares the dispatch under that lock: the later council's
+    pending seat, which this callback's custody wave also names, is never announced, and nothing is written."""
+    from ouroboros import task_store
+
+    first = harness.install({"s1": PENDING})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1"])
+    old, slot = first.calls[0]["request"], first.calls[0]["slots"][0]
+    real_claim, later = plan_record.claim_ask_completion, {}
+
+    def replaced_before_the_lock(*args, **kwargs):
+        _lose_plan_record(harness.drive)
+        harness.install({"s1": PENDING})
+        _write(ctx, ask=["s1"])
+        later.update(record=_record(harness), signature=task_store.signature(harness.drive, "task-1"))
+        return real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(plan_record, "claim_ask_completion", replaced_before_the_lock)
+    plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
+                                   settled_wave={"s1": "ok"})
+    [ask] = later["record"]["asks"]
+    assert ask["record_id"] != old.reconciliation_identity["plan_record_id"] and ask["participants"][0]["status"] == "pending"
+    assert task_store.signature(harness.drive, "task-1") == later["signature"] and _record(harness) == later["record"]
+    assert not ask.get("completion_announced") and _mailbox_entries(harness.drive, "task-1") == []
+
+
+def test_a_claim_or_release_finding_nothing_of_its_dispatch_writes_nothing(harness):
+    """Under the record lock a completion claim or release that finds no ask of its dispatch, or nothing to change,
+    writes nothing: no task row or plan record is recreated and an ask it leaves as it was is not rewritten."""
+    from ouroboros import task_store
+
+    sub = harness.install({"s1": PENDING, "s2": PENDING})
+    ctx = harness.make_ctx()
+    root = plan_ask.state_location(ctx)[0]
+    _write(ctx, ask=["s1", "s2"])
+    key = sub.calls[0]["request"].retry_key
+
+    def untouched(task_id, act):
+        before = task_store.signature(root, task_id)
+        assert act() is None
+        return task_store.signature(root, task_id) == before
+
+    # Its own ask: a claim not taken (s2 neither settled nor in custody) and a release with no claim to release.
+    assert untouched("task-1", lambda: plan_record.claim_ask_completion(root, "task-1", "a1", {"s1": "ok"}, retry_key=key))
+    assert untouched("task-1", lambda: plan_record.release_ask_completion(root, "task-1", "a1", retry_key=key))
+    _lose_plan_record(root)
+    for dispatch in (key, ""):  # a lost record is never recreated, by an addressed or an earlier-schema callback
+        assert untouched("task-1", lambda: plan_record.claim_ask_completion(root, "task-1", "a1", {"s1": "ok", "s2": "ok"},
+                                                                             retry_key=dispatch))
+        assert untouched("task-1", lambda: plan_record.release_ask_completion(root, "task-1", "a1", retry_key=dispatch))
+    assert "plan_record" not in task_store.read_document(root, "task-1")
+    assert untouched("task-9", lambda: plan_record.claim_ask_completion(root, "task-9", "a1", {}))  # no task row at all
+    assert untouched("task-9", lambda: plan_record.release_ask_completion(root, "task-9", "a1"))
+    assert task_store.signature(root, "task-9") is None
+
+
+@pytest.mark.parametrize("ack", ["lost", "returned"])
+@pytest.mark.parametrize("replaced", [True, False])
+def test_an_asks_receipt_names_its_own_dispatch_when_a_later_ask_holds_its_number(harness, replaced, ack):
+    """#4928 at the receipt: while the ask is sent its record is lost and a later council recorded as ``a1`` runs under
+    its own receipt. The call's receipt keeps this dispatch's number AND ledger record id with its outcome unknown, its
+    summary names none of the later council's seats, and the finish's plan-record proof gives that council no quota
+    Continue. With its row in place (``replaced=False``) the same call is that row's receipt."""
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+
+    ctx = harness.make_ctx()
+    _write(ctx)
+
+    def send(_request):
+        if replaced:
+            _replace_lost_a1(harness.drive)
+        if ack == "lost":
+            raise OSError("synthetic lost hand-off acknowledgment")
+        return CLEAN
+
+    sub = harness.install({"s1": send})
+    text, result = _call(ctx, ask=["s1"])
+    own, summary = sub.calls[0]["request"].reconciliation_identity["plan_record_id"], text.split("\n\n", 1)[0]
+    row = {"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)}
+    proven = _prior_tools_allow_quota_continue([row], (harness.drive, "task-1"))
+    assert (result.meta["plan_ask_id"], result.meta["plan_ask_record"]) == ("a1", own), result.meta
+    assert [ask["record_id"] for ask in _record(harness)["asks"]] == (["rl-replacement"] if replaced else [own])
+    if replaced:
+        assert result.meta["operation_outcome"] == "unknown" and not proven, (result.meta, summary)
+        assert "dispatch outcome unknown" in summary and "s9" not in summary and "m/replacement" not in summary, summary
+    else:
+        assert result.meta["operation_outcome"] == ("completed" if ack == "returned" else "unknown")
+        assert proven is (ack == "returned") and summary.startswith("Ask a1 on ") and "s1" in summary, summary
+
+
+@pytest.mark.parametrize("own_row", [True, False])
+def test_a_receipt_without_its_own_row_is_unknown_whatever_its_seats_said(harness, own_row):
+    """A continuation whose chosen seats were all classified (``operation_unknown=False``, e.g. none sent) keeps its own
+    pair; with that row gone from the record it read last, its outcome is unknown, never completed."""
+    from ouroboros.tools import plan_review
+    from ouroboros.tools.tool_result import _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar
+
+    sub = harness.install({"s1": CLEAN})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1"])
+    own, sentinel = sub.calls[0]["request"].reconciliation_identity["plan_record_id"], object()
+    if not own_row:
+        _replace_lost_a1(harness.drive)
+    token = _install_tool_result_sidecar(ctx, sentinel)
+    try:
+        plan_review._publish(ctx, _record(harness), effect="continue", notes=[], ask_id="a1", ask_record=own,
+                             operation_unknown=False)
+        meta = _published_tool_result(ctx, sentinel).meta
+    finally:
+        _restore_tool_result_sidecar(token)
+    assert (meta["plan_ask_id"], meta["plan_ask_record"], meta["operation_outcome"]) == (
+        "a1", own, "completed" if own_row else "unknown")
+
+
+def test_a_siblings_copy_finding_its_ask_displaced_ends_the_callback_before_any_fallback_frame(harness, monkeypatch):
+    """The callback's read sees its own ask; while it records a sibling from custody's copy the record is lost and a later
+    ``a1`` recorded. That write finding the ask displaced is as final as a first answer: a completion claim failing
+    afterwards never becomes the unreadable-store fallback's frame."""
+    from ouroboros.store import StoreBusy
+
+    sub = harness.install({"s1": PENDING, "s2": PENDING})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1", "s2"])
+    request, slots = sub.calls[0]["request"], {slot.slot_id: slot for slot in sub.calls[0]["slots"]}
+    real_reply, absorbed = plan_ask.record_reply, []
+
+    def sibling_after_the_loss(usage_ctx, **kw):
+        if usage_ctx is None:  # custody's copy of the sibling, after the callback's matched read
+            _replace_lost_a1(harness.drive)
+            absorbed.append(real_reply(usage_ctx, **kw))
+            return absorbed[-1]
+        return real_reply(usage_ctx, **kw)
+
+    def claim_busy(*_args, **_kwargs):
+        raise StoreBusy("the plan record is busy at the completion claim")
+
+    monkeypatch.setattr(plan_ask, "record_reply", sibling_after_the_loss)
+    monkeypatch.setattr(plan_record, "claim_ask_completion", claim_busy)
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(slots["s1"], "First seat."),
+                                   slot=slots["s1"], settled_wave={"s1": "ok", "s2": "ok"},
+                                   settled_actors={"s2": {"actor": _answer(slots["s2"], "Second seat."), "slot": slots["s2"]}})
+    assert absorbed == [None] and _mailbox_entries(harness.drive, "task-1") == []
+    assert [ask["record_id"] for ask in _record(harness)["asks"]] == ["rl-replacement"]
+
+
+@pytest.mark.parametrize("displaced_seat", ["s1", "s2"])
+def test_a_reply_reference_write_observing_a_displaced_ask_does_not_send_a_fallback_frame(harness, monkeypatch, displaced_seat):
+    from ouroboros.review_ledger import load_record
+    from ouroboros.store import StoreBusy
+
+    seat_ids = ["s1"] if displaced_seat == "s1" else ["s1", "s2"]
+    sub = harness.install(dict.fromkeys(seat_ids, PENDING))
+    ctx = harness.make_ctx()
+    _write(ctx, ask=seat_ids)
+    request, slots = sub.calls[0]["request"], {slot.slot_id: slot for slot in sub.calls[0]["slots"]}
+    update, load, claim = plan_record.update_participant, plan_record.load_plan_record, plan_record.claim_ask_completion
+    link_observations = []
+
+    def lose_before_link(root, task_id, **kwargs):
+        if kwargs["seat_id"] == displaced_seat and kwargs["facts"].get("reply_ref"):
+            _replace_lost_a1(root, task_id)
+            observed = update(root, task_id, **kwargs)
+            link_observations.extend(ask["record_id"] for ask in observed["asks"])
+            return observed
+        return update(root, task_id, **kwargs)
+
+    def busy_after_link(read_or_claim):
+        def call(*args, **kwargs):
+            if link_observations:
+                raise StoreBusy("the store is busy after the reply reference write")
+            return read_or_claim(*args, **kwargs)
+        return call
+
+    with monkeypatch.context() as race:
+        race.setattr(plan_record, "update_participant", lose_before_link)
+        race.setattr(plan_record, "load_plan_record", busy_after_link(load))
+        race.setattr(plan_record, "claim_ask_completion", busy_after_link(claim))
+        plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(slots["s1"], "Old council."),
+                                       slot=slots["s1"], settled_wave=dict.fromkeys(seat_ids, "ok"),
+                                       settled_actors={sid: {"actor": _answer(slots[sid], "Sibling answer."),
+                                                              "slot": slots[sid]} for sid in seat_ids[1:]})
+    assert link_observations == ["rl-replacement"]
+    new_ask = _record(harness)["asks"][0]
+    assert new_ask["record_id"] == "rl-replacement" and new_ask["participants"][0]["status"] == "pending"
+    original = load_record(harness.drive, request.reconciliation_identity["plan_record_id"])
+    assert [r["status"] for r in original["rows"]] == ["responded"] * len(seat_ids)
+    assert _mailbox_entries(harness.drive, "task-1") == []
+
+
+def test_a_displaced_dispatchs_write_ahead_address_binds_nothing_into_the_later_ask(harness, monkeypatch):
+    """A session seat's write-ahead invocation address of the council the lost record held, bound after the loss
+    or after the later ``a1`` was recorded, is refused (so that turn is never sent); the later council binds its own."""
+    import ouroboros.review_substrate as rs
+    from ouroboros.task_store import read_document
+
+    harness.state["slots"] = _slots(("s2", "cursor=grok", "session"))
+    binders, refused = [], []
+
+    def install(answers):
+        sub = harness.install(answers)
+
+        def run(request, **kwargs):
+            binders.append(kwargs.get("bind_pending_invocation"))
+            return sub(request, **kwargs)
+
+        monkeypatch.setattr(rs, "run_review_request", run)
+
+    def earlier_binds_now(_request):  # the later ask's row exists, its own turn not yet addressed
+        try:
+            binders[0]("s2", "op-earlier", "tok-earlier")
+        except plan_record.PlanRecordInvalid as exc:
+            refused.append(str(exc))
+        return PENDING
+
+    ctx = harness.make_ctx()
+    install({"s2": PENDING})
+    _write(ctx, ask=["s2"])
+    _lose_plan_record(harness.drive)
+    with pytest.raises(plan_record.PlanRecordInvalid):  # lost, not yet replaced: refused, nothing written
+        binders[0]("s2", "op-earlier", "tok-earlier")
+    assert "plan_record" not in read_document(harness.drive, "task-1")
+    install({"s2": earlier_binds_now})
+    _write(ctx, ask=["s2"])
+    [seat] = _record(harness)["asks"][0]["participants"]
+    assert len(refused) == 1 and "no longer holds this dispatch" in refused[0], refused
+    assert seat.get("pending_invocation_id") is None and seat["operation_id"] != "op-earlier"
+    binders[1]("s2", seat["operation_id"], "tok-later")
+    assert _record(harness)["asks"][0]["participants"][0]["pending_invocation_id"] == "tok-later"
+
+
+def test_a_callback_whose_ask_was_lost_after_its_read_writes_and_promises_nothing(harness, monkeypatch):
+    """#4928's loss before any later ask: the record goes between the callback's read and its locked write. The
+    settlement writes no seat, claim or frame and promises no $0 collection of an ask that is gone (its reply stays
+    in its own custody); an earlier version's unaddressed write into the lost ask keeps its refusal."""
+    sub = harness.install({"s1": PENDING})
+    ctx = harness.make_ctx()
+    _write(ctx, ask=["s1"])
+    request, slot, stale = sub.calls[0]["request"], sub.calls[0]["slots"][0], _record(harness)
+    _lose_plan_record(harness.drive)
+    real, reads = plan_record.load_plan_record, []
+
+    def read_before_the_loss(root, task_id):
+        reads.append(task_id)
+        return copy.deepcopy(stale) if len(reads) == 1 else real(root, task_id)
+
+    monkeypatch.setattr(plan_record, "load_plan_record", read_before_the_loss)
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
+                                   settled_wave={"s1": "ok"})
+    assert reads and _record(harness)["asks"] == [] and _mailbox_entries(harness.drive, "task-1") == []
+    assert not [line for line in harness.progress if "could not take it" in line], harness.progress
+    with pytest.raises(plan_record.PlanRecordInvalid, match="no participant"):
+        plan_record.update_participant(plan_ask.state_location(ctx)[0], "task-1", ask_id="a1", seat_id="s1",
+                                       facts={"status": "answered"})
+
+
+@pytest.mark.parametrize("continued", [False, True])
+def test_an_earlier_version_ask_keeps_its_exact_frame_id(harness, continued):
+    """An ask dispatched before its key named its ledger record keeps the frame id it always had, an explicit
+    continuation's own suffix included."""
+    ctx = harness.make_ctx()
+    request = _earlier_version_ask(ctx, {"operation_id": "op-2", "superseded_operation_ids": ["op-1"]} if continued else None)
+    slot = _slots(("s1", "m/a"))[0]
+    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", slot=slot, settled_wave={"s1": "ok"},
+                                   actor=_answer(slot, "Earlier council.", operation_id="op-2" if continued else ""))
+    assert _record(harness)["asks"][0]["participants"][0]["reply"]["prose"] == "Earlier council."
+    assert [frame["msg_id"] for frame in _mailbox_entries(harness.drive, "task-1")] == [
+        "plan-complete:task-1:a1" + (":op-2" if continued else "")]

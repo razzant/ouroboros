@@ -238,8 +238,8 @@ def _admit_project_scope(
 
         project = create_project(
             _pool().DRIVE_ROOT, pid, name=project_display_name, origin="promote_chat_to_task",
-            admission_basis=basis,
-        )
+            admission_basis=basis, initial_choice=(evt.get("metadata") or {}).get("room_choice"),
+        )  # what it registered never binds an uncited start; a choice there binds it at enqueue (``start_refusal``)
         task["_project_admission"] = (basis if "_project_admission" in evt else project_admission_basis(pid, project, frozen=frozen))
         touch_project(_pool().DRIVE_ROOT, pid)
         # Bind the task to its project (durable task->project map). Without this
@@ -602,7 +602,8 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     from ouroboros.route_choice import OWNER_LEAD_SOURCES, lead_snapshot
 
     chosen = lead_snapshot(model_metadata.get("lead"))
-    if chosen and chosen["source"] in OWNER_LEAD_SOURCES:
+    # A room's model its owner never chose there (``copied``) is no owner model act: it stays out of their recents.
+    if chosen and chosen["source"] in OWNER_LEAD_SOURCES and not chosen.get("copied"):
         from ouroboros.gateway.ui_preferences import record_model_recent
 
         try:
@@ -727,8 +728,8 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
     # The resource CHOICE (#1315), stamped where it is known so a follow-up carries it by
     # value: the room's default folder, an explicit folder, an explicit "no folder", or
     # ordinary self-work over the system repository.
-    explicit_root = bool(str(evt.get("workspace_root") or "").strip())
     opted_out = str(evt.get("workspace") or "").strip().lower() == WORKSPACE_NONE
+    explicit_root = not opted_out and bool(str(evt.get("workspace_root") or "").strip())  # the resolver's precedence
     if task.get("_project_admission") and (explicit_root or opted_out):
         task["_project_admission"]["frozen"] = True
     stamped = evt.get("resource_intent") if isinstance(evt.get("resource_intent"), dict) else {}

@@ -832,14 +832,21 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     Here the v2 event is admitted to a READY conversation-lane carrier (executor ``worker``), never the degraded
     executor a TestClient Host otherwise uses; this test is that carrier: it runs the real worker body, which
     re-admits the turn and runs the production agent, and hands its frames to the server's handlers. The Host
-    answers ``continuing`` while the author's first model call is still in flight."""
+    answers ``continuing`` before the author's first model call finishes. As in a booted server, the
+    process owns this root's live queue before its pool arms (``queue.init`` precedes ``spawn_workers``), so the
+    admitted row really lands in this root's snapshot before the carrier takes it."""
+    import os
+
     from ouroboros.presence_carrier import handle_presence_turn_initial, handle_presence_turn_settled
-    from supervisor import conversation_lane, workers
+    from supervisor import conversation_lane, queue as supervisor_queue, workers
     from supervisor.worker_process import run_worker_task
     from tests.conversation_carrier_support import isolate_lane_pool
 
     h = v2
     slot, = isolate_lane_pool(monkeypatch, h.root, spares=1)
+    monkeypatch.setattr(supervisor_queue, "INITIALIZED", True)  # undoes host_lane's queueless Host
+    monkeypatch.setattr(supervisor_queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(supervisor_queue, "QUEUE_PUBLICATION", None)  # no other test's last write; restored after
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started pool generation
     monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)  # this test is the only carrier
 
@@ -876,6 +883,7 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
             assert "response" in box and not release.is_set(), "no early answer while the carried author was working"
             assert box["response"].status_code == 200 and box["response"].json()["status"] == "continuing"
             assert carried and carried[0]["_execution_owner"]["executor"] == "worker"  # a carrier, not degraded
+            wait_until(lambda: len(h.calls) == 1, "the carried author's first model call")
         finally:
             release.set()
             request.join(BARRIER)

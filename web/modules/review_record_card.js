@@ -22,6 +22,76 @@ export const seatAdviser = (actor) => actor?.additional === true || /\badditiona
 export const seatOwed = (actor, panel) => actorOwed(actor)
     && !(text(panel?.record_state) === 'settled' && text(actor?.operation_state) === 'custody_lost');
 
+// A roster with an unanswered slot reports how far it got, never a bare verdict;
+// a slot that is neither answered nor awaited keeps the warning tone.
+export function heldProgress(lead, roster, answered, awaited = actorAwaiting) {
+    const unavailable = roster.filter((actor) => !awaited(actor) && !answered(actor)).length;
+    return [`${lead} · ${roster.filter(answered).length} of ${roster.length} answered${unavailable ? ` · ${unavailable} unavailable` : ''}`, unavailable ? 'warn' : ''];
+}
+
+// A saved Plan card whose own actors cannot say its headcount (`plan_saved_tally`): no number is shown for it.
+export const planCountUnknown = (panel) => text(panel?.surface) === 'intention' && panel?.quorum && typeof panel.quorum === 'object'
+    && [panel.quorum.configured, panel.quorum.contributed].includes('unknown');
+
+export function reviewRecordActivity(panel, verdict, taskPhase) {
+    const counted = (Array.isArray(panel.actors) ? panel.actors : []).filter((actor) => actor && typeof actor === 'object' && !seatAdviser(actor));
+    const awaited = (actor) => seatOwed(actor, panel);
+    const owed = text(panel.record_state) === 'pending' && counted.some(awaited);
+    const live = owed && taskPhase === 'running';
+    const state = !owed || taskPhase === 'terminal' ? 'terminal' : live ? 'running' : 'unknown';
+    const lead = state === 'terminal' ? 'no verdict' : live ? 'in progress' : 'awaiting answers';
+    const [held, heldTone] = owed ? heldProgress(lead, counted, actorAnswered, awaited) : ['', ''];
+    const progress = held && planCountUnknown(panel) ? `${lead} · answer count not established` : held;
+    const tone = owed ? (heldTone || (live ? 'working' : 'neutral')) : ({ PASS: 'done', FAIL: 'error' }[verdict] || 'warn');
+    return { taskPhase, state, live, progress, tone };
+}
+
+const olderRecordRevision = (next, seen) =>
+    Number.isSafeInteger(next) && Number.isSafeInteger(seen) && next < seen;
+
+// A ledger revision orders reviewer facts, not the task status (history can omit it).
+// An explicit task status on a newer revision can reopen; at a tie terminal wins.
+export function mergeReviewRecordAttempt(previous, incoming) {
+    const seen = previous.panel.revision, next = incoming.panel.revision;
+    if (olderRecordRevision(next, seen) || (Number.isSafeInteger(seen) && !Number.isSafeInteger(next))) return previous;
+    const sameRevision = next === seen || !Number.isSafeInteger(next);
+    const facts = sameRevision && previous.panel.models_from_receipts && !incoming.panel.models_from_receipts
+        ? previous : incoming;
+    const priorPhase = previous.taskPhase, nextPhase = incoming.taskPhase;
+    const taskPhase = sameRevision && [priorPhase, nextPhase].includes('terminal') ? 'terminal'
+        : (nextPhase || priorPhase);
+    return taskPhase === facts.taskPhase ? facts : { ...facts, ...reviewRecordActivity(facts.panel, facts.verdict, taskPhase) };
+}
+
+// Whether the read can inherit a phase depends on its own status, not the phase of the retained panel facts.
+// Only a known finished phase is inherited; a running or unknown group lends no phase to a history row.
+// This only projects records that the read actually returned.
+export function inheritReviewRecordPhase(attempt, taskPhase, readPhase = attempt.taskPhase) {
+    return readPhase || !attempt.panel || taskPhase !== 'terminal' || attempt.taskPhase === taskPhase
+        ? attempt : { ...attempt, ...reviewRecordActivity(attempt.panel, attempt.verdict, taskPhase) };
+}
+
+// What a read must show to reopen a finished task: a record the group lacks, or a newer revision of one it holds.
+const showsNewer = (held, { id, panel }) => {
+    const seen = held.get(id)?.panel;
+    return Boolean(panel) && (!seen || (Number.isSafeInteger(panel.revision)
+        && !(Number.isSafeInteger(seen.revision) && panel.revision <= seen.revision)));
+};
+
+// Keep the task's last explicit phase beside its records. A page without a status cannot update it.
+// A replay of only strictly older revisions cannot displace it; gaps and unorderable revisions prove no age.
+// Reopening a finished task still requires the read to show something newer.
+export function mergeReviewTaskPhase(prior, incoming, held) {
+    const next = incoming.taskPhase;
+    if (!next || next === prior || !prior) return next || prior;
+    if (prior === 'terminal') {
+        return incoming.attempts.some((attempt) => showsNewer(held, attempt)) ? next : prior;
+    }
+    const panels = incoming.attempts.filter(({ panel }) => panel);
+    return panels.length && panels.every(({ id, panel }) => olderRecordRevision(panel.revision, held.get(id)?.panel?.revision))
+        ? prior : next;
+}
+
 // The owner's words for the review vocabulary (DESIGN §4 "Reviews inside task cards"): a card row says these,
 // while Record facts and Logs keep the recorded token. A token outside the table is shown as recorded.
 // An earlier-schema plan wave's aggregate (GREEN, REVISE_PLAN, REVIEW_REQUIRED) reads in the same table.
@@ -98,7 +168,7 @@ export function panelComposition(facts) {
 }
 
 /** Who sat on the panel and why (the record's `panel` facts); '' when it carries none. */
-export function panelFactsText(facts) {
+export function panelFactsText(facts, answers) {
     if (!facts || typeof facts !== 'object') return '';
     const composition = panelComposition(facts);
     const parts = [
@@ -106,11 +176,14 @@ export function panelFactsText(facts) {
         text(facts.chosen_by) ? `chosen by ${text(facts.chosen_by)}` : '',
         ...[['seats', 'seats'], ['distinct_models', 'distinct models'], ['distinct_engines', 'distinct engines']]
             .filter(([key]) => facts[key] !== undefined && facts[key] !== null)
+            .filter(([key]) => key !== 'distinct_models' || count(facts[key]))
             .map(([key, label]) => `${label}=${String(facts[key])}`),
         // `seats` is the quorum's denominator; a critic added beside the pool is counted apart.
         count(facts.additional_seats) ? `additional seats=${count(facts.additional_seats)}` : '',
+        facts.distinct_models != null && !count(facts.distinct_models) ? 'model diversity unknown' : '',
         count(facts.observed_unknown_seats) ? `model not observed on ${count(facts.observed_unknown_seats)} seat(s)` : '',
-        facts.single_model_panel ? 'one model on every seat (repeated runs, not independent reviewers)' : '',
+        repeatedRuns(facts) ? SINGLE_MODEL_PANEL : '',
+        ...panelAnswerWords(answers),
     ].filter(Boolean);
     const reason = text(facts.reason);
     if (reason) parts.push(`reason: ${reason}`);
@@ -125,6 +198,18 @@ const STRICTNESS_WORDS = { blocking: 'Blocking', advisory: '', cyber_pro: 'Cyber
 const CHOOSER_WORDS = { ouroboros: 'Ouroboros', host: 'the host', owner: 'you' };
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const usdText = (value) => `$${value < 0.01 ? value.toFixed(4) : value.toFixed(2)}`;
+const SINGLE_MODEL_PANEL = 'one model on every seat (repeated runs, not independent reviewers)';
+// One model on every seat is repetition only where more than one seat sat: a single run repeats nothing.
+const repeatedRuns = (facts) => facts.single_model_panel === true && count(facts.seats) + count(facts.additional_seats) > 1;
+
+function panelAnswerWords(facts) {
+    const number = (value) => Number.isInteger(value) && value >= 0;
+    if (!number(facts?.counted_answers) || !number(facts?.adviser_answers)) return [];
+    const answered = plural(facts.counted_answers, 'counted answer')
+        + (facts.adviser_answers ? `, ${plural(facts.adviser_answers, 'adviser answer')} (not counted)` : '');
+    return [answered, count(facts.known_answer_models) ? `${plural(facts.known_answer_models, 'known model')} among answers` : '',
+        count(facts.unknown_answer_models) ? `model not observed for ${plural(facts.unknown_answer_models, 'answer')}` : ''].filter(Boolean);
+}
 
 /** Whether the record carries the review pool's facts; an older record prints exactly as before. */
 export function panelPoolRecorded(facts) {
@@ -183,13 +268,17 @@ export function panelPoolLines(panel) {
     }
     const total = waveTotalText(panel?.cost);
     if (total) lines.push(total);
+    const unknown = count(facts.observed_unknown_seats);
     const models = [
-        facts.distinct_models != null ? plural(count(facts.distinct_models), 'distinct model') : '',
+        facts.distinct_models == null ? '' : count(facts.distinct_models)
+            ? plural(facts.distinct_models, unknown ? 'known distinct model' : 'distinct model') : 'model diversity unknown',
         facts.distinct_engines != null ? plural(count(facts.distinct_engines), 'distinct engine') : '',
-        count(facts.observed_unknown_seats) ? `model not observed on ${plural(count(facts.observed_unknown_seats), 'seat')}` : '',
-        facts.single_model_panel === true ? 'one model on every seat (repeated runs, not independent reviewers)' : '',
+        unknown ? `model not observed on ${plural(unknown, 'seat')}` : '',
+        repeatedRuns(facts) ? SINGLE_MODEL_PANEL : '',
     ].filter(Boolean);
     if (models.length) lines.push(`Panel models: ${models.join(' · ')}`);
+    const answers = panelAnswerWords(panel?.panel_answers);
+    if (answers.length) lines.push(`Panel answers: ${answers.join(' · ')}`);
     return lines;
 }
 
@@ -287,6 +376,7 @@ export function formatReviewProjection(projection) {
             `Review panel ${panelId}: ${String(panel.surface || 'review')} · authority=${String(panel.authority || 'unspecified')} · verdict=${verdictText} · transport=${String(panel.transport_status || 'unknown')} · parse=${String(panel.parse_status || 'unknown')} · quorum=${String(quorum.contributed ?? 0)}/${String(quorum.configured ?? 0)} (required ${String(quorum.required ?? 0)}) · enforcement=${String(panel.enforcement_impact || 'unknown')}${panel.single_reviewer_no_diversity ? ' · single-reviewer (no diversity)' : ''}${panel.dialogue && panel.dialogue.status ? ` · dialogue=${String(panel.dialogue.status)}` : ''}${panel.superseded ? ' · superseded' : ''}`,
         );
         if (panel.reason) lines.push(`Panel reason: ${String(panel.reason)}`);
+        if (panel.surface === 'commit_gate') lines.push(`Commit preflight: ${text(panel.preflight_detail) || 'not recorded'}`);
         // A wave Ouroboros itself stopped keeps its producer's reason code and words (masked, bounded) here.
         for (const note of Array.isArray(panel.wave_failures) ? panel.wave_failures : []) {
             if (note && typeof note === 'object') lines.push(`Wave failure: ${[text(note.block_reason), text(note.reported_cause)].filter(Boolean).join(' · ')}`);
@@ -294,7 +384,7 @@ export function formatReviewProjection(projection) {
         // A preflight seats one named row, ticked or not, and owes no reason: never a pool panel.
         const pooled = text(panel.surface) !== 'preflight' && panelPoolRecorded(panel.panel_facts);
         if (pooled) lines.push(...panelPoolLines(panel));
-        const facts = pooled ? '' : panelFactsText(panel.panel_facts);
+        const facts = pooled ? '' : panelFactsText(panel.panel_facts, panel.panel_answers);
         if (facts) lines.push(`Panel composition: ${facts}`);
         const coverage = compactCoverage(panel.coverage);
         if (coverage) lines.push(`Panel coverage: ${coverage}`);

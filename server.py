@@ -201,8 +201,14 @@ _dialogue_lock = threading.Lock()
 from ouroboros.consciousness_view import _clock_of as _clock_of, describe_consciousness, describe_consciousness_state
 
 
+def _ready_consciousness() -> Any:
+    return _consciousness if _supervisor_ready.is_set() else None
+
+
 def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:
-    return describe_consciousness_state(_consciousness.status_snapshot() if _consciousness else {}, requested_enabled, supervisor_failed=bool(_supervisor_error))
+    clock = _ready_consciousness()
+    return describe_consciousness_state(clock.status_snapshot() if clock is not None else {}, requested_enabled,
+                                        supervisor_failed=bool(_supervisor_error))
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
@@ -750,7 +756,7 @@ def _run_supervisor(settings: dict) -> None:
             drive_root=DATA_DIR, repo_dir=REPO_DIR, owner_chat_id_fn=lambda: owner_chat_of(load_state()),
             routing_metadata_fn=lambda cid: main_lane_routing_metadata(_event_ctx, cid))  # _event_ctx is built below
         from supervisor.panic_choice import bind_launcher_start
-        bind_launcher_start(lambda: _consciousness if _supervisor_ready.is_set() else None)
+        bind_launcher_start(_ready_consciousness)
         # A boot grant needs a KNOWN True and no unconsumed Panic flag (#1307).
         from ouroboros.installation_stop import installation_panic
         if control_is(load_state(), "bg_consciousness_enabled", True) and not installation_panic(DATA_DIR):
@@ -1034,7 +1040,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
-        context = SimpleNamespace(safe_restart=git_ops.safe_restart,
+        context = SimpleNamespace(safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
                                   RUNNING=workers.RUNNING, kill_workers=workers.kill_workers)
         if reply is not None:
             reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")
@@ -1345,7 +1351,7 @@ app.app.state.supervisor_ready_event = _supervisor_ready  # type: ignore[attr-de
 app.app.state.supervisor_init_done_event = _supervisor_init_done  # type: ignore[attr-defined]
 app.app.state.get_supervisor_error = lambda: _supervisor_error  # type: ignore[attr-defined]
 app.app.state.describe_bg_consciousness_state = _describe_bg_consciousness_state  # type: ignore[attr-defined]
-app.app.state.describe_consciousness = lambda: describe_consciousness(_consciousness, supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
+app.app.state.describe_consciousness = lambda: describe_consciousness(_ready_consciousness(), supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
 app.app.state.startup_owner_command = _startup_owner_command
 app.app.state.request_restart = _request_restart_exit  # type: ignore[attr-defined]
 app.app.state.runtime_branch_defaults = _runtime_branch_defaults  # type: ignore[attr-defined]

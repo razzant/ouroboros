@@ -1,8 +1,9 @@
 """Native atomic publication without replacement, and exchange of two existing names.
 
 Used for Project registry commits when a concurrently returned original must win,
-and for ownership of the compatible POSIX writer name. A missing primitive is
-reported rather than emulated by a separate existence check and replacement.
+for ownership of the compatible POSIX writer name, for Reset's set-aside of projects and
+for publishing a cloned Project. A missing primitive is reported here (``UNAVAILABLE_ERRNOS``),
+never emulated; each caller owns what it may do instead on such a volume.
 """
 from __future__ import annotations
 
@@ -13,6 +14,10 @@ import pathlib
 import sys
 
 from ouroboros.utils import assert_test_data_path
+
+# What ``rename_exclusive`` raises where the system or volume has no native no-replace rename
+# (an unsupported flag reads as EINVAL on Linux); a caller decides what it may do instead.
+UNAVAILABLE_ERRNOS = frozenset({errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL})
 
 
 @functools.lru_cache(maxsize=1)

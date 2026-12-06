@@ -36,6 +36,8 @@ def test_agent_context_budget_values_pinned():
     # Structural low-water divisor of the automatic reclaim pass (12.5 % of the
     # binding boundary): a disclosed design choice, not a setting.
     assert cb.RECLAIM_LOW_WATER_DIVISOR == 8
+    # The room that makes a size-refused retry's long cached tail worth its price: half the reply reserve.
+    assert cb.REFUSED_RETRY_ROOM_TOKENS == 32_768 == cb.MAIN_REPLY_RESERVE_TOKENS // 2
 
 
 def test_reclaim_low_water_divisor_is_one_constant_read_at_call_time(monkeypatch):
@@ -68,7 +70,7 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "reclaim_goal_tokens",
         "allow_partial_shrink",
         "working_note", "expected_view_revision", "keep_unit_ids", "restore_unit_refs", "schema_names",
-        "replace_note_ids",
+        "replace_note_ids", "required_exposed_unit_ids",
     ]
     assert [field.name for field in dataclasses.fields(cb.ContextReclaimReceipt)] == [
         "status",
@@ -81,9 +83,10 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "checkpoint_ref",
         "capsule_refs",
         "observed_view_revision", "view_revision", "retained_unit_ids", "restored_unit_refs",
-        "source_refs", "schema_names", "fit", "replaced_notes",
+        "source_refs", "schema_names", "fit", "replaced_notes", "replay_fields",
     ]
     request = cb.ContextReclaimRequest("route", "round", "a" * 64, "cold_estimate", 1.0, 1)
+    assert request.required_exposed_unit_ids == ()
     with pytest.raises(dataclasses.FrozenInstanceError):
         request.reclaim_goal_tokens = 2
 

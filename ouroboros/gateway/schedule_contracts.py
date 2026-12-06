@@ -18,11 +18,12 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
 class ScheduledTasksResponse(TypedDict):
     """GET /api/schedules. Every row carries its lifecycle word in ``status``:
     ``active``, ``disabled``, ``consumed`` (a one-shot that already fired),
-    ``held``/``waiting`` (a follow-up control) or ``delete_pending`` (withdrawn;
+    ``held``/``waiting`` (a follow-up or Consciousness control) or ``delete_pending`` (withdrawn;
     future dispatch stopped, kept until accepted work settles and retention
     expires — ``delete_pending`` is also a boolean).
     ``retained`` marks history rather than a standing schedule; only
-    ``restorable`` can come back. An unreadable table
+    ``restorable`` can come back. Row ``author`` (``own``, ``owner``, ``peer`` or ``unknown``)
+    is separate from its dispatch rule, ``requires_consciousness``. An unreadable table
     is an error here, never an empty list — "no schedules" is a claim."""
 
     schema_version: int
@@ -35,7 +36,8 @@ class ScheduleUpsertResponse(TypedDict):
     audit outcome record was lost does not read as a clean success.
     ``ignored_fields`` names the host facts the request carried (``task.metadata.<key>``:
     who supplied each text, the words a run carried) that the door set aside: the
-    write keeps the current row's, so a GET's row posted back stays valid."""
+    write keeps the current row's, so a GET's row posted back stays valid. The
+    response adds the stored assignment's ``author``, not the editor's."""
 
     ok: bool
     schedule: Dict[str, Any]
@@ -53,6 +55,9 @@ class ScheduleActionResponse(TypedDict, total=False):
     lock was not acquired within its bound; nothing changed), ``store_unreadable``, ``audit_unavailable``, ``changed_audit_incomplete``),
     and ``operation_id`` pairs the intent and outcome events. Generic restore
     may cancel a pending deletion; exact hold release keeps the deletion intent.
+    ``schedule.author`` is the recorded assignment author. ``make_owner`` uses
+    the listed ``assignment_revision`` and keeps the related letter binding,
+    if any; a missing or changed revision refuses as ``assignment_changed``.
     ``running_or_queued`` reports a task this schedule already admitted:
     lifecycle actions govern future dispatch and never stop a run in flight.
     It is ``null`` when the answering process cannot see the live queue — an

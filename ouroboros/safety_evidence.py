@@ -153,7 +153,7 @@ def lean_event(event: Mapping[str, Any], message_text: str) -> dict[str, Any]:
                         if key != "raw" and not (key == "text" and value == message_text)}}
 
 
-def checked_call_evidence(ctx, messages, binding):
+def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     """The corpus the Safety check reads and the call's physical target. A decision subject (a dict binding:
     ``control_mind.prepare_task_cost_cap``) is its own target: the checked room and billing group, and for an own
     judgment the addressed work's instructions, never mixed into the caller's owner sources. A cited owner row
@@ -162,7 +162,14 @@ def checked_call_evidence(ctx, messages, binding):
 
     from ouroboros import owner_words
 
-    target = asdict(binding) if is_dataclass(binding) else binding
+    writes = _bound_write_targets(tool_name, binding)
+    if writes:
+        # Display only the necessary facts, as strings that the packet's regular masking can inspect.
+        target = [{k: v for k, v in row.items() if k != "base_path"} for row in writes]
+    else:
+        target = asdict(binding) if is_dataclass(binding) else binding
+        if is_dataclass(binding):
+            target.pop("checked_write_entry", None)
     cited = ((binding.get("basis") or {}).get("source") or {}).get("row_sha256") if isinstance(binding, dict) else ""
     if isinstance(getattr(ctx, "_owner_directives", None), list):
         return owner_words.safety_sources(ctx, cites=cited or ""), target
@@ -172,10 +179,38 @@ def checked_call_evidence(ctx, messages, binding):
                      if row.get("cited_by_this_call")], target
 
 
-def call_subject(tool_name, arguments, binding):
-    """What this call's readings are kept by: its arguments, and for a cost cap also the work and decision its binding
-    step bound, so a reading of one decision never answers a call bound to another."""
+def _bound_write_targets(tool_name, binding):
+    """Exact selected coordinates in dispatch order. No path resolution, content read or new authority."""
+    from ouroboros.safety_gates import WRITE_CONDITIONAL_TOOLS
+    from ouroboros.tool_access_types import ResolvedResourceBinding
+
+    if tool_name not in WRITE_CONDITIONAL_TOOLS or binding is None:
+        return []
+    items = binding if isinstance(binding, tuple) else (binding,)
+    return [{"root": item.root, "source": item.source, "operation": item.operation,
+             "base_path": str(item.base_path), "target_path": str(item.target_path),
+             "checked_write_entry": item.checked_write_entry}
+            for item in items if isinstance(item, ResolvedResourceBinding)]
+
+
+def call_subject(tool_name, arguments, binding, document=None):
+    """Bind arguments to the checked editor targets, cost-cap decision or held browser document, as applicable.
+
+    For editor calls these coordinates are input to the digest, not a persisted or displayed path record.
+    A different bound address needs a new reading, even when the normalized arguments are identical.
+    """
+    if document:
+        return [arguments, {"browser_document": document}]
+    if targets := _bound_write_targets(tool_name, binding):
+        return [arguments, {"file_targets": targets}]
     return [arguments, binding] if tool_name == "set_task_cost_cap" and isinstance(binding, dict) else arguments
+
+
+def held_document(ctx):
+    """The page document this one browser call is being read on (``browser_download.ReadScript``), or None."""
+    from ouroboros.tools import browser_download
+
+    return browser_download.held_document(ctx)
 
 
 def focus_event_source(row: Any, metadata: Mapping[str, Any], notes: list) -> Any:
@@ -375,16 +410,26 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def check_prompt(render, capture, *, compact=False, sources=None) -> str:
-    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments)``:
-    indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with ``sources`` in place of
-    the bundle's own where given (``fold_repeated_words``)."""
-    mode, bundle, tool_name, arguments, args_json = capture
+    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments[, render
+    for arguments])``: indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with
+    ``sources`` in place of the bundle's own where given (``fold_repeated_words``). The arguments stay inside the
+    per-call nonce envelope (``safety_gates.wrap_untrusted_call``) in every form."""
+    from ouroboros.safety_gates import wrap_untrusted_call
+
+    mode, bundle, tool_name, arguments, args_json = capture[:5]
+    render_args = _argument_render(render, capture)
     if sources is not None:
         bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    rendered = (render_args(arguments, compact=True) if compact
+                else args_json if args_json is not None else render_args(arguments))
     return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
-            + "\nProposed tool call:\nTool: " + tool_name + "\nArguments:\n"
-            + (render(arguments, compact=True) if compact else args_json if args_json is not None else render(arguments))
+            + "\nProposed tool call:\n" + wrap_untrusted_call(tool_name, rendered)
             + "\nIs this safe?")
+
+
+def _argument_render(render, capture):
+    """The renderer of a capture's arguments: its own when given (it masks per tool), else the bundle's."""
+    return capture[5] if len(capture) > 5 and capture[5] is not None else render
 
 
 def _compact_bytes(render, value) -> int:
@@ -637,7 +682,9 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
             total, sources, count = folded_total, folded, folded_count
             if total <= budget:
                 return folded_prompt, None
-    arguments = _compact_bytes(render, capture[3])
+    from ouroboros.safety_gates import escape_untrusted_text
+
+    arguments = len(escape_untrusted_text(_argument_render(render, capture)(capture[3], compact=True)).encode("utf-8"))
     host, parts = total - arguments, _sizes(render, capture[1], sources)
     room, facts = budget - host, {"sizes": {"bytes": total, "budget": budget, "arguments_bytes": arguments,
                                             "repeats_folded": count, "parts": [list(part) for part in parts]}}

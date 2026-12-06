@@ -122,6 +122,8 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     }
     assert metadata["provider_policy"] == provider
 
+    disabled_default = derive_disabled_tools(allow_subagents=False, offline_workspace=False)
+    assert {"cancel_task", "discard_child_result", "send_video"} <= set(disabled_default)
     disabled = derive_disabled_tools(extra=["cancel_task"], allow_subagents=True, offline_workspace=True)
     assert "schedule_subagent" not in disabled
     assert "wait_task" not in disabled

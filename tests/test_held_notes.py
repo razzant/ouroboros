@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from ouroboros import (context, context_budget, context_fit, context_view_facts, held_notes, knowledge, knowledge_versions,
-                       memory_floor, memory_view, memory_view_events)
+                       memory_counterfactual, memory_floor, memory_view, memory_view_events)
 from ouroboros.agent import Env, _restore_saved_clocks
 from ouroboros.memory import Memory
 from ouroboros.memory_view_events import CARRIED_NAMES
@@ -1173,9 +1173,9 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     Where the Map's text changed (a chapter title at the same uncut price, or added mechanisms), the short parts list
     stays short, retains the current full Map behind a fresh reader, never reuses the old reader, and leaves the
     historical source untouched. The restore prices its tools by M2's own reconciliation
-    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a list saved before the
-    MCP gateway existed, ``_gateway_due``), the changed schema and its own notice reach the restored request beside the
-    parts list's reader and both heads."""
+    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a changed definition and
+    a door the saved list lacks), the changed schema and its own notice reach the restored request beside the parts
+    list's reader and both heads."""
     from ouroboros import owner_wait
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.compact_context import record_context_view
@@ -1241,9 +1241,11 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     monkeypatch.setattr(owner_wait, "_continuation_fit_route", lambda *_a, **_kw: ({
         "model": "fixture", "use_local_model": False, "model_role": "main", "model_route": {},
         "credential_profile_id": None}, ""))
-    from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME
+    # The door a list saved before it lacks: since #4818 the universal ``call_tool``, not call_mcp_tool; a list saved
+    # without choices moves to it (``continuation_tools.reconcile_restored_tools``).
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
-    changed = [{"type": "function", "function": {"name": MCP_GATEWAY_TOOL_NAME, "description": "Call an MCP tool.",
+    changed = [{"type": "function", "function": {"name": TOOL_GATEWAY_NAME, "description": "Call a catalog tool.",
                                                   "parameters": {"type": "object"}}},
                {"type": "function", "function": {"name": "read_loaded_source", "description": "source " * 120,
                                                   "parameters": {"type": "object"}}}]
@@ -1282,9 +1284,12 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
     notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(
         row.get("content"))]
-    assert restoring["tool_schemas"] == current  # the catalog the next send carries
+    # The catalog the next send carries. A list saved before the door moves onto today's standing list and the door
+    # (#4818): the saved on-demand tool leaves the wire and stays callable through ``call_tool``.
+    migrated = [row for row in current if row["function"]["name"] == TOOL_GATEWAY_NAME]
+    assert restoring["tool_schemas"] == (migrated if mismatch == "changed_schema" else current)
     assert (notices == [f"[SYSTEM NOTICE]\nThe tool set changed since this task's last request: +added "
-                        f"{MCP_GATEWAY_TOOL_NAME}; \u2212removed none; ~changed read_loaded_source."]) is (mismatch == "changed_schema")
+                        f"{TOOL_GATEWAY_NAME}; \u2212removed read_loaded_source; ~changed none."]) is (mismatch == "changed_schema")
 
 
 def test_required_handbook_joins_after_the_ordinary_map_frame_has_fit(world):
@@ -1757,7 +1762,7 @@ def test_a_saved_form_replays_only_at_the_same_density_and_request_cost(world, m
 @pytest.mark.parametrize("preferred,window", [("low", 48_000), ("max", 200_000)], ids=["summary", "lower_mode"])
 def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_return_keeps_its_frame(
         world, monkeypatch, preferred, window):
-    """#3649: ``memory_read``'s pairwise start (``memory_floor.counterfactual_starts``) of a cold return fits a fresh
+    """#3649: ``memory_read``'s pairwise start (``memory_counterfactual.counterfactual_starts``) of a cold return fits a fresh
     start of the same material. The return replays what its saved frame sent: the head's summary, and Low in the
     owner's Max. A fresh start at that window holds the head whole and keeps the owner's mode, and so does the arm
     whose request prices like that frame (saved before any reply); an arm with a changed story is fresh either way.
@@ -1779,7 +1784,7 @@ def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_retu
     arms = {"now": now, "with this selection": replace(now, story=synthetic.pages(2, 3_000))}
     assert memory_view.story_chars(arms["with this selection"]) > memory_view.story_chars(now)  # another price
     files = sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file())
-    pairwise = memory_floor.counterfactual_starts(cold, arms)
+    pairwise = memory_counterfactual.counterfactual_starts(cold, arms)
     assert sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file()) == files
     assert cold.core.held_note_resume == capture
     for name in ("with this selection", "now"):

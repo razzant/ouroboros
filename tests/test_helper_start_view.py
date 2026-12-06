@@ -209,6 +209,61 @@ def test_a_child_starts_with_a_visible_gap_when_its_chronicle_cannot_be_read(tmp
     assert "  Alpha began." in section(healthy_b, "## My story") and "not activated yet" not in healthy_c
 
 
+# --- a child widened to my other conversations is told what that read lacks ---------------------------
+
+def test_a_child_widened_to_other_conversations_is_told_only_an_unread_project_registry(tmp_path, monkeypatch):
+    """A child scheduled with ``memory_view={"other_conversations": True}`` draws them. When the Project registry
+    cannot be read at its start, its first facts row (``context_facts_line`` over the plan and messages its worker
+    built) carries that gap with its error type as the row's whole memory part, once while that row stays in view:
+    no measure, mark or waiting class of an integrating focus. A read registry and a child that reads no other
+    conversations give the row no memory part."""
+    from ouroboros import loop_messages as lm
+    from ouroboros import projects_registry as pr
+    from ouroboros.context import build_llm_messages
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_view_facts import memory_facts, registry_fact
+    from ouroboros.store import StoreLost
+
+    env, memory, _rooms = world(tmp_path)
+    root = _root(env, memory, "bound", 1, ASKED)
+    widened = _schedule(root, "Look across my rooms", memory_view={"other_conversations": True})
+    plain = _schedule(root, "Count shelf one")
+    monkeypatch.setattr(lm, "cached_tariff_text", lambda *args, **kwargs: "")
+
+    def first_rows(payload):
+        """The child's first request as its worker builds it: view, memory part, round 1 and round 2 rows."""
+        own, canonical = pathlib.Path(payload["drive_root"]), pathlib.Path(payload["budget_drive_root"])
+        ctx = ToolContext(repo_dir=env.repo_dir, drive_root=own, budget_drive_root=str(canonical),
+                          task_id=payload["id"], current_chat_id=1, task_metadata=dict(payload["metadata"]))
+        messages, _cap = build_llm_messages(
+            env=Env(repo_dir=env.repo_dir, drive_root=own, budget_drive_root=canonical),
+            memory=Memory(drive_root=own, repo_dir=env.repo_dir), task={"type": "task", "text": "hi", **payload},
+            ctx=ctx)
+        plan = ctx.context_fit_plan
+        loop = SimpleNamespace(context_fit_plan=plan, messages=messages, accumulated_usage={}, round_idx=1,
+                               active_context_mode=plan.initial_mode, active_model="test", tool_schemas=[])
+        first = lm.context_facts_line(loop, money={}, measured=False, subagents_fact="")
+        loop.messages, loop.round_idx = [*messages, bound_host_row(lm.CONTEXT_FACTS_NAME, first)], 2
+        return (mv.snapshot_from_json(plan.core.memory_view_json), memory_facts(plan, plan.initial_mode, messages),
+                first, lm.context_facts_line(loop, money={}, measured=False, subagents_fact=""))
+
+    def lost(*_args, **_kwargs):
+        raise StoreLost("project registry lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "list_projects", lost)
+        snapshot, facts, first, second = first_rows(widened)
+        unread, unread_facts, _first, _second = first_rows(plain)
+    gap = registry_fact(snapshot).removeprefix("; ")
+    assert (snapshot.spec.role, snapshot.spec.other_conversations) == ("child", True) and snapshot.conversations
+    assert snapshot.store_status["project_registry"] == "StoreLost" and "StoreLost" in gap
+    assert facts == gap and f" | {gap} | " in first and gap not in second  # the gap alone, told once
+    healthy, healthy_facts, _first, _second = first_rows(widened)
+    assert healthy.conversations and "project_registry" not in healthy.store_status
+    assert not unread.spec.other_conversations and "project_registry" not in unread.store_status
+    assert healthy_facts == unread_facts == ""
+
+
 # --- a forked child reads its story and its room page from the canonical root -------------------------
 
 def test_a_forked_child_reads_its_story_and_room_page_canonically_not_from_its_own_drive(tmp_path):

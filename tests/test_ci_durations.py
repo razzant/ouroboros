@@ -22,6 +22,7 @@ from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from ouroboros.test_evidence import TEST_DURATIONS_ENV as OWNERS_TABLE_KEY
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 from tests import browser_lane, default_lane
+from tests._shared import suite_python
 from tests.ci_evidence import file_shards, node_shards, reconcile_shards
 from tests.ci_verdicts import (
     DURATIONS_ENV, TEST_DURATIONS_ENV, collect_durations, durations_table, platform_name, record_session_durations,
@@ -332,7 +333,7 @@ def _session(tmp_path, suite, entry, lane, public, *options, env=None, paths=("t
             "-m", EXPRESSIONS[lane], "-q", "--ci-evidence-dir", str(public), *options]
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"), "--temp-parent", str(tmp_path), "--",
-         sys.executable, str(entry), *args],
+         suite_python(), str(entry), *args],
         env={**{key: value for key, value in os.environ.items() if key != DURATIONS_ENV},
              NESTED_WORKERS_ENV: "2", **(env or {})},
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)

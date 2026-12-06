@@ -152,6 +152,14 @@ class PollCursor:
         if (key := update_key(update)) and (uid := int(update.get("update_id") or 0)) > 0:
             self._early.setdefault(self.base, {})[key] = uid
 
+    def settle_cancelled_callbacks(self, updates, handled, select) -> None:
+        """A cancelled press is terminal, but does not confirm an intervening queue item."""
+        handled = set(handled)
+        for update in updates:
+            if (update.get("callback_query") and type(update.get("update_id")) is int and select(update)
+                    and update_key(update) not in handled and not self.is_replay(update)):
+                self.remember_early(update)
+
     def held_target(self, update: dict):
         key = update_key(update)
         return next((held["target"] for held in self._held.values() if key and held.get("key") == key), None)
@@ -223,7 +231,7 @@ async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, 
 
 async def handle_poll_batch(api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode,
                             lang, *, authorize, is_panic, on_message, on_callback, on_group=None,
-                            group_period=None) -> tuple[bool, str]:
+                            group_period=None, panic_is_current=None, is_mind_switch=None) -> tuple[bool, str]:
     """Confirm updates in order. An already received Panic alone may pass a limit or an acceptance gap.
 
     ``on_group`` takes a group or supergroup update (lib/telegram_group_feed.py) before the owner authorizer, which
@@ -243,6 +251,21 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                                                    authorize=authorize, is_panic=is_panic, on_group=on_group)
     frozen = False  # a group update of this batch was left: no later item may confirm past it
     group_writes, group_deferred = 0, False
+    panic_seen = False
+    mind_cancelled_for = None
+
+    async def owner_panic_in_batch(index, owner, language):
+        if panic_seen:
+            return True
+        # A Mind switch is allowed to read its preview only if no actual owner stop is waiting.
+        # For a pinned message authorize compares identities without pairing or sending a reply.
+        for candidate in updates[index + 1:]:
+            if (not candidate.get("callback_query") and group_chat(candidate) is None and is_panic(candidate)
+                    and panic_is_current(candidate) and not cursor.is_replay(candidate)
+                    and await authorize(api, client, candidate, owner, language)):
+                return True
+        return False
+
     for index, update in enumerate(updates):
         if not binding.current(generation):
             break
@@ -294,9 +317,15 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                 continue
             pinned_chat = authorized_chat
             if update.get("callback_query"):
-                lang = await on_callback(api, client, update, pinned_chat, command_mode, lang, confirm)
+                kwargs = {"panic_ahead": lambda: owner_panic_in_batch(index, pinned_chat, lang)} if panic_is_current else {}
+                lang = await on_callback(api, client, update, pinned_chat, command_mode, lang, confirm, **kwargs)
             else:
+                current_panic = panic_is_current and is_panic(update) and panic_is_current(update)
+                if current_panic:
+                    panic_seen = True
                 await on_message(api, client, update, update_id, command_mode, lang, reply_target=resolve_target)
+                if current_panic:
+                    mind_cancelled_for = authorized_chat
         except TelegramBindingChanged:
             if confirmed is not None:
                 offset, handled = confirmed[0], handled[:confirmed[1]]
@@ -324,6 +353,10 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
         cursor.retire_target(key)
         if early:
             cursor.remember_early(update)
+    if mind_cancelled_for and is_mind_switch is not None:
+        # The ordinary ingress has already invalidated the panel. Retire only its
+        # undelivered controls from this batch, by identity, without advancing the offset.
+        cursor.settle_cancelled_callbacks(updates, handled, lambda row: is_mind_switch(row, mind_cancelled_for))
     if updates and (handled or deferred or offset != cursor.offset or group_deferred):
         cursor.save(offset, handled)
     return deferred, lang

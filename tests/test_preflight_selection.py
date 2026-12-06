@@ -82,10 +82,14 @@ def test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line(cand
     WinError 206, which the gate would report as a missing pytest) still starts: each pass carries it in its
     inventory plugin and runs exactly the selection. The bound is far below Windows' 32,767 so that the fixture
     stays small; the property is the same."""
+    from contextlib import contextmanager
     import subprocess
     import sys
+    import threading
 
     from ouroboros import preflight_inventory as inventory
+    from ouroboros.tools import shell_process
+    from supervisor import update_candidate
 
     repo = candidate.repo_dir
     for n in range(40):
@@ -94,7 +98,38 @@ def test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line(cand
     inline = inventory.selection_passes(selection.select_tests(repo))[0].args
     assert len(subprocess.list2cmdline([sys.executable, "-m", "pytest", *inline])) > 3_000  # the control
     launches = refuse_long_pytest_launches(monkeypatch, limit=3_000)
-    assert pr.run_hermetic_pytest(repo, ctx=candidate, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
+    snapshot, tracked_start = update_candidate.worktree_snapshot_tree, shell_process.tracked_start
+    commands = (("read-tree", "HEAD"), ("add", "-A"), ("write-tree",))
+    owner, snapshots = threading.get_ident(), []
+
+    def record_snapshot(ref, *, cwd=None):
+        if threading.get_ident() != owner:
+            return snapshot(ref, cwd=cwd)
+        assert cwd is not None and pathlib.Path(cwd).resolve() != repo.resolve()
+        published = []
+
+        @contextmanager
+        def record_start():
+            with tracked_start() as publish:
+                def record(proc):
+                    result = publish(proc)
+                    if threading.get_ident() == owner:
+                        published.append((proc, proc in shell_process._active_subprocesses))
+                    return result
+                yield record
+
+        with monkeypatch.context() as hooks:
+            hooks.setattr(shell_process, "tracked_start", record_start)
+            result = snapshot(ref, cwd=cwd)
+        snapshots.append([(tuple(proc.args[1:]), proc.returncode, registered,
+                           proc in shell_process._active_subprocesses) for proc, registered in published])
+        return result
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(update_candidate, "worktree_snapshot_tree", record_snapshot)
+        assert pr.run_hermetic_pytest(repo, ctx=candidate, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
+    # The long-scope guard must leave these very Git handles tracked until they exit, then retire each one.
+    assert snapshots == [[(command, 0, True, False) for command in commands]], snapshots
     row = candidate._preflight_test_disclosure
     assert row["tier"] == "selected" and len(row["expected_files"]) == 2 + 40
     assert sum(not path.isascii() for path in row["expected_files"]) == 40

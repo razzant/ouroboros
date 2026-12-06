@@ -31,7 +31,7 @@ import threading
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from ouroboros.platform_layer import PATH_SEP, common_tool_directories
@@ -684,6 +684,30 @@ def _send_facts(res: GhResult) -> str:
 
 
 
+def _note_merge(ctx: ToolContext, record_id: str, receipt: Dict[str, Any]) -> None:
+    """Keep a merge that names a review record on that record (``review_doctrine.MERGED_UNDER_KEY``), so the work
+    that owns the record reads it whoever merged (a parent merging its child's reviewed change included), then let
+    this task's review accounts read the family again at this tool boundary: the family alone, so no record's raw
+    answers come back as news. A record that cannot be revised keeps the merge on this task's receipt alone."""
+    from ouroboros.review_doctrine import MERGED_UNDER_KEY
+    from ouroboros.review_history_view import queue_review_history_context
+    from ouroboros.review_ledger import RecordUnchanged, ledger_root, revise_record
+
+    fact = {"task_id": str(ctx.task_id or ""), "receipt_id": str(receipt.get("receipt_id") or ""),
+            "pr": receipt.get("number"), "merged_at": (receipt.get("outcome") or {}).get("merged_at")}
+
+    def note(record: Dict[str, Any]) -> Dict[str, Any]:  # the revision it writes is named: no later review
+        kept = [row for row in record.get(MERGED_UNDER_KEY) or [] if isinstance(row, dict)]
+        if any(row.get("receipt_id") == fact["receipt_id"] for row in kept):
+            raise RecordUnchanged
+        return {**record, MERGED_UNDER_KEY: [*kept, {**fact, "revision": int(record.get("revision") or 1) + 1}]}
+    try:
+        revise_record(ledger_root(ctx), record_id, note)
+    except (OSError, ValueError):
+        pass
+    queue_review_history_context(ctx, family="commit")
+
+
 def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str,
               review_task_ids: Optional[List[str]] = None, reviewed_head_sha: str = "",
               reviewed_base_sha: str = "", review_scope: str = "full", review_verdict: str = "",
@@ -708,9 +732,12 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
             "letters, digits, spaces, '_' or '-' (e.g. PASS, PASS_WITH_ADVISORIES). The "
             f"{len(review_verdict)}-character value was refused, not shortened; nothing was merged."), no_effect=True)
     record_id = str(review_record_id or "").strip()
+    # Any stated review fact is the caller's declaration, a bound record's narrower scope included: a record supplies
+    # the reviewed subject, never the scope the merging agent states it reviewed.
     declared = ({"reviewed_head_sha": _sha(reviewed_head_sha), "reviewed_base_sha": _sha(reviewed_base_sha),
                  "scope": review_scope, "verdict": review_verdict}
-                if (reviewed_head_sha or review_verdict or (review_task_ids and not record_id)) else None)
+                if (reviewed_head_sha or reviewed_base_sha or review_verdict or review_scope != "full"
+                    or (review_task_ids and not record_id)) else None)
     receipt = run_pr_merge(
         ctx, lambda args, **kw: _gh_run(args, ctx, repo=repo, diagnostic_only=True, **kw),
         lambda args, **kw: _gh_run(args, ctx, diagnostic_only=True, **kw),
@@ -725,6 +752,9 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
                                           read_only_lookup, request_reach)
 
     status = (receipt.get("outcome") or {}).get("status", "unknown")
+    merged_record = ((receipt.get("review") or {}).get("record") or {}).get("record_id")
+    if status == "merged" and merged_record:
+        _note_merge(ctx, str(merged_record), receipt)
     # The stored outcome is GitHub's readback; the receipt's own request may still be proven to have changed nothing.
     ended = no_effect_request(receipt).removeprefix("request ")
     refused = bool(ended) and status != "merged"

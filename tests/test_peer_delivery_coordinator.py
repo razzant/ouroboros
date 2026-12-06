@@ -153,7 +153,7 @@ def test_held_loopback_retry_stays_parked_after_return(tmp_path, monkeypatch, ho
                               state=hold if active else places.STATE_ACTIVE)
 
     monkeypatch.setattr(PeerGateway, "send_message", send)
-    monkeypatch.setattr(place_projection, "switch_state", lambda _root: switch[0])
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _root: switch[0])
     # A skipped pass under Panic has no outcome to report; keep that observation wait short.
     monkeypatch.setattr(peer_channel_queue, "_OUTCOME_WAIT_SEC", 0.4)
     key = (str(root.resolve()), link)
@@ -276,7 +276,7 @@ def test_revocation_wins_over_retry_deadline_repair(tmp_path, monkeypatch):
 
 def test_link_pass_attempts_owed_before_sleeping_on_queue_and_preserves_old_deadline(tmp_path, monkeypatch):
     events = []
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "off")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "off")
     monkeypatch.setattr(peer_channel_queue, "queued_messages", lambda *a: [("link", {"letter_id": "queued"})])
     monkeypatch.setattr(peer_channel_queue, "_flush_one_queued", lambda *a, **kw: (
         events.append("queued"), 3600.0))
@@ -351,7 +351,7 @@ def test_channel_explicit_retry_respects_saved_deadline(tmp_path, monkeypatch):
 
 def _scheduler_fixture(root, monkeypatch):
     key = (str(root.resolve()), "link")
-    monkeypatch.setattr(place_projection, "switch_state", lambda _root: "off")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _root: "off")
     monkeypatch.setattr(peer_channel_queue, "_has_pending_files_for_link", lambda root, lid, *, if_unreadable=False:
                         not if_unreadable or bool(peer_channel_queue.queued_messages(root, lid)
                                                   or peer_links.owed_refs(root, lid)))

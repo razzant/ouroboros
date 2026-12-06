@@ -4,12 +4,23 @@
 // without switching anything.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { allowanceText, chipView, createConsciousnessStatus, wakeRows } from '../modules/consciousness_status.js';
+import { activityConsciousnessHtml, allowanceText, chipView, createConsciousnessStatus, wakeRows } from '../modules/consciousness_status.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { turnConsciousness } from '../modules/consciousness_switch.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+
+test('Activity shows saved On and startup detail without confirming that position', () => {
+    const bg = { saved_enabled: true, enabled: null, status: 'starting',
+        detail: 'Waits for Ouroboros to finish starting.' };
+    const state = { bg_consciousness_enabled: true, bg_consciousness_state: bg };
+    assert.equal(normalizeConsciousness(state.bg_consciousness_state, { enabled: true }).enabled, null);
+    const html = activityConsciousnessHtml(state, { canTurn: true });
+    assert.match(html, /Saved switch: On/);
+    assert.match(html, /Waits for Ouroboros to finish starting/);
+    assert.doesNotMatch(html, /data-act="bg-toggle"/);
+});
 
 test.beforeEach((t) => {
     const started = performance.now();
@@ -71,11 +82,16 @@ test('amber only for the owner\'s move; a failure is the outcome\'s red dot, an 
         evolution_state: { status: 'budget_stopped' } });
     assert.equal(shapeOf(chipView(campaign)), 'dot/owner');
     assert.equal(shapeOf(chipView({ ...campaign, evolution_enabled: false })), 'none/ink', 'no campaign, no campaign amber');
-    for (const status of ['wake_failed', 'wake_rejected', 'stopped']) {
+    for (const status of ['wake_failed', 'wake_rejected']) {
         const view = chipView(answer({ status }));
         assert.deepEqual([shapeOf(view), view.word], ['dot/failed', '14:20'], status);
         assert.equal(chipView(answer({ status, next_wake_at: at(13, 20) })).word, '');
     }
+    const stopped = chipView(answer({ enabled: null, saved_enabled: true, status: 'stopped',
+        position: 'Saved switch: On', detail: 'Cannot wake: Ouroboros did not finish starting. Restart Ouroboros.' },
+        { bg_consciousness_enabled: null }));
+    assert.deepEqual([shapeOf(stopped), stopped.word, stopped.off], ['dot/failed', '', false]);
+    assert.match(stopped.said, /Saved switch: On.*Cannot wake.*Restart Ouroboros/);
     // An owner chat that could not be read is unconfirmed, never the owner's move (a known empty one wakes in Main).
     for (const status of ['wake_outcome_unknown', 'allowance_unknown', 'owner_chat_unknown']) {
         assert.equal(shapeOf(chipView(answer({ status }))), 'ring/ink', status);

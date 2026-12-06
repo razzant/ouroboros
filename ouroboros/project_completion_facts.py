@@ -1,10 +1,14 @@
 """Task completion facts frozen in the Main mirror and projected from recorded room history."""
 from __future__ import annotations
 
+import logging
+
 from ouroboros.chat_references import origin_reply
 from ouroboros.cost_projection import carry_cost_meta
 from ouroboros.outcomes import _merge_objective_warning, normalize_outcome_axes
 from ouroboros.task_finalization import schedule_report_run
+
+log = logging.getLogger(__name__)
 
 
 def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) -> dict:
@@ -23,7 +27,47 @@ def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) 
         facts["reply_to"] = reply
     if isinstance(result.get("wake_summary"), str) and result["wake_summary"].strip():
         facts["wake_summary"] = result["wake_summary"]  # the root's own closing sentence, for its Main portal (DESIGN)
+        if _sentence_gave_name(task, result, metadata):  # frozen: the only proof its portal's name has that origin
+            facts["named_by_summary"] = True
+    # Main is published once the answer is no longer owed (``terminal_projection._publication_inputs``), so its row
+    # is saved by now; unknown now, the copy's read derives it from the whole answer it keeps (``copied_answer_row``).
+    facts.update(answer_row(root, {**result, "task_id": task_id}))
     return facts
+
+
+def _sentence_gave_name(task: dict, result: dict, metadata) -> bool:
+    """The name this mirror presents is, whole and raw, the one ``task_finalization`` cut from the sentence: an untitled
+    run its sentence names. It is the first name ``task_presentation_snapshot`` finds; presented forms are never compared."""
+    from ouroboros.project_naming import summary_names_run
+    from ouroboros.text_sentences import first_sentence
+
+    names = [str(row["suggested_name"]) for row in (task, result) if str(row.get("suggested_name") or "").strip()]
+    titled = any(str(row.get("title") or "").strip() for row in (task, result))
+    return (bool(names) and not titled and names[0] == first_sentence(result["wake_summary"])
+            and summary_names_run(metadata, {**task, **result}.get("task_contract")))
+
+
+def answer_row(root, row: dict, *, answer: str = "") -> dict:
+    """``{project_row_address}``: the saved row that delivered the answer of ``row``'s task, where its Main copy's
+    door lands (DESIGN "Project completion mirror"; ``terminal_projection.delivered_answer_address``), else ``{}``."""
+    from ouroboros.terminal_projection import delivered_answer_address
+
+    try:
+        address = delivered_answer_address(root, row, answer=answer)
+    except Exception:
+        log.debug("Answer row of %s unknown", row.get("task_id"), exc_info=True)
+        return {}
+    return {"project_row_address": address} if address else {}
+
+
+def copied_answer_row(root, entry: dict) -> dict:
+    """A Main completion copy that did not name its answer's row: the row of the answer whose whole text it kept
+    (``completion_answer``), derived when it is read, or delivered late (``events_chat_delivery``, a copy queued before
+    or unknown when published). ``{}`` for every other row."""
+    answer, tid = entry.get("completion_answer"), str(entry.get("task_id") or "")
+    if (entry.get("system_type") or entry.get("type")) != "project_completion_summary" or entry.get("project_row_address"):
+        return {}
+    return answer_row(root, {"task_id": tid}, answer=answer) if tid and isinstance(answer, str) and answer else {}
 
 
 def recorded_attempt(row):
@@ -99,12 +143,13 @@ def _page_delivery(carriers, result):
 
 def _separate_current_outcome(current, result, carriers):
     """Current presentation, without inheriting fields from the historical carrier."""
+    from ouroboros.gateway.completion_gist import completion_line
+    from ouroboros.project_naming import summary_name_word
     from ouroboros.task_finalization import terminal_host_notice_text
-    from ouroboros.text_sentences import first_sentence
 
     labels = recorded_ending_labels(result)
-    if "wake_summary" in labels:
-        labels["wake_summary"] = first_sentence(labels["wake_summary"])
+    if labels.get("wake_summary"):
+        labels = completion_line({**labels, **summary_name_word(result)})  # the word from the whole result
     view = {**labels, **current}
     rounds = ((result.get("loop_outcome") or {}).get("usage") or {}).get("total_rounds")
     if type(rounds) is int and rounds >= 0:
@@ -144,8 +189,13 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         result = {**result, "terminal_delivery": delivery}
     current = late_current_outcome(drive_root, result)
     late = current is not None
-    if not late and isinstance(delivery, dict):
+    recovery = result.get("finalization_recovery")
+    delivery_revised = isinstance(recovery, dict) and recovery.get("delivery_bound") is True
+    if not late and (delivery_revised or isinstance(delivery, dict)):
         current = current_card_outcome(drive_root, result)
+    name = str(result.get("suggested_name") or "").strip()
+    title = str(result.get("title") or "").strip()
+    vouched = title or (name and result.get("model_coined_name") == result.get("suggested_name"))
     separate = None
     for carrier in carriers:
         recorded = carrier.get("historical_terminal") or carrier
@@ -157,13 +207,17 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         if not status:
             status = recorded.get("status") if carrier.get("system_type") == "task_summary" else None
         publication_attempt = recorded_attempt(carrier)
+        if (vouched and attempt is not None and attempt == publication_attempt
+                and carrier.get("historical_terminal") and attempt == recorded_attempt(recorded)):
+            # Only the display overlay changes. The frozen publication inside it still owns the original name and clock.
+            carrier.update(suggested_name=name, title=title, named_by_summary=False)
         different = (attempt is not None or publication_attempt is not None or nested_attempt is not None) and (
             not matches_history_attempt(carrier, attempt) or nested_attempt not in (None, attempt)
         )
         revised = (nested and (delivery or result.get("reason_code") or result.get("outcome_axes"))
                    or current is not None and carrier.get("terminal_delivery")
                    and carrier["terminal_delivery"] != current.get("terminal_delivery"))
-        if not (late or different or revised or (status and status != result["status"])):
+        if not (late or different or delivery_revised or revised or (status and status != result["status"])):
             continue
         if current is None:
             current = current_card_outcome(drive_root, result)
@@ -187,6 +241,7 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
     """
     from ouroboros.history_retention import retention_summary
     from ouroboros.project_dialogue import outcome_phase
+    from ouroboros.project_naming import summary_name_word
     from ouroboros.subagent_messages import initiator_meta
     from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
@@ -208,10 +263,13 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool) -> d
             ending[key] = dict(result[key])
     if isinstance(result.get("body_adoptions"), list):  # its settled adoptions, read beside its Reviews
         ending["body_adoptions"] = [dict(row) for row in result["body_adoptions"] if isinstance(row, dict)]
-    ending.update({key: str(result[key]) for key in ("wake_summary", "schedule_name", "terminal_origin") if result.get(key)})
+    ending.update({key: str(result[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name", "terminal_origin")
+                   if result.get(key)})  # a name always beside its title: a title alone is never a row's name
     if schedule_report_run(result):
         ending.pop("wake_summary", None)
         ending["schedule_report_only"] = True
+    else:
+        ending.update(summary_name_word(result))
     if isinstance(result.get("delegated_runs_unreconciled"), list):  # the current debt (#1583)
         ending["delegated_runs_unreconciled"] = list(result["delegated_runs_unreconciled"])
     retention = retention_summary(result)
@@ -233,20 +291,22 @@ def apply_current_ending(row: dict, facts: dict) -> None:
     """Backfill current metadata without replacing a same-attempt publication's notice."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if row.get("msg_type"):  # a links or card row's ``title`` is its own heading
+        facts = {key: value for key, value in facts.items() if key != "title"}
     row.update(facts)
 
 
 def recorded_ending_labels(row: dict) -> dict:
     """The names, place and quiet flags that survive on both a summary and its compact replay row."""
     report_only = row.get("schedule_report_only") is True or schedule_report_run(row)
-    labels = {key: str(row[key]) for key in ("wake_summary", "suggested_name", "schedule_name")
+    labels = {key: str(row[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name")
               if row.get(key) and (key != "wake_summary" or not report_only)}
     if report_only:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
         labels["place_origin"] = dict(row["place_origin"])
-    for key in ("wake_silent", "quiet_effective", "schedule_report_only"):
-        if type(row.get(key)) is bool:
+    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary"):
+        if type(row.get(key)) is bool and (key != "named_by_summary" or "wake_summary" in labels):
             labels[key] = row[key]
     return labels
 

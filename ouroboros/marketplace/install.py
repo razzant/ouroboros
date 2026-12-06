@@ -675,13 +675,17 @@ def install_skill(
     if refusal := _landing_refusal(drive_root, adapter_result.sanitized_name, target_dir, require_empty=starter):
         staged.cleanup()
         return fail(sanitized_name=adapter_result.sanitized_name, **refusal, **package)
-    from ouroboros.skill_uninstall_state import starter_folder_uninstalled
+    from ouroboros.skill_sources import source_key
+    from ouroboros.skill_uninstall_state import starter_folder_uninstall_code
 
-    if starter and starter_folder_uninstalled(drive_root, target_dir.parent.name, target_dir.name,
-                                              str(install_record["starter_reset_id"])):
-        staged.cleanup()  # the final folder of this Reset's choice, which the owner uninstalled: nothing lands
-        return fail("The owner uninstalled this skill; the Reset does not install it again.",
-                    sanitized_name=adapter_result.sanitized_name, error_code="owner_uninstalled",
+    landing_source = install_record.get("source") if starter else None
+    if starter and (code := starter_folder_uninstall_code(
+            drive_root, target_dir.parent.name, target_dir.name, str(install_record["starter_reset_id"]),
+            source_key(landing_source) if isinstance(landing_source, dict) else None, entry=cleaned_slug)):
+        staged.cleanup()
+        reason = ("The removed copy's registry is unknown. To install this skill, use Extensions › Skills."
+                  if code == "uninstall_source_unknown" else "The owner uninstalled this skill; setup will skip it.")
+        return fail(reason, sanitized_name=adapter_result.sanitized_name, error_code=code,
                     error_status=409, **package)
     auto_specs = list((adapter_result.provenance.get("install_specs") or {}).get("auto") or [])
     repair_partial_existing = False
@@ -997,6 +1001,16 @@ def uninstall_skill(
             f"refusing to remove {cleaned!r}: no .clawhub.json sidecar (not a marketplace-installed skill)",
         )
 
+    from ouroboros.skill_starter import withdraw_before_uninstall
+    from ouroboros.skill_uninstall_state import removed_identity, write_uninstall_tombstone
+
+    # A Reset's choice of this folder is withdrawn durably before any file goes; the uninstall mark below, the sweep's
+    # authority, waits for the removal.
+    removed = removed_identity(drive_root, cleaned, target, "clawhub")
+    starter_scope = withdraw_before_uninstall(drive_root, cleaned, removed)
+    if starter_scope is None:
+        return UninstallResult(False, sanitized_name, f"{cleaned} was not removed: the setup's choice of it could not "
+                                                      "be withdrawn first. Try again.")
     # Unload in-process extensions before deleting their source tree.
     try:
         from ouroboros.extension_loader import unload_extension
@@ -1013,17 +1027,14 @@ def uninstall_skill(
     except Exception:
         log.debug("failed to clear deps state for %s", cleaned, exc_info=True)
     delete_provenance(drive_root, cleaned)
-    from ouroboros.skill_install_record import clear_install_record, discard_update_snapshot, read_install_record
+    from ouroboros.skill_install_record import clear_install_record, discard_update_snapshot
 
     discard_update_snapshot(drive_root, cleaned)
-    removed = read_install_record(drive_root, cleaned)
     clear_install_record(drive_root, cleaned)
     # CPL4-C11: mark payload-gone so the startup sweep clears the rest of the
     # owner state (grants preserved as owner authority).
-    from ouroboros.skill_uninstall_state import write_uninstall_tombstone
-
     write_uninstall_tombstone(drive_root, cleaned, source="clawhub", removed=removed,
-                              bucket="clawhub")  # notes the starter list too
+                              bucket="clawhub", starter_scope=starter_scope)
     return UninstallResult(True, cleaned)
 
 

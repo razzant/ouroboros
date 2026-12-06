@@ -35,6 +35,8 @@ def _surface() -> str:
     if scope is None:
         return ""
     category = "" if str(scope.category or "task") == "task" else str(scope.category)
+    if category in {"commit_review_review", "result_review_review"}:
+        category = "multi_model_review_review"  # billing subjects share the panel's original cache split
     return "|".join(
         part for part in (
             category, scope.review_skill, scope.cache_wave, scope.review_slot_id,

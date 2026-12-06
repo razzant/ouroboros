@@ -269,7 +269,7 @@ def _docker(monkeypatch, calls):
     fake_docker_cli(monkeypatch, fake)
 
 
-def test_unmanaged_task_executor_and_host_fallback_are_unchanged(env, monkeypatch):
+def test_unmanaged_task_executor_refuses_docker_host_fallback_while_local_keeps_it(env, monkeypatch):
     from ouroboros.tools import shell_process
 
     disable_safety(monkeypatch)
@@ -278,31 +278,40 @@ def test_unmanaged_task_executor_and_host_fallback_are_unchanged(env, monkeypatc
     outside.mkdir()
     task_box = {"type": "docker_exec", "container_name": "task-box",
                 "path_mappings": [{"host_path": str(env.work), "backend_path": "/w"}]}
-    host, mapped = _registry(env, outside, task_box), _registry(env, env.work, task_box)
+    local_box = {"type": "local", "id": "local-box", "network": "host",
+                 "path_mappings": [{"host_path": str(env.work), "backend_path": "/w"}]}
+    docker_outside = _registry(env, outside, task_box)
+    local_outside = _registry(env, outside, local_box)
+    mapped = _registry(env, env.work, task_box)
     calls = []
     _docker(monkeypatch, calls)
-    marker = outside / "ran-on-host"
-    cmd = ["touch", str(marker)]
+    docker_marker = outside / "docker-ran-on-host"
+    local_marker = outside / "local-ran-on-host"
+    docker_cmd = ["touch", str(docker_marker)]
+    local_cmd = ["touch", str(local_marker)]
     started = []
     launch = shell_process.contained_popen
 
     def observe_launch(popen, argv, **kwargs):
         proc = launch(popen, argv, **kwargs)
-        if argv == cmd:
-            started.append(proc)
+        if argv in (docker_cmd, local_cmd):
+            started.append((argv, proc))
         return proc
 
     monkeypatch.setattr(shell_process, "contained_popen", observe_launch)
-    text = host.execute("run_command", {"cmd": cmd})
-    assert marker.exists(), text  # outside the task executor's mappings the command runs on the host, as before
-    proc, = started
+    refused = docker_outside.execute_result("run_command", {"cmd": docker_cmd})
+    assert refused.status != "ok" and "outside this task's Docker executor mappings" in refused.text
+    assert refused.meta.get("operation_outcome") == "completed_no_effect"
+    assert not docker_marker.exists() and not started and not any(call[1] == "exec" for call in calls)
+    text = local_outside.execute("run_command", {"cmd": local_cmd})
+    assert local_marker.exists(), text  # type="local" preserves host fallback outside its mappings
+    (_argv, proc), = started
     assert proc.returncode == 0 and proc not in shell_process._active_subprocesses
-    assert not any(call[1] == "exec" for call in calls)
     result = mapped.execute_result("run_command", {"cmd": ["true"]})
     assert result.code == "OK" and result.meta["operation_outcome"] == "completed", result
     execs = [call for call in calls if call[1] == "exec"]
-    launch, = [call for call in execs if "--workdir" in call]
-    assert launch[launch.index("--workdir") + 1] == "/w"
+    launch_call, = [call for call in execs if "--workdir" in call]
+    assert launch_call[launch_call.index("--workdir") + 1] == "/w"
     assert {call[call.index("sh") - 1] for call in execs} == {"task-box"}
 
 

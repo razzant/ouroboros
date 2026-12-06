@@ -353,6 +353,7 @@ def test_a_stopped_command_is_the_calling_tools_typed_failure_with_its_masked_ou
     """Stop now's host kill is never a success: the calling tool's typed ``SHELL_ERROR`` with everything the command
     wrote, its selected secret masked, and the host kill on the process-facts channel once its exit was observed. The
     command itself records the immediate intent after its first line, so the kill always lands after that output."""
+    from ouroboros import config
     from ouroboros.tools.process_facts import consume_last_process_facts
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
@@ -362,11 +363,16 @@ def test_a_stopped_command_is_the_calling_tools_typed_failure_with_its_masked_ou
     secret = "synthetic-stopped-command-secret"
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
-    monkeypatch.setattr("ouroboros.config.load_settings", lambda: {"CUSTOM_KEY": secret})
+    monkeypatch.setattr(config, "SETTINGS_PATH", data / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps({"CUSTOM_KEY": secret}), encoding="utf-8")
     ctx = ToolContext(repo_dir=system, drive_root=data, workspace_root=workspace, workspace_mode="external",
                       task_id="command-stop")
     ctx.model_wait_context = _turn(data, "command-stop", worker_slot_held=worker_slot_held).model_wait_context
     registry = ToolRegistry(system, data)
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["CUSTOM_KEY"] == secret
     registry.set_context(ctx)
     intent = json.dumps({"intents": {"command-stop": {"stop_policy": "immediate", "request_id": "r1"}}})
     program = (f"import os, pathlib, time; print('started ' + os.environ['TOKEN'], flush=True); "

@@ -215,7 +215,7 @@ HOST_ROW_CLASSES = {
     "task_pause_notice": ("card_row", 1),
     "task_reaper_notice": ("card_row", 2),  # wedged hold and stop; the two idle-retry notices are gone
     "task_scheduled": ("card_row", 1),
-    "task_start_unconfirmed": ("not_started", 1),
+    "task_start_unconfirmed": ("not_started", 3),  # + a turn kept for Restart and a /review, each saved or not unknown
     "taken_walk_notice": ("runtime_state", 1),  # what the engine was told of earlier delegated results, once
     "terminal_incident": ("no_mind", 2),
     "ui_hold": ("runtime_state", 1),

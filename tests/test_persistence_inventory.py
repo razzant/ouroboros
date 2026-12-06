@@ -1061,8 +1061,20 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 531 -> 532: the published review price hint ``state/review_price_table.*.json`` (``review_price``), its own row.
 # 532 -> 533: a Reset's built-in landing stamps its staged copy, ``skills/*/.staging/*-*/.seed-origin``
 # (``skill_source_install._land_release``), under the existing ``skills/<bucket>/.staging/<name>-<id>`` row.
-# 533 -> 534: name the routing journal's compaction hint at its writer.
-EXPECTED_SCAN_PATHS = 534
+# 533 -> 534: name the routing journal's compaction hint at its writer
+# (``chat_annotations._COMPACTION_NAME``, ``logs/chat_annotations.compaction.json``), its own row.
+# 534 -> 535: a brief retains its applied account excerpt beside the private selection.
+# 535 -> 536: bounded per-route serving preferences ``state/serving_preferences.json`` (``serving_preferences``).
+# 536 -> 538: the packer's two existing name locks, now spelled where their holder is observed for a retry witness:
+# ``state/packs_index.lock`` (``evidence_packs``) and a retained child's ``state/packs_sweep.lock``
+# (``evidence_packer``); both already stand in the evidence-pack row.
+# 538 -> 540: ``state/evidence_enrollments/<hash>.json`` and its folder, a read's index enrollment the held parent
+# store refused, recorded and removed by the packing lane (``evidence_packer.drain_enrollments``; evidence-pack row).
+# 540 -> 541: the immutable review-menu capture (``context_review_menu._SOURCE_ID``), documented in its own
+# persistence row.
+# 541 -> 542: pending answers to a particular child Resume, owned by the requesting task drive.
+# 542 -> 543: a skill review tool job's receipt ``state/review_ledger/skill_jobs/*`` (``skill_review_history``), its own row.
+EXPECTED_SCAN_PATHS = 543
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts
@@ -1091,6 +1103,7 @@ SENTINELS = frozenset({
     "task_results/artifacts/*/source_handles/context_checkpoints/presence-reentry-*.json",
     "task_results/artifacts/*/source_handles/context_checkpoints/presence-transport-queue-*.json",
     "task_results/artifacts/*/source_handles/context_checkpoints/ordinary-memory-*.json",
+    "task_results/artifacts/*/source_handles/context_checkpoints/review-menu-*.json",
     "task_trees/*/blackboard.jsonl",
     "uploads",
     # stage-2: names that live in constants, helper returns or f-strings

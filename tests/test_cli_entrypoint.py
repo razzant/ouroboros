@@ -55,6 +55,32 @@ def test_settings_context_mode_posts_owner_endpoint(monkeypatch):
     assert seen["request"] == ("POST", "/api/owner/context-mode", {"mode": "low"})
 
 
+@pytest.mark.parametrize("extra,answer,code", [
+    ([], {"status": "preview", "repo": "example/code", "visibility": "private", "confirmation": "binding-1"}, 1),
+    (["--confirm", "binding-1"], {"status": "saved", "repo": "example/code"}, 0),
+])
+def test_settings_set_previews_a_code_copy_and_connects_only_with_its_confirmation(monkeypatch, capsys, extra, answer, code):
+    from ouroboros import cli
+
+    calls = []
+
+    class FakeClient:
+        def request(self, method, path, body=None, **_kwargs):
+            calls.append((method, path, body))
+            return answer
+
+    monkeypatch.setattr(cli, "_client", lambda _args: FakeClient())
+    assert cli.main(["settings", "set", "GITHUB_REPO", '"example/code"' if extra else "example/code", *extra]) == code
+    assert calls == [("POST", "/api/settings/github-origin",
+                      {"action": "connect", "target": "example/code", "confirmation": extra[-1] if extra else ""})]
+    shown = capsys.readouterr()
+    assert "example/code" in shown.out and ("--confirm binding-1" in shown.err) is (code == 1)
+    for blank in ("", "null", '""'):
+        calls.clear()
+        cli.main(["settings", "set", "GITHUB_REPO", blank])
+        assert calls == [("POST", "/api/settings/github-origin", {"action": "local_only"})]
+
+
 def test_chat_history_limit_maps_to_n_human(monkeypatch, capsys):
     """`chat history --limit N` requests the quota the server actually honors.
 

@@ -106,16 +106,19 @@ def test_large_attachment_returns_through_real_document_handler_and_download(
         names = {tool.get("function", {}).get("name") for tool in request.get("tools") or []}
         model_calls.append({"tool_names": sorted(name for name in names if name), "file_requested": state["sent"]})
         message = {"role": "assistant", "content": "File delivery is complete."}
-        if not state["sent"] and "send_file" in names:
+        # Since #4818 send_file is on-demand, outside the standing seed: call it by its own name where its schema
+        # rides the request, else through call_tool, as a model reading Connections does.
+        if not state["sent"] and ("send_file" in names or "call_tool" in names):
             staged = list((root / "task_results" / "artifacts").glob("*/attachments/*large-delivery.bin"))
             if staged:
                 assert len(staged) == 1
                 state["sent"] = True
                 calls.append({"tool": "send_file", "path": str(staged[0])})
+                arguments = {"file_path": str(staged[0]), "caption": "Complete large dataset"}
+                function = ({"name": "send_file", "arguments": json.dumps(arguments)} if "send_file" in names
+                            else {"name": "call_tool", "arguments": json.dumps({"name": "send_file", "arguments": arguments})})
                 message = {"role": "assistant", "content": "", "tool_calls": [{
-                    "id": "large-file-call", "type": "function", "function": {
-                        "name": "send_file", "arguments": json.dumps({"file_path": str(staged[0]), "caption": "Complete large dataset"}),
-                    },
+                    "id": "large-file-call", "type": "function", "function": function,
                 }]}
         finish = "tool_calls" if message.get("tool_calls") else "stop"
         payload = {"id": "mock-large-file", "object": "chat.completion",

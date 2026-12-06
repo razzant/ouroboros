@@ -4895,6 +4895,362 @@
    },
    "works_complete": true,
    "works_gaps": []
+  },
+  "pause_source_settling": {
+   "works": [
+    {
+     "work_id": "archive-pause",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "archive-pause",
+      "live": true
+     },
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_settling",
+       "text": "The pause is still being saved; Ouroboros finishes it by itself"
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "self",
+     "stop": {},
+     "refusal": {
+      "reason": "pause_source_settling"
+     },
+     "members": {
+      "ids": [
+       "archive-pause"
+      ],
+      "states": {
+       "archive-pause": {
+        "activity": "waiting",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "pause_source_settling",
+          "text": "The pause is still being saved; Ouroboros finishes it by itself"
+         }
+        ],
+        "tails": [],
+        "mark": "still"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "still",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "stop",
+       "target": "archive-pause",
+       "scope": "cascade"
+      }
+     ]
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "still",
+     "confirmed": true,
+     "works": [
+      "archive-pause"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 1,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
+  "pause_source_settling_tree": {
+   "works": [
+    {
+     "work_id": "tree-pause",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "tree-pause",
+      "live": true
+     },
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_settling",
+       "text": "The pause is still being saved; Ouroboros finishes it by itself",
+       "since": "2026-10-17T15:00:00Z",
+       "by": {
+        "actor": "owner",
+        "text": "",
+        "at": "2026-10-17T15:00:00Z"
+       }
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "self",
+     "stop": {
+      "state": "paused",
+      "by": {
+       "actor": "owner",
+       "text": "",
+       "at": "2026-10-17T15:00:00Z"
+      },
+      "requested_at": "2026-10-17T15:00:00Z",
+      "fence_id": "fence-tree-pause",
+      "cause": "pause",
+      "release": "resume",
+      "ui_code": "owner_paused",
+      "scope": "tree"
+     },
+     "refusal": {
+      "reason": "pause_source_settling"
+     },
+     "members": {
+      "ids": [
+       "tree-pause"
+      ],
+      "states": {
+       "tree-pause": {
+        "activity": "waiting",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "pause_source_settling",
+          "text": "The pause is still being saved; Ouroboros finishes it by itself",
+          "since": "2026-10-17T15:00:00Z",
+          "by": {
+           "actor": "owner",
+           "text": "",
+           "at": "2026-10-17T15:00:00Z"
+          }
+         }
+        ],
+        "tails": [],
+        "mark": "still"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "still",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "stop",
+       "target": "tree-pause",
+       "scope": "cascade"
+      }
+     ]
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "waiting",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "still",
+     "confirmed": true,
+     "works": [
+      "tree-pause"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 1,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
+  "pause_source_lost_tree": {
+   "works": [
+    {
+     "work_id": "tree-lost",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "tree-lost",
+      "live": true
+     },
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "pause_source_unreadable",
+       "text": "The work saved at the pause could not be read",
+       "since": "2026-10-17T15:00:00Z",
+       "by": {
+        "actor": "owner",
+        "text": "",
+        "at": "2026-10-17T15:00:00Z"
+       }
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [
+      {
+       "kind": "action",
+       "task_id": "tree-lost",
+       "code": "pause_source_unreadable"
+      }
+     ],
+     "release": "owner",
+     "stop": {
+      "state": "paused",
+      "by": {
+       "actor": "owner",
+       "text": "",
+       "at": "2026-10-17T15:00:00Z"
+      },
+      "requested_at": "2026-10-17T15:00:00Z",
+      "fence_id": "fence-tree-lost",
+      "cause": "pause",
+      "release": "resume",
+      "ui_code": "owner_paused",
+      "scope": "tree"
+     },
+     "refusal": {
+      "reason": "restore_refused:pause_source_unreadable",
+      "pause_id": "p1",
+      "detail": "the pause could not be completed from the work saved before it",
+      "cause": "refusal",
+      "ui_code": "restore_refused"
+     },
+     "members": {
+      "ids": [
+       "tree-lost"
+      ],
+      "states": {
+       "tree-lost": {
+        "activity": "paused",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "mind",
+        "confirmed": true,
+        "turn": [
+         {
+          "kind": "action",
+          "task_id": "tree-lost",
+          "code": "pause_source_unreadable"
+         }
+        ],
+        "because": [
+         {
+          "code": "pause_source_unreadable",
+          "text": "The work saved at the pause could not be read",
+          "since": "2026-10-17T15:00:00Z",
+          "by": {
+           "actor": "owner",
+           "text": "",
+           "at": "2026-10-17T15:00:00Z"
+          }
+         }
+        ],
+        "tails": [],
+        "mark": "pause"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "pause",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "resume",
+       "target": "tree-lost"
+      },
+      {
+       "action": "stop",
+       "target": "tree-lost",
+       "scope": "cascade"
+      }
+     ]
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "turn": [
+      {
+       "work_id": "tree-lost",
+       "kind": "action",
+       "task_id": "tree-lost",
+       "code": "pause_source_unreadable"
+      }
+     ],
+     "amber": true,
+     "mark": "pause",
+     "confirmed": true,
+     "works": [
+      "tree-lost"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 1,
+     "unknown": 0
+    },
+    "turn": 1,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
   }
  },
  "reasons": {
@@ -4967,6 +5323,9 @@
   "pause_source_unreadable": {
    "": "The work saved at the pause could not be read"
   },
+  "pause_source_settling": {
+   "": "The pause is still being saved; Ouroboros finishes it by itself"
+  },
   "pause_identity_mismatch": {
    "": "The saved pause belongs to a different pause request"
   },
@@ -4984,6 +5343,9 @@
   },
   "restore_failed": {
    "": "Its saved state could not be restored"
+  },
+  "archive_recovery": {
+   "": "Waiting for the saved work to be read from its archive"
   },
   "paused_by_owner": {
    "": "You paused it"

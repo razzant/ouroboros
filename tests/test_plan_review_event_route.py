@@ -278,7 +278,9 @@ def test_a_slot_settling_during_the_barrier_release_never_splits_the_wave_into_t
             event.set()
     frames = _mailbox_entries(tmp_path, request.task_id)
     assert len(frames) == 1, [f["text"] for f in frames]
-    assert frames[0]["text"].startswith("Plan ask a1: every participant settled — 1 answered; no open objection")
+    assert frames[0]["text"] == (
+        "Plan ask a1: every participant settled — 1 answered, 1 not sent; no open objection from this ask. "
+        "plan_task() reads the answers.")
     assert _statuses(tmp_path) == {"s1": "not_dispatched", "s2": "answered"}
     assert not custody._RELEASED_WAVES
 
@@ -338,7 +340,8 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     ctx = harness.make_ctx()
     try:
         text, result = _write(ctx, ask="council")
-        assert result.meta["plan_pending_asks"] == 1 and "Still working: s1, s2, s3" in text
+        assert result.meta["plan_pending_asks"] == 1 and "Awaiting dispatch confirmation: s1, s2, s3" in text
+        assert result.meta["operation_outcome"] == "unknown"
         assert [p["status"] for p in _record(harness)["asks"][0]["participants"]] == ["pending"] * 3
         assert _wait_until(lambda: executor.execute_calls == 3)  # every worker reached its send
         assert _mailbox_entries(harness.drive, "task-1") == []
@@ -352,6 +355,40 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     assert [p["status"] for p in _record(harness)["asks"][0]["participants"]] == ["answered"] * 3
     text, result = _call(ctx)
     assert result.meta["plan_pending_asks"] == 0 and executor.execute_calls == 3
+
+
+def test_a_council_reusing_a_lost_records_ask_number_is_sent_and_announced_as_its_own(harness, monkeypatch):
+    """#4928 through the REAL substrate: a lost plan record makes the next council ``a1`` again. Its key names its
+    own ledger record, so custody replays nothing the first council settled: its seats are sent, settle into the
+    new ask and announce a frame the earlier one's acknowledgement does not hide; the read sends nothing."""
+    from ouroboros import task_store
+    from ouroboros.owner_mailbox import acknowledge_task_messages
+    from tests._plan_tool_calls import _reply
+
+    executor = _install_real_substrate(monkeypatch, answer=CLEAN)
+    ctx = harness.make_ctx()
+    try:
+        _write(ctx, ask="council")
+        assert _wait_until(lambda: executor.execute_calls == 3)
+        executor.release.set()
+        assert _wait_until(lambda: len(_mailbox_entries(harness.drive, "task-1")) == 1)
+        [first] = _mailbox_entries(harness.drive, "task-1")
+        assert acknowledge_task_messages(harness.drive, "task-1", [first["msg_id"]], wake_id="w0")
+        task_store.patch_document(harness.drive, "task-1", lambda doc: {k: v for k, v in doc.items() if k != "plan_record"})
+        executor.release.clear()
+        executor.answer = _reply("Second council.")
+        text, result = _write(ctx, ask="council")
+        assert result.meta["plan_pending_asks"] == 1, text  # never the first council's settled answers replayed
+        assert _wait_until(lambda: executor.execute_calls == 6)
+        executor.release.set()
+        assert _wait_until(lambda: len(_mailbox_entries(harness.drive, "task-1")) == 1)
+    finally:
+        executor.release.set()
+    ask = _record(harness)["asks"][0]
+    [second] = _mailbox_entries(harness.drive, "task-1")
+    assert ask["ask_id"] == "a1" and second["msg_id"] == f"plan-complete:task-1:a1:{ask['record_id']}" != first["msg_id"]
+    assert [p["reply"]["prose"] for p in ask["participants"]] == ["Second council."] * 3
+    assert _call(ctx)[1].meta["plan_pending_asks"] == 0 and executor.execute_calls == 6
 
 
 def test_a_seat_released_at_the_barrier_is_no_last_execution_while_a_settled_one_is():

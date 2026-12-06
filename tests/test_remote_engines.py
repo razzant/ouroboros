@@ -958,6 +958,15 @@ def test_a_remote_send_never_prefers_another_engines_account():
     assert send_account(remote, moved, auto, plan=remote_plan)[0] == {"mode": "auto", "preferredProfileId": "remote-main"}
     assert send_account(remote, history, {"model_role": "main", "model_account_override": "remote-main"})[0] == {
         "mode": "pin", "profileId": "remote-main"}
+    from ouroboros.owner_wait import _conversation_account
+
+    def resumed(model, built):  # a resumed turn's projection of that send names the same engine's account
+        return _conversation_account(SimpleNamespace(active_model=model, active_use_local=False,
+                                                     context_fit_plan=built), [], "main", "")
+
+    assert resumed("claudexor@vps::codex=gpt-6", plan) == {} == resumed("claudexor::codex=gpt-6", remote_plan)
+    assert resumed("claudexor@vps::codex=gpt-6", remote_plan)["credentialProfileId"] == "remote-main"
+    assert resumed("claudexor::codex=gpt-6", plan)["credentialProfileId"] == "local-main"
 
 
 def test_disconnect_never_reads_an_unconfirmed_tunnel_stop_as_closed(host, monkeypatch):

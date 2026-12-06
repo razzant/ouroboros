@@ -20,7 +20,6 @@ from ouroboros.headless import (
     ARTIFACT_STATUS_READY_NO_CHANGES,
     ARTIFACT_STATUS_READY_WITH_CHANGES,
 )
-from ouroboros.review_state import invalidate_advisory_after_mutation
 from ouroboros.delegate_named_evidence import (
     retain_named as _retain_named_evidence, run_named_evidence,
 )
@@ -89,8 +88,9 @@ def _drifted_no_change(manifest: Dict[str, Any]) -> bool:
 
 def _capture_failed_refusal(rid: str, cap_status: str, note: str, step: str = "") -> str:
     """The ONE typed refusal for disposing over a non-usable capture (C1-R3).
-    Shared by the capture-at-disposition seam and the reject branch's own guard
-    so they cannot drift; no caller records a disposition over this message. Its
+    Shared by the capture-at-disposition seam, the reject branch's own guard and a
+    folder run's remote projection (``integrate_directory_result``) so they cannot
+    drift; no caller records a disposition over this message. Its
     next step follows the cause (#1651): a blind repeat heals only a transient one."""
     return (
         f"⚠️ INTEGRATE_DELEGATED_CAPTURE_FAILED: run {rid} has no confirmed usable capture "
@@ -331,7 +331,7 @@ def _typed_transfer(facts: Dict[str, Any], *, settled: bool = True) -> Dict[str,
         {"target_root": root} if len(json.dumps(root, ensure_ascii=True)) <= _ROOT_META_BYTES
         else {"target_root_omitted": True})}
     if not settled:
-        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None}
+        return {**typed, "files_attempted": facts["files_changed"], "files_changed": None, "operation_outcome": "unknown"}
     unindexed, shown, room = list(facts["unindexed"]), [], _UNINDEXED_META_BYTES
     for path in unindexed[:_UNINDEXED_SHOWN]:
         room -= len(json.dumps(str(path), ensure_ascii=True)) + 1
@@ -1218,16 +1218,9 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
             f"Verdict: {verdict_path or '(unwritten)'}."
         )
 
-    try:
-        invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")),
-            mutation_root=target,
-            changed_paths=touched,
-            source_tool="integrate_delegated_patch",
-            mutating_task_id=str(getattr(ctx, "task_id", "") or ""),
-        )
-    except Exception:
-        pass
+    from ouroboros.tools.commit_gate import _invalidate_advisory
+
+    _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_delegated_patch")
     # A receipt-only retry's proof rides the verdict's custody row, apart from the optional verdict file.
     witness = {"apply_key": entry.patch_apply_key, "invocation_id": entry.invocation_id,
                "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),

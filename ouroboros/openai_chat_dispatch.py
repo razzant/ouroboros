@@ -404,13 +404,19 @@ def custom_validation_by_call_id(
 def custom_tool_argument_error(
     tool_name: str,
     receipt: CustomArgumentValidationReceipt,
+    *,
+    label: str = "",
+    form: str = "",
 ) -> str:
-    """The refusal of a call the custom schema rejected before any handler ran; names what failed where."""
+    """The refusal of a call the custom schema rejected before any handler ran; names what failed where.
+    The executor passes how a name that is no bare token is written (``label``) and what replaces the advice
+    to correct the arguments (``form``), from the tool-name grammar this layer does not read."""
     detail = f": {receipt.detail}" if receipt.detail else ""
+    named = label or f"'{str(tool_name or receipt.tool_name)}'"
     return (
         "⚠️ TOOL_ARG_ERROR: Arguments for "
-        f"'{str(tool_name or receipt.tool_name)}' failed the exact custom-tool schema "
-        f"({receipt.error_code}){detail}. Correct the arguments and call the tool again."
+        f"{named} failed the exact custom-tool schema "
+        f"({receipt.error_code}){detail}. {form or 'Correct the arguments and call the tool again.'}"
     )
 
 

@@ -47,11 +47,11 @@ export const ROWS = [
         writer: 'runtimeMode', codec: '', confirm: 'raiseAccess', hiddenWhen: '' },
     { id: 'OUROBOROS_SAFETY_MODE', keys: ['OUROBOROS_SAFETY_MODE'], page: 'permissions', fold: false,
         name: 'Work you gave it', meta: 'What a second model reads before a step of your tasks runs.',
-        more: 'Outside Cyber Pro Ouroboros cannot lower its own checks; under Cyber Pro it may set them too. Every step a lower level lets through is recorded.',
+        more: 'Outside Cyber Pro Ouroboros cannot lower its own checks; under Cyber Pro it may set them too. Logs can show when this setting skips a check; not every unchecked step has a log entry. Some harmless calls still get checked because of their arguments or where they run.',
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
@@ -59,7 +59,7 @@ export const ROWS = [
         control: { kind: 'strip', options: [
             { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' }] },
+            { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
         writer: 'safetyMode', codec: '', confirm: 'lowerSafety', hiddenWhen: '' },
     { id: 'permissions:rules', keys: [], page: 'permissions', fold: false,
@@ -389,6 +389,13 @@ export const ROWS = [
         control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_STANDING_TOOLS', keys: ['OUROBOROS_STANDING_TOOLS'], page: 'models', fold: true,
+        name: 'Standing tools from task start',
+        meta: 'Extra built-in tool or extension skill names loaded in Low and Max from task start (comma-separated). Nano keeps its compact set.',
+        more: 'Tools outside the standing set stay callable from round one via call_tool without changing the request tools array. Applies to new tasks.',
+        control: { kind: 'text' },
+        aliases: ['Standing tools', 'Schemas from task start', 'Tool residency', 'OUROBOROS_STANDING_TOOLS'],
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
     // Settings › Models › Local model (settings_local_model.js): what Start launches. A saved change applies when
     // the local model is stopped and started again, never by restarting Ouroboros.
@@ -462,13 +469,13 @@ export const ROWS = [
     // rows of the same kind that the page learns of when it reads. The legacy base address stands in the fold of the
     // OpenAI key's page.
     { id: 'GITHUB_TOKEN', keys: ['GITHUB_TOKEN'], page: 'accounts', fold: false,
-        name: 'GitHub token', meta: 'Pull requests, issues and its own repository.', more: '',
+        name: 'GitHub token', meta: 'Gives tools access to issues and pull requests without connecting a code copy.', more: '',
         control: { kind: 'secret' }, aliases: ['GitHub Token', 'Stored Secrets', 'Secrets', 'personal access token', 'PAT'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'GITHUB_REPO', keys: ['GITHUB_REPO'], page: 'accounts', fold: false,
-        name: 'GitHub repository', meta: 'Where Ouroboros keeps its own code, as owner/name.', more: '',
-        control: { kind: 'text', empty: 'none' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        name: 'GitHub code copy', meta: 'Optional destination for changes to Ouroboros itself.', more: '',
+        control: { kind: 'door', to: 'accounts/github-code' }, aliases: ['GitHub Repo', 'Source Control', 'repository', 'owner/repo-name'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OPENAI_BASE_URL', keys: ['OPENAI_BASE_URL'], page: 'accounts/key/openai', fold: true,
         name: 'Legacy base address', meta: 'An older OpenAI-style server reached with the OpenAI key. Empty uses OpenAI itself.',
         more: 'For installs that still use one. A new custom server gets its own key under OpenAI Compatible. '

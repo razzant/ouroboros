@@ -530,7 +530,7 @@ def test_configure_remote_adds_origin_even_when_managed_remote_exists(monkeypatc
     monkeypatch.setattr(
         git_ops,
         "_configure_credential_helper",
-        lambda repo_slug, token: calls.append(("helper", repo_slug, token)),
+        lambda repo_slug, token: calls.append(("helper", repo_slug, token)) or True,
     )
 
     ok, message = git_ops.configure_remote("razzant/ouroboros", "ghp_test")

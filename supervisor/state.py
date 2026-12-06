@@ -641,8 +641,8 @@ def budget_remaining(
 
     ``projection`` is an optional pre-computed global usage projection (same limit and drive
     root) so a caller that already replayed the ledger — e.g. ``/api/state`` — does not replay
-    it again. It is accepted only when its ``limit_usd`` equals the limit this function reads
-    itself (what ``usage_projection`` stamps); a mismatch falls through to the read below.
+    it again. It is accepted only when its ``limit_usd`` is exactly the unrounded ``max(0.0, limit)``
+    ``usage_projection`` stamps; any other value, however close, falls through to the read below.
 
     ``allow_stale`` is for a loop-thread pre-check that must not wait on money: it rides the
     last validated snapshot against the LIVE limit. A snapshot may only ADMIT (every paid
@@ -652,7 +652,7 @@ def budget_remaining(
     total = float(TOTAL_BUDGET_LIMIT or 0.0)
     if total <= 0:
         return float('inf')
-    if projection is not None and projection.get("limit_usd") != round(max(0.0, total), 6):
+    if projection is not None and projection.get("limit_usd") != max(0.0, total):
         projection = None
     try:
         if projection is None:

@@ -48,6 +48,28 @@ def _agent(root, body):
     return SimpleNamespace(handle_task=body, env=SimpleNamespace(drive_root=root, drive_path=lambda name: root / name))
 
 
+@pytest.mark.parametrize("publication", [False, None], ids=["write_failed", "saved_queue_kept"])
+def test_unpublished_live_turn_closes_its_call_and_reports_one_nonstart(direct_call, monkeypatch, publication):
+    from ouroboros.call_peers import get_hub
+    from supervisor import message_bus, queue, worker_chat_lane, workers
+
+    world, actions = direct_call, []
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda reason="": publication)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(
+        send_chat_action=lambda chat_id, action, **fields: actions.append(fields)))
+    worker_chat_lane.handle_chat_direct(1, "Opening", task_metadata={"client_message_id": "cm-call",
+                                        "execution_transport": world.turn.request}, realtime_turn=world.turn)
+
+    [(args, notice)] = world.notices
+    assert notice["system_type"] == "task_not_started" and "turn did not start" in args[1]
+    assert notice["progress_meta"].get("notice", {}).get("code") != "task_exception"
+    assert [(a["activity_id"], a["client_message_id"], a["phase"]) for a in actions] == [
+        (notice["task_id"], "cm-call", "preparing")]
+    assert not workers.RUNNING and not world.spare.in_q
+    assert world.hub.closed and world.hub._state["reason"] == "call_start_failed"
+    assert get_hub(world.turn.spec.call_id) is None and not world.other.closed
+
+
 @pytest.mark.parametrize("case", ["store_busy", "agent_creation", "success"])
 def test_pre_run_failure_closes_only_its_admitted_call(direct_call, monkeypatch, case):
     from ouroboros.call_peers import close_hub, get_hub

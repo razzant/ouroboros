@@ -1526,7 +1526,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
         # Now Panic + Pause + Revoke all happen on A, and receipt storage recovers: retry still reconciles delivered
         # with ZERO extra POSTs!
         fail_receipt["on"] = False
-        monkeypatch.setattr(place_projection, "switch_state", lambda root: "panic")
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "panic")
         with acting_as(pair.root_a):
             places.edit_place(pair.root_a, pair.place_a, "set_state", author=places.AUTHOR_OWNER, state="paused")
             peer_links.revoke(pair.root_a, pair.link_id)
@@ -1543,7 +1543,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
 
     # Definite first-send refusal whose receipt write fails also preserves confirmed_state="failed" across pause.
     pair_f = introduce(tmp_path / "fail_case", monkeypatch, b_lets_a_start=False)
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     fail_receipt["on"] = True
     f_posts = {"n": 0}
     monkeypatch.setattr(peer_gw.PeerGateway, "send_message", lambda *a, **kw: (
@@ -1629,7 +1629,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
 
     ctx = SimpleNamespace(task_id="t-bound", drive_root=tmp_path, budget_drive_root=tmp_path,
                           task_metadata={}, task_contract={})
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(peer_gw, "peer_outgoing_speech_refusal", lambda root, place_id: None)
     monkeypatch.setattr(peer_replies, "_RETRY_PAUSE_SEC", 0.0)
 

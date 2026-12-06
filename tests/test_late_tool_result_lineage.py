@@ -213,7 +213,7 @@ def test_continue_admission_holds_while_the_predecessors_timed_out_call_still_ru
 
 def test_evidence_packing_keeps_late_manifests_loose_and_the_source_readable(tmp_path, monkeypatch):
     from ouroboros import evidence_packer
-    from ouroboros.late_tool_results import late_settlement
+    from ouroboros.late_tool_results import late_settlement, record_call_id
     from ouroboros.observability import call_manifest_path
 
     registry, slow = _timed_out(tmp_path, monkeypatch, task_id="packed-task")
@@ -227,7 +227,7 @@ def test_evidence_packing_keeps_late_manifests_loose_and_the_source_readable(tmp
     assert loose_blob.is_file()
     report = evidence_packer.run_pass(tmp_path)
     assert report["packed"] >= 1 and not loose_blob.exists(), report
-    timeout_id = "tool_timeout_slow_probe_" + settled["invocation_id"]
+    timeout_id = record_call_id("tool_timeout", settled["invocation_id"])
     for call_id in (ref["call_id"], timeout_id):
         assert call_manifest_path(tmp_path, "packed-task", call_id).is_file(), "call manifests are never packed"
     found = late_settlement([tmp_path], "packed-task", "slow_probe", settled["invocation_id"])

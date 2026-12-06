@@ -3,8 +3,11 @@ in a real temp repo, the tx authorization gate, the conflict-marker gate, merge-
 classification, non-destructive boot recovery, and the rescue-before-rollback hook."""
 
 import json
+import os
 import subprocess
 from types import SimpleNamespace
+
+import pytest
 
 import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
@@ -714,12 +717,14 @@ def test_assisted_resolver_readiness_waits_for_clean_tree_boot(tmp_path, monkeyp
     import supervisor.workers as workers
     from supervisor import worker_pool_lifecycle
 
-    proc = SimpleNamespace(pid=1234, is_alive=lambda: True)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(workers, "WORKERS", {})
+    workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason({"task_id": "resolver"}))
+    started = []
 
-    def start_pool(**_kwargs):
-        workers.WORKERS[0] = SimpleNamespace(proc=proc)
+    def start_pool(**kwargs):
+        started.append(kwargs)
+        workers.WORKERS[0] = SimpleNamespace(proc=SimpleNamespace(pid=1234, is_alive=lambda: True))
         return True
 
     monkeypatch.setattr(workers, "ensure_worker_pool_started", start_pool)
@@ -728,6 +733,7 @@ def test_assisted_resolver_readiness_waits_for_clean_tree_boot(tmp_path, monkeyp
                         lambda *_args: [{"pid": 1234, "git_sha": "base-sha"}])
 
     assert update_merge.ensure_assisted_resolver_ready("base-sha", timeout_sec=0.1) is True
+    assert [start["preload_base"] for start in started] == ["base-sha"]  # #2988: the base its warm-up is granted on
 
 
 def test_assisted_resolver_readiness_rejects_wrong_sha(tmp_path, monkeypatch):
@@ -749,12 +755,139 @@ def test_assisted_resolver_readiness_rejects_wrong_sha(tmp_path, monkeypatch):
     assert update_merge.ensure_assisted_resolver_ready("base-sha", timeout_sec=0.1) is False
 
 
-def test_worker_ready_follows_update_authority_preload():
-    import inspect
-    import supervisor.workers as workers
+@pytest.mark.parametrize("case", ["walked", "walk_failed", "skipped", "check_failed"])
+def test_a_told_child_names_what_came_of_its_warm_up_and_is_ready_either_way(monkeypatch, case):
+    """#2988, the child's narrow seam (its real birth: ``test_conversation_lane_traps``): a told child walks its own
+    code only on a confirmed base. Its row says it warmed (``preload``, with what the walk could not import, or that
+    the walk itself failed) or why it did not (``preload_skipped``, the check's own failure included), and the check
+    and the walk are the birth's sections; nothing here withholds readiness."""
+    from ouroboros.context_timing import measured_sections, section_spans
+    from supervisor import worker_chat_lane, worker_process
 
-    source = inspect.getsource(workers.worker_main)
-    assert source.index("_prepare_worker_task_runtime()") < source.index('"worker_ready"')
+    walked = []
+
+    def check(base):
+        assert base == "b" * 40
+        if case == "check_failed":
+            raise OSError("git unavailable")
+        return "status" if case == "skipped" else ""
+
+    def walk():
+        walked.append(True)
+        if case == "walk_failed":
+            raise RuntimeError("walk unavailable")
+        return ["ouroboros._optional"]
+
+    monkeypatch.setattr(worker_process, "_clean_base_refusal", check)
+    monkeypatch.setattr(worker_chat_lane, "preload_first_party_code", walk)
+    with measured_sections():
+        row = worker_process._warm_own_code(1, "b" * 40)
+        sections = section_spans()["sections_ms"]
+    assert row == {"walked": {"preload": True, "preload_failed": ["ouroboros._optional"]},
+                   "walk_failed": {"preload": True, "preload_failed": ["preload_first_party_code: RuntimeError"]},
+                   "skipped": {"preload": False, "preload_skipped": "status"},
+                   "check_failed": {"preload": False, "preload_skipped": "check: OSError"}}[case]
+    assert bool(walked) is row["preload"] and "preload_check" in sections and ("preload" in sections) is bool(walked)
+
+
+def test_only_gits_read_of_the_told_base_lets_a_child_warm_its_code(tmp_path, monkeypatch):
+    """#2988, in the child (``worker_process._clean_base_refusal``): only Git's positive read of the base the child
+    was told grants its warm-up. HEAD exactly that base, an empty status that lists untracked files even where
+    ``status.showUntrackedFiles`` hides them, and no ``MERGE_HEAD`` carrier, whatever it holds, at the one path Git
+    names, in its own bytes (a linked worktree's own, under a non-ASCII folder with a space). Each probe's rc comes
+    before its answer, all three share one short budget, and every refusal names its reason."""
+    from supervisor import worker_process
+
+    refusal = worker_process._clean_base_refusal
+    (tmp_path / "wört tree").mkdir()
+    repo, head = _init_repo(tmp_path / "wört tree")
+    _point_at(monkeypatch, tmp_path, repo, head)
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert refusal(base) == ""
+    assert refusal("0" * 40) == "head"  # another HEAD
+    _git(repo, "config", "status.showUntrackedFiles", "no")  # a plain porcelain status now lists no untracked file
+    (repo / "notes.txt").write_text("local\n")
+    assert refusal(base) == "status"  # an untracked file that setting hides
+    (repo / "notes.txt").unlink()
+    (repo / "a.txt").write_text("changed\n")
+    assert refusal(base) == "status"  # a changed tracked file
+    _git(repo, "checkout", "--", "a.txt")
+    index = repo / ".git" / "index"
+    saved = index.read_bytes()
+    index.write_bytes(b"not an index\n")
+    assert refusal(base).startswith("status_rc_")  # status cannot read its index
+    index.write_bytes(saved)
+    merge_head = repo / ".git" / "MERGE_HEAD"
+    for marker in (base + "\n", "not a commit\n"):  # a standing merge; a marker no ref read resolves
+        merge_head.write_text(marker)
+        assert _git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal").stdout == ""
+        assert refusal(base) == "merge_head"  # the carrier alone refuses
+    merge_head.unlink()
+    bounded = git_ops._run_git_process_bounded
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("*MERGE_HEAD\n")  # status lists no carrier below
+    (repo / " leading").mkdir()
+    (repo / " leading" / "MERGE_HEAD").write_text("not a commit\n")
+    for answer, why in (((128, b".git/MERGE_HEAD\n", b"fatal"), "merge_head_rc_128"),  # rc first, whatever it says
+                        ((0, b"--git-path\n" + base.encode() + b"\n", b""), "merge_head_answer"),  # an echo
+                        ((0, b".git/NOT_MERGE_HEAD\n", b""), "merge_head_answer"),  # not exactly that name
+                        ((0, b".git/MERGE_HEAD", b""), "merge_head_answer"),  # no line end of Git's
+                        ((0, b" leading/MERGE_HEAD\n", b""), "merge_head"),  # Git's bytes keep a leading space
+                        ((0, b".git/MERGE_HEAD\r\n", b""), "")):  # CRLF is Git's line end
+        monkeypatch.setattr(git_ops, "_run_git_process_bounded",
+                            lambda cmd, answer=answer, **kw: answer if "--git-path" in cmd else bounded(cmd, **kw))
+        assert refusal(base) == why
+    clock, timeouts = [0.0], []
+
+    def slow(cmd, *, timeout, **kw):  # each probe spends half the shared budget
+        timeouts.append(timeout)
+        clock[0] += worker_process._CLEAN_BASE_CHECK_SEC / 2
+        return bounded(cmd, timeout=timeout, **kw)
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", slow)
+    assert refusal(base, clock=lambda: clock[0]) == "merge_head_budget"  # the third probe never starts
+    assert timeouts == [worker_process._CLEAN_BASE_CHECK_SEC, worker_process._CLEAN_BASE_CHECK_SEC / 2]
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", bounded)
+    worktree = tmp_path / "worktree"
+    _git(repo, "worktree", "add", "-q", "--detach", str(worktree), base)
+    monkeypatch.setattr(git_ops, "REPO_DIR", worktree)
+    merge_head.write_text(base + "\n")
+    assert refusal(base) == ""  # the main checkout's merge is not this linked worktree's
+    own = repo / ".git" / "worktrees" / worktree.name / "MERGE_HEAD"  # Git names it absolutely, through "wört tree"
+    own.write_text("not a commit\n")
+    assert refusal(base) == "merge_head"  # the worktree's own carrier, behind its `.git` file
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a newline in a folder name is POSIX's")
+def test_a_newline_in_the_folder_stays_in_the_carrier_path_git_names(tmp_path, monkeypatch):
+    """#2988: ``git rev-parse --git-path`` prints a linked worktree's carrier absolutely and unquoted, so a newline
+    in a folder above it is part of that one path; only Git's final line end is dropped, and the check still finds
+    the worktree's own carrier and its absence."""
+    from supervisor import worker_process
+
+    (tmp_path / "a\nb").mkdir()
+    repo, head = _init_repo(tmp_path / "a\nb")
+    _point_at(monkeypatch, tmp_path, repo, head)
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    worktree = tmp_path / "worktree"
+    _git(repo, "worktree", "add", "-q", "--detach", str(worktree), base)
+    monkeypatch.setattr(git_ops, "REPO_DIR", worktree)
+    assert b"a\nb/" in subprocess.run(["git", "-C", str(worktree), "rev-parse", "--git-path", "MERGE_HEAD"],
+                                      capture_output=True).stdout  # the newline Git keeps in its one answer
+    assert worker_process._clean_base_refusal(base) == ""
+    (repo / ".git" / "worktrees" / worktree.name / "MERGE_HEAD").write_text("not a commit\n")
+    assert worker_process._clean_base_refusal(base) == "merge_head"
+
+
+def test_a_boots_start_reads_its_base_from_the_marker_and_never_fails_on_it(monkeypatch):
+    """A boot's start tells its children a valid assisted transaction's ``pre_update_sha``, read strictly from the
+    marker (every other status: ``test_update_abort_retention``); a read that fails tells nothing."""
+    from supervisor.update_candidate import resolver_start_base
+
+    read = [("valid", {"phase": "assisted_resolution", "pre_update_sha": "a" * 40})]
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: read.pop())
+    assert resolver_start_base() == "a" * 40
+    assert resolver_start_base() == ""  # the read itself fails
 
 
 def test_read_update_tx_strict_distinguishes_corrupt(tmp_path, monkeypatch):
