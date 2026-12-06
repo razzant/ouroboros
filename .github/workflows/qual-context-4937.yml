@@ -1,0 +1,49 @@
+name: Context qualification for PR 4937
+on:
+  push:
+    branches: ['qa/4937-context-68d0443a']
+permissions:
+  contents: read
+jobs:
+  named-outcomes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0e75d1fa1444d8d65314bf87b97e9c7e0595b35f
+          persist-credentials: false
+      - name: Verify the exact source tested by the PR job
+        shell: bash
+        run: |
+          git show -s --format='source=%H tree=%T' HEAD
+          test "$(git rev-parse HEAD)" = 0e75d1fa1444d8d65314bf87b97e9c7e0595b35f
+          test "$(git rev-parse 'HEAD^{tree}')" = 68d0443aad88906ce10f582e912bb8de550c3b3a
+      - uses: ./.github/actions/setup-python-env
+      - name: Run the keyless context selection and its normal retry policy
+        shell: bash
+        timeout-minutes: 38
+        run: |
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate" > "$RUNNER_TEMP/context-gate-console.log" 2>&1
+      - name: Show named failures and counts when the suite returned a verdict
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/context-gate/verdict.json" ]]; then
+            jq '{verdict,counts,rounds,failed:[.failed[].nodeid],flaky:[.flaky[].nodeid]}' "$RUNNER_TEMP/context-gate/verdict.json"
+          else
+            echo 'No final verdict; any partial test reports are retained separately.'
+          fi
+      - name: Preserve only public test projections
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: context-4937-68d0443a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/context-gate/results.json
+            ${{ runner.temp }}/context-gate/events.jsonl
+            ${{ runner.temp }}/context-gate/verdict.json
+            ${{ runner.temp }}/context-gate/retry-*/results.json
+            ${{ runner.temp }}/context-gate/retry-*/events.jsonl
+          if-no-files-found: error
+          retention-days: 14
