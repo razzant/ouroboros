@@ -857,6 +857,7 @@ class _Council:
 
     def __init__(self, replies):
         self.replies, self.calls = dict(replies), []
+        self.workers = []
         self.gates = {model: threading.Event() for model in replies}
 
     def __call__(self):  # LLMClient()
@@ -865,6 +866,7 @@ class _Council:
     def chat(self, **kwargs):
         model = kwargs["model"]
         self.calls.append(model)
+        self.workers.append(threading.current_thread())
         assert self.gates[model].wait(30), f"{model} was never released"
         return {"content": self.replies[model]}, {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01,
                                                   "resolved_model": model}
@@ -877,7 +879,7 @@ class _Council:
 @pytest.fixture
 def council(harness, monkeypatch):  # noqa: F811
     """An ask to the whole council (s1/m-a, s2/m-b, s3/m-c) still pending at the dispatch barrier."""
-    from ouroboros import review_custody
+    from ouroboros import review_substrate, review_wave
 
     rooms = shared.projects(harness.drive)  # Main and two Projects: the room a mark lands in is a proven one
     replies = {"m/a": _reply("The rollback path is missing.", objections=[("o1", "Add the rollback step.")]),
@@ -886,21 +888,35 @@ def council(harness, monkeypatch):  # noqa: F811
     monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
     ctx = harness.make_ctx()
     workers = []
-    make_thread = review_custody.threading.Thread
+    run_request = review_substrate.run_review_request
 
-    def owned_worker(*args, **kwargs):
-        worker = make_thread(*args, **kwargs)
-        workers.append(worker)
-        return worker
+    def capture_dispatch(request, **kwargs):
+        if kwargs.get("llm") is not transport or kwargs.get("usage_ctx") is not ctx:
+            return run_request(request, **kwargs)
+        launcher = threading.current_thread()
+        thread_api = review_wave.threading
+
+        def owned_worker(*args, **thread_kwargs):
+            worker = thread_api.Thread(*args, **thread_kwargs)
+            if threading.current_thread() is launcher:
+                workers.append(worker)
+            return worker
+
+        # Observe the real launcher in the executor, before any producer can write its prompt.
+        with monkeypatch.context() as launch:
+            launch.setattr(review_wave, "threading", SimpleNamespace(**{**vars(thread_api), "Thread": owned_worker}))
+            return run_request(request, **kwargs)
 
     try:
-        # Capture this dispatch's real workers, not other tests' threads or a pending-seat projection.
         with monkeypatch.context() as dispatch:
-            dispatch.setattr(review_custody, "threading", SimpleNamespace(Thread=owned_worker))
+            dispatch.setattr(review_substrate, "run_review_request", capture_dispatch)
             _write(ctx, ask="council")
+        # A pending row alone does not prove that its producer reached the transport.
+        _until(lambda: len(transport.workers) >= len(replies))
         record = plan_record_now(harness)
         assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending"] * 3, record["asks"][0]
-        assert len(workers) == len(replies) and all(worker.ident is not None for worker in workers)
+        assert sorted(transport.calls) == sorted(replies) and len(set(transport.workers)) == len(replies)
+        assert len(workers) == len(replies) and set(workers) == set(transport.workers)
         yield SimpleNamespace(h=harness, ctx=ctx, transport=transport, rooms=rooms)
     finally:
         # A reply in the plan record can precede the worker's final publication and bookkeeping.
