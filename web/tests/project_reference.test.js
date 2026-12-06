@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { PAGE_ICONS, fluentIcon } from '../modules/page_icons.js';
 
 const AWAY = fluentIcon('arrow-up-right', 14, 'regular');
-import { nameProjectReference, projectReference } from '../modules/project_reference.js';
+import { nameProjectReference, openAnswerAt, projectReference } from '../modules/project_reference.js';
+import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
 
 const WEB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -99,6 +100,75 @@ test('a question reference opens that exact question; any other layout or a stat
             assert.equal(odd.dataset.state, undefined);
         }
     });
+});
+
+test('a completion copy\'s door opens its answer\'s own row, else the work it ended; a late name reaches its words', () => {
+    withDom((sent) => {
+        const project = { id: 'launch', name: 'Launch', chat_id: 7 };
+        const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+        const exact = projectReference(project, { answer: { address, taskId: 't1', shown: true } });
+        const work = projectReference(project, { answer: { address: '', taskId: 't1', shown: true } });
+        const plain = projectReference(project, { answer: { address: '', taskId: '' } });
+        assert.deepEqual([exact, work, plain].map((node) => node.attributes['aria-label']),
+            ['Open this answer in Launch', 'Open this work in Launch', 'Open project Launch']);
+        for (const node of [exact, work, plain]) node.listeners.get('click')({ detail: 1 });
+        assert.deepEqual(sent.map(({ detail }) => detail), [
+            { project, task_id: '', quiz_id: '', pointer: true, answer: { address, task_id: 't1', shown: true } },
+            { project, task_id: '', quiz_id: '', pointer: true, answer: { address: '', task_id: 't1', shown: true } },
+            { project, task_id: '', quiz_id: '', pointer: true },
+        ]);
+        const late = projectReference({ id: 'launch', chat_id: 7 }, { answer: { address, taskId: 't1' } });
+        nameProjectReference(late, project);
+        assert.equal(late.attributes['aria-label'], 'Open this answer in Launch');
+        assert.equal(late.title, 'Open this answer in Launch');
+    });
+});
+
+test('a copy mounted before its answer\'s row was known learns it in place: door, name and press; unknown keeps it', () => {
+    withDom((sent) => {
+        const project = { id: 'launch', name: 'Launch', chat_id: 7 };
+        const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+        const work = projectReference(project, { answer: { address: '', taskId: 't1', shown: true } });
+        const plain = projectReference(project);
+        const bubble = (door) => ({ querySelector: (selector) => (selector === '[data-intent="open-project"]' ? door : null) });
+        assert.equal(openAnswerAt(bubble(work), ''), false, 'an unknown address names nothing');
+        assert.equal(work.attributes['aria-label'], 'Open this work in Launch');
+        assert.equal(openAnswerAt(bubble(work), address), true);
+        assert.equal(openAnswerAt(bubble(work), address), false, 'the same row again changes nothing');
+        assert.equal(openAnswerAt(bubble(plain), address), false, 'a reference that is no copy\'s door stays as it is');
+        assert.deepEqual([work.dataset.opensAnswer, work.dataset.opensWork, work.attributes['aria-label'], work.title],
+            ['1', undefined, 'Open this answer in Launch', 'Open this answer in Launch']);
+        assert.equal(plain.attributes['aria-label'], 'Open project Launch');
+        work.listeners.get('click')({ detail: 1 });
+        assert.deepEqual(sent.at(-1).detail.answer, { address, task_id: 't1', shown: true });
+    });
+});
+
+// The door lives in a transcript or a live card, roots the overlay never enters: its words reach the install's
+// language only through `fmt`, a door learned later included.
+test('every door speaks the install\'s language, its title too, and a door learned later is read again', () => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'fr', english: false, revision: 1, entries: {
+        'Open project {name}': { text: 'Ouvrir le projet {name}' },
+        'Open this question in {name}': { text: 'Ouvrir cette question dans {name}' },
+        'Open this answer in {name}': { text: 'Ouvrir cette réponse dans {name}' },
+        'Open this work in {name}': { text: 'Ouvrir ce travail dans {name}' } } });
+    try {
+        withDom(() => {
+            const project = { id: 'launch', name: 'Launch', chat_id: 7 };
+            const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+            const doors = [projectReference(project, { quizId: 'q1' }), projectReference(project, { answer: { address, taskId: 't1' } }),
+                projectReference(project, { answer: { address: '', taskId: 't1' } }), projectReference(project)];
+            const spoken = ['Ouvrir cette question dans Launch', 'Ouvrir cette réponse dans Launch', 'Ouvrir ce travail dans Launch',
+                'Ouvrir le projet Launch'];
+            assert.deepEqual(doors.map((node) => node.attributes['aria-label']), spoken);
+            assert.deepEqual(doors.map((node) => node.title), spoken);
+            const bubble = { querySelector: () => doors[2] };
+            assert.equal(openAnswerAt(bubble, address), true);
+            assert.deepEqual([doors[2].attributes['aria-label'], doors[2].title], [spoken[1], spoken[1]]);
+        });
+    } finally { applyPayload(prior); }
 });
 
 test('the host and the reference share one never-named rule (project_display_name_parity.json)', () => {

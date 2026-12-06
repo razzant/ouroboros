@@ -42,7 +42,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    apply_current_ending, attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
+    apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
@@ -828,12 +828,12 @@ def _collect_chat_rows(
                     if isinstance(entry.get(key), dict):
                         rec[key] = dict(entry[key])
                 for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer",
-                            "completion_reason", "delivery_id", "handoff_id", "wake_summary"):
+                            "completion_reason", "delivery_id", "handoff_id", "wake_summary", "project_row_address"):
                     if key in entry:
                         rec[key] = str(entry.get(key) or "")
                 if entry.get("named_by_summary") is True:
                     rec["named_by_summary"] = True
-            rec.update(frame_project(chat_path.parent.parent, entry))
+            rec.update(frame_project(chat_path.parent.parent, entry), **copied_answer_row(chat_path.parent.parent, entry))
             annotation = None if author else _user_annotation(role, rec["client_message_id"], chat_annotations, entry_chat, rec.get("row_address", ""))
             if origin := getattr(row_matches_thread, "origin_identity", lambda entry: "")(entry):
                 rec["origin_id"] = origin

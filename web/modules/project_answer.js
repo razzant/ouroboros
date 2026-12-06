@@ -18,6 +18,8 @@ import { outcomeTone } from './task_phase_chip.js';
 import { terminalTimeNote } from './utils.js';
 
 export const PROJECT_ROW_TYPES = new Set(['project_started', 'project_handoff', 'project_completion_summary']);
+// A copy mounted before its answer's row was known learns it in place from a later read (chat.js).
+export { openAnswerAt } from './project_reference.js';
 
 function foldHeight(message) {
     const style = getComputedStyle(message);
@@ -41,7 +43,7 @@ export function appendProjectRow(addMessage, msg, text, opts) {
         ...opts, systemType: msg.system_type, narration: msg.narration, projectId: msg.project_id || '',
         projectName: msg.project_name || '', taskName: msg.task_name || '', handoffId: msg.handoff_id || '', terminalTime: msg.terminal_time || null,
         taskId: msg.task_id || opts?.taskId || '', completionLimitation: msg.completion_reason || '', deliveryId: msg.delivery_id || '',
-        completionNotice: msg.completion_notice || null,
+        completionNotice: msg.completion_notice || null, projectRowAddress: msg.project_row_address || '',
     });
 }
 
@@ -126,7 +128,7 @@ function watchFolds() {
 
 export function decorateProjectRow(bubble, { role = 'system', projectId = '', projectName = '', taskName = '', terminalTime, addedAt,
     systemType = '', completion = systemType === 'project_completion_summary', completionNotice = null,
-    completionLimitation = '', limitation = completionLimitation, fold = role === 'assistant' } = {}) {
+    completionLimitation = '', limitation = completionLimitation, fold = role === 'assistant', taskId = '', projectRowAddress = '' } = {}) {
     if (!bubble || !projectId) return null;
     if (fold) {
         // Measured with the answers around it a frame after it is laid out, and again when its markdown is written
@@ -136,7 +138,9 @@ export function decorateProjectRow(bubble, { role = 'system', projectId = '', pr
         refreshFoldsSoon();
         observeFold(bubble);
     }
-    const actions = createSystemMessageActions(projectReference({ id: projectId, name: projectName }));
+    // A completion's door goes to its answer's own row there, else to the work it ended (app.js `landOnAnswer`).
+    const door = completion ? { answer: { address: projectRowAddress, taskId, shown: role === 'assistant' } } : {};
+    const actions = createSystemMessageActions(projectReference({ id: projectId, name: projectName }, door));
     const message = bubble.querySelector('.message');
     message?.after(actions);
     if (completion) {

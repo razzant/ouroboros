@@ -216,6 +216,32 @@ test('after a reload a collapsed child card opens by its System line’s source 
     } finally { env.restore(); }
 });
 
+test('a longer digest lands only through the host\'s read of all of it, on the row drawn under its 12 hex; a near miss nowhere', async () => {
+    const env = installDomDouble();
+    try {
+        const drawn = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+        const right = `${drawn}cdef`, near = `${drawn}f`;  // its first 12 hex, then the wrong 13th
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const row = env.el('div', { dataset: { rowAddress: drawn, historyId: 'chat:7' }, text: 'The full post' });
+        feed.append(row);
+        // As the host answers an exact read (gateway/history.py): it matches the whole digest (chat_chain.resolve_row),
+        // echoes the address as asked and names the row it found; a digest that matches no row finds nothing.
+        const reads = [];
+        const reveal = createHistoryReveal({ feed, records: new Map(), present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => {
+                reads.push(address);
+                return address === right ? { status: 'applied', anchor: { state: 'found', row_address: right, chat_id: 7, history_id: 'chat:7' } }
+                    : { status: 'anchor', anchor: { state: 'absent', row_address: address, chat_id: 7 } };
+            } } });
+        assert.equal(reveal.exact(right), null, 'before the read nothing here answers to a longer digest');
+        assert.equal(reveal.exact(near), null);
+        assert.deepEqual(await reveal.reference(right, () => true), { target: row });
+        assert.deepEqual(await reveal.reference(near, () => true), { state: 'absent', row_address: near, chat_id: 7 });
+        assert.deepEqual(reads, [right, near], 'each read asks for the address exactly as written');
+    } finally { env.restore(); }
+});
+
 test('a destination page prepared before switching joins the same pager without a second read', async () => {
     const h = harness(() => { throw new Error('a prepared page must not refetch'); });
     const data = around({ state: 'found', row_address: 'row:1@then#aaaaaaaaaaaa', chat_id: 1, history_id: 'chat:100' });

@@ -641,6 +641,37 @@ def _already_in_chat(root: Any, row: dict, *, since_ts: str = "") -> dict | None
     return None
 
 
+def delivered_answer_address(root: Any, row: dict, *, answer: str = "") -> str:
+    """The saved address of the one chat row that delivered an authored answer of ``row``'s task, else ``""``: the row
+    whose ``delivery_id`` is the answer's own id. The answer is the task's current one (``_current_answer``) if the
+    model wrote it, an adopted recovery too, whatever the status (a Stop receipt or host text is none), or ``answer``,
+    the trimmed text a Main copy kept (``projects_registry.mirrored_answer``), by its bytes' id as the task's one final.
+    Two saved rows leave it unknown; one, or none, while the store still imports raises."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.project_completion_facts import recorded_attempt
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid = str(row.get("task_id") or "")
+    answer_id = tid and (answer or row.get("terminal_origin") == "model_final") and (
+        delivery_id_for(tid, answer) if answer else _current_answer(root, row, recorded_attempt(row))[0])
+    if not answer_id or answer_id.startswith(("cancel:", "cascade:")):
+        return ""
+    key = f"final:{tid}:" if answer else answer_id  # a kept copy's: the task's finals, of which it must be the one
+    with ds.transaction(root, write=False) as conn:
+        # An answer's own rows only: its custody notice and retained work extend its id (``bundled_rows``).
+        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
+                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
+                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
+                             (tid, len(key), key, len(key) + 1)).fetchall()
+        # Judged in this same snapshot (``dialogue_store.owner_exchange``): another final, or this id's second
+        # delivery, may wait in a pending segment. Two rows saved already are two whatever still imports.
+        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
+    ds._raise_unimported(missing)
+    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
+    return "" if seq is None else format_address(row_address(ds.rows_at(root, "chat", [seq])[seq].row))
+
+
 def _append_project(root: Any, tid: str, task: dict, event: dict, *,
                     stored: dict | None = None, minted_now: bool = False, receipts: dict | None = None) -> bool:
     from ouroboros import project_dialogue as dialogue
