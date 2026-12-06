@@ -40,6 +40,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import ntpath
 import os
 import re
 import socket
@@ -677,11 +678,23 @@ def measure_governance(count, rows, tools, governance, grow=False):
     return total, part_tokens, rows
 
 
+def stood_in(text, value, stand_in):
+    """``text`` with ``value`` (a path or the git head) as ``stand_in`` in each form the text holds it. A Windows path
+    (one with a backslash) stands as written and, in a JSON row such as the runtime facts, with its backslashes
+    doubled; the path under it then reads with ``/`` as a POSIX host's does, so frames compare across machines."""
+    if "\\" not in value:
+        return text.replace(value, stand_in)
+    for form, sep in ((json.dumps(value, ensure_ascii=False)[1:-1], r"\\\\|/"), (value, r"[\\/]")):
+        text = re.sub(re.escape(form) + rf"((?:(?:{sep})[^\\/\s`'\"]+)*)",
+                      lambda match, sep=sep: stand_in + re.sub(sep, "/", match[1]), text)
+    return text
+
+
 def machine_free(rows):
-    """The request with this machine's own strings (paths, git head and branch, platform, disk numbers, runtime
-    versions, SQLite gate, hashes: known facts, any other stays compared, r6) as stand-ins: frames compare across machines.
-    They stand in the system row and the row after it: the local notice that opens the task carries the runtime facts
-    since #4571 (``llm_messages.project_local_system_prefix``)."""
+    """The request with this machine's own strings (paths as the text holds them, ``stood_in``; git head and branch,
+    platform, disk numbers, runtime versions, SQLite gate, hashes: known facts, any other stays compared, r6) as
+    stand-ins: frames compare across machines. They stand in the system row and the row after it: the local notice
+    that opens the task carries the runtime facts since #4571 (``llm_messages.project_local_system_prefix``)."""
     index = next(i for i, row in enumerate(rows) if row["role"] == "system")
     held = {i: rows[i]["content"] for i in (index, index + 1) if i < len(rows) and isinstance(rows[i]["content"], str)}
     row_at, at = next(((i, j) for i, text in held.items() for j, line in enumerate(text.split("\n"))
@@ -692,7 +705,8 @@ def machine_free(rows):
     facts = json.loads(lines[at])
     if json.dumps(facts, ensure_ascii=False, separators=(",", ":")) != lines[at]:
         raise ValueError("the runtime facts row does not read back; its machine strings cannot be told apart")
-    found = [(str(Path(facts["drive_root"]).parent), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
+    # The profile is the data root's parent as the facts write it, either separator (Path would use this host's).
+    found = [(ntpath.dirname(facts["drive_root"]), "/ouroboros/profile"), (facts["repo_dir"], "/ouroboros/repo"),
              (facts.get("git_head") or "", "0" * 40)]
     disk = facts["storage"] if isinstance(facts.get("storage"), dict) else {}  # its other facts stay compared (r6)
     disk.update({key: 0 for key in ("free_bytes", "free_gb", "volume_total_bytes", "volume_total_gb") if key in disk})
@@ -703,7 +717,7 @@ def machine_free(rows):
     held[row_at] = "\n".join(lines)
     for i, text in held.items():
         for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
-            text = text.replace(value, stand_in) if value else text
+            text = stood_in(text, value, stand_in) if value else text
         held[i] = re.sub(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", "0" * 64, text)  # r11: hashes of paths, OS, user, date
     return [{**row, "content": held[i]} if i in held else row for i, row in enumerate(rows)]
 

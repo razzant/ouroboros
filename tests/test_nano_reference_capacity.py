@@ -133,25 +133,35 @@ def test_a_fresh_first_round_frame_may_grow_only_by_its_tolerance(grown, expecte
         assert model == "qwen35" and numbers["F"] == base["F"] + grown == sum(numbers[n] for n in reference.FRAME_PARTS)
 
 
-def test_the_machine_part_is_this_machines_own_strings_and_nothing_else():
+@pytest.mark.parametrize("volume,sep", [("", "/"), ("C:", "\\")])  # a POSIX host's paths, a Windows host's
+def test_the_machine_part_is_this_machines_own_strings_and_nothing_else(volume, sep):
     """Paths, git head and branch, platform, disk reading and runtime versions from the start's runtime facts become
-    fixed stand-ins everywhere in the system text; a facts row that does not read back is refused."""
-    facts = {"context_captured_at": "2026-01-01T00:00:00+00:00", "repo_dir": "/Users/someone/работа/ouroboros",
-             "drive_root": "/var/tmp/nano-reference-x1/data", "git_head": "ab" * 20, "git_branch": "feat/x",
+    fixed stand-ins everywhere in the system text; a facts row that does not read back is refused. On any host, a
+    Windows host's paths too (#4528's Windows leg): written as they are and, in the JSON facts row, with their
+    backslashes doubled; the path under a stand-in reads as on a POSIX host."""
+    def under(root, *parts):
+        return sep.join((root, *parts))
+
+    repo = under(volume, "Users", "someone", "работа", "ouroboros")
+    profile = under(volume, "var", "tmp", "nano-reference-x1")
+    facts = {"context_captured_at": "2026-01-01T00:00:00+00:00", "repo_dir": repo,
+             "drive_root": under(profile, "data"), "git_head": "ab" * 20, "git_branch": "feat/x",
              "runtime_env": {"platform": "darwin"}, "storage": {"free_gb": 187.2, "disk_read_at": "now"},
              "vitals": {"runtime": "python 3.10.20, sqlite 3.53.1"}}
     line = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-    system = (f"Head.\n## Identity (already loaded from `/var/tmp/nano-reference-x1/data/memory/identity.md`)\n"
-              f"Source: `/Users/someone/работа/ouroboros/docs/DESIGN.md`.\n{line}\nTail.")
+    system = (f"Head.\n## Identity (already loaded from `{under(profile, 'data', 'memory', 'identity.md')}`)\n"
+              f"Source: `{under(repo, 'docs', 'DESIGN.md')}`.\n{line}\nTail.")
     rows = [{"role": "system", "content": system}, {"role": "user", "content": "Work /Users/someone stays."}]
     [free_system, user] = reference.machine_free(rows)
     assert user == rows[1] and "Head." in free_system["content"] and "Tail." in free_system["content"]
-    for gone in ("/Users/someone/работа", "/var/tmp/nano-reference-x1", "ab" * 20, "feat/x", "darwin", "187.2",
-                 "3.10.20"):
+    machine = (under(volume, "Users", "someone", "работа"), profile)  # as written, then as the JSON row holds them
+    for gone in (*machine, *(json.dumps(form, ensure_ascii=False)[1:-1] for form in machine), "ab" * 20, "feat/x",
+                 "darwin", "187.2", "3.10.20"):
         assert gone not in free_system["content"]
     stands = json.loads(free_system["content"].split("\n")[3])
     assert stands["repo_dir"] == "/ouroboros/repo" and stands["drive_root"] == "/ouroboros/profile/data"
     assert "/ouroboros/profile/data/memory/identity.md" in free_system["content"]
+    assert "Source: `/ouroboros/repo/docs/DESIGN.md`." in free_system["content"] and "\\" not in free_system["content"]
     with pytest.raises(ValueError, match="does not read back"):
         reference.machine_free([{"role": "system", "content": line.replace(":", ": ", 1)}])
 
