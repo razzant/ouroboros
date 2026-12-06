@@ -1,59 +1,147 @@
-name: Verify Max return and its corrected regressions on Ubuntu
+name: Verify Max return and the manual Continue offer
 on:
   push:
-    branches: ['qa/4937-named-6dc74f5e']
+    branches: ['qa/4937-continue-51397e44']
 permissions:
   contents: read
 jobs:
   targeted:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      BASE: fe48dd1f8911fd96e69172589df1d1d726c8bf3c
+      FEATURE: 2299062b9efc856c9fbea2dcd8ecf858e7eaf4eb
+      EXPECTED_TREE: 51397e447940bf2f22704150669b52feab7afd95
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9deaffeb899023e58b192b7c84402ec7930ead6c
+          ref: fe48dd1f8911fd96e69172589df1d1d726c8bf3c
+          fetch-depth: 3
           persist-credentials: false
-      - name: Verify the exact PR checkout
-        shell: bash
+      - name: Recreate the exact proposed merge
         run: |
-          git show -s --format='source=%H tree=%T' HEAD
-          test "$(git rev-parse HEAD)" = 9deaffeb899023e58b192b7c84402ec7930ead6c
-          test "$(git rev-parse 'HEAD^{tree}')" = 6dc74f5ec829f3c5fbdbf9cef6fe894c19ff5034
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git fetch --no-tags --depth=3 https://github.com/razzant/ouroboros.git "$FEATURE"
+          git -c user.name='Ouroboros' -c user.email='311266734+ouroboros-agent@users.noreply.github.com' merge --no-ff --no-edit "$FEATURE"
+          test "$(git show -s --format=%P HEAD)" = "$BASE $FEATURE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          git show -s --format='tree=%T parents=%P' HEAD
       - uses: ./.github/actions/setup-python-env
-      - name: Run selected regression tests once without provider keys
-        shell: bash
+        with:
+          install-project: false
+      - name: Check the selected send, receipt and continuation cases once
         run: |
+          # Read the actual five synthetic terminal offers after their assertions, before teardown.
+          cat > qa4937_offers.py <<'PY'
+          import json
+          from pathlib import Path
+          import pytest
+
+          @pytest.hookimpl(hookwrapper=True)
+          def pytest_runtest_makereport(item, call):
+              outcome = yield
+              if call.when != 'call' or getattr(item, 'originalname', None) != 'test_promoted_project_continue_after_local_max_and_quota' or not outcome.get_result().passed:
+                  return
+              from ouroboros.owner_continue import continuation_offer
+              from ouroboros.task_results import load_task_result
+              row = load_task_result(item.funcargs['tmp_path'], 'pred-1', strict=True)
+              offer = continuation_offer(row, 'pred-1')
+              with Path(__file__).with_name('qa4937-offers.jsonl').open('a', encoding='utf-8') as f:
+                  print(json.dumps([item.callspec.params['before_low'], {k: offer[k] for k in ('eligible', 'cause', 'refusal')}]), file=f)
+          PY
           cases=(
+            tests/test_quota_fallback.py::test_promoted_project_continue_after_local_max_and_quota
+            tests/test_quota_fallback.py::test_only_current_round_physical_quota_refusals_count
+            tests/test_quota_fallback.py::test_quota_proof_follows_the_refused_route_through_the_fallback_walk
             tests/test_max_return.py::test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_stay
+            tests/test_max_return.py::test_a_folded_low_i_could_ask_no_max_from_goes_once_more_where_the_round_limits_engine_refused_it
+            tests/test_max_return.py::test_a_low_in_a_refused_maxs_place_keeps_that_place_in_its_call
             tests/test_max_return.py::test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view
-            tests/test_stream_timeout_recovery.py::test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient
-            tests/test_pause_model_receiver.py::test_abandoned_low_retirement_names_only_a_confirmed_physical_send
-            tests/test_capability_route.py::test_transport_scopes_and_client_caches_ignore_metadata_changes
-            tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
             tests/test_max_return.py::test_only_the_answering_operations_own_continuation_names_an_auto_recipient
+            tests/test_stream_timeout_recovery.py::test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient
+            tests/test_model_wait.py::test_place_work_without_configured_routes_reaches_owner_wait_only_for_non_quota
+            tests/test_subscription_main_wait.py::test_native_repair_without_main_callback_refuses_stale_physical_fit
+            tests/test_pause_model_receiver.py::test_abandoned_low_retirement_names_only_a_confirmed_physical_send
+            tests/test_llm_extraction.py::test_llm_leaf_import_graph_is_acyclic_and_shallow
+            tests/test_capability_route.py::test_transport_scopes_and_client_caches_ignore_metadata_changes
             tests/test_llm_provider_routing.py::test_openai_account_change_rotates_client_and_opaque_recipient_together
             tests/test_remote_engines.py::test_a_reviewers_rounds_without_a_turn_slot_stay_on_the_engine_that_issued_their_continuations
+            tests/test_tool_residency_policy.py::test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args
+            tests/test_compact_context_schema.py
           )
           py=$(python -c 'import sys; print(sys.executable)')
-          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 "$py" -I -S scripts/safe_test.py \
-            --timeout 480 -- "$py" -m pytest -q -o addopts= -p no:cacheprovider \
-            --junitxml="$RUNNER_TEMP/selected.xml" "${cases[@]}" > "$RUNNER_TEMP/selected-console.log" 2>&1
-      - name: Report only the public case names and their outcomes
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 "$py" -I -S scripts/safe_test.py --timeout 480 -- "$py" -m pytest -p qa4937_offers -q -o addopts= -p no:cacheprovider --junitxml="$RUNNER_TEMP/selected.xml" "${cases[@]}" > "$RUNNER_TEMP/selected-console.log" 2>&1
+      - name: Read each named case from JUnit
         if: always()
-        shell: bash
         run: |
           python - <<'PY'
           import os
           from pathlib import Path
-          import xml.etree.ElementTree as ET
-          cases = ET.parse(Path(os.environ['RUNNER_TEMP']) / 'selected.xml').findall('.//testcase')
-          failed = []
-          for case in cases:
-              status = next((k for k in ('error', 'failure', 'skipped') if case.find(k) is not None), 'passed')
-              print(status, case.get('classname'), case.get('name'))
-              if status != 'passed':
-                  failed.append(case.get('name'))
-          print(f'{len(cases)-len(failed)} of {len(cases)} passed')
-          if not cases or failed:
-              raise SystemExit(1)
+          from xml.etree import ElementTree as ET
+          rows = ET.parse(Path(os.environ['RUNNER_TEMP']) / 'selected.xml').findall('.//testcase')
+          results = [(r.get('classname') + '::' + r.get('name'), next((k for k in ('error','failure','skipped') if r.find(k) is not None), 'passed')) for r in rows]
+          for name, state in results: print(state, name)
+          assert results and len(set(n for n,s in results)) == len(rows) and all(s == 'passed' for n,s in results)
+          print(f'{len(rows)} of {len(rows)} passed')
           PY
+      - name: Render those five stored offers with the shipped card control
+        run: |
+          python - <<'PY'
+          import json, os, shutil
+          from functools import partial
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from threading import Thread
+          from playwright.sync_api import sync_playwright
+          rows = dict(json.loads(l) for l in Path('qa4937-offers.jsonl').read_text().splitlines())
+          assert set(rows) == {'none','local-max','prior-unknown','inner-send','other-precondition'}
+          with ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory='web')) as server:
+              Thread(target=server.serve_forever, daemon=True).start()
+              try:
+                  with sync_playwright() as p:
+                      exe = shutil.which('google-chrome') or shutil.which('chromium')
+                      assert exe, 'Need a real browser on the hosted runner'
+                      with p.chromium.launch(executable_path=exe) as browser:
+                          page = browser.new_page(viewport={'width': 820, 'height': 580})
+                          origin = f'http://127.0.0.1:{server.server_port}'
+                          posts = []
+                          def route(r):
+                              if r.request.method != 'GET':
+                                  posts.append(r.request.method); return r.abort()
+                              if r.request.url == origin + '/card-check':
+                                  return r.fulfill(content_type='text/html',body='<!doctype html><html><head><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/style.css"></head><body class="ouro-ui"><main id="cards"></main></body></html>')
+                              return r.continue_() if r.request.url.startswith(origin + '/') else r.abort()
+                          page.route('**/*', route)
+                          page.goto(origin + '/card-check')
+                          page.evaluate('''async rows => { const {syncContinueAction} = await import('/modules/task_continue.js'); for(const [id,offer] of Object.entries(rows)) {const card = document.createElement('div');card.className='chat-live-card';card.id='result-'+id;const title=document.createElement('h3');title.textContent=id;card.append(title);document.querySelector('#cards').append(card);syncContinueAction({root:card,groupId:id},{continuation_offer:offer});}}''', rows)
+                          for label in rows:
+                              button=page.locator('#result-'+label+' [data-continue-task]')
+                              shown=label in {'none','local-max'}
+                              assert button.count() == int(shown)
+                              if shown: assert button.is_visible() and button.is_enabled() and button.inner_text() == 'Continue'
+                              print(f'card {label}: ' + ('Continue enabled' if shown else 'no Continue'))
+                          assert not posts, posts
+                          page.screenshot(path=str(Path(os.environ['RUNNER_TEMP'])/'continue-card.png'))
+              finally: server.shutdown()
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-continue-card
+          path: ${{ runner.temp }}/continue-card.png
+          retention-days: 7
+      - name: Compare structural findings against the unchanged target
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          py=$(python -c 'import sys;print(sys.executable)')
+          git worktree add --detach "$RUNNER_TEMP/structural-base" "$BASE"
+          code='from pathlib import Path; import json; from ouroboros.review import validate_size_ratchet; r=Path.cwd(); print(json.dumps([e.replace(str(r),"<repo>") for e in validate_size_ratchet(r)]))'
+          (cd "$RUNNER_TEMP/structural-base" && "$py" -c "$code") > "$RUNNER_TEMP/size-base.json"
+          "$py" -c "$code" > "$RUNNER_TEMP/size-tip.json"
+          python - <<'PY'
+          import os, json
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP']);before=set(json.loads((root/'size-base.json').read_text())); after=set(json.loads((root/'size-tip.json').read_text()))
+          print('Base findings:', sorted(before));print('Composition findings:', sorted(after));assert not (after-before), sorted(after-before)
+          PY
+          git diff --exit-code --
