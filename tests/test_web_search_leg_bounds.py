@@ -218,6 +218,7 @@ def search_round(env, monkeypatch, backend, *, deadline=400.0, stage=None, spent
     records its candidate ("recording") or right after its dispatch claim ("claim"); ``dies_after_send`` spends them
     while a written request dies. Only the two model rounds and the loop's own graceful final answer (observed at
     its seam) are scripted."""
+    from ouroboros.budget_pause import BudgetPauseRequested
     from ouroboros.task_results import write_task_result
     from tests.test_billing_authority_unavailable import _loop_driver
 
@@ -305,6 +306,8 @@ def search_round(env, monkeypatch, backend, *, deadline=400.0, stage=None, spent
                 task_id=tid, drive_root=env.root, task_type="presence")
     except ModelWaitInterrupted as exc:
         run.raised = exc.control_reason
+    except BudgetPauseRequested as exc:
+        run.raised = exc.pause["rail"]
     return run
 
 
@@ -360,7 +363,7 @@ def test_the_tasks_own_stop_keeps_its_rail(legs, monkeypatch, backend):
 
 @pytest.mark.parametrize("backend", LOOP_LEGS)
 def test_the_owners_pause_keeps_its_rail(legs, monkeypatch, backend):
-    """Only the fence read is replaced: a parked member would otherwise wait here for its Resume."""
+    """A pause before the search send reaches the cold park, without a second round or a final."""
     from ouroboros import budget_pause, owner_pause
 
     paused, entered = [], []
@@ -368,7 +371,12 @@ def test_the_owners_pause_keeps_its_rail(legs, monkeypatch, backend):
     monkeypatch.setattr(owner_pause, "member_fence", lambda source, **kwargs: (
         {"state": owner_pause.FENCE_PAUSED, "reason": "owner_pause", "fence_id": "fence-1"} if paused
         else member_fence(source, **kwargs)))
-    monkeypatch.setattr(budget_pause, "enter_owner_pause", lambda _limit_ctx: entered.append(True) if paused else None)
+    def cold_park(_ctx, *, rail, scope, delivery_candidate, **_kwargs):
+        assert paused and rail == budget_pause.RAIL_OWNER_PAUSE and scope == "root" and not delivery_candidate
+        entered.append(True)
+        raise budget_pause.BudgetPauseRequested({"rail": rail})
+
+    monkeypatch.setattr(budget_pause, "request_pause", cold_park)
     run = search_round(legs, monkeypatch, backend, stage="recording", effect=lambda: paused.append(True))
     assert run.raised == "owner_pause" and entered == [True] and run.finals == [] and len(run.rounds) == 1
     assert legs.seen == [] and states(legs) == ["released"]

@@ -910,7 +910,7 @@ def test_resume_child_tool_only_targets_own_children(monkeypatch):
     monkeypatch.setattr(join_ledger, "_publish_tool_result", lambda _c, result: result.text)
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     emitted = []
-    monkeypatch.setattr("ouroboros.tools.control._emit_control_event",
+    monkeypatch.setattr("ouroboros.tools.control_events._emit_control_event",
                         lambda _c, evt: (emitted.append(evt) or "live"))
     assert "not a child" in join_ledger._resume_child_task(ctx, "stranger-1", "why")
     text = join_ledger._resume_child_task(ctx, "child-x", "still needed")

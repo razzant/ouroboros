@@ -348,7 +348,9 @@ def test_an_unreadable_registry_card_says_delivery_could_not_be_confirmed(tmp_pa
     assert row["outcome_phase"] == "warn" and row["outcome"] == "Done with warnings"
     assert row["terminal_delivery"] == {"state": "unknown", "registry": "unreadable"}
     assert row["outcome_axes"]["objective"]["warning"] == "terminal_delivery_unknown"
-    assert row["reason_detail"] == "The delivery registry could not be read. The result is in task details."
+    assert row["reason_detail"] == (
+        "Delivery of the final answer could not be confirmed because the delivery registry could not be read. "
+        "The result is in task details.")
     assert row["reason_detail"] in row["text"]
     stored = load_task_result(tmp_path, tid)
     assert "warning" not in (stored.get("outcome_axes") or {}).get("objective", {}), "no durable change to the task's axes"

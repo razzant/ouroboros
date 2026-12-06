@@ -634,7 +634,9 @@ def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_bro
     registry.write_text('{"pending": []}', encoding="utf-8")  # invalid registry shape
     cases = [
         (unknown, "Delivery of this final answer is unconfirmed. The result is in task details."),
-        (current_card_outcome(tmp_path, sample), "The delivery registry could not be read. The result is in task details."),
+        (current_card_outcome(tmp_path, sample),
+         "Delivery of the final answer could not be confirmed because the delivery registry could not be read. "
+         "The result is in task details."),
     ]
     views = _js_views([[row, None] for row, _ in cases] + [[row, None] for pair in pairs for row in pair])
     probe_views, views = views[:len(cases)], views[len(cases):]

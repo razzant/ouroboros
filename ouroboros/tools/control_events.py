@@ -155,8 +155,6 @@ def emit_child_resume(ctx: ToolContext, event: dict) -> tuple[str, str]:
     """Name one original selection; normal rounds never wait for its answer."""
     import uuid
 
-    from ouroboros.tools.control import _emit_control_event
-
     request_id = uuid.uuid4().hex
     event = {**event, "request_id": request_id}
     status = _emit_control_event(ctx, event)

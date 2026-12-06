@@ -135,6 +135,7 @@ _ADDED_OWNERS = {
     "GITHUB_LOCAL_REVISION": settings_defaults,
     "legacy_github_blank": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
+    "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
     "get_promote_confirm_wait_sec": runtime_limits,
     "ROUTING_MANIFEST_RESULT_ROWS": runtime_limits,

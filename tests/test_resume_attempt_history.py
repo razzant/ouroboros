@@ -331,7 +331,7 @@ def test_a_later_money_stop_in_the_same_words_takes_no_refusal_of_the_one_before
     with monkeypatch.context() as patched:
         patched.setattr(usage_accounting, "usage_breakdown", unreadable)
         status, refusal = _http(api_task_resume, "m1")
-    assert status == 409 and refusal["error"] == "accounting_unavailable", refusal
+    assert status == 503 and refusal["resume_refused"] is True and refusal["error"] == "accounting_unavailable", refusal
     refused = _stored(tmp_path, "m1")
     assert refused["control"]["paused_at"] == first["paused_at"]
     assert _work(tmp_path, "m1")["last_resume"]["error"] == "accounting_unavailable", "the same stop says it"

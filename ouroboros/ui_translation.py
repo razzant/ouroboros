@@ -134,8 +134,12 @@ def _core_catalogs() -> Dict[str, Tuple[Dict[str, str], str]]:
         "notice.step": (step_catalog(), "the next step said after a System notice: a control or a place in the interface"),
         "task.headline": ({**pd.OUTCOME_PHASE_HEADLINE, "quiet": pd.QUIET_RUN_HEADLINE},
                           "the one-word status headline of a task card (Working, Done, Failed…)"),
-        "task.cause": (pd.TASK_CAUSE_PHRASES,
+        # The historical translation key names a registry read failure, not a generic unknown delivery.
+        "task.cause": ({**pd.TASK_CAUSE_PHRASES,
+                        "terminal_delivery_unknown": pd.TERMINAL_DELIVERY_REGISTRY_UNREADABLE},
                        "one sentence under a finished task explaining why its answer was or was not signed off"),
+        "task.delivery": ({"unconfirmed": pd.TASK_CAUSE_PHRASES["terminal_delivery_unknown"]},
+                          "delivery of a final answer is unconfirmed, with no established cause"),
         "question.status": (pd.QUESTION_STATUS,
                             "the status line of a question Ouroboros asked its human"),
         "routing.refusal": (pd.ROUTING_REFUSAL_CAUSES,

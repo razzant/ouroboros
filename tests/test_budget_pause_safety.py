@@ -275,7 +275,7 @@ def test_empty_resume_identity_cannot_match_or_overwrite(tmp_path, monkeypatch, 
 
 def test_resume_tool_selects_root_grandchild_and_parent_child_but_no_other_tree(tmp_path, monkeypatch):
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
-    from ouroboros.tools import control, join_ledger
+    from ouroboros.tools import control_events, join_ledger
     from supervisor.events_budget import _handle_budget_resume_child
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
@@ -288,7 +288,7 @@ def test_resume_tool_selects_root_grandchild_and_parent_child_but_no_other_tree(
         write_task_result(tmp_path, tid, STATUS_SCHEDULED, parent_task_id=parent,
                           root_task_id=root, delegation_role="subagent")
     events = []
-    monkeypatch.setattr(control, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
+    monkeypatch.setattr(control_events, "_emit_control_event", lambda _ctx, evt: events.append(evt) or "live")
     monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
     ctx = SimpleNamespace(task_id="root", drive_root=tmp_path, task_metadata={})
     assert "Resume requested" in join_ledger._resume_child_task(ctx, "grand")
