@@ -177,7 +177,8 @@ def _xml_tool_argument(value: str, schema: Any) -> Any:
     return parsed
 
 
-_WRAPPER_TAG = re.compile(r"<(/?)(think|reasoning)>", re.IGNORECASE)  # what ``_strip_reasoning_wrappers`` pairs
+# What ``_strip_reasoning_wrappers`` pairs: the tag's kind is the group that matched, never its letters as written.
+_WRAPPER_TAG = re.compile(r"<(/?)(?:(think)|(reasoning))>", re.IGNORECASE)
 _THOUGHT_OPENER = re.compile(r"<(?:think|reasoning)>", re.IGNORECASE)
 _CALL_MARKER = re.compile("<tool_call>")
 
@@ -639,7 +640,7 @@ class LLMClient(
                 break
             if opener is None:
                 opener = None if tag.group(1) else tag
-            elif tag.group(1) and tag.group(2).lower() == opener.group(2).lower():
+            elif tag.group(1) and tag.lastindex == opener.lastindex:
                 kept.append(text[pos:opener.start()])
                 inner = text[opener.end():tag.start()].strip()
                 if inner:

@@ -2625,6 +2625,12 @@ THOUGHT_AND_CODE = {
         ("The notation is `start\n<think>x</think>\nend`.", "Plan.", [_Q]), None),
     "a-blank-line-ends-the-paragraph-of-a-lone-backtick": (
         "A lone ` tick.\n\n</think>\nThe ` tick.\n" + QCALL, ("The ` tick.", "A lone ` tick.", [_Q]), None),
+    # Astra 5 (#4846): a tag's kind is what the pattern matched; U+017F reads as s under IGNORECASE, as on the target.
+    "a-reasoning-block-closed-with-a-long-s": (
+        "<reasoning>plan</rea\u017foning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
+    "a-reasoning-block-opened-with-a-long-s": (
+        "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
+    "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
 }
 
 
