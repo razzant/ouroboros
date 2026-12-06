@@ -663,8 +663,9 @@ class LLMClient(
 
         A reply that is nothing but whole calls, from its first visible character to its end, is those calls: its
         arguments are no reasoning, whatever they hold, and a call refused there (a name outside
-        ``allowed_tool_names``) leaves all of it text, never read again past a tag in an argument. Any other is read as written after its reasoning
-        (``_strip_reasoning_wrappers``): its calls start at the first ``<tool_call>`` that opens a line outside
+        ``allowed_tool_names``) leaves all of it text, never read again past a tag in an argument. The same holds for
+        the whole package a reply ends with after words: a ``</think>`` in its arguments ends no thought. Any other is
+        read as written after its reasoning (``_strip_reasoning_wrappers``): its calls start at the first ``<tool_call>`` that opens a line outside
         Markdown code (``_first_call_line``) and run to its end, nothing but whole blocks (``_tool_call_bodies``) of
         tools in ``allowed_tool_names``; anything else, or a thought opened before them outside code and never closed,
         keeps the whole reply text. ``think_opened`` True (the request's exact count: its template opened the reply's
@@ -689,11 +690,10 @@ class LLMClient(
                     return None
             return blocks or None
 
-        def calls_from(text: str, at: int) -> Optional[List[Dict[str, Any]]]:
-            """The calls ``text[at:]`` is made of; None where it is no whole package (``package``); [] where it is one
-            and a call of it is refused (a name outside ``allowed``, no name, arguments that are no object): only a
-            package whose every block parses is refused as a whole, and that ends the reading."""
-            blocks = package(text, at)
+        def admitted(blocks: Optional[List[Tuple[str, Any, str]]]) -> Optional[List[Dict[str, Any]]]:
+            """The calls of a whole package (``package``), None where there is none; [] where a call of it is refused
+            (a name outside ``allowed``, no name, arguments that are no object): only a package whose every block
+            parses is refused as a whole, and that ends the reading."""
             for name, args, raw in blocks or ():
                 refusal = ("tool_call missing function name" if not name else f"unknown tool '{name}'"
                            if allowed and name not in allowed else "" if isinstance(args, dict)
@@ -707,16 +707,26 @@ class LLMClient(
 
         visible, reasoning, at = content, "", _first_call_line(content)
         whole = at >= 0 and not content[:at].strip()
-        tool_calls = calls_from(content, at) if whole else None
+        ending = package(content, at) if at >= 0 else None
+        tool_calls = admitted(ending) if whole else None
         if tool_calls is None:
             thought = leading_thought(content)
+            if thought is not None and 0 <= at < thought[1]:
+                # The closing tag stands after a call line. Inside the arguments of the package the reply ends with
+                # it closes no thought: the package is looked for where the reply's first call line opens and where
+                # the last one before the tag does, so two readings at most, whatever the reply holds.
+                last = at
+                for call, first, _last in outside_code(content[:thought[1]], _CALL_MARKER):
+                    last = call.start() if first == call.start() else last
+                if ending is not None or (last != at and package(content, last) is not None):
+                    thought = None
             if thought is None and (whole or think_opened is True):
                 return msg
             visible, reasoning = LLMClient._strip_reasoning_wrappers(content, thought)
             at = _first_call_line(visible)
             if at < 0 or next(outside_code(visible[:at], _THOUGHT_OPENER), None):
                 return msg
-            tool_calls = calls_from(visible, at)
+            tool_calls = admitted(package(visible, at))
         if not tool_calls:
             return msg
 

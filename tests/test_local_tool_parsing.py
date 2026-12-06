@@ -2053,11 +2053,17 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
     ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n<tool_call> is an XML tag.\n</think>\n' + QCALL, True),
     ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n' + QCALL, False),
+    ("Let me check.\n<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>\n"
+     + QCALL, False),
+    ("Real plan.\n</think>\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n"
+     "</function>\n</tool_call>\n" + QCALL, False),
 ], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
         "only-a-call-where-the-template-opened-the-thought", "a-refused-call-holding-a-closing-line-then-get_time",
         "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
         "a-tab-before-a-fence-marker-is-a-code-line", "a-refused-example-and-marker-words-in-the-thought-then-get_time",
-        "a-refused-call-then-get_time-is-a-whole-package"])
+        "a-refused-call-then-get_time-is-a-whole-package",
+        "words-then-a-refused-call-holding-a-closing-line-then-get_time",
+        "a-closing-line-then-words-and-a-refused-call-holding-one-then-get_time"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
     the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
@@ -2068,7 +2074,9 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     call's argument; a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
     sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one.
     Review nv-r18 (5): a refused example and marker words inside the thought are no whole package, so the call after
-    the thought's real closing line passes the Test; the refused call right before the offered one still fails it."""
+    the thought's real closing line passes the Test; the refused call right before the offered one still fails it;
+    (4) so does that package after words, whose refused call's argument holds a ``</think>`` line, with or without a
+    real closing line before the words."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2646,6 +2654,28 @@ THOUGHT_AND_CODE = {
     "a-reasoning-block-opened-with-a-long-s": (
         "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
     "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r18, Astra 4: the whole package a reply ends with after words is calls too, and a closing line in its
+    # arguments ends no thought: an open thought stays open (no call), and with no thought the package is read as it
+    # stands, refused whole where one name is.
+    "words-then-a-refused-call-holding-a-closing-line-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-a-refused-call-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-closing-line-then-words-and-a-refused-call-holding-one": (
+        "Real plan.\n</think>\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-an-allowed-call-holding-a-closing-line": (
+        "Let me check.\n" + _XML_THINK_ARG, _AS_TEXT,
+        ("Let me check.", "", [("write_file", {"content": "line one\n</think>\nline two"})])),
+    "a-closing-line-then-words-and-an-allowed-call-holding-one": (
+        "Plan.\n</think>\nLet me check.\n" + _XML_THINK_ARG,
+        ("Let me check.", "Plan.", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
+    "marker-words-then-a-refused-call-holding-a-closing-line-then-a-call": (
+        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "an-example-call-in-the-thought-then-words-and-a-call": (
+        "An example:\n" + QCALL + "\n</think>\nLet me check.\n" + QCALL,
+        ("Let me check.", "An example:\n" + QCALL, [_Q]), None),
     # Review nv-r18, Astra 5: a refusal is final only for a whole package, every block of it parsing; marker words
     # after a refused example make the text no package, so the thought's real closing line is found.
     "a-refused-call-then-marker-words-then-the-closing-line": (
