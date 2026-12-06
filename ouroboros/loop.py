@@ -29,6 +29,7 @@ from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
+from ouroboros.held_note_relay import revalidate_restored
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -481,6 +482,9 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
                         answer=(answer, accumulated_usage.get("_model_route")))
     note_view(ctx, accumulated_usage, messages)  # what this accepted request delivered whole (``memory_reading``)
+    from ouroboros.held_note_relay import credit_sent
+
+    credit_sent(ctx, messages)  # the linked sources' rows it carried are this work's from now (``held_note_relay``)
     from ouroboros.own_time_seed import spend_offer  # the same usable answer's physical request spends a one-time fact
 
     spend_offer(ctx, getattr(ctx, "_usable_main_capture", None))
@@ -569,6 +573,7 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
                 restore_acknowledged_task_mail(tools._ctx, retry_mail_root, messages, seen)
         if carried is not None:
             carried.reentered(tools._ctx, messages)
+        revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         from ouroboros.subagent_bootstrap import append_startup_receipt
         append_startup_receipt(tools._ctx, messages, getattr(tools._ctx, "_configured_startup_wake", ""), seen)
         from ouroboros.headless import reopen_capture_at_entry  # entered: an earlier capture becomes history
@@ -662,10 +667,8 @@ def run_llm_loop(
     retry_mail_root = drive_root if task_type == "task" and task_id and task_id == getattr(ctx, "task_id", None) else None
     ctx.event_queue, ctx.task_id, ctx.messages = event_queue, task_id, messages
     stateful_executor = StatefulToolExecutor()
-    exit_ctx = _LoopExitContext(
-        tools, drive_root, task_id, event_queue, drive_logs, accumulated_usage, llm_trace,
-        ctx, getattr(ctx, "_execution_trace", None),
-    )
+    exit_ctx = _LoopExitContext(tools, drive_root, task_id, event_queue, drive_logs, accumulated_usage, llm_trace,
+                                ctx, getattr(ctx, "_execution_trace", None))
     _owner_msg_seen: set = set()
     MAX_ROUNDS = _resolve_loop_max_rounds(ctx)
     round_idx, free_redial, transport_wait = 0, False, None

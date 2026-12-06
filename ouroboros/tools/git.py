@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from ouroboros.tools.tool_result import (
-    ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result,
+    ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result, append_published_text,
 )
 
 import copy
+import functools
 import json
 import logging
 import os
@@ -493,10 +494,7 @@ def _preflight_and_tests_gate(
         ctx._last_review_block_reason = reason
         _handle_review_block_or_warning(ctx, message, "")
     elif message:
-        try:
-            _unstage_candidate(ctx)  # the tests ran unguarded for minutes: keep paths staged meanwhile
-        except Exception:
-            pass
+        ctx._staging_left = _settle_own_staging(ctx, retain=False)  # the tests ran unguarded: staged meanwhile
         # Preflight, not a review verdict.
         _record_commit_attempt(ctx, commit_message, "blocked", block_reason=reason, block_details=message,
                                duration_sec=time.time() - commit_start, phase="preflight")
@@ -1047,8 +1045,19 @@ def _commit_reviewed_candidate(ctx, commit_message, started_at, managed_tx):
 
     if refusal := commit_landing_refusal(ctx, commit_message, started_at, managed_tx):
         return "", refusal
+    selection = getattr(ctx, "_staged_selection", None)
+
+    def commit(*args, **kwargs):  # a started commit's outcome is Git's: its staging is undone only once Git refused
+        ctx._staged_selection = None
+        try:
+            return run_cmd(*args, **kwargs)
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) or getattr(exc, "process_not_started", False) is True:
+                ctx._staged_selection = selection  # nothing was committed: the exit undoes it after a HEAD check
+            raise
+
     try:
-        run_operation(ctx, run_cmd, ["git", "commit", "-m", commit_message], cwd=ctx.repo_dir)
+        run_operation(ctx, commit, ["git", "commit", "-m", commit_message], cwd=ctx.repo_dir)
         return run_cmd(["git", "rev-parse", "HEAD"], cwd=ctx.repo_dir).strip(), ""
     except OwnerPauseRefused as exc:
         message = (f"⚠️ OWNER_PAUSE_NOT_STARTED: Commit NOT STARTED ({exc}). "
@@ -1074,6 +1083,21 @@ def _commit_reviewed_candidate(ctx, commit_message, started_at, managed_tx):
         return "", error
 
 
+def _reporting_unsettled_staging(push):
+    """``push``'s outcome, its status and code kept, plus what its exits did not undo of this call's own staging, in
+    Git's words (``_settle_own_staging``): a refused undo or a HEAD that moved under the call."""
+    @functools.wraps(push)
+    def reported(ctx: ToolContext, *args: Any, **kwargs: Any) -> str:
+        ctx._staging_left = ""
+        try:
+            text = push(ctx, *args, **kwargs)
+        finally:
+            left, ctx._staging_left = getattr(ctx, "_staging_left", ""), ""
+        return append_published_text(ctx, text, f"\n\n---\n⚠️ GIT_WARNING (reset): {_sanitize_git_error(left)}") if left else text
+    return reported
+
+
+@_reporting_unsettled_staging
 def _repo_commit_push(ctx: ToolContext, commit_message: str,
                        paths: Optional[List[str]] = None,
                        skip_tests: bool = False,
@@ -1358,7 +1382,10 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             record_bound_commit_success(ctx, commit_message, _commit_start, pre_fingerprint, post_fingerprint, commit_sha)
             note_override_landing(ctx, commit_sha)  # landed over a review FAIL or no verdict?
             ctx._coupling_review_history = {}  # the subject's coupling rounds end with its commit (the attempt rows keep them)
-    finally:
+    finally:  # this call's own staging: kept beside its still-open wave, otherwise undone; what was not, reported
+        pending = getattr(ctx, "_staged_selection", None) is not None
+        left = _settle_own_staging(ctx, retain=bool(_managed_tx) or _review_custody_pending(ctx) or bool(getattr(ctx, "_review_resume_pending", False)))
+        ctx._staging_left = left if pending else getattr(ctx, "_staging_left", "")
         _release_git_lock(lock)
     if _managed_tx:
         return _finish_managed_commit(
@@ -1475,8 +1502,8 @@ from ouroboros.tools.git_plumbing import (  # noqa: E402,F401
     _publish_git_error,
     _release_git_lock,
     _sanitize_git_error,
+    _settle_own_staging,
     _staged_index,
-    _unstage_binaries,
     _unstage_candidate,
 )
 

@@ -279,7 +279,7 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
 
 def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
     """The attempt facts of ONE START_REQUESTED row, the shape ``invocation_record`` returns."""
-    from ouroboros.delegate_pending import request_body, store_facts
+    from ouroboros.delegate_pending import replay_input_evidence, request_body, store_facts
 
     return {
         "task_id": str(row.get("task_id") or ""),
@@ -287,6 +287,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         "slot_id": str(row.get("slot_id") or ""),
         "operation_id": str(row.get("operation_id") or ""),
         "request": request_body(drive_root, row),
+        **replay_input_evidence(row),
         "route": str(row.get("route") or ""),
         "project_id": str(row.get("project_id") or ""),
         **({"project_resolution": row["project_resolution"]} if "project_resolution" in row else {}),

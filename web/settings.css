@@ -1258,6 +1258,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 .agents-root .settings-head-open > .agents-head-use { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .agent-page { container: subagentcard / inline-size; }
 .agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }
+/* An unsaved agent's Available and Reviewer rows are the labels of their boxes: the box stands where a saved agent's
+   switch does, and the whole row is its press (ui.css gives a label holding a box the touch minimum). */
+label.agent-use { cursor: pointer; -webkit-user-select: none; user-select: none; }  /* as the switch it stands for (ui.css .ui-switch) */
+label.agent-use > .ui-checkbox { grid-area: actions; justify-self: end; }
 .agent-status { margin: 0; }
 /* How it runs: Source, Model and Account side by side, then a Reasoning effort wide enough to say its Auto whole,
    beside Access; one field a line once the page is too narrow for three. */

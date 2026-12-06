@@ -385,7 +385,8 @@ def verified_layout(candidate, witnesses, *, notice=None, spans=None, parts=None
         ranges = () if path is None else ((path, start, end), *(() if rest is None else (rest,)))
         if ranges and not any(p == q and a < f and e < b for p, a, b in ranges for q, e, f in bound):
             bound.update(ranges)
-            block.update(status='located', prepared_text={'path': path, 'start_char': start, 'end_char': end})
+            block.update(status='located', carrier_sha256=row['carrier_sha256'],
+                         prepared_text={'path': path, 'start_char': start, 'end_char': end})
             if rest is not None:  # C's rest inside the local notice, or a cut block's second part
                 block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}
         else:

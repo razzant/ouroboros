@@ -1,7 +1,7 @@
 ---
 name: grok_realtime
 description: xAI Grok Voice provider for Live Conversation.
-version: 0.1.21
+version: 0.1.24
 type: extension
 runtime: python3
 entry: plugin.py
@@ -45,7 +45,9 @@ The provider reports modality usage when present, final response status, and
 cumulative connected seconds. Idle samples and the closing tail reach the host
 through the `observe("usage", ...)` callback; the host prices only growth within
 one physical connection. Provider usage remains raw evidence beside those axes.
-Server VAD decides pauses and interruptions. There is no image input; Show is
+Server VAD decides pauses and interruptions; an answer it starts gets no host read
+first. Before an owed tool-result answer the host may add its held context
+(`before_answer_context`), and the answer is written only if its conditions still hold. There is no image input; Show is
 unavailable. The feature owns playback, UI and call renewal; the host owns tools,
 history, shared spending and Stop. Credentials are read only on an admitted
 connection. Installing or granting this provider does not enable Calls (beta).
@@ -57,6 +59,6 @@ The empty voice choice leaves the provider default in effect.
 This provider declares silent context updates: fitted catch-up history with
 `respond=False` does not open an answer, allowing the host to prepare a successor.
 
-Host-only bookkeeping is absent from the structured wire projection; content strings stay exact. Delivered setup and update rows become exposure evidence only at a usable response, before queued updates are released. Host fitting owns the shared remedies and exact physical-cut checkpoints; the provider does not choose a memory horizon.
+Host-only bookkeeping is absent from the structured wire projection; content strings stay exact. A held-note source row the host marked is read by the host again inside the write of its item and recorded only after its own last write (`checks_rows_at_write`); on a host without those session methods every row is written as handed. Delivered setup and update rows become exposure evidence only at a usable response, before queued updates are released. Host fitting owns the shared remedies and exact physical-cut checkpoints; the provider does not choose a memory horizon.
 
 A metered read preserves cancellation when its native result arrives at teardown; the connection reader always joins its pending read.

@@ -220,8 +220,10 @@ def test_owner_foci_keep_cited_model_choices_at_dispatch(tmp_path, monkeypatch, 
     ctx.project_id = "alpha" if actor == "project_chat" else ""
     ctx._owner_directives = [{"source": source, "content": "Please use the other model.", "utterance_id": "u1"}]
     requests = []
+    from ouroboros.tools.control_models import SwitchOutcome
+
     monkeypatch.setattr("ouroboros.tools.control_models.request_work_model",
-                        lambda _ctx, choice: (requests.append(choice) or '{"ok": true}', True))
+                        lambda _ctx, choice: SwitchOutcome(requests.append(choice) or '{"ok": true}', "applied"))
     args = {"scope": scope, "model": "vendor/chosen", "owner_words": "use the other model"}
     if scope == "room":
         args["project_id"] = "alpha"

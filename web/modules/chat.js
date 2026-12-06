@@ -40,7 +40,7 @@ import { onRefit } from './text_fit.js';
 import { createChatHistoryPager, historyCoverage, historyIslandAtEdge } from './chat_history.js';
 import { createProjectReadReceipt, isAtNewestMessage, newestMessageOffset, readBand } from './project_read_state.js';
 import { createSharedReadTracker } from './read_ahead.js';
-import { createReplayKeys, findPriorBubble, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, compareHistoryPosition } from './chat_history_replay.js';
+import { createReplayKeys, findPriorBubble, holdsHistory, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, compareHistoryPosition, classifyHistoryStamps } from './chat_history_replay.js';
 import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
@@ -2014,7 +2014,8 @@ export function createChatInstance({
         const existing = opts.historyId && earlyRows.get(address);
         const matched = opts.historyId && !existing && priorHistoryBubble(bubbles, opts, replayKeys, legacyKey, chatId);
         if (matched) {
-            const placed = recordBubble(matched);
+            // A later version keeps its first row's place; that bubble holds its history row (holdsHistory).
+            const placed = opts.reply?.version_of ? stampVersion(matched, opts.reply, opts.historyId) : recordBubble(matched);
             chatDecision.renderRoutingDecision(matched, opts.chatAnnotation);
             const changed = drawTextBubble.reconcile(matched, text, role, { markdown, isProgress, meta, legacyKey, opts, adopt: true });
             noteBubbleKeys(matched);
@@ -2668,8 +2669,7 @@ export function createChatInstance({
         return true;
     }
     const pendingHistoryEvictions = new Set();
-    const historyNodes = (id) => Array.from(messagesDiv.querySelectorAll('[data-history-id]'))
-        .filter(node => node.dataset.historyId === id);
+    const historyNodes = (id) => Array.from(messagesDiv.querySelectorAll('[data-history-id]')).filter(node => holdsHistory(node, id));
     const retainedHistoryIds = () => new Set([...retainedRecentIds(),
         ...[...pageHistoryIds.values()].flatMap(ids => [...ids])]);
     function isHistoryPageProtected(descriptor) {
@@ -2691,15 +2691,9 @@ export function createChatInstance({
         if (!(ids.size || ids.length)) return;
         const retained = retainedHistoryIds();
         const released = new Set();
-        const byId = new Map();
-        for (const [key, node] of historyStamps(messagesDiv)) {
-            if (!byId.has(key)) byId.set(key, []);
-            byId.get(key).push(node);
-        }
         // The page as the reader sees it decides, before any row leaves: a row or card read, focused or selected stays,
         // a card keeps its timeline's selection. All are read first, in one layout.
-        const due = new Set([...ids].filter(id => !retained.has(id)));
-        const held = new Set([...due].filter(id => (byId.get(id) || []).some(node => historyNodeIsProtected(node, messagesDiv))));
+        const { byId, due, held } = classifyHistoryStamps(messagesDiv, ids, retained);
         const kept = keepSelection(document);
         const heldCards = new Set([...liveCardRecords].filter(([, record]) => ([...(record.historyIds || [])].some(key => due.has(key))
             || record.items.some(item => due.has(item.historyId || item.sourceHistoryId)))

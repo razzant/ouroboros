@@ -479,6 +479,75 @@ def test_a_long_calls_heard_utterances_keep_the_account_its_place_sends_as(doors
     heard, = dialogue_store.rows_by_client_id(root, "call:heard:item-0")
     assert heard.row["transport"]["identity"] == sends
     assert heard.row["presence_event_identity"] == task["metadata"]["presence_event_identity"]
+    # Released speech is ``authored``; only the meeting's reported playback makes it ``delivered``.
+    assert door.record_call_utterance(root, task, direction="out", text="played answer", utterance_id="say-2",
+                                      played_ms=1200, played_peer="meeting-peer-1")
+    released, = dialogue_store.rows_by_client_id(root, "call:spoken:say-1")
+    played, = dialogue_store.rows_by_client_id(root, "call:spoken:say-2")
+    assert released.row["transport"]["delivery"] == {"state": "authored"}
+    assert played.row["transport"]["delivery"] == {"state": "delivered", "evidence": "meeting_playback",
+                                                   "played_ms": 1200, "peer_id": "meeting-peer-1"}
+
+
+@pytest.mark.parametrize("order", ["playback_first", "receipt_first"])
+def test_a_meeting_played_answer_is_delivered_on_its_canonical_row_in_either_order(doors, order):
+    """The live driver itself, a skill-opened call, its caption written by the host's own ``caption`` into the
+    Presence room: a meeting peer that reported a completed answer's whole audio played makes that canonical row
+    ``delivered`` whether its report came before or after the answer's terminal receipt, and that row is then the
+    call's first reply (heard words are none). Playback says the audio played at that peer, not that anyone
+    understood it."""
+    import asyncio
+    import json
+
+    from ouroboros import call_protocol as cp
+    from ouroboros import dialogue_store
+    from ouroboros.consciousness_view import first_reply_at
+    from ouroboros.live_conversation import ConversationHost
+    from tests._live_conversation_host import Host, started, until
+
+    root = doors.root
+    assert doors.client.post("/call/open", json={"role": "meeting", "event": _wire("played-call")}).status_code == 200
+    task = json.loads(json.dumps(doors.captured["played-call"]))
+    task["metadata"]["execution_transport"] = {"kind": "live_conversation"}
+    assert door.record_call_utterance(root, task, direction="in", text="A fictional question.", speaker_label="Ann",
+                                      utterance_id="item-1")
+    assert first_reply_at(root, task["id"]) is None
+    port = SimpleNamespace(  # the host state its ``caption`` reads and keeps for one Presence call
+        _rows_lock=asyncio.Lock(), _tools_lock=asyncio.Lock(), captioned={}, messages=[], task=task,
+        ctx=SimpleNamespace(drive_root=root, task_id=task["id"]), _context_changed=lambda: None,
+        turn=SimpleNamespace(spec=SimpleNamespace(presence_binding_id="place", chat_id=int(task["chat_id"]))))
+    host = Host()
+    host.hub.spec.opened_by = cp.OPENED_BY_SKILL
+
+    async def caption(**row):
+        await ConversationHost.caption(port, **row)
+        host.captions.append(row)
+    host.caption = caption
+
+    async def scenario():
+        call, session = await started(host)
+        try:
+            session.emit("ready", input_rate=24000, output_rate=24000)
+            session.emit("response_started", response_id="r1")
+            session.emit("audio", item_id="said", rate=24000, pcm=b"\0" * 48000)
+            session.emit("caption", speaker="ouroboros", item_id="said", text="A fictional answer.", final=True)
+            if order == "receipt_first":
+                session.emit("response_done", response_id="r1", usage={}, raw_usage={}, status="completed")
+            await until(lambda: host.hub.audio)
+            host.hub.events.append(cp.PeerControl("meeting-7", cp.PEER_MEETING,
+                                                  {"type": "played", "item_id": "said", "played_ms": 1000}))
+            if order == "playback_first":
+                await asyncio.sleep(.05)
+                session.emit("response_done", response_id="r1", usage={}, raw_usage={}, status="completed")
+            await until(lambda: host.captions)
+        finally:
+            host.hub.ended_by_owner = True
+            await asyncio.wait_for(call, 2)
+    asyncio.run(scenario())
+    played, = dialogue_store.rows_by_client_id(root, "played-call:spoken:said")
+    assert played.row["transport"]["delivery"] == {"state": "delivered", "evidence": "meeting_playback",
+                                                   "played_ms": 1000, "peer_id": "meeting-7"}
+    assert first_reply_at(root, task["id"]) == played.row["ts"]
 
 
 def _captured(monkeypatch):

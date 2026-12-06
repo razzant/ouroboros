@@ -504,6 +504,9 @@ def test_body_error_reroute_preserves_plain_reasoning_for_any_family():
 def test_openrouter_signature_error_retries_once_with_reasoning_stripped(monkeypatch):
     client = LLMClient()
     target = client._resolve_remote_target("google/gemini-3.5-flash")
+    # The sending composition (``openrouter_chat_routing``) records that the sealed-reasoning host pin alone
+    # asked for allow_fallbacks=False; only such a pin is dropped by the stripped retry (#4951).
+    target["_routing_provenance"] = {"allow_fallbacks": "host_pin"}
     kwargs = {
         "model": "google/gemini-3.5-flash",
         "extra_body": {"provider": {"allow_fallbacks": False}},

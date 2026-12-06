@@ -105,6 +105,43 @@ def main_wire_ceiling(requested: int, limit, context, target=None, payload=None)
         cap_fn(MAIN_REPLY_RESERVE_TOKENS, target, routing), proven_max if may_grow else 0, total))
 
 
+_BOUND = object()
+
+
+def wire_reply_ceiling(requested: int, limit, target, routing, context: Any = _BOUND) -> int:
+    """The route bound ``llm_attempt.bound_reply_allowance`` puts on a reply sent with ``routing``: Main's
+    ``main_wire_ceiling`` under its attempt ``context`` (by default the one bound now), a helper's route ceiling
+    without one. A mind layer's pool check prices the reply by it (``openrouter_serving_fit.serving_shortfall``), so a
+    preference the send can drop never keeps a pool whose own proof would cut what the owner's route sends."""
+    if context is _BOUND:
+        from ouroboros.usage_accounting import current_physical_attempt_context
+
+        context = current_physical_attempt_context()
+    if context is None:
+        return limit.route_ceiling(requested, target, routing)
+    return main_wire_ceiling(requested, limit, context, target, {"extra_body": {"provider": routing}})
+
+
+def wire_input_tokens(target, messages, tools, context: Any = _BOUND) -> int:
+    """One send's input as its reply allowance counts it (``window_reply_candidate``): the estimator's reading of its
+    rows and tool schemas at the density its view measured, Main's under its attempt ``context`` (by default the one
+    bound now), a helper's from its route's own witnesses (``_helper_attempt_context``, cached evidence only); a
+    route without one counts the estimate itself."""
+    import math
+
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+
+    if context is _BOUND:
+        from ouroboros.usage_accounting import current_physical_attempt_context
+
+        context = current_physical_attempt_context()
+    payload = {"messages": messages, "tools": list(tools or [])}
+    if context is None:
+        context = _helper_attempt_context(target, payload)
+    return math.ceil(bounded_prompt_tokens_for_payload(payload, 0)
+                     * float(getattr(context, "measurement_density", None) or 1.0))
+
+
 def window_reply_candidate(payload, field, context, window, measured, *, helper, nano=True):
     """Price reply room in the complete candidate; only an exact Nano count can refuse.
 

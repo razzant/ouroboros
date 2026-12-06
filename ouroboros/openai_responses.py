@@ -292,6 +292,16 @@ def completion_view(body: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     return completion, facts
 
 
+def body_usability(body: Mapping[str, Any]) -> str:
+    """``reply_usability`` of one Response as the client reads it: ``completion_view``'s finish and message under
+    the body's own terminal status, so a typed refusal without a valid call is no result and a valid call is one."""
+    from ouroboros._usage_response import reply_usability
+
+    completion, _ = completion_view(body)
+    choice = completion["choices"][0]
+    return reply_usability(choice.get("finish_reason"), body.get("status"), choice["message"])
+
+
 def attach_reply_facts(message: Dict[str, Any], usage: Dict[str, Any], facts: Mapping[str, Any],
                        target: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """The normalized reply with its exact items retained and the Responses-only facts in usage."""
