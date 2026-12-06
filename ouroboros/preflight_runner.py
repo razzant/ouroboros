@@ -921,18 +921,7 @@ def _ready_interpreter(passes, agent_python, temp_root, ctx, evidence, repo, loc
 
 
 def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> None:
-    """Delete the disposable tree, unless a contained lane left its teardown unproven.
-
-    ``unproven`` is armed before each contained lane starts and cleared only by
-    that lane's own proven reap, returned or carried by its exception, so a lane
-    that RAISED without proof keeps the tree exactly like one whose container
-    reported a live or undeterminable leftover: a surviving process never loses
-    the worktree it runs in, and the source repository keeps the registration
-    for whoever proves those processes gone.
-    The marker is the enclosing layers' retention protocol; this decision does
-    not depend on the marker write succeeding. A marker beneath the proven root
-    keeps its own folder and everything else goes (``retained_folders``), the
-    worktree's registration with it unless the marker sits in that worktree."""
+    """Delete the disposable tree, unless a contained lane left its teardown unproven."""
     from ouroboros.test_environment import release_except_retained, retain_tree, retained_folders
     from ouroboros.test_evidence import remove_scratch_tree
     kept = {} if unproven else retained_folders(temp_root)
@@ -940,13 +929,15 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
         return
     if worktree_added and worktree not in kept:
-        removed = subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree)],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        removed = subprocess.run(["git", "worktree", "remove", "--force", str(worktree)],
+                                 cwd=str(repo), capture_output=True, text=True, timeout=30)
+        if removed.returncode and "lock reason: initializing" in (removed.stderr or "").lower():
+            removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
+                                     cwd=str(repo), capture_output=True, text=True, timeout=30)
+            if removed.returncode:
+                subprocess.run(["git", "worktree", "unlock", str(worktree)], cwd=str(repo), capture_output=True, text=True, timeout=15)
+                removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
+                                         cwd=str(repo), capture_output=True, text=True, timeout=30)
         if removed.returncode:
             retain_tree(temp_root, f"git worktree removal failed: {removed.stderr}")
             return
@@ -1425,6 +1416,11 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
     from ouroboros.test_evidence import evidence_directory, finish_gate
 
     repo = pathlib.Path(repo_dir).resolve()
+    try:
+        from ouroboros.workspace_residual import sweep_abandoned_preflight_trees
+        sweep_abandoned_preflight_trees(repo)
+    except Exception:
+        pass
     try:
         evidence = {"path": evidence_directory(repo, ctx=ctx,
             parent=getattr(ctx, "_preflight_evidence_parent", None))} if (repo / ".git").exists() else None

@@ -360,7 +360,7 @@ def test_no_unlink_before_on_disk_reverify(root, monkeypatch):
         real_verify(pack_path, sidecar)
 
     def unlink(path, *args, **kwargs):
-        if pathlib.Path(path).name.endswith(".gz") or "context_checkpoints" in str(path):
+        if pathlib.Path(path).name.endswith(".gz") or "context_checkpoints" in str(path) or pathlib.Path(path).name == "sources.sqlite":
             order.append("unlink")
         real_unlink(path, *args, **kwargs)
 
@@ -373,7 +373,8 @@ def test_no_unlink_before_on_disk_reverify(root, monkeypatch):
     refs2, handle2 = _task(root, "task-b", blobs=1)
     monkeypatch.setattr(packs, "verify_pack", lambda *a: (_ for _ in ()).throw(packs.EvidenceCorrupt("evidence_corrupt: test")))
     report = _run(root)
-    assert report["faults"] == 1 and _loose(refs2[0]) and _handle_path(root, "task-b", handle2).exists()
+    from ouroboros import task_source_store as tss
+    assert report["faults"] == 1 and _loose(refs2[0]) and (_handle_path(root, "task-b", handle2).exists() or tss.get_source_info(root, "task-b", handle2["path"]) is not None)
 
 
 @pytest.mark.parametrize("row", ["running", "absent"])
@@ -381,21 +382,23 @@ def test_a_direct_pack_of_a_task_whose_row_is_live_or_absent_unlinks_nothing(roo
     """``pack_task`` called for a task no pass would pick packs it and unlinks nothing. A live row: its own blobs
     are in the keep-set and its handle has a barrier of its own. No row: its blobs are in no keep-set, so the
     candidate's one check alone holds them. Once the row is terminal, the same call unlinks them."""
+    from ouroboros import task_source_store as tss
+
     _result(root, "other")  # the store is published
     refs, handle = _task(root, "t", status="running" if row == "running" else None, blobs=2)
     first = packs.pack_task(root, "t")
     assert (first["generation"], first["unlinked"], first["deferred"]) == (1, 0, 1)
-    assert all(_loose(ref) for ref in refs) and _handle_path(root, "t", handle).exists()
+    assert all(_loose(ref) for ref in refs) and (_handle_path(root, "t", handle).exists() or tss.get_source_info(root, "t", handle["path"]) is not None)
     _result(root, "t")
     second = packs.pack_task(root, "t")
     assert (second["unlinked"], second["deferred"]) == (3, 0) and not any(_loose(ref) for ref in refs)
-    assert not _handle_path(root, "t", handle).exists()
+    assert not _handle_path(root, "t", handle).exists() and tss.get_source_info(root, "t", handle["path"]) is None
     assert read_actor_source_bytes(root, "t", handle) == b"# focus\n" + b"y" * 3000
 
 
 @pytest.mark.parametrize("reader", ["none", "packet", "session", "unreadable"])
 def test_a_direct_pack_classifies_legacy_council_before_deleting(root, reader):
-    from ouroboros import plan_record, store
+    from ouroboros import plan_record, store, task_source_store as tss
 
     task = "legacy"
     refs, handle = _task(root, task, blobs=1)
@@ -411,12 +414,12 @@ def test_a_direct_pack_classifies_legacy_council_before_deleting(root, reader):
     report = packs.pack_task(root, task)
     kept = reader in ("session", "unreadable")
     assert report["deferred"] == int(kept) and report["unlinked"] == (0 if kept else 2), report
-    assert _loose(refs[0]) == kept and _handle_path(root, task, handle).exists() == kept
+    assert _loose(refs[0]) == kept and (_handle_path(root, task, handle).exists() or tss.get_source_info(root, task, handle["path"]) is not None) == kept
     assert read_actor_source_bytes(root, task, handle) == b"# focus\n" + b"y" * 3000
 
 
 def test_a_legacy_reader_keeps_a_shared_blob_when_another_task_packs(root):
-    from ouroboros import plan_record, store
+    from ouroboros import plan_record, store, task_source_store as tss
 
     raw = b'{"version":"shared evidence"}'
     refs, handle = _task(root, "reading", blobs=1, payloads=[raw])
@@ -428,12 +431,12 @@ def test_a_legacy_reader_keeps_a_shared_blob_when_another_task_packs(root):
         txn.conn.execute("UPDATE tasks SET plan_collection_pending=NULL WHERE task_id='reading'")
     report = _run(root)
     assert (report["packed"], report["reading"], report["kept"]) == (1, 1, 1), report
-    assert _loose(refs[0]) and _handle_path(root, "reading", handle).exists()
+    assert _loose(refs[0]) and (_handle_path(root, "reading", handle).exists() or tss.get_source_info(root, "reading", handle["path"]) is not None)
 
 
 def test_a_legacy_reader_proof_expires_between_checkpoint_unlink_barriers(root, monkeypatch):
     import contextlib
-    from ouroboros import plan_record, store
+    from ouroboros import plan_record, store, task_source_store as tss
 
     task = "changed"
     _refs, first = _task(root, task, blobs=0)
@@ -457,12 +460,14 @@ def test_a_legacy_reader_proof_expires_between_checkpoint_unlink_barriers(root, 
     monkeypatch.setattr(packs, "_unlink_phase", changing)
     result = packs.pack_task(root, task)
     assert (result["generation"], result["deferred"], result["unlinked"]) == (1, 1, 1), result
-    assert sum(_handle_path(root, task, ref).exists() for ref in (first, second)) == 1
+    assert sum((_handle_path(root, task, ref).exists() or tss.get_source_info(root, task, ref["path"]) is not None) for ref in (first, second)) == 1
     assert read_actor_source_bytes(root, task, second) == b"spare"
 
 
 @pytest.mark.parametrize("step", ["pack_published", "sidecar_published", "indexed"])
 def test_kill_at_each_packer_step_leaves_readable_state_and_rerun_completes(root, monkeypatch, step):
+    from ouroboros import task_source_store as tss
+
     refs, handle = _task(root, "task-a", blobs=2)
     real_replace, real_upsert = packs.replace_atomic, packs.index_upsert
     calls = {"replace": 0}
@@ -488,7 +493,7 @@ def test_kill_at_each_packer_step_leaves_readable_state_and_rerun_completes(root
             packs.pack_task(root, "task-a")
     packs._READERS.clear()
     # loose files are still there (nothing unlinked before the verified index), every reader works
-    assert all(_loose(ref) for ref in refs) and _handle_path(root, "task-a", handle).exists()
+    assert all(_loose(ref) for ref in refs) and (_handle_path(root, "task-a", handle).exists() or tss.get_source_info(root, "task-a", handle["path"]) is not None)
     assert obs.read_blob_ref(root, refs[1])["message"]["content"].startswith("answer")
     assert read_actor_source_bytes(root, "task-a", handle).startswith(b"# focus")
     directory = packs.packs_dir(root)
@@ -640,6 +645,8 @@ def test_the_unpacker_task_selection_keeps_its_wording_without_new_str_methods()
 
 
 def test_unpacker_opens_only_candidate_sidecars_for_one_task(root, monkeypatch, capsys):
+    from ouroboros import task_source_store as tss
+
     checkpoint = b"# exact checkpoint\n"
     handle = store_actor_source_bytes(root, "a", category="context_checkpoints", source_id="unpack",
                                       data=checkpoint, extension="md")
@@ -650,11 +657,11 @@ def test_unpacker_opens_only_candidate_sidecars_for_one_task(root, monkeypatch, 
         blob = pathlib.Path(ref["path"])
         members = [ref]
         if generation == 3:
-            members.append({**handle, "kind": "checkpoint", "size": len(checkpoint), "source": handle_path})
+            members.append({**handle, "kind": "checkpoint", "size": len(checkpoint), "container": True, "source": tss.container_path_for_task(root, "a")})
         packs.write_pack(root, task, generation, members)
         blob.unlink()
         sources.append((blob, raw))
-    handle_path.unlink()
+    tss.delete_source(root, "a", handle["path"])
     packs.write_unpacker(root)
     directory = packs.packs_dir(root)
     script = directory / packs.UNPACKER_NAME
@@ -863,7 +870,7 @@ def test_child_main_runs_the_due_jobs_and_prints_the_report(root, monkeypatch):
 
 @pytest.mark.parametrize("open_reader", [False, True])
 def test_legacy_review_selector_preserves_absolute_handles_and_shared_blobs(root, open_reader):
-    from ouroboros import store
+    from ouroboros import store, task_source_store as tss
 
     raw = b'{"fixture":"shared"}'
     operation = {"r": {"surface": "multi_model_review", "state": "dispatched" if open_reader else "closed"}}
@@ -875,12 +882,13 @@ def test_legacy_review_selector_preserves_absolute_handles_and_shared_blobs(root
     assert packs.pack_task(root, "other")["unlinked"] == (1 if open_reader else 2)
     result = packs.pack_task(root, "legacy")
     assert bool(result["deferred"]) == open_reader
-    assert _handle_path(root, "legacy", handle).exists() == _loose(refs[0]) == open_reader
+    assert (_handle_path(root, "legacy", handle).exists() or tss.get_source_info(root, "legacy", handle["path"]) is not None) == _loose(refs[0]) == open_reader
     assert packs.blob_bytes(root, refs[0]) == raw
 
 
 def test_unreadable_checkpoint_listing_is_pending_then_completes(root, monkeypatch):
     import os
+    from ouroboros import task_source_store as tss
 
     refs, handle = _task(root, "unread", blobs=1)
     _task(root, "healthy", blobs=1)
@@ -896,18 +904,20 @@ def test_unreadable_checkpoint_listing_is_pending_then_completes(root, monkeypat
         patch.setattr(os, "scandir", refused)
         first = packer.run_pass(root)
     assert first["unfinished"] == ["unread"] and first["packed"] == 1
-    assert packs.published_generations(root, "healthy") and _handle_path(root, "unread", handle).is_file()
+    assert packs.published_generations(root, "healthy") and (_handle_path(root, "unread", handle).is_file() or tss.get_source_info(root, "unread", handle["path"]) is not None)
     second = packer.run_pass(root, since=packer.terminal_revision(root), owed=first["unfinished"])
     assert not second["unfinished"] and second["unlinked"] == 2 and packs.blob_bytes(root, refs[0])
 
 
 def test_fault_after_unlink_does_not_mark_the_final_listing_empty(root, monkeypatch):
+    from ouroboros import task_source_store as tss
+
     refs, handle = _task(root, "after", blobs=1)
     _task(root, "next", blobs=1)
     listing = packs.loose_checkpoints
 
     def final_listing(drive, task, **kwargs):
-        if task == "after" and not _handle_path(root, task, handle).exists():
+        if task == "after" and not (_handle_path(root, task, handle).exists() or tss.get_source_info(root, task, handle["path"]) is not None):
             raise OSError("could not finish listing")
         return listing(drive, task, **kwargs)
 

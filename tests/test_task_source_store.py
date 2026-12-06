@@ -1,0 +1,169 @@
+"""Tests for per-task chunked SQLite container (``sources.sqlite``), CDC dedup, streaming search, and write-amp telemetry."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ouroboros import artifacts, context_runtime_facts, evidence_packs, saved_state_retirement as ssr
+from ouroboros import task_source_store as tss
+from ouroboros.tools import compact_context, core
+from ouroboros.tools.registry import ToolContext
+
+
+def test_lazy_creation_and_roundtrip_integrity(tmp_path):
+    data = tmp_path / "data"
+    tid = "task-lazy"
+    db_path = tss.container_path_for_task(data, tid)
+
+    assert tss.get_source_info(data, tid, "source_handles/context_checkpoints/a.json") is None
+    assert tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/a.json") is None
+    assert tss.list_sources(data, tid) == []
+    assert not db_path.exists()
+
+    # Empty, small text, and large binary payloads round-trip cleanly.
+    for name, payload in (
+        ("empty.bin", b""),
+        ("small.json", b'{"k":"v"}'),
+        ("large.bin", bytes(range(256)) * 1200),
+    ):
+        rel = f"source_handles/context_checkpoints/{name}"
+        tss.put_source(data, tid, rel, payload, category="context_checkpoints", source_id=name)
+        assert tss.get_source_bytes(data, tid, rel) == payload
+        assert b"".join(tss.iter_source_chunks(data, tid, rel)) == payload
+
+    assert db_path.is_file()
+
+    # Piece corruption fails closed on readback.
+    with sqlite3.connect(str(db_path)) as conn:
+        sha = conn.execute("SELECT sha256 FROM piece LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE piece SET payload = X'000102' WHERE sha256 = ?", (sha,))
+        conn.commit()
+    with pytest.raises(ValueError, match="piece|decompress|error"):
+        tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/large.bin")
+
+
+def test_linear_growth_write_amplification_invariant(tmp_path):
+    """P2 invariant: 10 growing checkpoint writes stay linearly bounded via Anchor-CDC dedup."""
+    data = tmp_path / "data"
+    tid = "task-cdc"
+    entries = []
+    logical_total = 0
+    stored_delta_total = 0
+    for turn in range(1, 11):
+        # Each turn appends new messages to a persistent growing ordinary-memory snapshot (~35 KB/turn -> ~350 KB).
+        for step in range(40):
+            entries.append({"turn": turn, "step": step, "text": f"entry-{turn}-{step}-" + ("abc123," * 120)})
+        payload = json.dumps({"turn": turn, "messages": entries}, separators=(",", ":")).encode("utf-8")
+        logical_total += len(payload)
+        ref = tss.put_source(
+            data, tid, f"source_handles/context_checkpoints/ordinary-memory-t{turn}.json",
+            payload, category="context_checkpoints", source_id=f"ordinary-memory-t{turn}",
+        )
+        stored_delta_total += ref["stored_delta"]
+
+    final_logical = len(payload)
+    db_size = tss.container_path_for_task(data, tid).stat().st_size
+    assert stored_delta_total < 2.0 * final_logical
+    assert db_size < 2.5 * final_logical
+    assert logical_total > 4 * final_logical
+
+
+def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
+    data = tmp_path / "data"
+    tid = "task-art"
+    payload = b'{"checkpoint":1,"items":[1,2,3]}'
+    ref = artifacts.store_actor_source_bytes(
+        data, tid, category="context_checkpoints", source_id="ordinary-memory", data=payload, extension="json",
+    )
+    loose_dir = artifacts.task_artifacts_dir(data, tid, create=False) / "source_handles" / "context_checkpoints"
+    assert not loose_dir.exists()
+    assert tss.container_path_for_task(data, tid).is_file()
+    assert artifacts.read_actor_source_bytes(data, tid, ref) == payload
+    assert evidence_packs.handle_info(data, tid, ref["path"]) == {"size": len(payload), "sha256": ref["sha256"], "loose": False}
+    assert tss.get_source_info(data, tid, ref["path"]) is not None
+    assert artifacts.collect_task_artifact_records(data, tid) == []
+
+    # Streaming checkpoint persistence also writes to sources.sqlite with no loose file left behind.
+    stream_payload = b'{"streamed":true,"data":"' + (b"z" * 4096) + b'"}'
+    s_ref = artifacts.stream_actor_source(
+        data, tid, category="context_checkpoints", source_id="stream-cp", extension="json",
+        fill=lambda sink: sink.write(stream_payload),
+    )
+    assert not (artifacts.task_artifacts_dir(data, tid, create=False) / s_ref["path"]).exists()
+    assert artifacts.read_actor_source_bytes(data, tid, s_ref) == stream_payload
+
+
+def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tid = "task-search"
+    needle = "UNIQUE_STREAM_SEARCH_TOKEN_PR1"
+    ref = artifacts.store_actor_source_bytes(
+        data, tid, category="context_checkpoints", source_id="cp-search",
+        data=json.dumps({"note": needle}).encode("utf-8"), extension="json",
+    )
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+
+    out_root = core._code_search(ctx, needle, root="artifact_store")
+    assert needle in out_root
+    out_dir = core._code_search(ctx, needle, path="source_handles/context_checkpoints", root="artifact_store")
+    assert needle in out_dir
+    assert not (artifacts.task_artifacts_dir(data, tid, create=False) / ref["path"]).exists()
+
+
+def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):
+    data = tmp_path / "data"
+    tid = "task-retire"
+    big_chunk = json.dumps({"pad": [("item", i) for i in range(6000)]}, separators=(",", ":")).encode("utf-8")
+    ref = artifacts.store_actor_source_bytes(
+        data, tid, category="context_checkpoints", source_id=f"owner-wait-{'a' * 32}", data=big_chunk, extension="json",
+    )
+    db_path = tss.container_path_for_task(data, tid)
+    size_before = db_path.stat().st_size
+
+    # Verify worked copy discovery inside sources.sqlite + _wait_attempt head reader.
+    folder = artifacts.task_artifacts_dir(data, tid, create=False)
+    assert ssr.holds_worked_copy(folder)
+    assert len(ssr.worked_copies_in(folder)) == 1
+    assert tss.read_source_head(folder, ref["path"], 16) == big_chunk[:16]
+
+    # Store-switch pending bytes and rollback export materialize cleanly.
+    assert evidence_packs.pending_restore_bytes(data) == len(big_chunk)
+    res = evidence_packs.restore_checkpoint_handles(data)
+    assert res["handles"] == 1
+    loose = folder / ref["path"]
+    assert loose.read_bytes() == big_chunk
+    loose.unlink()
+
+    # Logical retirement drops spans & orphan pieces and shrinks/retains retired_note_for.
+    assert tss.retire_source(data, tid, ref["path"], reason="completed", note="archived_ok")
+    assert tss.get_source_bytes(data, tid, ref["path"]) is None
+    assert db_path.stat().st_size <= size_before
+
+    # Deleting last source row seals and unlinks sources.sqlite + sidecars cleanly.
+    assert tss.delete_source(data, tid, ref["path"])
+    assert not db_path.exists()
+    assert not Path(f"{db_path}-wal").exists()
+
+
+def test_compact_ordinary_memory_and_write_amp_runtime_fact(tmp_path):
+    data = tmp_path / "data"
+    artifacts.store_actor_source_bytes(
+        data, "task-wa", category="context_checkpoints", source_id="ordinary-memory",
+        data=(json.dumps({"a": [1, 2, 3]}, separators=(",", ":")) + "\n").encode("utf-8"),
+        extension="json",
+    )
+    fact = context_runtime_facts.storage_fact(data)
+    assert fact is not None and "write_amplification" in fact
+    assert fact["write_amplification"]["writes"] >= 1
+    assert (tss.read_write_amp(data) or {})["logical_bytes"] > 0
+
+    # Verify compact_context uses compact JSON separators (no indent spaces around ordinary-memory output).
+    src_line = Path(compact_context.__file__).read_text(encoding="utf-8")
+    assert 'separators=(",", ":")' in src_line

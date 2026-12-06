@@ -71,22 +71,11 @@ _CHAT_MEDIA_SUBDIR = "chat_media"
 _SOURCE_HANDLES_SUBDIR = "source_handles"
 _SOURCE_HANDLE_CATEGORIES = frozenset({"tool_results", "context_checkpoints", "delegated_activity", "native_visible_results"})
 _LEGACY_TOOL_RESULT_TRUNCATION_RE = re.compile(
-    r"\n\.\.\. \(truncated from (?P<original>[1-9][0-9]*) chars, "
-    r"limit=(?P<limit>[1-9][0-9]*)\)"
-    r"(?:\nFULL_RESULT_SOURCE_UNAVAILABLE=true"
-    r"\nDo not treat this partial result as complete; exact source persistence failed\.)?\Z"
+    r"\n\.\.\. \(truncated from (?P<original>[1-9][0-9]*) chars, limit=(?P<limit>[1-9][0-9]*)\)"
+    r"(?:\nFULL_RESULT_SOURCE_UNAVAILABLE=true\nDo not treat this partial result as complete; exact source persistence failed\.)?\Z"
 )
-_CHAT_MEDIA_EXTENSIONS = {
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "image/gif": "gif",
-    "image/webp": "webp",
-    "video/mp4": "mp4",
-    "video/webm": "webm",
-}
-_CHAT_MEDIA_NAME_RE = re.compile(
-    r"^chat-media-[0-9a-f]{64}\.(png|jpg|gif|webp|mp4|webm)$"
-)
+_CHAT_MEDIA_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "video/mp4": "mp4", "video/webm": "webm"}
+_CHAT_MEDIA_NAME_RE = re.compile(r"^chat-media-[0-9a-f]{64}\.(png|jpg|gif|webp|mp4|webm)$")
 _MAX_STAGED_ATTACHMENTS = 25
 
 
@@ -762,7 +751,8 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
     sibling, hashed here, and the file is published write-once under its digest name only when the measured
     bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
     address before publication or reuse. A mismatch, denial or failed ``fill`` publishes nothing."""
-    folder = task_artifact_dir_path(drive_root, task_id, create=True) / _SOURCE_HANDLES_SUBDIR / str(category)
+    base_dir = task_artifact_dir_path(drive_root, task_id, create=True)
+    folder = base_dir if category == "context_checkpoints" else base_dir / _SOURCE_HANDLES_SUBDIR / str(category)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(folder / f"{validate_task_id(task_id)}.stream")
     try:
@@ -776,14 +766,17 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
             if (expected or {}).get(key) not in (None, "") and (expected or {})[key] != measured[key]:
                 raise ArtifactIdentityError(f"streamed source failed {key} verification: {source_id}",
                                             source_path=None, source_stamp=())
-        ref = actor_source_reference(category=category, source_id=source_id, data=b"", extension=extension,
-                                     measured=measured)
+        ref = actor_source_reference(category=category, source_id=source_id, data=b"", extension=extension, measured=measured)
         from ouroboros.payload_release_state import check_source_release
         parts = pathlib.PurePosixPath(ref["path"]).parts
         check_source_release(drive_root, task_id, parts)
         target = task_artifact_dir_path(drive_root, task_id).joinpath(*parts)
         if admit_target is not None:
             admit_target(target)
+        if category == "context_checkpoints":
+            from ouroboros.task_source_store import store_checkpoint_if_absent
+            store_checkpoint_if_absent(drive_root, task_id, "/".join(parts), temporary.read_bytes(), source_id=source_id, fence=fence_publication)
+            return ref
         try:  # write-once by digest: an intact file of these bytes IS this handle; a damaged one is repaired
             present = target.is_file() and not target.is_symlink() and bool(stream_artifact_file(target, expected=measured))
         except OSError:
@@ -814,11 +807,12 @@ def store_actor_source_bytes(
     relative = pathlib.PurePosixPath(ref["path"])
     from ouroboros.payload_release_state import check_source_release
     check_source_release(drive_root, task_id, relative.parts)
-    artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    target = artifact_dir.joinpath(*relative.parts)
-    # WRITE-ONCE. The name carries the digest, so an existing file (loose or a pack member) with
-    # these bytes IS this handle: rewriting would republish identical content while racing another
-    # writer for the path (a Windows os.replace over a file a reader holds open is a sharing violation).
+    if category == "context_checkpoints":
+        from ouroboros.task_source_store import store_checkpoint_if_absent
+        store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
+        return ref
+    target = task_artifact_dir_path(drive_root, task_id, create=True).joinpath(*relative.parts)
+    # WRITE-ONCE. Identical loose/pack handles skip rewrite to avoid Windows sharing violations.
     try:
         already_stored = not target.is_symlink() and target.read_bytes() == bytes(data)
     except OSError:
@@ -1517,7 +1511,7 @@ def collect_task_artifact_records(
     def walk(directory, relative=()):
         for name, is_directory in sorted(directory.entries()):
             path = store.joinpath(*relative, name)
-            if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME}
+            if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME, "sources.sqlite", "sources.sqlite-wal", "sources.sqlite-shm", "sources.sqlite-journal", "sources.sqlite.lock"}
                     or path in {receipts, store / (_ARTIFACT_MANIFEST + ".lock")}
                     or not relative and name in {_ATTACHMENTS_SUBDIR, _CHAT_MEDIA_SUBDIR, _SOURCE_HANDLES_SUBDIR}
                     or not is_directory and is_atomic_temp(name) and (relative or name not in manifest)):

@@ -15,6 +15,7 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -541,6 +542,11 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
     if removers:
         fact["removers"] = removers
+    with contextlib.suppress(Exception):
+        from ouroboros.task_source_store import read_write_amp
+
+        if write_amp := read_write_amp(data_root):
+            fact["write_amplification"] = write_amp
     return fact or None
 
 

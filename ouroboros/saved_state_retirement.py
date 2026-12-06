@@ -188,8 +188,9 @@ def worked_copy(folder: str, name: str):
 
 
 def holds_worked_copy(folder: pathlib.Path) -> bool:
-    """Whether one task's folders hold a name ``worked_copy`` knows; the first such name answers. A folder this
-    process cannot read may hold one (True, so it stays owed); never raises: a terminal write asks."""
+    """Whether one task's folders or ``sources.sqlite`` hold a name ``worked_copy`` knows."""
+    from ouroboros import task_source_store as tss
+
     for name in WORKED_COPY_FOLDERS:
         try:
             with os.scandir(folder / "source_handles" / name) as listing:
@@ -199,25 +200,32 @@ def holds_worked_copy(folder: pathlib.Path) -> bool:
             continue
         except OSError:
             return True
-    return False
+    try:
+        return bool(tss.container_worked_copies(folder, worked_copy, set()))
+    except OSError:
+        return True
 
 
 def worked_copies_in(folder: pathlib.Path) -> list:
-    """``[(path, kind, lstat)]`` of the regular files ``worked_copy`` names in one task's two folders."""
-    found = []
+    """``[(path, kind, lstat)]`` of the worked copies in loose folders and ``sources.sqlite``."""
+    from ouroboros import task_source_store as tss
+
+    found, seen = [], set()
     for name in WORKED_COPY_FOLDERS:
         try:
             listing = list(os.scandir(folder / "source_handles" / name))
         except (FileNotFoundError, NotADirectoryError):
-            continue  # any other error (a folder the process may not read) is the caller's
+            continue
         for entry in listing:
             kind = worked_copy(name, entry.name)
             try:
                 info = os.lstat(entry.path) if kind else None
-            except FileNotFoundError:  # gone since the listing: only this name is skipped
+            except FileNotFoundError:
                 continue
             if info is not None and stat.S_ISREG(info.st_mode):
+                seen.add((name, entry.name))
                 found.append((pathlib.Path(entry.path), kind, info))
+    found.extend(tss.container_worked_copies(folder, worked_copy, seen))
     return found
 
 
@@ -232,9 +240,14 @@ def _plain_directory(entry) -> bool:
 
 
 def _same_file(path: pathlib.Path, info) -> bool:
-    """Whether ``path`` is still the file ``worked_copies_in`` listed: a rewrite or a replacement moves its identity,
-    size or modification time. Its access time is no part of it: a read moves it on Linux (relatime, strictatime),
-    the pass's own read of an owner-wait head included."""
+    """Whether ``path`` (loose or in ``sources.sqlite``) still holds the listed identity."""
+    if getattr(info, "is_container", False):
+        from ouroboros import task_source_store as tss
+
+        current = tss.get_source_info(None, "", info.rel_path, container_path=info.container_path)
+        if current is None:
+            raise FileNotFoundError(str(path))
+        return current["sha256"] == info.sha256 and int(current["size"]) == info.st_size
     now = os.lstat(path)
     return all(getattr(now, key) == getattr(info, key) for key in ("st_mode", "st_ino", "st_dev", "st_size", "st_mtime_ns"))
 
@@ -419,6 +432,7 @@ def retired_note_for(path: Any) -> str:
 def _append_line(ledger: pathlib.Path, line: dict) -> None:
     """One durable line: a torn tail left by a crash gets its newline first, the file and its folder entry are synced
     before the caller removes anything (an earlier pass's folder sync may have failed after it made the file)."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "ab+") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell():
@@ -458,7 +472,11 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
             "retired_at": _iso(time.time()), "window_days": days, "call_records": sources,
             **({"packed": packed} if packed else {}), "rebuild": rebuild})
         recorded.add(key)
-    path.unlink()
+    if getattr(info, "is_container", False):
+        from ouroboros import task_source_store as tss
+
+        tss.retire_source(root, task_id, info.rel_path, reason=status, note=rebuild, container_path=info.container_path)
+    path.unlink(missing_ok=getattr(info, "is_container", False))
 
 
 def _seed(root: pathlib.Path, body) -> None:
@@ -772,11 +790,17 @@ def _held_by_row(name: str, document: dict) -> bool:
 
 
 def _wait_attempt(path: pathlib.Path, task_id: str):
-    """The attempt an owner-wait file was saved by, read from the head its one writer gives it (``_WAIT_HEAD``), never
-    from its time; ``None`` when that head is not there or names another task."""
+    """The attempt an owner-wait file was saved by, read from its head, or ``None``."""
     try:
-        with open(path, "rb") as handle:
-            head = _WAIT_HEAD.match(handle.read(_HEAD_BYTES))
+        if path.is_file():
+            with open(path, "rb") as handle:
+                raw = handle.read(_HEAD_BYTES)
+        else:
+            from ouroboros import task_source_store as tss
+
+            folder = path.parents[2]
+            raw = tss.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
+        head = _WAIT_HEAD.match(raw)
     except OSError:
         return None
     return int(head.group(2)) if head and head.group(1).decode("ascii") == task_id else None

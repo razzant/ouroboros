@@ -372,7 +372,8 @@ def test_a_keep_set_that_cannot_be_taken_ends_the_pass_and_unlinks_nothing(root,
     with monkeypatch.context() as patch:
         patch.setattr(packer, "keep_rows", lambda *a, **k: (_ for _ in ()).throw(store.StoreBusy("held", reason="contention")))
         assert maintenance.run(root, lane="packing")["jobs"][NAME] == {"state": "pending", "items": 0}
-    assert not _rows(root, "fault") and _loose(refs[0]) and _handle_path(root, "a", handle).exists()
+    from ouroboros import task_source_store as tss
+    assert not _rows(root, "fault") and _loose(refs[0]) and (_handle_path(root, "a", handle).exists() or tss.get_source_info(root, "a", handle["path"]) is not None)
     assert sum(len(packs.published_generations(root, task)) for task in "ab") == 1
     assert maintenance.due(root, lane="packing") == [NAME]
     assert maintenance.run(root, lane="packing")["jobs"][NAME] == {"state": "done", "items": 2}

@@ -318,6 +318,12 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
             rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
+            err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
+            if rc and "lock reason: initializing" in err_text.lower():
+                rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
+                if rc:
+                    _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
+                    rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
     _force_rmtree(entry)
@@ -577,7 +583,13 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
-            if receipt.get("status") in _RECEIPTED:
+            if receipt.get("status") not in _RECEIPTED and over and receipt.get("status") != "capture_failed":
+                from ouroboros.workspace_residual import prepare_review_seat_release
+
+                auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home)
+                if auto.get("ok"):
+                    receipt = auto["receipt"]
+            if receipt.get("status") in _RECEIPTED or receipt.get("status") == "auto_captured_residual":
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
                     if held:
                         report["kept"] += 1

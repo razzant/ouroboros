@@ -240,6 +240,11 @@ def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
     return target_file_bytes(repo_dir, target_sha, "ouroboros/store_bindings.py") is None
 
 
+def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
+    """Whether ``target_sha`` lacks ``task_source_store.py`` (requiring loose checkpoint export before moving)."""
+    return target_file_bytes(repo_dir, target_sha, "ouroboros/task_source_store.py") is None
+
+
 def _bindings_refused(door: str, exc: BaseException) -> UnappliedSwitch:
     restore = "; use Restore on the Updates page" if door in ("boot_smoke_rollback", "safe_restart_fallback") else ""
     return UnappliedSwitch(False, "switch refused: the task bindings could not be written for the older version "
@@ -345,6 +350,11 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         except Exception as exc:
             log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
             return _bindings_refused(door, exc)
+    if lacks_source_container_reader(repo_dir, target_sha):
+        from ouroboros import task_source_store as tss
+
+        report = {"packs": 0, "handles": 0, "bytes": 0}
+        tss.container_restore_checkpoint_handles([root, *store_import.descendant_drives(root)], report)
     handoff = handoff if handoff is not None else current_history_handoff()
     if refusal := handoff.prepare(root) or _hand_off_stores(root):
         handoff.resume_inline(restored=True)  # the checkout never ran
@@ -431,12 +441,13 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
 def _hand_off_stores(root: pathlib.Path) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
-        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal
+        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal, task_source_store
 
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
+            task_source_store.seal_all_containers(drive)
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
             if drive != root:
                 evidence_packer.enroll_observed_child(drive, canonical=root)
@@ -706,6 +717,13 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         if lacks_bindings_reader(repo_dir, intent["target_sha"]):  # before the store retires; a failure fails the export
             _progress(root, "bindings")
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
+            _write_receipt(root, receipt)
+        if not needs["handles"] and lacks_source_container_reader(repo_dir, intent["target_sha"]):
+            from ouroboros import task_source_store as tss
+
+            c_report = {"status": "restored", "packs": 0, "handles": 0, "bytes": 0}
+            tss.container_restore_checkpoint_handles(roots, c_report)
+            steps["source_containers"] = c_report
             _write_receipt(root, receipt)
     except (OSError, store.StoreError, UsageAccountingError) as exc:
         receipt["export"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}

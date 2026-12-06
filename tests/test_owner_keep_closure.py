@@ -77,13 +77,14 @@ def test_a_seat_home_retirer_asks_the_probe_before_the_custody_lock(tmp_path):
 @pytest.mark.parametrize("discard", [False, True])
 def test_plain_copy_retirement_probes_before_custody_and_proves_contents_inside(copies, monkeypatch, discard):  # noqa: F811
     from contextlib import contextmanager
-    from ouroboros import copy_capture_proof as proof
+    from ouroboros import workspace_residual as proof
 
     root, _, wtroot = copies
     handle = _copy(copies)
     row = sw._record_at(handle.path, root)
     if discard:
-        (Path(handle.path) / "unsaved.txt").write_text("explicitly discarded fixture work")
+        (Path(handle.path) / ".gitignore").write_text("unsaved.txt\n", encoding="utf-8")
+        (Path(handle.path) / "unsaved.txt").write_text("explicitly discarded fixture work", encoding="utf-8")
     offer = proof.discard_offer(row, root, lambda _: False, wtroot) if discard else None
     gate, inside = owner_keep.gate, []
 

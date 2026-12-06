@@ -1500,7 +1500,7 @@ def prune_orphans(
 
     A plain copy missing or past retention goes only with proof its task is over: its record is terminal, ``live(task_id)``
     (the supervisor's probe: True live, False proven not live, None unknown) answers False, no lineage process lives, and
-    its unique work is proven saved (``copy_capture_proof``). Without a probe or with an unknown answer, age alone deletes
+    its unique work is proven saved (``workspace_residual``). Without a probe or with an unknown answer, age alone deletes
     nothing. ``only`` restricts the pass to those task ids (the free action's previewed rows), leaving every other copy
     untouched. ``only_rows`` (path -> the record previewed) names exact objects: one whose record changed stays.
     Each decision is rechecked under that copy's record lock; a checkout that survives removal keeps its first failure
@@ -1527,7 +1527,7 @@ def prune_orphans(
     # Candidate evidence comes without any lock; each decision is rechecked under that copy's own lock.
     from functools import cache, partial
     from ouroboros import body_candidate
-    from ouroboros.copy_capture_proof import kept_as_before, plain_copy_branch
+    from ouroboros.workspace_residual import kept_as_before, plain_copy_branch
     from ouroboros.tools.kept_service_outputs import owed_declarations
     owed = cache(partial(owed_declarations, _data_dir(data_dir)))  # the verdicts' one read of the debts, by the first needing it
     verdicts: Dict[str, Dict[str, Any]] = {}

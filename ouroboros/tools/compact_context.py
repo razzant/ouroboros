@@ -445,7 +445,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
         identity.update(role=snapshot.spec.role, room_id=snapshot.spec.room_id)
         document = {"schema_version": identity["map_version"], "identity": identity, "captured_max_room": max_room,
                     "max_room_comparison": comparison, **composition}
-        data = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        data = (json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                Path(ctx.drive_root).resolve()))
         for root in roots:

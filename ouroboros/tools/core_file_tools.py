@@ -292,9 +292,14 @@ def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) ->
         raw = work_domain.read_bytes(target)
     except FileNotFoundError:
         from ouroboros.evidence_packs import materialize_path
-        if work_domain.is_work(target) or materialize_path(target, explain=True) is None:  # a packed handle is written back first
+        from ouroboros.task_source_store import read_virtual_handle_bytes
+        if work_domain.is_work(target):
             raise
-        raw = store.read_file_bytes(target)
+        raw = read_virtual_handle_bytes(target)
+        if raw is None:
+            if materialize_path(target, explain=True) is None:
+                raise
+            raw = store.read_file_bytes(target)
     content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if extent is not None:
         extent.update(source_revision=hashlib.sha256(raw).hexdigest(), source_bytes=len(raw))
@@ -359,17 +364,18 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         target.relative_to(work_domain.settle(root))
     except ValueError:
         raise _ListingFailure(f"Path escapes root: {rel}") from None
-    if not work_domain.is_dir(target):  # one check, worded by whether anything is there (as _tree_list)
+    from ouroboros.task_source_store import virtual_handle_names_at
+    if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
+        virtual = () if work or work_domain.exists(target) else virtual_handle_names_at(target)
+        if virtual:
+            prefix = safe_relpath(rel).rstrip("/")
+            return [f"{prefix}/{name}" for name in virtual][:max_entries]
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {rel}")
     items = []
-    # A hard iterdir/permission/race failure PROPAGATES: _list_files renders it
-    # as a first-class "⚠️ LIST_FILES_ERROR" tool error, never an ok-shaped JSON
-    # listing carrying an error string inside (v6.54.3, review round 3).
-    from ouroboros.evidence_packs import packed_handle_names_at
     kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
-    entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed handles beside loose
+    entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed/container handles beside loose
     present = {entry.name for entry in entries}
-    entries += [target / name for name in ([] if work else packed_handle_names_at(target)) if name not in present]
+    entries += [target / name for name in (() if work else virtual_handle_names_at(target)) if name not in present]
     for entry in sorted(entries):
         if len(items) >= max_entries:
             items.append(f"...(truncated at {max_entries})")
@@ -978,22 +984,11 @@ def _list_files(
         items = _list_dir(binding.base_path, rel, max_entries)
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
-        # A miss is discovery, not a failed tool: the same warning severity the
-        # absent-memory-file read already uses (DATA_NOT_YET_CREATED below).
-        return _publish_tool_result(ctx, ToolResult(
-            status="ok", code="LEGACY_WARNING", text=f"⚠️ LIST_FILES_NOT_FOUND: {exc}",
-        ))
+        # A miss is discovery, not a failed tool (matches DATA_NOT_YET_CREATED below).
+        return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=f"⚠️ LIST_FILES_NOT_FOUND: {exc}"))
     except _ListingFailure as exc:
-        return _publish_tool_result(ctx, ToolResult(
-            status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR: {exc}",
-        ))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR: {exc}"))
     except UserFilesPathBlockedError as exc:
-        # Typed POLICY refusal (see _read_file): policy denial, not tool_failure.
-        return _publish_tool_result(ctx, ToolResult(
-            status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"))
+        return _publish_tool_result(ctx, ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"))
     except Exception as exc:
-        # A hard failure is a first-class tool error, never a JSON "listing" that
-        # reads as success with an error string inside (v6.54.3: that shape
-        # silently poisoned reasoning in 63% of TB2.1 trials).
-        return _publish_tool_result(ctx, ToolResult(
-            status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR ({type(exc).__name__}): {exc}"))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ LIST_FILES_ERROR ({type(exc).__name__}): {exc}"))

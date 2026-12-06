@@ -1068,9 +1068,9 @@ def _input_closure(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, c
 
 
 def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, live: LiveProbe,
-                      staging: pathlib.Path, admission_rollback: bool, stop=None) -> Dict[str, Any]:
-    """Everything outside the locks: liveness, durable settledness, copy-back, pending refs and
-    private staging; nothing served is written. Raises ``_Retained``."""
+                      staging: pathlib.Path, admission_rollback: bool, stop=None,
+                      adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Liveness, durable settledness, copy-back, pending refs and private staging; raises ``_Retained``."""
     from ouroboros.owner_mailbox import settled_mailbox_cleanup_allowed
     from ouroboros.task_results import cancellation_blocks_child_result
 
@@ -1093,7 +1093,14 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("post_work_open")
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
-        raise _Retained("child_result_unadopted")
+        from ouroboros.workspace_residual import try_adopt_unadopted_drive
+
+        if not try_adopt_unadopted_drive(canonical, drive, task_id, stop=stop, budget=adopt_budget):
+            raise _Retained("child_result_unadopted")
+        current = load_task_result(canonical, task_id, strict=True) or {}
+        cancelled = cancellation_blocks_child_result(current)
+        if not cancelled and not _copied_back(drive, current):
+            raise _Retained("child_result_unadopted")
     if _pending_refs_under(current, drive):
         raise _Retained("child_refs_pending")  # retry_pending_child_ref_promotions owns the retry
     from ouroboros.history_retention import call_inventory_custodied
@@ -1345,19 +1352,8 @@ def record_rest(rested: Optional[Dict[str, Any]], layout: str, parent: pathlib.P
 def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: Optional[LiveProbe],
                        guard: Optional[Guard] = None, stop: Optional[Callable[[], bool]] = None,
                        admission_rollback: bool = False, report: Optional[Dict[str, Any]] = None,
-                       owed: Any = None) -> Dict[str, Any]:
-    """The one decision to delete one of TASK's own execution drives; see the module docstring.
-
-    ``live(task_id)`` is the caller's supervisor probe (True live, False proven not live,
-    None unknown); without one nothing is deleted. ``guard()`` is the supervisor's
-    ownership interlock (its queue lock, yielding False once the generation closed): the
-    final census, probe and move happen inside it. ``stop()`` closes a maintenance
-    generation between phases. ``admission_rollback`` additionally lets a never-started
-    task's drive go without a settled row. Returns ``{"status": "removed" | "retained",
-    "reason", "published"}`` and, given a prune ``report``, records a kept drive and Phase B's step seconds
-    (``under_q_sec``, on the event of a pass that writes its ``headless_task_drive_prune`` event, never its job row). ``owed``: the pass's one
-    read of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
-    """
+                       owed: Any = None, adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Delete one of TASK's own execution drives once settled, adopted and verified; see module docstring."""
     canonical = pathlib.Path(canonical_root).resolve(strict=False)
     tid = validate_task_id(task_id)
     drive = pathlib.Path(drive).resolve(strict=False)
@@ -1379,7 +1375,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             raise _Retained(hold)
         occupants = _occupants(drive, tid)
         prepared = [_prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
-                                      admission_rollback=admission_rollback and occupant == tid, stop=closed)
+                                      admission_rollback=admission_rollback and occupant == tid, stop=closed,
+                                      adopt_budget=adopt_budget if occupant == tid else None)
                     for occupant in occupants]
         if closed():
             raise _Retained("generation_closed")
