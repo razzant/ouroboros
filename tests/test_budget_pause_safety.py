@@ -126,12 +126,12 @@ def test_legacy_root_resume_selects_only_root_then_one_child(tmp_path, monkeypat
     assert _set_root_budget_pause_locked("root", {})["fence_id"] != fence["fence_id"]
 
 
-def _dead_granted_task(tmp_path, monkeypatch):
+def _dead_granted_task(tmp_path, monkeypatch, *, extra=None):
     from supervisor import worker_health
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    task, row = _parked(tmp_path, monkeypatch, task_id="dead")
+    task, row = _parked(tmp_path, monkeypatch, task_id="dead", extra=extra)
     assert queue.resume_budget_paused_task("dead")["ok"]
     _idle_worker(workers, [])
     workers.assign_tasks()
@@ -175,12 +175,14 @@ def test_dead_unconsumed_grant_keeps_exact_hold_when_revocation_stores_fail(tmp_
     assert [task["id"] for task in sent] == ["dead"]
 
 
-def test_consumed_grant_without_new_working_source_is_never_reexecuted(tmp_path, monkeypatch):
-    from ouroboros import budget_pause, delegate_recovery
+@pytest.mark.parametrize("source", ["absent", "truncated_part"])
+def test_consumed_grant_without_new_working_source_is_never_reexecuted(tmp_path, monkeypatch, source):
+    from ouroboros import budget_pause, delegate_recovery, working_checkpoint as wc
+    from ouroboros.shared_values import token_digests
     from ouroboros.task_results import load_task_result
     from supervisor import worker_health
 
-    queue, workers, job, _ = _dead_granted_task(tmp_path, monkeypatch)
+    queue, workers, job, _ = _dead_granted_task(tmp_path, monkeypatch, extra={"execution_timeout_sec": 600})
     ctx, _ = _loop_ctx(tmp_path, "dead")
     handoff = job["task"]["_budget_pause_resume"]
     # The real consumption owner marks the grant before any subsequent effect.
@@ -190,16 +192,126 @@ def test_consumed_grant_without_new_working_source_is_never_reexecuted(tmp_path,
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     budget_pause.resume_paused_loop(SimpleNamespace(_ctx=ctx), saved, [], {}, {}, set(),
                                     budget_remaining_usd=5.0)
-    from ouroboros.working_checkpoint import discard
-    discard(tmp_path, "dead")  # no current source: old Resume bytes are never a retry source
+    spent = budget_pause.budget_pause_row(tmp_path, "dead")
+    assert spent["state"] == budget_pause.STATE_RESUMED and spent["grant"]["consumed_at"]
+    if source == "absent":
+        wc.discard(tmp_path, "dead")
+    else:
+        # The rolling file still names the part. Only the two gzip magic bytes survived.
+        digest = token_digests(wc.checkpoint_path(tmp_path, "dead", 1).read_bytes())[0]
+        with (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").open("r+b") as part:
+            part.truncate(2)
+    # A delayed reaper must close the clock at the observed death: 112 - 100 - 3 = 9 seconds.
+    job["meta"].update(started_at=100.0, budget_paused_sec=3.0, model_wait_quota_clock={}, sleep_parked_at=None)
+    job["observed_dead_at"] = 112.0
     monkeypatch.setattr(delegate_recovery, "reconcile_unrecoverable_task", lambda *_a, **_k: None)
     monkeypatch.setattr(queue, "enqueue_task", lambda *_a, **_k: pytest.fail("completed effects replayed"))
     terminals = []
     monkeypatch.setattr(workers, "_emit_task_done_terminal", lambda *_a, **kw: terminals.append(kw))
     worker_health._recover_crashed_task_without_terminal(job, queue)
     assert not workers.PENDING and not workers.RUNNING and len(terminals) == 1
-    assert load_task_result(tmp_path, "dead", strict=True)["status"] == "failed"
-    assert budget_pause.budget_pause_row(tmp_path, "dead")["state"] == budget_pause.STATE_RESUMED
+    result = load_task_result(tmp_path, "dead", strict=True)
+    assert result["status"] == "failed" and result["reason_code"] == "worker_crash_budget_pausing"
+    assert result["outcome_axes"]["execution"]["status"] == "infra_failed"
+    assert result["execution_consumed"] == {"attempt": 1, "sec": 9.0}
+    assert terminals[0]["reason_code"] == result["reason_code"]
+    assert budget_pause.budget_pause_row(tmp_path, "dead") == spent
+
+
+def _died_while_pausing(tmp_path, workers, task_id, wid):
+    """A budgeted task (600 s) whose worker died at a fixed clock while its pause was still pausing, before the pause
+    had a source and with no working state saved: the confirmed-dead job its reaper receives. Fictitious data."""
+    from ouroboros import budget_pause
+    from ouroboros.task_results import write_task_result
+    from tests._worker_recovery_helpers import _make_worker
+
+    task = {"id": task_id, "type": "task", "chat_id": 0, "text": task_id, "_attempt": 1, "execution_timeout_sec": 600}
+    write_task_result(tmp_path, task_id, "running", task_attempt=1, admitted_dispatch_attempt=1)
+    budget_pause.set_budget_pause(tmp_path, task_id, {
+        "pause_id": f"{task_id}-seed", "state": budget_pause.STATE_PAUSING, "reason": "budget", "task_attempt": 1,
+        "source_ref": None})
+    worker = _make_worker(wid=wid, busy_task_id=task_id, exitcode=1)
+    meta = {"task": task, "attempt": 1, "worker_id": wid, "started_at": 100.0, "budget_paused_sec": 3.0,
+            "model_wait_quota_clock": {}, "sleep_parked_at": None}
+    workers.WORKERS[wid], workers.RUNNING[task_id] = worker, meta
+    return {"kind": "confirmed_dead_worker", "worker_id": wid, "worker": worker, "task_id": task_id, "meta": meta,
+            "task": dict(task), "attempt": 1, "exitcode": 1, "drive_root": str(tmp_path), "observed_dead_at": 112.0}
+
+
+@pytest.mark.parametrize("new_wait", [False, True], ids=["absent", "parked_while_deciding"])
+def test_a_lost_pause_a_death_left_settling_ends_as_the_immediate_crash_terminal(tmp_path, monkeypatch, new_wait):
+    """#3814: a worker that died while its budget pause was pausing ends alike whether its archive answers at once or
+    only later. At once, the reaper finds no working state and writes ``worker_crash_budget_pausing``. Later, the
+    archive cannot answer at the death, the attempt waits as a settling row, and the archive recovery pass, reading the
+    same absence long after, writes the same fields and toast with the execution clock closed at the recorded death
+    (112 - 100 - 3 = 9 of the 600 seconds), the row withdrawn before its ``task_done``. Sends, cost and runs are
+    inert."""
+    from ouroboros import delegate_recovery
+    from ouroboros import evidence_packs as packs
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.task_results import load_task_result
+    from supervisor import worker_health
+    from supervisor.restart_retention import settling_pause
+    from tests.test_execution_timeout_carry import _archive_recovery
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    sent, done = [], []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: sent.append((a, k)))
+    monkeypatch.setattr(workers, "_emit_task_done_terminal",
+                        lambda *a, **k: done.append((a[1:], k, [row["id"] for row in queue.PENDING])))
+    monkeypatch.setattr(workers, "reconstruct_task_cost",
+                        lambda *_a, **_k: {"cost_accounting_status": "unavailable", "cost_final": False})
+    monkeypatch.setattr(delegate_recovery, "reconcile_unrecoverable_task", lambda *_a, **_k: None)
+    at_once = _died_while_pausing(tmp_path, workers, "crash-at-once", 0)
+    worker_health._recover_crashed_task_without_terminal(at_once, queue)
+
+    def unanswered(*_a, **_k):
+        raise packs.EvidenceUnavailable("evidence_unavailable: the index cannot answer now", reason="busy")
+
+    later = _died_while_pausing(tmp_path, workers, "crash-on-read", 1)
+    with monkeypatch.context() as busy:
+        busy.setattr(wc, "_recovery_bytes", unanswered)
+        worker_health._recover_crashed_task_without_terminal(later, queue)
+    [row] = queue.PENDING
+    closed = {"execution_consumed": {"sec": 9.0, "attempt": 1}}
+    assert settling_pause(row)["crash"] == {"exitcode": 1, "closed": closed} and len(sent) == len(done) == 1
+    assert load_task_result(tmp_path, "crash-on-read", strict=True)["status"] == "running"
+    if new_wait:
+        from ouroboros.artifacts import store_actor_source_bytes
+        from ouroboros.task_results import write_task_result
+
+        ref = store_actor_source_bytes(tmp_path, "crash-on-read", category="context_checkpoints", source_id="owner-wait-w1",
+                                      data=b'{"task_id":"crash-on-read","task_attempt":1,"wait_id":"w1"}', extension="json")
+        wait = {"wait_id": "w1", "state": "waiting", "task_attempt": 1, "source_ref": ref}
+
+        def cost_after_park(*_a, **_k):  # the ordinary park is saved after the first read, before the terminal CAS
+            write_task_result(tmp_path, "crash-on-read", "running", owner_wait=wait)
+            return {"cost_accounting_status": "unavailable", "cost_final": False}
+
+        monkeypatch.setattr(workers, "reconstruct_task_cost", cost_after_park)
+    _archive_recovery(queue)  # long after the death: the same absence, read by the duty
+    if new_wait:
+        stored = load_task_result(tmp_path, "crash-on-read", strict=True)
+        assert (stored["status"], stored["owner_wait"]) == ("running", wait) and len(done) == len(sent) == 1
+        return
+    assert not queue.PENDING and not workers.RUNNING
+    assert done[0][2] == done[1][2] == []  # each row left the queue before its task_done
+
+    def ended(task_id, entries):
+        stored = load_task_result(tmp_path, task_id, strict=True)
+        fields = {key: stored.get(key) for key in ("status", "reason_code", "result", "outcome_axes", "crash_signal",
+                                                   "crash_exitcode", "status_reconciled_from", "execution_consumed",
+                                                   "cost_accounting_status", "cost_final")}
+        return fields, json.loads(json.dumps(entries, default=str).replace(task_id, "<id>"))
+
+    immediate = ended("crash-at-once", [sent[0], done[0]])
+    assert (immediate[0]["status"], immediate[0]["reason_code"], immediate[0]["execution_consumed"]) == (
+        "failed", "worker_crash_budget_pausing", closed["execution_consumed"])
+    assert ended("crash-on-read", [sent[1], done[1]]) == immediate
+    settled = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text().splitlines()
+               if '"archive_recovery_pause_settled"' in line]
+    assert [(entry["task_id"], entry["outcome"]) for entry in settled] == [
+        ("crash-on-read", "worker_crash_budget_pausing")]
 
 
 @pytest.mark.parametrize(("source_state", "fences"), [
@@ -923,3 +1035,36 @@ def test_observed_stop_in_a_sibling_wins_over_the_batch_authority_park(tmp_path,
         loop._dispatch_tool_batch(limit, registry, calls, None, None)
     assert result.value.control_reason == "cancelled"
     assert result.value is stopped or result.value.previous_error is stopped
+
+
+@pytest.mark.parametrize("reason", ["busy", "damaged"])
+def test_consumed_resume_crash_waits_while_its_working_state_cannot_be_located(tmp_path, monkeypatch, reason):
+    """#3814: after a consumed Resume the working state is the only continuation. An index that is held or awaits
+    its rebuild leaves the dead attempt in the reaper's custody (``TerminalFileRecoveryPending``), never an
+    ``infra_failed`` terminal; the replay after the index answers continues that exact state."""
+    from ouroboros import budget_pause, evidence_packs, owner_wait, working_checkpoint as wc
+    from supervisor import worker_health
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    queue, workers, job, _ = _dead_granted_task(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker_health, "_dead_job_is_current", lambda j: workers.RUNNING.get("dead") is j["meta"])
+    ctx, limit = _loop_ctx(tmp_path, "dead")
+    saved = budget_pause.load_budget_pause(ctx, copy.deepcopy(job["task"]["_budget_pause_resume"]))
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    budget_pause.resume_paused_loop(SimpleNamespace(_ctx=ctx), saved, [], {}, {}, set(), budget_remaining_usd=5.0)
+    limit.messages.append({"role": "user", "content": "new work after Resume"})
+    wc.save_round(limit, "pre_effect")
+    before = budget_pause.budget_pause_row(tmp_path, "dead")
+    terminals = []
+    monkeypatch.setattr(workers, "_emit_task_done_terminal", lambda *_a, **_k: terminals.append(True))
+    with monkeypatch.context() as unanswering:
+        unanswering.setattr(wc, "prepare_recovery", lambda *_a, **_k: (_ for _ in ()).throw(
+            evidence_packs.EvidenceUnavailable("evidence_unavailable: the index cannot answer now", reason=reason)))
+        with pytest.raises(TerminalFileRecoveryPending, match=rf"cannot be located now \({reason}\)"):
+            worker_health._recover_crashed_task_without_terminal(job, queue)
+    assert terminals == [] and "dead" in workers.RUNNING and "dead" not in {t["id"] for t in workers.PENDING}
+    assert budget_pause.budget_pause_row(tmp_path, "dead") == before
+    worker_health._recover_crashed_task_without_terminal(job, queue)
+    [retry] = workers.PENDING
+    assert (retry["id"], retry["_attempt"], terminals) == ("dead", 2, [])
+    assert wc.load_recovery(ctx, retry["_working_recovery"])["working"]["boundary"] == "pre_effect"

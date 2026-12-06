@@ -360,6 +360,10 @@ def restored_handoff_unproven(task: dict, existing: Optional[dict], *, ancestor_
     if "_working_recovery" in task:
         from supervisor import queue
 
+        source = task["_working_recovery"]
+        if isinstance(source, dict) and source.get("pending_rolling_sha256") and not (
+                task.get("project_id") or existing.get("project_id") or "_project_admission" in task or "_project_admission" in existing):
+            return ancestor_unknown  # the chooser excludes this digest until the exact attempt is verified
         return ancestor_unknown or not _working_resume_granted(task, queue.DRIVE_ROOT, existing=existing)
     possible = (bool(existing.get("started_at")) or existing.get("admitted_dispatch", "none") != "none"
                 or ancestor_unknown)
@@ -540,18 +544,23 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     snapshot cannot overrule it if the best-effort RUNNING mirror fails. Its
     attempt mark never decreases; fresh admission's positive 'none' lives
     on the queue row. No early result may preempt the admission receipt owner.
-    Only the governing continuation's own check applies (``governing_continuation``).
+    Only the governing continuation's own check applies (``governing_continuation``). A saved-work
+    successor also yields to an answer of its task the outbox holds (owed, sent, given up, or an
+    unreadable registry), read inside the write and again by every readback: an earlier attempt that
+    registered its answer during the source read keeps the successor from being handed off.
     """
     if not task.get("project_id") and task.get("_project_scope_none") is not True and "_working_recovery" not in task:
         return None
     from supervisor import queue
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
+    from ouroboros.working_checkpoint import final_answer_registered
 
     attempt = task.get("_attempt") or 1
     if type(attempt) is not int or attempt < 1:
         return SimpleNamespace(project=lambda current, incoming: None, verify=lambda stored: False)
     governing = governing_continuation(task)
     source = _working_source(task, queue.DRIVE_ROOT) if governing == "working" else None
+    outbox, task_id = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT), str(task.get("id") or "")
     mark = uuid.uuid4().hex[:12]  # this commit's own: an earlier mark of the same attempt never verifies it
 
     def project(current, _incoming):
@@ -565,7 +574,8 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 or "admitted_dispatch_attempt" in current and marked is None
                 or governing == "owner_wait" and not _owner_wait_current(task, current)
                 or governing == "exact_pause" and not _exact_resume_granted(task, queue.DRIVE_ROOT, existing=current)
-                or source is not None and not _working_attempt_unstarted(task, current, source)):
+                or source is not None and not _working_attempt_unstarted(task, current, source)
+                or source is not None and final_answer_registered(outbox, task_id)):
             return None
         return {"admitted_dispatch": "possible", "admitted_dispatch_attempt": attempt,
                 "admitted_dispatch_mark": mark, "status": current.get("status") or STATUS_REQUESTED}
@@ -575,7 +585,8 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 and type(stored.get("admitted_dispatch_attempt")) is int
                 and stored["admitted_dispatch_attempt"] == attempt and stored.get("admitted_dispatch_mark") == mark
                 and stored.get("status") not in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
-                and not stored.get("_owner_hold"))
+                and not stored.get("_owner_hold")
+                and (source is None or not final_answer_registered(outbox, task_id)))
 
     return SimpleNamespace(project=project, verify=verify)
 
@@ -883,6 +894,9 @@ def revalidate_project_holds() -> None:
                     continue
                 if _descends_from(task, lineage_unknown, pending_by_id):
                     raise ValueError("The parent task's state is unreadable; automatic recovery is not authorized.")
+            source = task.get("_working_recovery") or {}
+            if isinstance(source, dict) and (source.get("pending_rolling_sha256") or source.get("unavailable_rolling_sha256")):
+                continue  # keep the original Project hold until its own proof can be read
             stored = load_task_result(queue.DRIVE_ROOT, tid, strict=True) or {}
             governing = governing_continuation(task)  # the final dispatch's selection, no fallback
             granted = (owner_resume if governing == "owner_wait"

@@ -128,7 +128,8 @@ def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, 
     data, state = wc.read_working(tmp_path, "pause-task", 1)
     assert state["working"]["boundary"] == boundary
     restored = {k: v for k, v in state.items() if k != "working"}
-    expected.pop("usage"); restored.pop("usage")  # the writer adds its own counters there
+    expected.pop("usage")  # the writer adds its own counters there
+    restored.pop("usage")
     assert restored == expected, "value equality of the whole continuation state"
     assert physical_candidate_bytes({"messages": state["messages"], "tools": state["tool_schemas"]}) == \
         physical_candidate_bytes({"messages": limit_ctx.messages, "tools": limit_ctx.tool_schemas})
@@ -343,6 +344,68 @@ def test_a_part_that_cannot_be_located_now_is_never_missing_and_each_read_names_
     assert _file(tmp_path).read_bytes() == data
     assert wc.read_working(tmp_path, "pause-task", 1)[1]["task_id"] == "pause-task"
 
+
+@pytest.mark.parametrize("reason", ["busy", "damaged"])
+def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_does_not(tmp_path, monkeypatch, reason):
+    """#3814: ``busy`` (the index is held) and ``damaged`` (it awaits the packing pass's rebuild) both mean only that
+    no place can be learned now. A retaining recovery keeps the rolling file's exact digest and no source, never
+    a fresh start or a lost part; a crash retry defers instead. A part nothing holds stays ``SharedValueMissing``."""
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    write_task_result(tmp_path, "pause-task", "running")
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    data, part = _file(tmp_path).read_bytes(), _manifest(tmp_path)["shared_parts"][0]
+    real = packs.blob_bytes
+
+    def unlocatable(root, ref, **kwargs):
+        if ref.get("sha256") == part["sha256"]:
+            raise packs.EvidenceUnavailable("evidence_unavailable: the index cannot answer now", reason=reason)
+        return real(root, ref, **kwargs)
+
+    retained, deferred = {"id": "pause-task"}, {"id": "pause-task"}
+    with monkeypatch.context() as unanswering:
+        unanswering.setattr(packs, "blob_bytes", unlocatable)
+        assert wc.attach_recovery(tmp_path, retained, source_task_id="pause-task", from_attempt=1, cause="restart",
+                                  retain_unavailable=True)
+        with pytest.raises(packs.EvidenceUnavailable):
+            wc.attach_recovery(tmp_path, deferred, source_task_id="pause-task", from_attempt=1, cause="worker_crash",
+                               defer_unavailable=True)
+    handoff = retained["_working_recovery"]
+    assert handoff["pending_rolling_sha256"] == hashlib.sha256(data).hexdigest() and "source_ref" not in handoff
+    assert "_working_recovery" not in deferred and _file(tmp_path).read_bytes() == data
+    (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()  # now nothing holds it
+    with pytest.raises(SharedValueMissing, match=part["sha256"]):
+        wc.read_working(tmp_path, "pause-task", 1, retain_unavailable=True)
+
+@pytest.mark.parametrize("failure", ["gzip_eof", "missing", "destination"])
+def test_recovery_classifies_the_source_before_publishing(tmp_path, monkeypatch, failure):
+    from ouroboros import artifacts
+
+    _, limit = _state_fixture(tmp_path, rounds=1)
+    write_task_result(tmp_path, "pause-task", "running")
+    assert wc.save_round(limit, "post_batch")
+    raw = _file(tmp_path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+
+    def fail(*args, **kwargs):
+        if failure == "gzip_eof":
+            raise EOFError("incomplete fixture member")
+        raise FileNotFoundError("fixture")
+
+    if failure == "destination":
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", fail)
+        expected = FileNotFoundError
+    else:
+        monkeypatch.setattr(packs, "blob_bytes", fail)
+        expected = wc.InvalidWorkingCheckpoint
+    with pytest.raises(expected):
+        wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="worker_crash", expected_sha256=digest)
+    if failure == "destination":
+        # Initial read succeeded; a write failure does not invent an outstanding archive lookup at boot.
+        with pytest.raises(FileNotFoundError):
+            wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="restart", retain_unavailable=True)
+    assert _file(tmp_path).read_bytes() == raw
+
+
 def test_a_pausing_seed_and_a_park_source_are_completed_from_the_expanded_state(tmp_path):
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.budget_pause import STATE_PAUSING
@@ -358,6 +421,43 @@ def test_a_pausing_seed_and_a_park_source_are_completed_from_the_expanded_state(
     completed = wc.complete_pause_from_working(tmp_path, "pause-task", row, 1)
     source = json.loads(read_actor_source_bytes(tmp_path, "pause-task", completed["source_ref"]))
     assert source["messages"] == limit_ctx.messages and "$shared" not in json.dumps(source)
+
+
+def test_a_pause_completion_issues_its_stops_before_reading_the_archive(tmp_path, monkeypatch):
+    """#3814: the pause's own stop policy is observed before its working state is read, so an archive that cannot
+    answer yet delays no stop. The caller's carrier (``stops``) keeps that observation; the completion that follows
+    passes it as ``prior`` (a stop already issued is only re-read) and lands at the caller's clock."""
+    from ouroboros import budget_pause as bp
+
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    write_task_result(tmp_path, "pause-task", "running")
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    row = {"pause_id": "p1", "state": bp.STATE_PAUSING, "reason": "budget", "rail": "global_exhausted",
+           "pause_generation": 1, "scope": "global", "task_attempt": 1, "source_ref": None}
+    bp.set_budget_pause(tmp_path, "pause-task", row)
+    order, observe = [], bp.observe_task_runs
+
+    def observed(root, task_id, **kwargs):
+        order.append(("observe", kwargs.get("stop_policy"), kwargs.get("prior")))
+        return observe(root, task_id, **kwargs)
+
+    def unanswered(*_args, **_kwargs):
+        order.append(("read",))
+        raise packs.EvidenceUnavailable("evidence_unavailable: the index cannot answer now", reason="busy")
+
+    monkeypatch.setattr(bp, "observe_task_runs", observed)
+    stops: dict = {}
+    with monkeypatch.context() as busy:
+        busy.setattr(wc, "_recovery_bytes", unanswered)
+        with pytest.raises(packs.EvidenceUnavailable):
+            wc.complete_pause_from_working(tmp_path, "pause-task", row, 1, stops=stops)
+    issued = stops["external_runs"]
+    assert order == [("observe", bp.STOP_POLICY_ALL, None), ("read",)]
+    assert not bp.budget_pause_row(tmp_path, "pause-task").get("source_ref")
+    completed = wc.complete_pause_from_working(tmp_path, "pause-task", row, 1, paused_at=1234.5, stops=stops)
+    assert order[2:] == [("observe", bp.STOP_POLICY_ALL, issued)]
+    assert completed["source_ref"] and completed["paused_at"] == 1234.5
+    assert completed["external_runs"] == stops["external_runs"]
 
 
 def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(tmp_path, monkeypatch):
@@ -384,3 +484,188 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
         assert not (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").exists()
     assert wc.read_working(tmp_path, "live", 1)[1]["messages"] == limit2.messages, "the live checkpoint reads: loose or packed parts"
     assert wc.read_working(tmp_path, "settled", 1)[1]["messages"] == limit_ctx.messages
+
+
+def _fold_workload(root, monkeypatch, *, large=False):
+    """Three genuine replacements; retain the read and review in generation one only."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.context_compaction import _capsule_metadata, context_units
+    from ouroboros.review_history_view import _body_message, body_binding
+    from tests.test_context_view_tool import _facts, _fold, _long_read, _start
+
+    ctx, limit = _loop_ctx(root, "view-task")
+    size = 1_240_000 if large else 20_000
+    common = {"role": "system", "content": "Synthetic preserved text (Ω). " * (size // 30)}
+    review = "Synthetic reviewer: keep the earliest source.\n" * 240
+    answers = {"answer": review, **({f"note_{i}": f"Synthetic attributed note {i}" for i in range(60)} if large else {})}
+    wave = json.dumps(answers, ensure_ascii=False).encode()
+    review_ref = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
+                                         source_id="early-review", data=wave, extension="json")
+    binding = body_binding(review_ref, "answer", review)
+    original = [common, *_start()[1:], *_long_read("first-read"),
+                *(_body_message({"binding": body_binding(review_ref, field, answer), "value": answer}, ctx.task_id)
+                  for field, answer in answers.items())]
+    view, previous = original, None
+    for generation in range(1, 4):
+        options = {"keep_unit_ids": []}
+        if previous is not None:
+            options["replace_note_ids"] = [next(u.unit_id for u in context_units(view) if u.generation)]
+            view = [*view, _facts(f"round {2 * generation - 1}"), *_long_read(f"read-{generation}")]
+        view = _fold(root, monkeypatch, ctx, view, f"fold-{generation}", root=root, **options)
+        capsule, = (row for row in view if _capsule_metadata(row)[1])
+        previous = _capsule_metadata(capsule)[1]
+        assert previous["generation"] == generation and binding in previous["source_refs"]
+        yield ctx, limit, view, previous, original, binding, wave
+
+
+def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path, monkeypatch):
+    from ouroboros import evidence_packer, store
+    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+    from ouroboros.context_compaction import _capsule_metadata, context_units
+    from ouroboros.loop_round_limits import _run_round_compaction
+    from ouroboros.review_history_view import load_review_history_view, retain_review_history_view
+    from ouroboros.tools.compact_context import _compact_context, record_context_view
+    from ouroboros.utils import utc_now_iso
+    from tests.test_context_view_tool import _context
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    refs = []
+    for generation, (ctx, limit, view, meta, original, binding, wave) in enumerate(
+            _fold_workload(tmp_path, monkeypatch), 1):
+        refs.append(meta["checkpoint_ref"])
+        record_context_view(ctx, view, [])
+        _compact_context(ctx, inspect=True)
+        limit.messages = [*view, {"role": "user", "content": f"Fresh note {generation}"}]
+        record_context_view(ctx, limit.messages, [])
+        limit.round_idx += 1
+        wc.save_ready(limit)
+
+    _raw, saved = wc.read_working(tmp_path, ctx.task_id, 1)
+    capsule, = (row for row in saved["messages"] if _capsule_metadata(row)[1])
+    lineage = _capsule_metadata(capsule)[1]["source_refs"]
+    assert all(ref in lineage for ref in refs) and binding in lineage
+    assert saved["context_observations"]["_inspected_context_view"]["messages"] == view
+    assert saved["context_observations"]["_last_context_observation"]["messages"] == limit.messages
+    selected = retain_review_history_view(tmp_path, ctx.task_id, capsule=capsule, covered=[binding],
+                                          applied_receipt=ctx._context_view_receipt)
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": ctx.task_id, "status": "completed", "_schema_version": 1,
+                        "updated_at": utc_now_iso()})
+    assert evidence_packer.run_pass(tmp_path)["packed"] == 1
+    packed = task_artifact_dir_path(tmp_path, ctx.task_id, create=False)
+    inherited = next(ref for ref in lineage if ref == refs[0])
+
+    def reader(ref):
+        return read_actor_source_bytes(tmp_path, ctx.task_id, ref, retained=False)
+
+    for ref in (*refs, binding["source_ref"], selected["source_ref"]):
+        assert not (packed / ref["path"]).exists(), ref
+        assert hashlib.sha256(reader(ref)).hexdigest() == ref["sha256"]
+    reviewed, = load_review_history_view(selected, reader)["covered"]
+    assert reviewed == binding and reader(reviewed["source_ref"]) == wave
+    unit = next(u for u in context_units(original, scope="dialogue") if "first-read" in u.source_text)
+    address = {"checkpoint_ref": inherited, "unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}
+    assert wc.read_working(tmp_path, ctx.task_id, 1)[0] == _raw
+    for later in refs[1:]:
+        assert not any(u.raw_sha256 == unit.raw_sha256 for u in context_units(json.loads(reader(later))["messages"]))
+    record_context_view(ctx, saved["messages"], [])
+    assert "requested" in _compact_context(ctx, restore_unit_refs=[address])
+    restored = _run_round_compaction(copy.deepcopy(saved["messages"]), _context(tmp_path, ctx, [], monkeypatch))
+    assert ctx._context_view_receipt["status"] == "applied"
+    assert any("first-read" in str(row["content"]) for row in restored if row not in saved["messages"])
+
+
+def test_reuse_does_not_replace_sorted_identity_with_ordered_identity(tmp_path, monkeypatch):
+    ctx, limit = _loop_ctx(tmp_path)
+    public = {"role": "system", "content": "é" * 5000, "meta": {"2": "two", "10": "ten"}}
+    numbers = {**public, "meta": {2: "two", 10: "ten"}}
+    secret = copy.deepcopy(public)
+    suffix = f" api_key={SECRET}"
+    secret["content"] = public["content"][:-len(suffix)] + suffix
+    assert json.dumps(public) == json.dumps(numbers) and _json_bytes(public) != _json_bytes(numbers)
+    limit.messages = [public]
+    ctx._last_context_observation = {"messages": [copy.deepcopy(public)]}
+    ctx._inspected_context_view = {"messages": [copy.deepcopy(public)]}
+    encoded = []
+
+    def sorted_bytes(item):
+        if item in (public, numbers):
+            encoded.append(item)
+        return _json_bytes(item)
+
+    monkeypatch.setattr(obs, "_json_bytes", sorted_bytes)
+    assert wc.save_round(limit, "post_batch") and encoded == [public]
+    assert wc.save_round(limit, "pre_effect") and encoded == [public]
+    limit.messages += [numbers, secret]
+    assert wc.save_round(limit, "pre_effect") and encoded == [public, numbers]
+    hashes = token_digests(_file(tmp_path).read_bytes())
+    assert hashlib.sha256(_json_bytes(numbers)).hexdigest() in hashes
+    assert hashlib.sha256(_json_bytes(public)).hexdigest() in hashes
+    assert SECRET.encode() in _file(tmp_path).read_bytes()
+    assert all(SECRET.encode() not in packs.blob_bytes(tmp_path, part) for part in _manifest(tmp_path)["shared_parts"])
+    assert wc.read_working(tmp_path, ctx.task_id, 1)[1]["messages"] == json.loads(json.dumps(limit.messages))
+
+
+def test_reused_parts_never_ack_new_owner_words_before_replace(tmp_path, monkeypatch):
+    import queue
+
+    from ouroboros import utils
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+
+    ctx, limit = _state_fixture(tmp_path, rounds=3)
+    write_task_result(tmp_path, ctx.task_id, "running")
+    assert wc.save_round(limit, "post_batch")
+    prior_raw, prior = wc.read_working(tmp_path, ctx.task_id, 1)
+    assert write_owner_message(tmp_path, "Fresh saved owner words", ctx.task_id, msg_id="fold-mail")
+    _drain_incoming_messages(limit.messages, queue.Queue(), tmp_path, ctx.task_id, None,
+                             limit.owner_msg_seen, owner_ctx=ctx, defer_content_ack=True)
+    limit.round_idx += 1
+    original = utils.write_bytes_atomic
+
+    def fail_rolling(path, data, **kwargs):
+        if path == _file(tmp_path, ctx.task_id):
+            raise OSError("Synthetic checkpoint replace failure")
+        return original(path, data, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(utils, "write_bytes_atomic", fail_rolling)
+        wc.save_ready(limit)
+    assert [row["msg_id"] for row in drain_owner_entries(tmp_path, ctx.task_id, set(), 1)] == ["fold-mail"]
+    assert wc.read_working(tmp_path, ctx.task_id, 1)[0] == prior_raw
+    wc.save_ready(limit)
+    _, new = wc.read_working(tmp_path, ctx.task_id, 1)
+    assert new["working"]["boundary"] == "ready" and new["round_idx"] == prior["round_idx"] + 1
+    assert "fold-mail" in new["seen"] and not drain_owner_entries(tmp_path, ctx.task_id, set(), 1)
+    assert any("Fresh saved owner words" in str(row.get("content")) for row in new["messages"])
+
+
+@pytest.mark.parametrize("fault", [PermissionError, UnicodeDecodeError])
+def test_manifest_read_failure_does_not_seed_an_empty_union(tmp_path, monkeypatch, fault):
+    _, initial = _state_fixture(tmp_path, rounds=4)
+    assert wc.save_round(initial, "post_batch")
+    prior = _manifest(tmp_path)
+    original = _file(tmp_path).read_bytes()
+    manifest_path = obs.call_manifest_path(tmp_path, "pause-task", "working-a1")
+    read = pathlib.Path.read_text
+    ctx, retry = _state_fixture(tmp_path, rounds=4)
+    retry.messages = [retry.messages[0]] + _transcript(1, start=50)[2:]
+    ctx._last_context_observation = {"messages": copy.deepcopy(retry.messages), "tool_schemas": []}
+
+    def temporarily_unreadable(path, *a, **kw):
+        if path == manifest_path:
+            if fault is UnicodeDecodeError:
+                raise fault("utf-8", b"\xff", 0, 1, "synthetic read fault")
+            raise fault("synthetic read fault")
+        return read(path, *a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "read_text", temporarily_unreadable)
+        with pytest.raises(fault):
+            wc.save_round(retry, "ready")
+    assert _file(tmp_path).read_bytes() == original
+    assert _manifest(tmp_path) == prior
+    assert wc.save_round(retry, "ready")
+    manifest = _manifest(tmp_path)
+    assert manifest["created_at"] == prior["created_at"]
+    assert {ref["sha256"] for ref in prior["shared_parts"]} < {ref["sha256"] for ref in manifest["shared_parts"]}

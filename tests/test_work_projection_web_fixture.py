@@ -32,6 +32,15 @@ def _row(task_id, phase="working", **extra):
 _HOLD = {"_budget_pause_hold": {"reason": "continuation_writer_unsettled"}}
 _RUNNING = {"running": True}  # the census's RUNNING fact (gateway/state.py): the member executes now
 
+
+
+def _root_pause(root_id):
+    """An owner's whole-tree Pause as its root's queue marker carries it (``budget_pause.exact_pause_marker``)."""
+    return {"status": "paused_exact", "scope": "root", "root_task_id": root_id, "replay_safe": False,
+            "exact_continuation": True, "auto_resume": False, "cause": "owner_pause", "reason": "owner",
+            "fence_id": f"fence-{root_id}"}
+
+
 # name -> (census owner rows, raw queue facts, stored task results, held delegated runs)
 CASES = {
     # A held Continue waits for three helpers of its failed earlier attempt.
@@ -237,6 +246,39 @@ CASES = {
         {"cs": {**_HOLD, "title": "Continue: release", "continuation": {"predecessor_task_id": "ps"}}},
         {"ps": {"task_id": "ps", "status": "failed", "suggested_name": "Finish the saved release"}}, {},
     ),
+    # #3814: the queue's row of a pause whose saved work is still being read from its archive: custody that finishes by
+    # itself, not a spending-limit stop, a running member or a Resume door.
+    "pause_source_settling": (
+        [_row("archive-pause", "budget_paused", can_resume=False, live=False,
+              refusal={"reason": "pause_source_settling"})],
+        {"archive-pause": {"_budget_pause": {
+            "reason": "budget", "exact_continuation": True,
+            "settling": {"reason": "pause_source_settling", "pause_id": "p1", "task_attempt": 1},
+            "refusal": {"reason": "pause_source_settling"}}}},
+        {}, {},
+    ),
+    # R5: the same wait under the owner's whole-tree Pause (its root's real marker and fence): no Resume while the source
+    # is read, since the Resume door refuses it; and once the source proves lost, the recovery's own reason, not the
+    # press. The fence, its author and its Resume stay the tree's.
+    "pause_source_settling_tree": (
+        [_row("tree-pause", "budget_paused", pause_cause="owner", can_resume=False, live=False,
+              refusal={"reason": "pause_source_settling"})],
+        {"tree-pause": {"root_task_id": "tree-pause", "_budget_pause": {
+            **_root_pause("tree-pause"),
+            "settling": {"reason": "pause_source_settling", "pause_id": "p1", "task_attempt": 1},
+            "refusal": {"reason": "pause_source_settling"}}}},
+        {}, {},
+    ),
+    "pause_source_lost_tree": (
+        [_row("tree-lost", "budget_paused", pause_cause="owner", can_resume=True)],
+        {"tree-lost": {"root_task_id": "tree-lost", "_budget_pause": {
+            **_root_pause("tree-lost"), "settled": {"pause_id": "p1", "task_attempt": 1,
+                                                    "outcome": "pause_source_unreadable"}},
+            "_budget_pause_hold": {"reason": "restore_refused:pause_source_unreadable", "pause_id": "p1",
+                                   "root_task_id": "tree-lost",
+                                   "detail": "the pause could not be completed from the work saved before it"}}},
+        {}, {},
+    ),
 }
 
 # The owner fence records who declared the Pause: the owner's own press, or Ouroboros with its sentence (here a
@@ -249,8 +291,8 @@ FENCES = {"o": {"by": {"actor": "owner", "text": "", "at": _PRESSED}, "requested
           "rv": {"by": {"actor": "owner", "text": "", "at": _PRESSED}, "requested_at": _PRESSED},
           "n": {"requested_by": "owner", "requested_at": _PRESSED},
           **{task: {"by": {"actor": "owner", "text": "", "at": _PRESSED}, "requested_at": _PRESSED,
-                    **({"fence_id": f"fence-{task}"} if task in {"rr", "re"} else {})}
-             for task in ("pr", "wa", "so", "mh", "rr", "re")}}
+                    **({"fence_id": f"fence-{task}"} if task in {"rr", "re", "tree-pause", "tree-lost"} else {})}
+             for task in ("pr", "wa", "so", "mh", "rr", "re", "tree-pause", "tree-lost")}}
 # The runs whose stop a task's live Pause could not confirm (its pause row's ``external_runs``).
 STOPS = {"so": ["run-s"]}
 # The latest Resume attempt each stored record keeps (``work_stop.attempt_record``), as its door wrote it: bound to
@@ -337,6 +379,7 @@ def test_the_web_fixture_is_the_servers_projection():
 
 @pytest.mark.parametrize("name, activity", [
     ("held_continue", "working"), ("direct_question", "waiting"), ("paused_by_owner", "paused"),
+    ("pause_source_settling", "waiting"), ("pause_source_settling_tree", "waiting"), ("pause_source_lost_tree", "paused"),
 ])
 def test_each_fixture_room_is_the_state_its_name_says(name, activity):
     """The fixture is meaningful, not merely equal: each room is the case the web tests read it as."""

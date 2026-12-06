@@ -1,9 +1,9 @@
 """Current stops and cause-free Q9 selections: pure record construction, plus the one
 reading of a queue row's current control that the census and the mind's task readers share.
 
-The queue owns publication; exact grants keep their existing single-use CAS.
-A selection survives consumption, but carries no reason from the released stop.
-Technical refusals and writer waits are classified separately from decisions.
+The queue owns publication; exact grants keep their existing single-use CAS. A selection survives
+consumption, but carries no reason from the released stop. Technical refusals and writer waits are
+classified separately from decisions.
 The Resume door's latest answer is kept on the task's own record, bound to the control it
 answered about (``resume_asked``): dated history, never a stop, a refusal point or a door.
 """
@@ -76,6 +76,7 @@ _REFUSAL_TEXT = {
     "pause_record_unreadable": "The pause record could not be read",
     "pause_source_missing": "The pause has no saved work to resume",
     "pause_source_unreadable": "The work saved at the pause could not be read",
+    "pause_source_settling": "The pause is still being saved; Ouroboros finishes it by itself",
     "pause_identity_mismatch": "The saved pause belongs to a different pause request",
     "not_an_exact_pause": "The queue has no exact pause to restore",
     "owner_wait_source_unavailable": "The saved wait could not be restored",
@@ -86,6 +87,7 @@ _REFUSAL_TEXT = {
 # Product words shared by the owner's work projection and the mind's roster.
 STOP_TEXT = {
     **_REFUSAL_TEXT,
+    "archive_recovery": "Waiting for the saved work to be read from its archive",
     "paused_by_owner": "You paused it", "paused_by_mind": "Ouroboros paused it",
     "paused_unattributed": "", "saved_on_stop": "Saved when the app stopped",
     "after_restart": "Held after a restart", "after_panic": "Stopped by Panic",
@@ -144,6 +146,79 @@ def hold_fact(task: dict | None) -> dict | None:
     return hold if isinstance(hold, dict) and record_policy(hold)["cause"] != "refusal" else None
 
 
+# A refusal may outlive the source that produced it. These carriers can own the row's
+# decision in their own right; an archive refusal must not speak over them.
+_ARCHIVE_DECISION_CARRIERS = (
+    "_owner_hold", "_consciousness_continuation",
+    "_budget_pause", "_budget_pause_resume", "_owner_wait_resume",
+)
+
+
+def archive_source_state(task: Any) -> str:
+    """An owed source read or its settled refusal (a lost source, a frozen source refused by the read that verified
+    it, or the refusal left after that source was relinquished), not a process or a release decision."""
+    task = task if isinstance(task, dict) else {}
+    pause, recovery = task.get("_budget_pause"), task.get("_working_recovery")
+    pause = pause if isinstance(pause, dict) else {}
+    recovery = recovery if isinstance(recovery, dict) else {}
+    if pause.get("settling") or recovery.get("pending_rolling_sha256"):
+        return "waiting"
+    refused = (isinstance(recovery.get("refusal"), dict) and hold_fact(task) is None
+               and not any(isinstance(task.get(key), dict) and task.get(key)
+                           for key in _ARCHIVE_DECISION_CARRIERS))
+    return "held" if pause.get("settled") or recovery.get("unavailable_rolling_sha256") or refused else ""
+
+
+def _budget_pause_marker(queue_task: Any) -> bool:
+    """A TYPED budget-pause marker on a PENDING row: exact (``exact_continuation`` is a bool)."""
+    pause = queue_task.get("_budget_pause") if isinstance(queue_task, dict) else None
+    return isinstance(pause, dict) and isinstance(pause.get("exact_continuation"), bool)
+
+
+def archive_queue_decision(queue_task: Any, current_task: Any = None, *, fresh: bool = True,
+                           current_status: str = "") -> str:
+    """A fresh archive wait/hold, unless the result records that successor (or a later one) running.
+
+    Admission records a *possible* dispatch before assignment. The dead predecessor's running mirror
+    can still be there: require its attempt to have advanced as well. A settling Pause is not a successor.
+    """
+    state = archive_source_state(queue_task)
+    if not state or not fresh:
+        return ""
+    if current_status == "running" and not pause_marker(queue_task) and isinstance(current_task, dict):
+        target = queue_task.get("_attempt", queue_task.get("task_attempt"))
+        started, marked = current_task.get("task_attempt"), current_task.get("admitted_dispatch_attempt")
+        if all(type(n) is int for n in (target, started, marked)) and 0 < target <= started <= marked:
+            return "dispatched"
+    return state
+
+
+def merge_queue_status(current_status: str, queue_status: str, queue_task: dict | None = None, *,
+                       queue_fresh: bool = True, current_task: dict | None = None) -> str:
+    """Merge a stored result's status with its queue row's current custody."""
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_RUNNING, STATUS_SCHEDULED, _TRULY_TERMINAL_STATUSES
+
+    current = str(current_status or "").lower()
+    queued = str(queue_status or "").lower()
+    if not queued or current in _TRULY_TERMINAL_STATUSES:
+        return current
+    if queued == STATUS_SCHEDULED and archive_source_state(queue_task):
+        if current == STATUS_CANCEL_REQUESTED:
+            return current
+        decision = archive_queue_decision(queue_task, current_task, fresh=queue_fresh, current_status=current)
+        if decision == "dispatched":
+            return current
+        if decision:
+            return STATUS_SCHEDULED
+        # A stale snapshot's locator is not the current waiting decision; fall through to the
+        # ordinary requeue race, where a running mirror wins unless a typed pause marker holds it.
+    if current == STATUS_RUNNING and queued == STATUS_SCHEDULED and not _budget_pause_marker(queue_task):
+        # A PENDING row parked under a budget-pause marker is not running, whatever a stale mirror
+        # says (#1196); an ordinary PENDING row beside a ``running`` mirror is the requeue race.
+        return current
+    return queued
+
+
 def pause_marker(task: dict) -> dict:
     """A point's refusal alone is not evidence that its execution parked."""
     point = task.get("_budget_pause")
@@ -153,9 +228,8 @@ def pause_marker(task: dict) -> dict:
 def current_stop(task: dict | None, fences: dict | None = None) -> dict:
     """Pure projection: installation, tree, member. Waiting is not a stop.
 
-    ``fences`` contains an observed ``owner`` fence and the ``budget`` root map.
-    No reads, clock decisions or copied causes. A tree overlay retains the
-    member's independent release rule; releasing the tree cannot waive it.
+    ``fences`` contains an observed ``owner`` fence and the ``budget`` root map. No reads, clock decisions or
+    copied causes. A tree overlay retains the member's independent release rule; releasing the tree cannot waive it.
     """
     task, fences = task if isinstance(task, dict) else {}, fences or {}
     hold = hold_fact(task)
@@ -199,34 +273,65 @@ def _display_task(task: dict) -> dict:
     """Join the display snapshot's locator with its current durable point (public policy keys only)."""
     from ouroboros.budget_pause import saved_budget_pause
     source, pause = dict(task), saved_budget_pause(task)
+    point = pause_marker(task)
+    # Queue recovery owns this locator; do not blend in the durable request's older fields.
+    # The activity and its second classifier must see the same marker, not two shapes of it.
+    if point.get("settling") or point.get("settled"):
+        return source
     if pause.get("state") in {"pausing", "paused", "resume_granted"}:
         slim = {key: pause[key] for key in PAUSE_DISPLAY_KEYS if key in pause}
         source["_budget_pause"] = {"reason": "budget", **slim, **(source.get("_budget_pause") or {})}
     return source
 
 
-def stop_presentation(task: dict, fences: dict | None = None) -> dict:
-    """The same closed stop, reason, author and release rule for every surface. No storage probes."""
+def stop_presentation(task: dict, fences: dict | None = None, *, root_actor: bool = False) -> dict:
+    """The same closed stop, reason, author and release rule for every surface. No storage probes.
+
+    ``root_actor`` is the caller's separately verified fact that this physical row is the logical root's
+    current attempt (a timeout retry may act for its tree). It only substitutes for the row-id equality
+    below; the fence and independent-stop checks still decide ownership."""
     from ouroboros.control_actor import pause_author
 
     task = _display_task(task)
     raw_stop = task.get("stop") if isinstance(task.get("stop"), dict) else current_stop(task, fences)
     raw_refusal = task.get("refusal") or continuation_refusal(task)
     point = pause_marker(task)
+    archive = archive_source_state(task)
+    hold = hold_fact(task)
+    own_tree = False
+    if archive and (point.get("settling") or point.get("settled")) and hold is None:
+        # The activity may already carry the closed view; distinguish the queue locator from a separate stop.
+        marker_stop = current_stop({"_budget_pause": point})
+        marker_forms = (marker_stop, stop_view(marker_stop))
+        if raw_stop.get("scope") == "member" and raw_stop in marker_forms:
+            raw_stop = {}
+        member = raw_stop.get("member_stop")
+        cause = raw_stop.get("cause")
+        # The owner press can be seen before its id has been copied onto the settling locator.
+        own_tree = (raw_stop.get("scope") == "tree" and point.get("scope") == "root"
+                    and cause in {"pause", "money"} and cause == record_policy(point)["cause"]
+                    and (not member or member in marker_forms)
+                    and (point.get("settling") or task.get("id") == point.get("root_task_id") or root_actor)
+                    and (point["fence_id"] == raw_stop.get("fence_id") if point.get("fence_id")
+                         else cause == "pause" and point.get("settling")))
+    reading_archive = archive == "waiting" and hold is None and (not raw_stop or own_tree)
     if not raw_stop and not raw_refusal and point.get("reason") and record_policy(point)["cause"] == "refusal":
         raw_refusal = {key: point[key] for key in ("reason", "refusal_basis") if key in point}
     author, stop, refusal = pause_author(raw_stop), stop_view(raw_stop), refusal_view(raw_refusal)
-    cause, code = stop.get("cause"), _CAUSE_CODES.get(stop.get("cause"), "held")
+    cause = raw_stop.get("cause")
+    code = _CAUSE_CODES.get(cause, "held")
     if cause == "pause":
         code = {"owner": "paused_by_owner", "ouroboros": "paused_by_mind"}.get(author["actor"], code)
-    elif cause == "app_stop" and stop.get("door") == "owner_restart":
+    elif cause == "app_stop" and raw_stop.get("door") == "owner_restart":
         code = "after_restart"
     elif cause == "refusal":
-        code = _refusal_code(str(stop.get("reason") or ""), stop.get("refusal_basis"))
-    wait = record_policy(hold_fact(task)) if not stop else {}
-    sleeping = not stop and record_policy(pause_marker(task) or task.get("budget_pause")).get("cause") == "wait"
-    if not stop:
-        if wait.get("wait_for"):
+        code = _refusal_code(str(raw_stop.get("reason") or ""), raw_stop.get("refusal_basis"))
+    wait = record_policy(hold) if not raw_stop else {}
+    sleeping = not raw_stop and record_policy(point or task.get("budget_pause")).get("cause") == "wait"
+    if not raw_stop or own_tree:
+        if reading_archive:
+            code = "pause_source_settling" if point.get("settling") else "archive_recovery"
+        elif wait.get("wait_for"):
             code = "earlier_work_unconfirmed"
         elif refusal:
             code = _refusal_code(str(refusal.get("reason") or ""), refusal.get("refusal_basis"))
@@ -235,8 +340,8 @@ def stop_presentation(task: dict, fences: dict | None = None) -> dict:
     # An interrupted, consumed handoff can still need addressed Resume even
     # though its stop was already released; the census names that existing door.
     needs_resume = refusal or task.get("can_resume")
-    release = stop.get("release") or ("resume" if needs_resume else "none")
-    if release_refusal(stop, {"actor": "ouroboros"}):
+    release = "none" if reading_archive else stop.get("release") or ("resume" if needs_resume else "none")
+    if not reading_archive and release_refusal(stop, {"actor": "ouroboros"}):
         release = "owner" if release_refusal(stop, {"actor": "owner"}) is None else "none"
     text = STOP_TEXT[code]
     if code == "technical_pause":
@@ -252,7 +357,7 @@ def stop_presentation(task: dict, fences: dict | None = None) -> dict:
     return {"stop": stop, "refusal": refusal, "reason": entry,
             "pause_cause": _PAUSE_CAUSES.get(cause, "sleep" if sleeping else "unknown"),
             "release": release, "resumable": release in {"resume", "owner"},
-            "waiting": bool(not stop and not needs_resume and (wait.get("wait_for") or sleeping))}
+            "waiting": bool(reading_archive or not raw_stop and not needs_resume and (wait.get("wait_for") or sleeping))}
 
 
 def activity_stop_view(row: dict, raw: dict | None = None) -> dict:
@@ -273,7 +378,7 @@ def activity_stop_view(row: dict, raw: dict | None = None) -> dict:
             task["_budget_pause"] = {"reason": cause}
         elif cause == "restart" and not task.get("_budget_pause_hold"):
             task["_budget_pause_hold"] = {"reason": "owner_restart_hold"}
-    view = stop_presentation(task, fences)
+    view = stop_presentation(task, fences, root_actor=raw.get("archive_root_actor") is True)
     if view["reason"]["code"] == "technical_pause" and row.get("pause_reason") and not raw.get("_budget_pause"):
         view["reason"]["text"] = row["pause_reason"]
     return view
@@ -334,14 +439,22 @@ def parked_stop_view(drive_root: Any, row: dict, task_id: str, fence: dict, *, o
     from types import SimpleNamespace
 
     from ouroboros.budget_pause import budget_pause_row
-    from ouroboros.owner_pause import member_fence
+    from ouroboros.owner_pause import member_fence, root_actor
 
     root = pathlib.Path(row.get("budget_drive_root") or drive_root)
     root_id = str(row.get("root_task_id") or task_id)
     owner = {} if owner_resumed else member_fence(SimpleNamespace(
         task_id=task_id, root_task_id=root_id, budget_drive_root=root))
     task = {**row, "id": task_id, "budget_pause": budget_pause_row(root, task_id)}
-    return stop_presentation(task, {"owner": owner, "budget": {root_id: fence}})
+    point = pause_marker(task)
+    # An archived root pause may belong to a timeout retry. The existing reciprocal-chain reader
+    # answers False on an unreadable identity. This fact is for presentation, never for granting Resume.
+    retry = bool(task_id != root_id and point.get("settled") and point.get("scope") == "root"
+                 and root_actor(root, root_id, task_id))
+    view = stop_presentation(task, {"owner": owner, "budget": {root_id: fence}}, root_actor=retry)
+    if retry:
+        view["archive_root_actor"] = True  # private census input for its second pass (classify_member)
+    return view
 
 
 def resume_handed_over(drive_root: Any, row: dict) -> bool:
@@ -383,7 +496,7 @@ def queue_control(drive_root: Any, row: dict, fences: dict, *, running: bool = F
 
         # #322 (P1): a budget-paused member must not masquerade as "queued": nothing will dispatch
         # it until an explicit resume.
-        phase = "budget_paused" if budget_pause_fact(row, fences) else "queued"
+        phase = "budget_paused" if budget_pause_fact(row, fences) or archive_source_state(row) else "queued"
     if not running and phase in {"budget_paused", "budget_pausing"}:
         # An interrupted owner Resume leaves the member parked; only that existing Resume continues it.
         interrupted = interrupted_owner_resume(drive_root, row, task_id)
@@ -647,8 +760,7 @@ def refuse_continuation(task: dict, record: dict) -> dict:
     """Retain the refusal on existing custody, preserving any current decision.
 
     With no surviving source, the pause locator carries only the refusal's
-    identities. That is not an exact pause and cannot re-arm a spent grant.
-    """
+    identities. That is not an exact pause and cannot re-arm a spent grant."""
     refusal = {**record, **REFUSAL_FACTS.get(record["reason"], {})}
     refusal.pop("release", None)
     for key in _POINTS[:3]:

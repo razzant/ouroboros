@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
-from ouroboros.work_stop import continuation_refusal
+from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
 
 
@@ -703,9 +703,9 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     if queue_held():  # a deployment's hold: queued work waits for its required extensions; the carrier rechecks
         return True
     if (isinstance(candidate.get("_budget_pause"), dict) or budget_hold_fact(candidate) is not None
-            or continuation_refusal(candidate)):
-        # Durable #1196 hold: sibling unselected after root release, unrestorable
-        # continuation or failed grant revocation. Selection must be recorded before assignment.
+            or continuation_refusal(candidate) or archive_source_state(candidate)):
+        # Durable #1196 hold: sibling unselected after root release, unrestorable continuation, failed grant
+        # revocation or saved work its archive still owes or lost. Selection must be recorded before assignment.
         return True
     if (root_task_id in queue.BUDGET_ROOT_FENCES
             and not candidate.get("_owner_wait_resume")
