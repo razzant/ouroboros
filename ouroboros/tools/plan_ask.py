@@ -721,12 +721,7 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     if ask is None or participant is None:
         return None
     facts = reply_facts_from_row(row)
-    if (participant.get("superseded_operation_ids")
-            and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or "")):
-        return record  # a reopened seat takes only its successor's reply; a row naming no operation is not one
-    if facts.get("status") == "pending" and participant.get("status") != "pending":
-        return record  # a settled seat is never re-opened by a late pending echo
-    if facts.get("status") == "pending" and all(participant.get(key) == value for key, value in facts.items()):
+    if not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
     record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts)
     if facts.get("status") != "pending" and ask.get("record_id"):

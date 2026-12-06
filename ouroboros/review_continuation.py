@@ -799,7 +799,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             handoff=HANDOFF_UNSENT,  # this newly selected START has left nowhere yet (``delegate_invocation``)
             continuation_of="" if decision.get("thread_id") else str(decision.get("continues_run") or ""),
             surface=decision["surface"], slot_id=slot_id, route=str(source.get("route") or ""),
-            project_id=project_id, project_owned=owned, review_source_delivery=facts, work_order_source_request=facts,
+            project_id=project_id, project_owned=owned, work_order_source_request=facts,
             **({"project_persistent": persistent} if registration_resolution is not None else {}),
             prompt_cache_ttl=source.get("prompt_cache_ttl") or None, **({RESTORE_KEY: restore} if restore else {}),
             **({"engine_ref": source["engine_ref"]} if source.get("engine_ref") else {}),  # the predecessor's engine

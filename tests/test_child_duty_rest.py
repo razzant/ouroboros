@@ -155,6 +155,108 @@ def test_ended_plan_job_rests_flat_and_wakes_on_terminal_or_producer_facts(tmp_p
     assert costs[0] == costs[1]
 
 
+def test_legacy_pending_plan_observation_rests_then_accepts_the_same_operations_answer(tmp_path, monkeypatch):
+    """A legacy missing assignment stays pending; observing the same absence again must not write the task."""
+    from dataclasses import asdict
+
+    from ouroboros import plan_collection_job, review_execution, review_substrate
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
+
+    root, task, operation = tmp_path, "legacy-plan", "original-operation"
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("collecting a legacy row and its later answer cannot start a review")
+
+    monkeypatch.setattr(review_substrate, "run_review_request", forbidden)
+    monkeypatch.setattr(review_execution, "run_delegated_review_session", forbidden)
+    monkeypatch.setattr(maintenance.child, "request", lambda **_kw: None)  # drive the ordinary job here
+    record = _record([{**_participant("s1"), "operation_id": operation}])
+    write_task_result(root, task, "completed", plan_record=record)
+
+    def task_facts():
+        with store.open_store(root, write=False) as txn:
+            return txn.row(task, "write_seq", "terminal_seq", "plan_collection_pending"), txn.get_row(plan_collection_job.CHANGED, task)
+
+    assert maintenance.run_job(root, plan_collection_job.JOB) == {"state": "done", "items": 0}
+    (first_write, first_terminal, pending), due = task_facts()
+    [unknown] = plan_record.load_plan_record(root, task)["asks"][0]["participants"]
+    assert pending == 1 and due and unknown["operation_state"] == "custody_lost" and unknown["unresolved"]
+    assert unknown["status"] == "pending" and unknown["dispatched"] and unknown["operation_id"] == operation
+    assert "pending_invocation_id" not in unknown
+    with monkeypatch.context() as unchanged:
+        unchanged.setattr(plan_record, "patch_document", forbidden)
+        assert maintenance.run_job(root, plan_collection_job.JOB) == {"state": "done", "items": 0}
+    assert task_facts() == ((first_write, first_terminal, 1), None)  # only its examination was consumed
+    measured_rest(root, plan_collection_job.JOB)
+
+    request = ReviewRequest(surface="plan_review", task_id=task, goal="ship")
+    slot = ReviewSlot(slot_id="s1", model="m/x")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=task)
+    binding = review_operation_binding(request, slot, operation)
+    persist_call(root, task_id=task, call_id=f"{operation}_prompt", call_type="plan_review_prompt",
+                 payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+    answer = '{"prose":"Read the original operation.","objections":[],"withdrawn":[]}'
+    actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", operation_id=operation, recovery_binding=binding)
+    persist_call(root, task_id=task, call_id=f"{operation}_response", call_type="plan_review_response",
+                 payload={"producer_outcome": asdict(actor), "message": {"content": answer}, "usage": {"cost": 0.01}},
+                 manifest={"surface": "plan_review", "producer_complete": True, "review_operation_binding": binding})
+    assert task_facts()[1]["producer"][:2] == [task, f"{operation}_response"]
+    assert maintenance.run_job(root, plan_collection_job.JOB) == {"state": "done", "items": 1}
+    [settled] = plan_record.load_plan_record(root, task)["asks"][0]["participants"]
+    assert settled["status"] == "answered" and settled["operation_id"] == operation
+    assert settled["reply"]["prose"] == "Read the original operation." and not settled["unresolved"]
+    (settled_write, settled_terminal, pending), due = task_facts()
+    assert (settled_write > first_write and settled_terminal > first_terminal) and pending == 0 and due is None
+    measured_rest(root, plan_collection_job.JOB)
+
+
+def test_stale_plan_observation_cannot_rewrite_a_racing_answer_or_clear_its_start_address(tmp_path, monkeypatch):
+    from ouroboros import task_store
+    from ouroboros.tools import plan_ask
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+
+    task, operation, invocation = "plan-race", "original-operation", "bound-invocation"
+    record = _record([{**_participant("s1"), "route": "agent_session", "checkpoint_required": True}])
+    write_task_result(tmp_path, task, "completed", plan_record=record)
+
+    def collect(row):
+        return plan_ask.record_reply(None, state_root=tmp_path, task_id=task, ask_id="a1", seat_id="s1", row=row)
+
+    def seat(record):
+        return record["asks"][0]["participants"][0]
+
+    checkpoint_participant(tmp_path, task, "a1", "s1", operation, invocation)
+    observation = {"operation_id": operation, "operation_state": "custody_lost", "model": "m/x", "error": "awaiting source"}
+    pending = seat(collect(observation))
+    assert pending["status"] == "pending" and pending["pending_invocation_id"] == invocation
+    before = task_store.signature(tmp_path, task)
+    with monkeypatch.context() as unchanged:
+        def no_task_patch(*_args, **_kwargs):
+            pytest.fail("a blank address echo must not acquire the task's write transaction")
+        unchanged.setattr(plan_record, "patch_document", no_task_patch)
+        assert seat(collect(observation)) == pending
+    assert task_store.signature(tmp_path, task) == before
+
+    real_update, racing_reply = plan_record.update_participant, []
+
+    def settle_before_merge(*args, **kwargs):
+        with monkeypatch.context() as winner:
+            winner.setattr(plan_record, "update_participant", real_update)
+            racing_reply.append(seat(collect({"operation_id": operation, "pending_invocation_id": invocation,
+                                              "text": '{"prose":"Original answer."}', "model": "m/x"})))
+        winner_stamp = task_store.signature(tmp_path, task)
+        result = real_update(*args, **kwargs)
+        assert task_store.signature(tmp_path, task) == winner_stamp  # no second publication inside the write gate
+        return result
+
+    monkeypatch.setattr(plan_record, "update_participant", settle_before_merge)
+    settled = seat(collect({**observation, "error": "new observation from before the answer"}))
+    assert settled == racing_reply[0] and settled["status"] == "answered"
+    assert settled["reply"]["prose"] == "Original answer." and settled["pending_invocation_id"] == invocation
+
+
 def test_a_racing_retirement_input_is_not_recorded_as_examined(tmp_path, monkeypatch):
     from ouroboros import delegate_state_sweep
     def arrive(root):
