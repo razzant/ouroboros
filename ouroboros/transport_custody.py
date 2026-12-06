@@ -463,6 +463,7 @@ def claim_timeout_repeat(usage: Dict[str, Any], call_ids: Dict[str, Any], reserv
 # A same-model repeat granted over my Max ask (``TIMEOUT_REPEAT_KEY`` with ``max_ask``) pays for one
 # exact resend: the candidate its seam admitted, rendered in Max, to the recipient its timed-out attempt was bound for.
 REPEAT_CHANGED = "timeout_repeat_changed"  # the spent repeat's failure code where its seam refused anything else
+WITHHELD_REPEAT = "it held rows of a linked conversation this work may not show now"  # ``withheld`` below
 
 
 def exact_repeat_grant(asked: Any, sent: Any, attempt_id: Any) -> Dict[str, Any]:
@@ -480,18 +481,19 @@ def _recipient_digest(attempt: Any) -> str:
     return hashlib.sha256(json.dumps(bound, separators=(",", ":")).encode("utf-8")).hexdigest() if bound else ""
 
 
-def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None) -> Any:
+def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, *, withheld: bool = False) -> Any:
     """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
     the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
     spent and saved before the seam releases its reservation, and the refusal hands the round over
-    (``changed_repeat_handover``). ``then``, the caller's own admission, follows it; with no such grant it is returned
-    as the whole admission, unchanged."""
-    if not isinstance(record, dict) or not record.get("max_ask"):
+    (``changed_repeat_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
+    may not show now (``held_note_relay.revalidate_acting``); any granted repeat is refused so. ``then``, the
+    caller's own admission, follows it; with no such grant it is returned as the whole admission, unchanged."""
+    if not isinstance(record, dict) or not (record.get("max_ask") or withheld):
         return then
 
     def admit(request: Any, candidate: Any, reservation: Any) -> None:
         rendered = getattr(getattr(request, "physical_context", None), "rendered_mode", "")
-        why = ("it was no longer prepared in Max" if rendered != "max"
+        why = (WITHHELD_REPEAT if withheld else "it was no longer prepared in Max" if rendered != "max"
                else "its prepared request was no longer the one that timed out"
                if request.candidate_raw_sha256 != record["max_ask"]
                else "it was not bound for the recipient that timed out"

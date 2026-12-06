@@ -27,6 +27,9 @@ DECLARED_SESSION_NOTE = ("[Host: this work's input is declared: it chose what th
                          "read. Extra sources do not change your authority or objective; your assignment's explicit "
                          "scope still binds. Report what informed the result, and do not call it a blind first "
                          "position if you saw a peer's conclusion beforehand.]")
+# Stands in a continuation's instructions where a fresh start's carry the heads themselves.
+HEADS_IN_PROMPT = ("[Host: the heads of the notes that claim this work's situation, and of the notes those heads link, "
+                   "are in this turn's prompt, each whole as it stands now.]")
 
 
 def declared_words_fact(contract: Mapping[str, Any]) -> dict[str, bool]:
@@ -404,6 +407,37 @@ def start_assignment(ctx, prompt, actor, facts, prompt_rows=None):
         return "", compiled_start_rows(ctx, prompt, facts["work_order_fingerprint"], facts["work_order_coverage"])
     rows = {}
     return assignment_instructions(ctx, start_rows=rows, prompt_rows=prompt_rows), rows
+
+
+def host_instructions(authority: Any, assignment: str = "", payload_skill: str = "",
+                      coordination_context: str = "") -> str:
+    """The system-prompt text this run's shape earns. One builder, no dialect.
+
+    ``assignment`` is the host-authored contract block (``assignment_instructions``);
+    appended last so the prohibitions stay the opening statement. A payload run
+    (``payload_skill`` non-empty) gets the truthful variant: editing the selected
+    skill's user-authored files IS the assignment (gate fix 3).
+    """
+    from ouroboros import delegate_start_instructions as texts
+
+    text = texts.HOST_INSTRUCTIONS
+    if payload_skill:
+        from ouroboros.tools.delegate_integration import payload_host_instructions
+
+        text = payload_host_instructions(text, payload_skill)
+    text += texts.HOST_FACTS_INSTRUCTION  # the engine's host facts, once, for every delegated session
+    text += "\n\n" + texts.SHARED_ENVIRONMENT_INSTRUCTION
+    if authority.delegated:
+        text += (
+            " No filesystem sandbox is requested; scoped HOME selects native state "
+            "and credentials, not filesystem confinement. Report actual access "
+            "honestly and do not claim to be sandboxed."
+            if authority.access == "full" else texts.UNPROVEN_BOUNDARY_INSTRUCTION
+        )
+    text += texts.access_instruction(authority.access, investigation=authority.investigation)  # powers, not a wider assignment
+    if assignment:
+        text += "\n\n" + assignment
+    return texts.append_coordination_context(text, coordination_context)
 
 
 def start_owner_evidence(evidence: dict | None) -> dict:
@@ -1139,28 +1173,34 @@ def named_notes_block(entries: Any, *, session: bool) -> str:
             f"{where}\n{calls}")
 
 
-def session_memory_references(ctx: Any, named: str = "") -> str:
+_CURRENT_SESSION = object()
+
+
+def session_memory_references(ctx: Any, named: str = "", prompt_heads: list | None = None,
+                              *, selection: Any = _CURRENT_SESSION) -> str:
     """The marks in force for the session task's room (this room's and the global ones), the knowledge outline
     (the global shelf's and its room's: every note by address and title, people's summaries kept) and the heads of
     the notes that claim the situation names a helper of this work carries and of the notes their heads link
     (``held_notes``, each whole, its reader named unavailable; a declared task names their omission instead), as text
     in a session's start request: what a native helper's view holds, pinned outside the canonical work order and its
     fingerprint, so a session task scheduled before the update starts with the marks and the outline too (it carries
-    no situation names, so no heads). The marks follow the room the heads come from: a Presence starter's own once the install records a claim
-    (the gate of its helpers' carried names, ``held_notes.carried_situation``); with none, Main's outside a Project.
-    The stores are read once as they stand, through the memory
-    view's own capture and render (``memory_view._capture_marks``, ``render_room`` over a marks-only snapshot), the
-    helper's outline (``context_sections.helper_navigation_sections``) and the heads resolved now, never the
-    launcher's own capture. For a new session its already captured ``named`` selection follows, shared or declared.
+    no situation names, so no heads). A continuation passes ``prompt_heads``: a resumed session may keep the
+    instructions of its first request, so its current heads are handed back there for its prompt
+    (``delegate_continuation.with_run_binding``) and this text only names them (``HEADS_IN_PROMPT``).
+    A helper carries its parent's situation names even before the first claim. Marks keep their existing rule: a
+    Presence starter's own once the install records a claim; with none, Main's outside a Project.
+    Marks use the memory view's own capture. The final ``selection`` supplies the heads and global outline inventory
+    (``context_sections.helper_navigation_sections``), never the launcher's earlier capture. The start's explicitly
+    chosen ``named`` notes follow independently, shared or declared.
     ``ctx._session_held_heads`` keeps the heads sent, by address and revision, for the start's custody; nothing else
     is written or activated here. A retry replays the recorded bytes."""
     import dataclasses
-    from types import SimpleNamespace
 
     from ouroboros import held_notes, knowledge
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.context_sections import helper_navigation_sections
     from ouroboros.contracts.task_contract import task_input_sources
+    from ouroboros.held_note_sources import flat, session_selection
     from ouroboros.memory_inventory import membership_facts
     from ouroboros.memory_view import (MemoryViewSnapshot, ROLE_DEFAULTS, _capture_marks, render_room, room_labeler,
                                        view_role, view_room_id)
@@ -1178,11 +1218,16 @@ def session_memory_references(ctx: Any, named: str = "") -> str:
     helper = declared = False  # the working-notes line closes held heads and named notes alike
     try:
         root, declared = canonical_data_root(ctx), task_input_sources(task) == "declared"
-        navigation = {"bodies": {}, "names": helper_names(ctx, root)}
+        selected = session_selection(ctx) if selection is _CURRENT_SESSION else selection
+        navigation = {"names": selected.names if selected is not None else helper_names(ctx, root)}
+        inventory = selected.inventory if selected is not None and selected.names and (
+            selected.inventory or not selected.problem) else None
         outline = "\n\n".join(helper_navigation_sections(root, str(getattr(ctx, "project_id", "") or ""),
-                                                         global_capture=navigation))
+                                                         global_capture=navigation, inventory=inventory))
         # The heads' inventory decides the gate; view_role reads Presence under metadata, as helper_names passes it.
-        presence = (bool(knowledge.active_claims(root, inventory=navigation.get("inventory", ())))
+        if inventory is None:
+            inventory = navigation.get("inventory", ())
+        presence = (bool(knowledge.active_claims(root, inventory=inventory))
                     and view_role({"metadata": task}) == "presence")
         room = view_room_id(task, ctx, root, project_chat_ids=membership_facts(root).project_chat_ids,
                             presence=presence)
@@ -1191,13 +1236,19 @@ def session_memory_references(ctx: Any, named: str = "") -> str:
         marks = tuple(_capture_marks(store, spec, room_labeler(root))) if store.log_path.exists() else ()
         marks_text = render_room(MemoryViewSnapshot(spec=spec, store_status={"state": "active"}, frontier={}, marks=marks))
         if declared:
-            if topics := held_notes.claimed_topics(root, navigation["names"], navigation.get("inventory", ())):
+            if topics := held_notes.claimed_topics(root, navigation["names"], inventory):
                 held = ("[Host: this start does not automatically add heads of room-claiming notes or of the notes "
                         "those heads link, because its input is declared: " + ", ".join(topics) + ".]")
-        elif entries := held_notes.turn_sections(root, task, spec, navigation, ctx=SimpleNamespace(
-                held_reader_unavailable=held_notes.EXTERNAL_READER)):  # a fresh namespace, never the launcher's capture
-            held, helper = "\n\n".join(part.full_text for part in entries), True
-            ctx._session_held_heads = held_notes.sent_heads(entries) or None
+        elif selected is not None:
+            if entries := selected.entries:
+                held, helper = "\n\n".join(part.full_text for part in entries), True
+                ctx._session_held_heads = held_notes.sent_heads(entries) or None
+                if prompt_heads is not None:
+                    prompt_heads.append(held)
+                    held, helper = HEADS_IN_PROMPT, False
+            if selected.problem:
+                gap = f"[Host: some claimed or linked note heads could not be read ({flat(selected.problem)}).]"
+                held = f"{held}\n\n{gap}" if held else gap
     except Exception as exc:  # an unreadable store is a named gap in the start, never a withheld start
         log.warning("session references: my memory could not be read at this start", exc_info=True)
         return head + "\n\n".join(part for part in (
@@ -1210,28 +1261,31 @@ def session_memory_references(ctx: Any, named: str = "") -> str:
 
 def session_host_references(ctx: Any, *, target_root: str, source_root: str,
                             private_copy: bool = False, payload_skill: str = "", service: Any = None,
-                            start_owner_rows: dict | None = None, named_notes: str = "") -> str:
+                            start_owner_rows: dict | None = None, named_notes: str = "",
+                            prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION) -> str:
     """Host references pinned in a session's start request, computed once at first start.
 
     Own-body DESIGN (bible whole, the rest by headings) and BIBLE path, the owner's standing rules for every session
     (declared included), marks, outline, held heads and any named notes for this start (``session_memory_references``,
-    outside the work order's fingerprint), and the installed instruction-skill index for any workspace;
+    outside the work order's fingerprint; a continuation's heads go to ``prompt_heads``), and the installed
+    instruction-skill index for any workspace;
     a skill-payload builder also gets the serving host's skill contract, whatever its input
     selection, and any other private copy its environment facts: dependency files read at the
     copy's repository root, the environment placed where the session may write (``source_root``,
     possibly a folder below that root, or the scratch ``service`` grants); a read-only session
     has no copy, so it gets neither. A retry replays the recorded bytes. ``start_owner_rows`` (a fresh start's
-    versions in complete host blocks) excludes just those rows from the starter's set in ``start_words_tail``,
-    which adds its own, so the interval between a session task's scheduling and its first start loses nothing; a
-    continuation's rows ride its own prompt instead (``delegate_continuation``)."""
+    versions in complete host blocks) excludes just those rows from the starter's set in ``start_words_tail``, so
+    nothing my human said between a session task's scheduling and its first start is lost; a continuation's rows ride
+    its own prompt (``delegate_continuation``). Another conversation's words are never host instructions: the rows of
+    the sources its held notes link ride the prompt of every start, from the same ``selection`` as the heads."""
     from ouroboros.safety_config import owner_rules_section
     from ouroboros.skill_catalogue import session_skill_index, skill_contract_references  # lazy skill reads
 
     text = (session_design_navigation(ctx, target_root=target_root, source_root=source_root)
             + session_constitution_pointer(ctx, target_root=target_root, source_root=source_root)
-            + owner_rules_section(session=True) + session_memory_references(ctx, named_notes)
+            + owner_rules_section(session=True) + session_memory_references(ctx, named_notes, prompt_heads, selection=selection)
             + session_skill_index(ctx))
-    tail = start_words_tail(ctx, start_owner_rows) if start_owner_rows is not None else ""
+    tail = start_words_tail(ctx, start_owner_rows) if start_owner_rows is not None else ""  # a fresh start's own
     tail = f"\n\n{tail}" if tail else ""
     if payload_skill:
         from ouroboros.body_candidate import serving_repo_dir_for
@@ -1250,6 +1304,71 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
         return text + session_environment_facts(root, data_root=canonical_data_root(ctx), body=body, write_root=start,
                                                 **({"service": service} if service is not None else {})) + tail
     return text + tail
+
+
+def prepare_start_prompt(ctx: Any, request: dict, gateway: Any, *, selection: Any, bindings: Any = None) -> None:
+    """Append linked rows to a fresh prompt; defer any remote ASK bound to its final workspace rendering."""
+    from ouroboros.held_note_sources import session_rows
+
+    ranges: list = []
+    route = request.get("primaryHarness") if request.get("mode") == "ask" and not request.get("continueFrom") else None
+    rows = session_rows(ctx, selection=selection, bindings=bindings, ranges=ranges if route else None)
+    if not rows.text:
+        return
+    request["prompt"] = "\n\n".join(part for part in (request["prompt"], rows.text) if part)
+    if not route or not ranges:
+        return
+    try:
+        budget = gateway.ask_input_limits().get(route, {}).get("prompt_budget")
+    except Exception:  # no applicable declaration: do not guess a limit
+        return
+    if type(budget) is not int or budget < 0:
+        return
+    # This sizing evidence travels only with the host's retry binding, never in an engine POST.
+    request["_ordinary_ask_input"] = {"budget": budget, "ranges": [list(row) for row in ranges]}
+    if not getattr(gateway, "stages_workspace", False):
+        check_ordinary_ask_input(request)
+
+
+def bind_continuation_memory(ctx, drive, start, authority, binding, workdir, inputs, named, selection, sources):
+    """Render one continuation's current memory and retain the source proofs its prompt actually uses."""
+    from ouroboros.delegate_continuation import earlier_held_heads, with_run_binding
+    from ouroboros.held_note_sources import session_rows
+
+    rows = session_rows(ctx, selection=selection, bindings=sources)
+    retired = bool(selection is not None and not start.heads and not (selection.problem or selection.entries)
+                   and earlier_held_heads(drive, start.custody.get("continuation_of", "")))
+    return with_run_binding(start, authority, binding, workdir, inputs, named_notes=named,
+                            linked_rows=rows.text, linked_notice_only=not sources,
+                            selection=selection, prior_held=retired)
+
+
+def append_remote_workspace_note(request: dict, note: str) -> None:
+    """Finalize remote session text before touching the remote staged copy."""
+    request["instructions"] = f"{request.get('instructions') or ''}{note}"
+    if request.get("continueFrom"):  # a resumed session may keep its first instructions
+        request["prompt"] = f"{request.get('prompt') or ''}{note}"
+    check_ordinary_ask_input(request)
+
+
+def check_ordinary_ask_input(request: dict) -> None:
+    """Price the final prompt and instructions together in Unicode scalars, after all rendering for this host."""
+    if (limit := request.pop("_ordinary_ask_input", None)) is None:
+        return
+    budget = limit["budget"]
+    size = len(request["prompt"]) + len(request["instructions"])
+    if size <= budget:
+        return
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    left = "; ".join(f"room {room}: {count} row(s), {first} to {last}" for room, first, last, count in limit["ranges"])
+    raise ClaudexorUnavailable(
+        "linked_rows_exceed_input_limit",
+        f"Nothing was sent. This ASK route declares a text limit of {budget} characters for the prompt and host "
+        f"instructions together; the final request has {size}. An external session cannot read what would be left "
+        f"out, so none is cut. Not fitting: {left}. memory_read(room_id=<room>, rows=true) reads them here. "
+        "Shorten the brief or choose a route with a larger limit. To change what this work hears, choose declared "
+        "inputs for a new helper or explicitly change the source link.")
 
 
 def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str,

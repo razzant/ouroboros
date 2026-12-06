@@ -51,7 +51,7 @@ _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", 
 # Saved and restored across a resume: exposure gating compaction, ``mark_anchors``, Max wish, forms, breakage told.
 _CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
                              "_max_wish", "_view_forms", "_historical_author_inputs", "_pending_owner_dialogue",
-                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told")
+                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told", "_held_note_relay")
 log = logging.getLogger(__name__)
 
 

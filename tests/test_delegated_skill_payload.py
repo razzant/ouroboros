@@ -984,7 +984,8 @@ def test_payload_instructions_variant_is_payload_only(tmp_path, monkeypatch, acc
     """Gate fix 3: ordinary runs keep the blanket ban byte-identically; only a
     payload run gets the narrowed ban plus the explicit permission block."""
     from ouroboros.subagents import delegated_run_shape
-    from ouroboros.tools.delegate import _HOST_INSTRUCTIONS, _host_instructions
+    from ouroboros.delegate_start_instructions import HOST_INSTRUCTIONS
+    from ouroboros.tools.delegate import _host_instructions
 
     ordinary = _host_instructions(delegated_run_shape(False))
     ban = ("do not touch the host's runtime controls, or modify its memory or skills; unless your assignment "
@@ -998,7 +999,7 @@ def test_payload_instructions_variant_is_payload_only(tmp_path, monkeypatch, acc
     assert ("do not touch the host's runtime controls, or modify its memory; unless your assignment "
             "restricts reads, you may read the memory files your session references name") in payload
     assert "PAYLOAD ASSIGNMENT" in payload and "'alpha'" in payload
-    assert ban in _HOST_INSTRUCTIONS  # source intact
+    assert ban in HOST_INSTRUCTIONS  # source intact
 
 
 def test_idempotent_already_applied_branch_runs_the_finalizer(tmp_path, monkeypatch):

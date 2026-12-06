@@ -319,8 +319,8 @@ def generation_cursor(root: Any, meta: Dict[str, Any]) -> Tuple[int, bool]:
 
 def _addressed(root: Any, entries: Iterable[ds.Row], keep: Optional[Callable[[ds.Row], bool]] = None,
                ) -> Iterator[Tuple[Dict[str, Any], Dict[str, Any], int]]:
-    """``(address, row, pos)`` of each row ``_paged`` keeps."""
-    for entry, legacy, pos in _paged(root, entries, keep):
+    """``(address, row, pos)`` of each row ``paged_rows`` keeps."""
+    for entry, legacy, pos in paged_rows(root, entries, keep):
         yield address_at(entry.row, entry.seq, legacy), entry.row, pos
 
 
@@ -330,8 +330,8 @@ def addressed_rows(root: Any, entries: Iterable[ds.Row]) -> Iterator[Tuple[Dict[
     return _addressed(root, entries)
 
 
-def _paged(root: Any, entries: Iterable[ds.Row], keep: Optional[Callable[[ds.Row], bool]] = None,
-           ) -> Iterator[Tuple[ds.Row, Optional[Tuple[str, int]], int]]:
+def paged_rows(root: Any, entries: Iterable[ds.Row], keep: Optional[Callable[[ds.Row], bool]] = None,
+               ) -> Iterator[Tuple[ds.Row, Optional[Tuple[str, int]], int]]:
     """Each row ``keep`` takes (every one without it), outside A2A, with its legacy hint and stream
     position, looked up a page at a time: the ordinals and the legacy hints of a page's rows in one read
     each, never one per row (every room's open rows come through here, and Main's view reads them each
@@ -384,7 +384,7 @@ def iter_rows(root: Any, *, from_addr: Any = None, lower: int = 0,
 def iter_stream(root: Any, *, lower: int, upper: int) -> Iterator[Tuple[ds.Row, Optional[Tuple[str, int]], int]]:
     """``iter_rows`` keeping each row's stored coordinate: ``(entry, legacy hint, pos)`` for ``address_at``."""
     ds.require_imported(root, "chat", lower=lower, upper=upper)
-    return _paged(root, ds.iter_rows(root, "chat", lower=lower, upper=upper))
+    return paged_rows(root, ds.iter_rows(root, "chat", lower=lower, upper=upper))
 
 
 _REACH = ("WITH RECURSIVE reach(id) AS (SELECT value FROM json_each(?) UNION "

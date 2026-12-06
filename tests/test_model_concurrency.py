@@ -697,6 +697,90 @@ def test_a_count_waiting_in_line_polls_the_dispatch_controls_and_gives_its_place
         assert not _records(isolated_queue, "ticket")
 
 
+def _behind_a_holder(isolated_queue, route, local, work):
+    """``work`` runs in its own thread behind a holder of the route's one slot, which leaves once that thread stands
+    in line; ``(what work returned, what it raised)``."""
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = work()
+        except BaseException as exc:  # surfaced to the test
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run)
+    with mc.model_call_slot(str(route.get("usage_model") or ""), local, route=route):
+        thread.start()
+        _until(lambda: _records(isolated_queue, "ticket"))
+    thread.join(10)
+    assert not thread.is_alive() and not _records(isolated_queue, "ticket")
+    return outcome.get("value"), outcome.get("error")
+
+
+def test_a_send_that_waited_rereads_then_is_admitted_again_and_a_refusal_sends_nothing(monkeypatch, isolated_queue,
+                                                                                       no_controls):
+    """After a wait that actually waited, an adapter's own re-read (Ollama's ``after_wait``) keeps its place and its
+    caller's queue-wait admission of the prepared request follows it; a refusal sends nothing. A free slot runs
+    neither."""
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+
+    monkeypatch.setenv(KEY, "1")
+    order, sends = [], []
+
+    def admission():
+        order.append("admission")
+        raise LinkedRowsWithheld("withheld")
+
+    send = mc.limit_physical_send(ROUTE, lambda: sends.append(True), after_wait=lambda: order.append("reread"))
+
+    def admitted_send():
+        with with_queue_wait_admission(admission):
+            return send()
+
+    _value, error = _behind_a_holder(isolated_queue, ROUTE, False, admitted_send)
+    assert isinstance(error, LinkedRowsWithheld) and order == ["reread", "admission"] and sends == []
+    admitted_send()
+    assert order == ["reread", "admission"] and sends == [True]
+
+
+def test_a_count_that_waited_is_admitted_then_meets_the_controls_before_its_connection(monkeypatch, isolated_queue):
+    """The built-in server's count (``measurement_slot``, waiting) opens a connection with no check of its own
+    (``local_model.measure_prepared_input``): after its wait the caller's admission runs, then the Pause, Stop and
+    deadline that read may have outlasted, before the count is let through. A count that never waited asks nothing."""
+    from ouroboros import llm_attempt
+    from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.delenv(KEY)
+    atomic_write_json(isolated_queue / "settings.json", {})
+    asked, opened, refuse = [], [], []
+
+    def admission():
+        asked.append(True)
+        if refuse:
+            raise LinkedRowsWithheld("withheld")
+
+    def controls():
+        if asked and not refuse:  # the owner paused the work while its admission read
+            raise llm_attempt._PhysicalSendNotStarted("owner_pause")
+
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", controls)
+
+    def count():
+        with with_queue_wait_admission(admission), mc.measurement_slot(BUILTIN, wait=True):
+            opened.append(True)
+
+    _value, error = _behind_a_holder(isolated_queue, BUILTIN, True, count)
+    assert error.control_reason == "owner_pause" and asked == [True] and opened == []
+    refuse.append(True)
+    _value, error = _behind_a_holder(isolated_queue, BUILTIN, True, count)
+    assert isinstance(error, LinkedRowsWithheld) and asked == [True, True] and opened == []
+    asked.clear(), refuse.clear()
+    count()  # a free slot: the count goes asking nothing
+    assert asked == [] and opened == [True]
+    assert not _records(isolated_queue, "slot")
+
+
 @pytest.mark.parametrize("saved,marked,read", [(3, False, ""), ("3", False, ""), (3, True, 3), (5, False, 5), (0, False, 0)])
 def test_a_saved_shipped_three_reads_blank_once_and_the_next_save_ends_it(tmp_path, monkeypatch, saved, marked, read):
     """The settings seam's side of 6A: the view carries the format marker, a read stays a read, the first whole save

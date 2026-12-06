@@ -6,6 +6,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { createChatHistoryPager } from '../modules/chat_history.js';
 import { messageRow } from '../modules/message_actions.js';
+import { holdsHistory } from '../modules/chat_history_replay.js';
 import { createCatchUp, roomSocket } from '../modules/room_retire.js';
 import { createCallCards } from '../../skills/live_conversation/ui/call_card.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -1108,4 +1109,104 @@ test('late HTTP after arrival adopts canonical historyId on live-born captions w
     liveSpoken.querySelector('.chat-message-copy').click();
     await quiet();
     assert.deepEqual(copied, ['Final at twelve', 'Spoken at twelve']);
+});
+
+test('a later version of call words takes its first row\'s bubble and place, holds its history row, and an earlier version never rolls it back', async (t) => {
+    const callTask = 'call-v1';
+    const first = `row:2@${ts(3)}#aaaa00000001`, firstPresence = `row:2@${ts(4)}#bbbb00000001`;
+    const at = (n, address, extra) => ({ chat_id: 2, ts: ts(n), history_id: `chat:${n}`,
+        history_position: { source: 'chat', offset: n }, row_address: address, ...extra });
+    const spoken = (text, n, address, extra = {}) => at(n, address, { role: 'assistant', source: 'live_call',
+        system_type: 'model_narration', narration: true, markdown: true, task_id: callTask, text, content: text,
+        spoken: { call_id: 'v1', item_id: 'i1', played_ms: 400, status: 'generated' }, ...extra });
+    const presence = (text, n, address, extra = {}) => at(n, address, { role: 'assistant', source: 'presence:test-meeting',
+        client_message_id: 'meeting-1:spoken:p1', markdown: true, text, content: text, ...extra });
+    const r = makeReconnectRoom(t, { initialRows: [
+        at(1, `row:2@${ts(1)}#111111111111`, { role: 'assistant', text: 'ordinary unchanged', content: 'ordinary unchanged' }),
+        at(2, `row:2@${ts(2)}#222222222222`, { role: 'system', system_type: 'call_open', source: 'live_call',
+            client_message_id: 'call:v1:open', task_id: callTask, text: 'Call started.', content: 'Call started.' }),
+        spoken('first words', 3, first),
+        presence('presence first', 4, firstPresence),
+        at(5, `row:2@${ts(5)}#cccc00000001`, { role: 'user', text: 'next owner words', content: 'next owner words',
+            client_message_id: 'web-5', ingress_accepted: true, ingress_dispatched: true }),
+    ] });
+    const { copied } = installCaptionTestEnv(t, r.messages);
+    await until(() => r.shown().includes('chat:5'));
+    await quiet();
+    const byHistory = (id) => r.messages.children.filter((n) => n.dataset?.historyId === id);
+    const [spokenBubble] = byHistory('chat:3'), [presenceBubble] = byHistory('chat:4');
+    assert.ok(spokenBubble && presenceBubble);
+
+    // The corrections arrive past the owner's next words, each a row of its own naming the first.
+    r.disconnect();
+    r.rows.push(
+        spoken('corrected words', 6, `row:2@${ts(6)}#aaaa00000002`, { version_of: { address: first, version: 2 } }),
+        presence('presence delivered', 7, `row:2@${ts(7)}#bbbb00000002`,
+            { client_message_id: 'meeting-1:spoken:p1:v2', version_of: { address: firstPresence, version: 2 } }),
+    );
+    r.reconnect();
+    await until(() => r.reads.length === 2);
+    await quiet();
+
+    const order = () => r.messages.children.filter((n) => n.classList?.contains('chat-bubble')).map((n) => n.dataset.historyId);
+    assert.deepEqual(byHistory('chat:3'), [spokenBubble]);
+    assert.deepEqual(byHistory('chat:4'), [presenceBubble]);
+    assert.deepEqual([...byHistory('chat:6'), ...byHistory('chat:7')], [], 'a version mounts no bubble of its own');
+    assert.ok(order().indexOf('chat:4') < order().indexOf('chat:5'), 'the bubbles keep their first rows\' place');
+    for (const [bubble, words, address, own, version] of [
+        [spokenBubble, 'corrected words', first, 'chat:3', 'chat:6'],
+        [presenceBubble, 'presence delivered', firstPresence, 'chat:4', 'chat:7']]) {
+        assert.equal(bubble.querySelector(':scope > .message').textContent, words);
+        assert.equal(bubble.dataset.versionOf, address);
+        assert.equal(bubble.dataset.captionVersion, '2');
+        assert.ok(holdsHistory(bubble, own) && holdsHistory(bubble, version), 'its own row and its version read here');
+    }
+    assert.equal(spokenBubble.dataset.rowAddress, `row:2@${ts(6)}#aaaa00000002`);
+    spokenBubble.querySelector('.chat-message-copy').click();
+    await quiet();
+    assert.deepEqual(copied, ['corrected words']);
+
+    // The first words again, live or in a fresh newest read beside their version, never take the bubble back.
+    r.rawWs.emit('chat', { chat_id: 2, role: 'assistant', source: 'live_call', system_type: 'model_narration', narration: true,
+        markdown: true, spoken: { call_id: 'v1', item_id: 'i1' }, task_id: callTask, content: 'first words', ts: ts(3),
+        row_address: first });
+    await quiet();
+    r.setAfterCursor(false);
+    r.disconnect();
+    r.reconnect();
+    await until(() => r.reads.length === 3);
+    await quiet();
+    assert.deepEqual(byHistory('chat:3'), [spokenBubble]);
+    assert.deepEqual(byHistory('chat:4'), [presenceBubble]);
+    assert.equal(spokenBubble.querySelector(':scope > .message').textContent, 'corrected words');
+    assert.equal(presenceBubble.querySelector(':scope > .message').textContent, 'presence delivered');
+    assert.ok(holdsHistory(spokenBubble, 'chat:6') && holdsHistory(presenceBubble, 'chat:7'));
+});
+
+test('a later owner transcription corrects the saved voice bubble without another owner bubble', async (t) => {
+    const first = `row:2@${ts(1)}#aaaa00000001`;
+    const row = (text, n, address, extra = {}) => ({
+        chat_id: 2, role: 'user', source: 'live_call', task_id: 'call-asr', text, content: text,
+        ts: ts(n), history_id: `chat:${n}`, history_position: { source: 'chat', offset: n },
+        client_message_id: 'call:asr:item', row_address: address, ...extra,
+    });
+    const original = row('Original recognition', 1, first);
+    const corrected = row('Revised recognition', 2, `row:2@${ts(2)}#aaaa00000002`, {
+        client_message_id: 'call:asr:item:v2', version_of: { address: first, version: 2 },
+    });
+    const r = makeReconnectRoom(t, { initialRows: [original] });
+    installCaptionTestEnv(t, r.messages);
+    await until(() => r.shown().includes('chat:1'));
+    await quiet();
+    const voices = () => r.messages.children.filter(n => n.classList?.contains('chat-bubble') && n.classList.contains('user'));
+    const [bubble] = voices();
+    assert.ok(bubble);
+    r.disconnect();
+    r.rows.push(corrected);
+    r.reconnect();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    assert.deepEqual(voices(), [bubble]);
+    assert.equal(bubble.querySelector(':scope > .message').textContent, corrected.text);
+    assert.ok(holdsHistory(bubble, 'chat:1') && holdsHistory(bubble, 'chat:2'));
 });

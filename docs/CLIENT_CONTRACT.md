@@ -374,7 +374,8 @@ and control-schema names as `call_socket` (`gateway/call_contracts.py`);
 `{type:"hello", protocol:1, role:"owner", mic, speaker, rate, video?}`.
 Directions may narrow its admitted rights. `mute`, `played`, `context`,
 `participant` and `bye` are controls, never tool or owner-control authority.
-Playback acknowledgements name the item and actual played milliseconds.
+Playback acknowledgements name the item, its played milliseconds and, optionally, its exact `played_samples`;
+audio belongs to the item the latest partial `ouroboros` caption named, renamed before another item's audio.
 `max_control_bytes` bounds peer messages, in UTF-8.
 The server sends `state`, `activity`, `turn`, `caption`, `flush` and `video`.
 `video` (`status: reduced|paused|ok`, `kind: screen|camera|""`) says what a slow
@@ -393,7 +394,11 @@ socket also publishes `conversation_finished` with `chat_id`, `call_id`,
 The host executes native model tool calls through ordinary policy, checkpoints
 and effect custody; final captions enter canonical history with provenance and
 playback status (`spoken: {call_id, item_id, played_ms, status}`, with
-`status: played|generated|interrupted` retained on replay).
+`status: played|generated|interrupted` retained on replay); a correction or later
+playback proof is a new row whose `version_of: {address, version}` names the first,
+shown in that row's bubble and place. Exact readers can still open the original
+row. A later owner transcription corrects the caption without accepting new
+owner input; a meeting transcription keeps its recorded participant.
 New typed owner messages reach the same actor. Ordinary Stop,
 End, device loss or owner disable end the call. Automatic skill replacement
 waits while a call is live; unload cancels without joining teardown. Interrupted generated speech is not labelled heard.

@@ -70,13 +70,14 @@ def build_knowledge_sections(
     global_capture: Optional[dict] = None,
     held_capture: Optional[dict] = None,
 ) -> List[str]:
+    from ouroboros import held_notes
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
 
     pid = str(project_id or "").strip()
     global_address = resolve_knowledge_address(env.drive_path("memory").parent, OVERVIEW_TOPIC, "global")
     captured = held_capture or {}
-    companions = captured.get("companions", {})
-    if saved := companions.get("shared_understanding"):
+    held_notes.pin_publication(global_address, global_capture)  # before the overview's read too
+    if saved := captured.get("companions", {}).get("shared_understanding"):
         section, overview = HostSection(**saved), None
     else:
         section, overview = _shared_understanding(global_address)
@@ -114,11 +115,14 @@ def build_knowledge_sections(
     return sections
 
 
-def _navigation_views(address, overview, *, whole: bool, global_capture: Optional[dict], held_rows=None):
+def _navigation_views(address, overview, *, whole: bool, global_capture: Optional[dict], held_rows=None, rows=None):
+    from ouroboros import held_notes
     from ouroboros.knowledge import inventory_knowledge, knowledge_index_views
 
-    if global_capture is None or address.scope != "global":
-        return knowledge_index_views(address, overview=overview, whole=whole)
+    if global_capture is None or address.scope != "global" or rows is not None:  # ``rows``: the global shelf's, read
+        return knowledge_index_views(address, overview=overview, whole=whole,
+                                     inventory=rows if address.scope == "global" else None)
+    held_notes.pin_publication(address, global_capture)
     rows = inventory_knowledge(address, navigation=True, known_note=overview, bodies=global_capture.get("bodies"),
                                body_claims=global_capture.get("names", ()))
     if held_rows:
@@ -171,10 +175,11 @@ def knowledge_navigation_sections(root: Any, project_id: str = "", *, overview: 
 
 
 @timed_section("knowledge_outline")
-def helper_navigation_sections(root: Any, project_id: str = "", *, global_capture: Optional[dict] = None) -> List[str]:
+def helper_navigation_sections(root: Any, project_id: str = "", *, global_capture: Optional[dict] = None,
+                               inventory: Optional[tuple] = None) -> List[str]:
     """A helper's knowledge at its start: the global shelf's outline and its room's (every active note by address and
     title, people's summaries kept: ``knowledge.render_knowledge_outline``), each under its own heading; the whole
-    index arrives with its first accepted delegation (``delegation_knowledge_index``)."""
+    index arrives with its first accepted delegation (``delegation_knowledge_index``); ``inventory`` spares a rescan."""
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
 
     pid = str(project_id or "").strip()
@@ -185,7 +190,7 @@ def helper_navigation_sections(root: Any, project_id: str = "", *, global_captur
     for section_id, header, address in shelves:
         reader = f"knowledge_list(scope={address.scope!r})"
         try:
-            outline = _navigation_views(address, None, whole=False, global_capture=global_capture)[1]
+            outline = _navigation_views(address, None, whole=False, global_capture=global_capture, rows=inventory)[1]
         except (OSError, UnicodeDecodeError) as exc:
             outline = f"Knowledge navigation unavailable: {type(exc).__name__}; {reader}."
         sections.append(HostSection(section_id, f"{header}\n\n{outline}", reader=reader))
