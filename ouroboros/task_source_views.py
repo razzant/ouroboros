@@ -9,6 +9,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from datetime import datetime
@@ -63,18 +64,34 @@ def _packed_checkpoint_names(root: pathlib.Path, task_id: str) -> Dict[str, str]
     return packs.packed_handle_packs(root, task_id, include_container=False) or {}
 
 
+def _translate_container_error(exc: BaseException, label: str) -> BaseException:
+    from ouroboros import store
+    from ouroboros.evidence_packs import EvidenceCorrupt, EvidenceUnavailable, _damaged
+
+    if isinstance(exc, (EvidenceCorrupt, EvidenceUnavailable)):
+        return exc
+    if isinstance(exc, sqlite3.Error):
+        if store.busy(exc):
+            return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
+        if _damaged(exc):
+            return EvidenceCorrupt(f"evidence_corrupt: container damaged ({label}): {exc}")
+        return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
+    return EvidenceCorrupt(f"evidence_corrupt: container handle {label}: {exc}")
+
+
 def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Dict[str, Any]]:
-    info = tss.get_source_info(root, task_id, rel_path)
+    try:
+        info = tss.get_source_info(root, task_id, rel_path)
+    except (sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, rel_path) from exc
     return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False} if info else None
 
 
 def container_handle_bytes(root: Any, task_id: str, rel_path: str) -> Optional[bytes]:
-    from ouroboros.evidence_packs import EvidenceCorrupt
-
     try:
         return tss.get_source_bytes(root, task_id, rel_path)
-    except ValueError as exc:
-        raise EvidenceCorrupt(f"evidence_corrupt: container handle {rel_path}: {exc}") from exc
+    except (sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, rel_path) from exc
 
 
 def container_member_bytes(root: Any, task_id: str, member: Dict[str, Any]) -> bytes:
@@ -83,8 +100,8 @@ def container_member_bytes(root: Any, task_id: str, member: Dict[str, Any]) -> b
 
     try:
         raw = tss.get_source_bytes(root, task_id, member["path"], container_path=member["source"])
-    except ValueError as exc:
-        raise EvidenceCorrupt(f"evidence_corrupt: container member {member['path']}: {exc}") from exc
+    except (sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, member["path"]) from exc
     if raw is None:
         raise EvidenceCorrupt(f"evidence_corrupt: container member missing: {member['path']}")
     return raw
@@ -110,18 +127,33 @@ def container_loose_checkpoints(
 
 
 def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows."""
+    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending unlink."""
     from ouroboros.saved_state_retirement import worked_copy
 
-    return bool(container_loose_checkpoints(root, task_id, worked_copy, False, set()))
+    if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
+        return True
+    db_path = tss.container_path_for_task(root, task_id)
+    if not db_path.is_file():
+        return False
+    try:
+        with contextlib.closing(tss._connect(db_path, create=False, readonly=True)) as conn:
+            if conn is None:
+                return False
+            pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
+            return bool(pend and pend[0] == "1")
+    except (OSError, sqlite3.Error, ValueError):
+        return True
 
 
 def has_packable_container(task_dir: Any) -> bool:
-    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows."""
-    parsed = _artifact_path_parts(pathlib.Path(task_dir))
-    if parsed is None:
-        return tss.has_source_container(task_dir)
-    return container_has_packable_rows(parsed[0], parsed[1])
+    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows or is unreadable."""
+    try:
+        parsed = _artifact_path_parts(pathlib.Path(task_dir))
+        if parsed is None:
+            return tss.has_source_container(task_dir)
+        return container_has_packable_rows(parsed[0], parsed[1])
+    except (OSError, sqlite3.Error, ValueError):
+        return True
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
@@ -156,8 +188,8 @@ def store_checkpoint_if_absent(
         )
 
 
-def virtual_entries_at(directory: pathlib.Path) -> List[Tuple[str, bool]]:
-    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and ``.xz`` packs at ``directory``."""
+def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
+    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``."""
     parsed = _artifact_path_parts(directory)
     if not parsed:
         return []
@@ -175,15 +207,166 @@ def virtual_entries_at(directory: pathlib.Path) -> List[Tuple[str, bool]]:
     with contextlib.suppress(OSError, sqlite3.Error, ValueError):
         for row in tss.list_sources(root, task_id, include_retired=False):
             _add_rel(row["path"])
-    with contextlib.suppress(OSError, ValueError):
-        for name in _packed_checkpoint_names(root, task_id):
-            _add_rel(f"source_handles/context_checkpoints/{name}")
+    if include_packs:
+        with contextlib.suppress(OSError, ValueError):
+            for name in _packed_checkpoint_names(root, task_id):
+                _add_rel(f"source_handles/context_checkpoints/{name}")
     return sorted(entries.items(), key=lambda item: item[0])
+
+
+def tree_virtual_dir_entries(folder: pathlib.Path) -> Dict[str, str]:
+    """Per-task container virtual entries at ``folder`` keyed by name -> ``'dir'|'file'`` (never scans ``.xz``)."""
+    return {name: ("dir" if is_dir else "file") for name, is_dir in virtual_entries_at(folder, include_packs=False)}
+
+
+def merge_virtual_tree_entries(folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int) -> bool:
+    for vn, vk in tree_virtual_dir_entries(folder).items():
+        vp = folder / vn
+        if vp not in kinds:
+            if scanned + len(batch) >= max_scan:
+                return True
+            batch.append(vp)
+            kinds[vp] = vk
+    return False
+
+
+def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], raw: bytes) -> bool:
+    """Confirm whether a concurrent publisher already persisted exact bytes for ``ref`` on ``parent``."""
+    from ouroboros import artifacts
+
+    try:
+        return bool(artifacts.read_actor_source_bytes(parent, task_id, ref, retained=False) == raw)
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
+def _unquote_patch_path(token: str, prefix: str) -> str:
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        inner = token[1:-1]
+        out = bytearray()
+        i = 0
+        esc = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in esc:
+                    out.append(esc[nxt]); i += 2; continue
+                if nxt in "01234567" and i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                    out.append(int(inner[i + 1 : i + 4], 8)); i += 4; continue
+            out.extend(ch.encode("utf-8", "surrogateescape")); i += 1
+        token = os.fsdecode(bytes(out))
+    return token[len(prefix):] if token.startswith(prefix) else token
+
+
+def _git_quote(rel: str) -> bytes:
+    raw = os.fsencode(rel)
+    if not any(b in (9, 10, 13, 34, 92) or b < 32 or b >= 127 for b in raw):
+        return raw
+    tbl = {7: b"\\a", 8: b"\\b", 9: b"\\t", 10: b"\\n", 11: b"\\v", 12: b"\\f", 13: b"\\r", 34: b'\\"', 92: b"\\\\"}
+    return b'"' + b"".join(tbl.get(b, bytes((b,)) if 32 <= b < 127 else f"\\{b:03o}".encode("ascii")) for b in raw) + b'"'
+
+
+def parse_patch_index_entries(patch_bytes: bytes) -> Dict[str, Tuple[str, str]]:
+    """Read-only parser mapping path -> ``(mode, new_oid_prefix)`` from a unified Git patch."""
+    out: Dict[str, Tuple[str, str]] = {}
+    chunks = re.split(rb"(?:^|\n)diff --git ", patch_bytes)
+    for chunk in chunks[1:]:
+        head = chunk.split(b"\n@@", 1)[0].split(b"\nGIT binary patch", 1)[0]
+        rel, mode, new_oid = "", "", ""
+        for raw_line in head.splitlines():
+            line = raw_line.decode("utf-8", "surrogateescape")
+            if line.startswith("new file mode "):
+                mode = line.split()[-1]
+            elif line.startswith("deleted file mode "):
+                mode, new_oid = line.split()[-1], "deleted"
+            elif line.startswith("index ") and ".." in line:
+                parts = line[6:].split()
+                rhs = parts[0].split("..", 1)[1]
+                if new_oid != "deleted":
+                    new_oid = "deleted" if rhs and set(rhs) == {"0"} else rhs
+                if len(parts) > 1 and not mode:
+                    mode = parts[1]
+            elif line.startswith(("+++ b/", '+++ "b/')) and not rel:
+                rel = _unquote_patch_path(line[4:], "b/")
+            elif line.startswith(("--- a/", '--- "a/')) and new_oid == "deleted":
+                rel = _unquote_patch_path(line[4:], "a/")
+        if not rel:
+            first = head.splitlines()[0].decode("utf-8", "surrogateescape") if head.splitlines() else ""
+            if " b/" in first:
+                rel = first.rsplit(" b/", 1)[1]
+        if rel:
+            out[rel] = (mode, new_oid)
+    return out
+
+
+def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, patch: pathlib.Path) -> List[str]:
+    """Verify ``remaining`` against ``patch`` and ``base`` with ZERO temp dirs and ZERO Git indexes."""
+    from ouroboros import subagent_worktrees as sw
+
+    entries = parse_patch_index_entries(patch.read_bytes())
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    base_oids: Dict[str, Tuple[str, str]] = {}
+    if base:
+        tree_raw = sw._git_env(path, "ls-tree", "-z", base, "--", *remaining, env=env, check=False).stdout
+        for item in tree_raw.split(b"\0"):
+            if b"\t" in item:
+                meta, r = item.split(b"\t", 1)
+                parts = meta.decode("ascii", "replace").split()
+                if len(parts) >= 3:
+                    base_oids[os.fsdecode(r)] = (parts[0], parts[2])
+    regular, live_oids, unsaved = [], {}, []
+    for rel in remaining:
+        try:
+            st = (path / rel).lstat()
+        except FileNotFoundError:
+            exp = entries.get(rel)
+            if not (exp and exp[1] == "deleted"):
+                unsaved.append(rel)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            oid = sw._git_env(path, "hash-object", "--no-filters", "--stdin", env=env,
+                             input_bytes=os.fsencode(os.readlink(path / rel))).stdout.decode().strip()
+            live_oids[rel] = ("120000", oid)
+        elif stat.S_ISREG(st.st_mode):
+            regular.append(rel)
+            live_oids[rel] = ("100755" if st.st_mode & stat.S_IXUSR else "100644", "")
+        else:
+            unsaved.append(rel)
+    if regular:
+        hashed = sw._git_env(path, "hash-object", "--no-filters", "--stdin-paths", env=env,
+                             input_bytes=b"".join(_git_quote(rel) + b"\n" for rel in regular)).stdout.decode().split()
+        if len(hashed) != len(regular):
+            return list(remaining)
+        for rel, oid in zip(regular, hashed):
+            live_oids[rel] = (live_oids[rel][0], oid)
+    for rel, (l_mode, l_oid) in live_oids.items():
+        if rel in entries:
+            e_mode, e_oid = entries[rel]
+            if not e_oid or e_oid == "deleted" or not l_oid.startswith(e_oid) or (e_mode and e_mode != l_mode):
+                unsaved.append(rel)
+        elif base_oids.get(rel) != (l_mode, l_oid):
+            unsaved.append(rel)
+    return unsaved
 
 
 def virtual_handle_names_at(directory: pathlib.Path) -> List[str]:
     """Combined sorted virtual entry names at ``directory`` (compat helper)."""
     return [name for name, _is_dir in virtual_entries_at(directory)]
+
+
+def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest: str, target: pathlib.Path) -> Optional[pathlib.Path]:
+    """Verify a virtual retained checkpoint handle without materializing it to disk."""
+    from ouroboros import evidence_packs as packs
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    info = packs.handle_info(root, owner, relative)
+    if info is None:
+        return None
+    ref = {"kind": "task_source", "root": "artifact_store", "path": relative,
+           "size": int(info["size"]), "sha256": digest}
+    read_actor_source_bytes(root, owner, ref, retained=True)
+    return target
 
 
 def read_virtual_handle_bytes(target: pathlib.Path) -> Optional[bytes]:
@@ -197,7 +380,10 @@ def read_virtual_handle_bytes(target: pathlib.Path) -> Optional[bytes]:
     if not rest:
         return None
     rel = pathlib.PurePosixPath(*rest).as_posix()
-    raw = tss.get_source_bytes(root, task_id, rel)
+    try:
+        raw = tss.get_source_bytes(root, task_id, rel)
+    except (sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, rel) from exc
     if raw is not None:
         return raw
     if len(rest) == 3 and rest[:2] == packs.CHECKPOINTS_REL.parts:
@@ -206,47 +392,88 @@ def read_virtual_handle_bytes(target: pathlib.Path) -> Optional[bytes]:
     return None
 
 
+def _fstat_key(st: Any) -> Tuple[int, int]:
+    return (int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
+
+
+def _has_hot_journal(directory: Any, name: str) -> bool:
+    try:
+        directory.identity(name)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _wal_identity_or_none(directory: Any, name: str) -> Any:
+    try:
+        return directory.identity(name)
+    except FileNotFoundError:
+        return None
+
+
 def confined_container_handle(
     anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False,
 ) -> Any:
-    """Read/inspect ``rel_path`` in ``sources.sqlite`` via ``confined_files`` without opening symlinked dirs/DBs."""
+    """Read/inspect ``rel_path`` in ``sources.sqlite`` via ``confined_files`` without dropping POSIX locks or copying torn WAL."""
     from ouroboros.confined_files import confined_directory
-    from ouroboros.evidence_packs import EvidenceCorrupt
+    from ouroboros.evidence_packs import EvidenceUnavailable
 
     try:
         rel_parts = pathlib.Path(root).relative_to(anchor).parts
     except ValueError as exc:
         raise PermissionError(f"root escapes anchor: {root}") from exc
     dir_parts = (*rel_parts, "task_results", "artifacts", task_id)
+    journal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal"
+    wal_name = f"{tss.SOURCE_CONTAINER_NAME}-wal"
     try:
         with confined_directory(anchor, dir_parts) as directory:
-            handle, _ = directory.open(tss.SOURCE_CONTAINER_NAME)
-            wal_handle = None
-            try:
-                wal_handle, _ = directory.open(f"{tss.SOURCE_CONTAINER_NAME}-wal")
-            except FileNotFoundError:
-                pass
-            try:
-                with tempfile.TemporaryDirectory(prefix="ob_csrc_") as tmp_dir:
-                    snap_db = pathlib.Path(tmp_dir) / tss.SOURCE_CONTAINER_NAME
-                    with open(snap_db, "wb") as dst:
-                        shutil.copyfileobj(handle, dst, 1 << 20)
-                    if wal_handle is not None:
-                        with open(pathlib.Path(tmp_dir) / f"{tss.SOURCE_CONTAINER_NAME}-wal", "wb") as wdst:
-                            shutil.copyfileobj(wal_handle, wdst, 1 << 20)
-                    if info_only:
-                        info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                        return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False} if info else None
-                    try:
-                        return tss.get_source_bytes(None, task_id, rel_path, container_path=snap_db)
-                    except ValueError as exc:
-                        raise EvidenceCorrupt(f"evidence_corrupt: container handle {rel_path}: {exc}") from exc
-            finally:
-                with contextlib.suppress(OSError):
-                    handle.close()
-                if wal_handle is not None:
+            for attempt in range(6):
+                if _has_hot_journal(directory, journal_name):
+                    if attempt == 5:
+                        raise EvidenceUnavailable(f"evidence_unavailable: container journal active: {rel_path}", reason="busy")
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
+                wal_handle, wal_before = None, None
+                try:
+                    wal_handle, wal_before = directory.open_for_read(wal_name)
+                except FileNotFoundError:
+                    pass
+                try:
+                    with tempfile.TemporaryDirectory(prefix="ob_csrc_") as tmp_dir:
+                        snap_db = pathlib.Path(tmp_dir) / tss.SOURCE_CONTAINER_NAME
+                        with open(snap_db, "wb") as dst:
+                            shutil.copyfileobj(handle, dst, 1 << 20)
+                        if wal_handle is not None:
+                            with open(pathlib.Path(tmp_dir) / wal_name, "wb") as wdst:
+                                shutil.copyfileobj(wal_handle, wdst, 1 << 20)
+                        st_after = os.fstat(handle.fileno())
+                        wal_after = os.fstat(wal_handle.fileno()) if wal_handle is not None else None
+                        db_same = directory.identity(tss.SOURCE_CONTAINER_NAME) == directory.identity(held=handle)
+                        wal_live = _wal_identity_or_none(directory, wal_name)
+                        wal_same = (
+                            (wal_before is None and wal_live is None)
+                            or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
+                                and _fstat_key(wal_before) == _fstat_key(wal_after))
+                        )
+                        if _has_hot_journal(directory, journal_name) or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
+                            if attempt == 5:
+                                raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
+                            time.sleep(0.01 * (attempt + 1))
+                            continue
+                        try:
+                            if info_only:
+                                info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
+                                return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False} if info else None
+                            return tss.get_source_bytes(None, task_id, rel_path, container_path=snap_db)
+                        except (sqlite3.Error, ValueError) as exc:
+                            raise _translate_container_error(exc, rel_path) from exc
+                finally:
                     with contextlib.suppress(OSError):
-                        wal_handle.close()
+                        handle.close()
+                    if wal_handle is not None:
+                        with contextlib.suppress(OSError):
+                            wal_handle.close()
     except FileNotFoundError:
         return None
 
@@ -372,41 +599,60 @@ def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
     return bytes(buf[:size])
 
 
-def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, error_cls: Any = None) -> int:
-    """Merge all active rows from child drive's ``sources.sqlite`` into ``canonical`` with readback check."""
+def child_container_stamp(drive: pathlib.Path, task_id: str) -> Any:
+    """Immutable snapshot of active rows in ``drive``'s ``sources.sqlite`` (``None`` when absent)."""
+    child_db = tss.container_path_for_task(drive, task_id)
+    if not child_db.exists():
+        return None
+    if child_db.is_symlink() or not child_db.is_file():
+        raise ValueError(f"unsafe child source container: {child_db}")
+    with tss._container_lock(child_db, create_parent=False):
+        rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
+    return tuple((row["path"], row["sha256"], int(row["size"])) for row in rows)
+
+
+def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, error_cls: Any = None,
+                          stamp_out: Optional[List[Any]] = None) -> int:
+    """Merge all active rows from child drive's ``sources.sqlite`` into ``canonical`` under child container lock."""
     try:
-        return _merge_child_container_inner(canonical, drive, task_id)
+        return _merge_child_container_inner(canonical, drive, task_id, stamp_out=stamp_out)
     except Exception as exc:
         if error_cls is not None:
             raise error_cls(exc) from exc
         raise
 
 
-def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, task_id: str) -> int:
+def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *,
+                                 stamp_out: Optional[List[Any]] = None) -> int:
     child_db = tss.container_path_for_task(drive, task_id)
     if not child_db.exists():
+        if stamp_out is not None:
+            stamp_out[:] = [None]
         return 0
     if child_db.is_symlink() or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
-    tss.seal_container(child_db, strict=True)
-    rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
-    if not rows:
-        return 0
-    merged, amp_totals = 0, {}
-    for row in rows:
-        rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
-        if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
-            continue
-        res = tss._put_with_chunks(
-            canonical, task_id, rel,
-            lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
-            digest=sha, size=size, category=cat, source_id=row["source_id"], record_amp=False, verify_existing=True,
-        )
-        if not tss.verify_source_sha256(canonical, task_id, rel, sha, size):
-            raise ValueError(f"canonical container readback verification failed: {rel}")
-        logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
-        amp_totals[cat] = (logical + size, stored + int(res["stored_delta"]), cnt + 1)
-        merged += 1
+    with tss._container_lock(child_db, create_parent=False):
+        tss._seal_container_unlocked(child_db, strict=True)
+        rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
+        if stamp_out is not None:
+            stamp_out[:] = [tuple((row["path"], row["sha256"], int(row["size"])) for row in rows)]
+        if not rows:
+            return 0
+        merged, amp_totals = 0, {}
+        for row in rows:
+            rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
+            if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
+                continue
+            res = tss._put_with_chunks(
+                canonical, task_id, rel,
+                lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
+                digest=sha, size=size, category=cat, source_id=row["source_id"], record_amp=False, verify_existing=True,
+            )
+            if not tss.verify_source_sha256(canonical, task_id, rel, sha, size):
+                raise ValueError(f"canonical container readback verification failed: {rel}")
+            logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
+            amp_totals[cat] = (logical + size, stored + int(res["stored_delta"]), cnt + 1)
+            merged += 1
     for cat, (logical, stored, cnt) in amp_totals.items():
         with contextlib.suppress(OSError, ValueError):
             tss.record_write_amp(canonical, logical_bytes=logical, stored_bytes=stored, category=cat, writes=cnt)

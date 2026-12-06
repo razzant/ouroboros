@@ -87,11 +87,11 @@ def _runtime_data_read_block(ctx: ToolContext, target: pathlib.Path, *, listing:
 
 
 def _direct_resource_binding(ctx: ToolContext, supplied: Any, *, root: str, operation: str, path: str,
-                             bucket: str = "", skill_name: str = "") -> ResolvedResourceBinding:
+                             bucket: str = "", skill_name: str = "", allow_virtual: bool = False) -> ResolvedResourceBinding:
     if supplied is not None:
         return supplied
-    return build_resolved_resource_binding(ctx, root=root, operation=operation,  # type: ignore[arg-type]
-                                           path=path or ".", bucket=bucket, skill_name=skill_name)
+    return build_resolved_resource_binding(ctx, root=root, operation=operation, path=path or ".",  # type: ignore[arg-type]
+                                           bucket=bucket, skill_name=skill_name, allow_virtual=allow_virtual)
 
 
 def _render_line_slice(path: str, content: str, max_lines: int = 2000, start_line: int = 1,
@@ -448,48 +448,49 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     def shown(entry: pathlib.Path) -> str:  # an external user_files workspace has no home-relative form
         return entry.relative_to(base).as_posix() if entry.is_relative_to(base) else str(entry)
 
+    from ouroboros.task_source_views import merge_virtual_tree_entries, tree_virtual_dir_entries
+
     if not user_files and not work_domain.settle(target).is_relative_to(work_domain.settle(base)):
         raise _ListingFailure(f"Path escapes root: {shown(target)}")
-    if not work_domain.is_dir(target):
+    if not work_domain.is_dir(target) and not (not work and tree_virtual_dir_entries(target)):
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {shown(target)}")
     hidden_by_policy = _runtime_data_read_check(ctx, listing=True, root=binding.root)
-    gaps: Dict[str, List[str]] = {kind: [] for kind in _TREE_GAP_HINTS}
-    entries: List[str] = []
-    scanned, hidden, stop, cut, queue, folder = 0, 0, "", False, deque([(target, 1)]), target
+    gaps, entries, (scanned, hidden, stop, cut, queue, folder) = {kind: [] for kind in _TREE_GAP_HINTS}, [], (0, 0, "", False, deque([(target, 1)]), target)
     while queue and not stop:
         if scanned >= max_scan:
-            stop = "scan_cap"  # the queued directories stay unopened
+            stop = "scan_cap"
             break
         folder, level = queue.popleft()
-        # Recheck queued paths after earlier iterations; directory snapshots are not atomic.
         if folder != target and not work and (folder.is_symlink() or not folder.resolve().is_relative_to(target.resolve())):
-            gaps["symlink_not_followed"].append(shown(folder))
-            continue
-        batch: List[pathlib.Path] = []
-        kinds: Dict[pathlib.Path, str] = {}
+            gaps["symlink_not_followed"].append(shown(folder)); continue
+        batch, kinds = [], {}
         try:
             with (contextlib.nullcontext(work_domain.entries(folder)) if work else os.scandir(folder)) as stream:
                 for item in stream:
                     if scanned + len(batch) >= max_scan:
-                        cut = True  # the one look-ahead entry: the directory goes on; it is not examined
-                        break
-                    batch.append(folder / item[0] if work else pathlib.Path(item.path))
-                    kinds[batch[-1]] = item[1] if work else ""
+                        cut = True; break
+                    p = folder / item[0] if work else pathlib.Path(item.path)
+                    batch.append(p); kinds[p] = item[1] if work else ""
+        except FileNotFoundError:
+            if not work:
+                cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
+            if not batch:
+                if folder == target: raise
+                continue
         except OSError as exc:
-            if folder == target:
-                raise  # the requested directory itself: the first-class LIST_FILES_ERROR
-            gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
-            continue
+            if folder == target: raise
+            gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})"); continue
+        else:
+            if not work and not cut: cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan)
         checkpoint = _checkpoint_path(folder)
         if checkpoint and len(checkpoint[2]) == 2:
             gaps["packed_index_not_scanned"].append(shown(folder))
         scanned += len(batch)
         for child in sorted(batch):
             if hidden_by_policy(child) or (user_files and user_files_path_block_reason(ctx, child, operation="list")):
-                hidden += 1
-                continue
+                hidden += 1; continue
             rel, link = shown(child), (kinds[child] == "link") if work else child.is_symlink()
-            is_dir = not link and ((kinds[child] == "dir") if work else child.is_dir())
+            is_dir = not link and (kinds.get(child) == "dir" if work or kinds.get(child) in ("dir", "file") else child.is_dir())
             gap = ("symlink_not_followed" if link else "" if not is_dir else "depth_limit" if level >= depth
                    else "generated_not_descended" if binding.root in {"active_workspace", "system_repo", "skill_payload"} and child.name in SKIP_DIRS
                    else "protected_not_descended" if block_reason_for_path(ctx, child, "static_introspection", binding) else "")
@@ -500,8 +501,7 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
             if (include and is_dir) or not matches_include(child.name, include):
                 continue
             if len(entries) >= max_entries:
-                stop = "entry_cap"
-                break
+                stop = "entry_cap"; break
             entries.append(rel + ("/" if is_dir else ""))
         stop = stop or ("scan_cap" if cut else "")
     rows: List[Dict[str, Any]] = [{"kind": stop, "detail": (
@@ -511,10 +511,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     rows += [{"kind": kind, "count": len(names), "paths": names[:_TREE_GAP_NAMES], "paths_omitted": max(0, len(names) - _TREE_GAP_NAMES), "detail": _TREE_GAP_HINTS[kind]}
              for kind, names in gaps.items() if names]
     rows += [{"kind": "policy_hidden", "count": hidden, "detail": "entries the list policy omits"}] if hidden else []
-    complete = not rows
     return json.dumps({"path": f"{binding.root}:{shown(target)}", "depth": depth, **({"include": include} if include else {}),
-                       "scanned": scanned, "max_scan": max_scan, "complete": complete, "order": _TREE_ORDER,
-                       "entries": entries, "gaps": rows}, ensure_ascii=False, indent=2)
+                       "scanned": scanned, "max_scan": max_scan, "complete": not rows, "order": _TREE_ORDER, "entries": entries, "gaps": rows}, ensure_ascii=False, indent=2)
 
 
 _MEMORY_AT_DRIVE_MEMORY = frozenset({
@@ -749,8 +747,8 @@ def _access_or_block(ctx: ToolContext, root: str, operation: str) -> tuple[str, 
 
 
 def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", skill_name: str = "",
-                   resolved_binding: Any = None,
-                   prospective_copy: Optional[pathlib.Path] = None) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
+                   resolved_binding: Any = None, prospective_copy: Optional[pathlib.Path] = None,
+                   allow_virtual: bool = False) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
     """Unpublished admission. For a measured copy about to be handed off, require its exact address
     instead of hashing a copy not yet published; the actual read still verifies the copy's identity.
     Shared profile, binding, Presence, runtime-data, protected-path and custody checks for file reads.
@@ -761,7 +759,8 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     normalized, refusal = _access_refusal(ctx, root, "read")
     try:
         binding = None if refusal else _direct_resource_binding(
-            ctx, resolved_binding, root=normalized, operation="read", path=path, bucket=bucket, skill_name=skill_name)
+            ctx, resolved_binding, root=normalized, operation="read", path=path, bucket=bucket,
+            skill_name=skill_name, allow_virtual=allow_virtual)
     except UserFilesPathBlockedError as exc:
         refusal = ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}")
     except Exception as exc:
@@ -887,7 +886,7 @@ def _read_file(
 
         root = _root_containing_absolute_path(ctx, "read_file", path) or "active_workspace"
     normalized, binding, refusal = read_admission(ctx, root, path, bucket=bucket, skill_name=skill_name,
-                                                  resolved_binding=_resolved_binding)
+                                                  resolved_binding=_resolved_binding, allow_virtual=True)
     if refusal is not None:
         return _publish_tool_result(ctx, refusal) if isinstance(refusal, ToolResult) else refusal
     target = binding.target_path

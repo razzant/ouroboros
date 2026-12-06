@@ -516,19 +516,25 @@ PUBLICATION_LOCK_SEC = 30.0
 
 
 def adopt_child_drive(
-    parent_drive_root: pathlib.Path, child_drive: pathlib.Path, task_id: str, *, task: Optional[Dict[str, Any]] = None,
+    parent_drive_root: pathlib.Path, child_drive: pathlib.Path, task_id: str, *,
+    task: Optional[Dict[str, Any]] = None, stop: Any = None, timeout_sec: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Copy a child-drive task result back to ``parent_drive_root`` under the task's custody lock."""
     from ouroboros.observability import child_ref_promotion_scope
     from ouroboros.task_custody import CustodyBusy, task_custody_lock
 
     with child_ref_promotion_scope():
+        if stop is not None and stop():
+            raise CustodyBusy(f"adoption of {task_id} stopped")
         canonical_existing = load_task_result(parent_drive_root, task_id) or {}
         if cancellation_blocks_child_result(canonical_existing):
             return canonical_existing
-        with task_custody_lock(parent_drive_root, task_id, timeout_sec=PUBLICATION_LOCK_SEC) as locked:
+        wait = PUBLICATION_LOCK_SEC if timeout_sec is None else max(0.05, min(PUBLICATION_LOCK_SEC, float(timeout_sec)))
+        with task_custody_lock(parent_drive_root, task_id, timeout_sec=wait) as locked:
             if not locked:
                 raise CustodyBusy(f"custody lock of {task_id} is held by another publisher")
+            if stop is not None and stop():
+                raise CustodyBusy(f"adoption of {task_id} stopped")
             canonical_existing = load_task_result(parent_drive_root, task_id) or {}
             if cancellation_blocks_child_result(canonical_existing):
                 return canonical_existing

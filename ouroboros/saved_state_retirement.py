@@ -203,7 +203,7 @@ def holds_worked_copy(folder: pathlib.Path) -> bool:
             return True
     try:
         return bool(tss.container_worked_copies(folder, worked_copy, set()))
-    except OSError:
+    except (OSError, sqlite3.Error, ValueError):
         return True
 
 
@@ -473,11 +473,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
             "retired_at": _iso(time.time()), "window_days": days, "call_records": sources,
             **({"packed": packed} if packed else {}), "rebuild": rebuild})
         recorded.add(key)
-    if getattr(info, "is_container", False):
-        from ouroboros import task_source_store as tss
+    from ouroboros import task_source_store as tss
 
-        tss.retire_source(root, task_id, info.rel_path, reason=status, note=rebuild, container_path=info.container_path)
-    path.unlink(missing_ok=getattr(info, "is_container", False))
+    if getattr(info, "is_container", False) or (path.parent.name == "context_checkpoints" and (path.parents[2] / tss.SOURCE_CONTAINER_NAME).is_file()):
+        rel_p = info.rel_path if getattr(info, "is_container", False) else f"source_handles/{path.parent.name}/{path.name}"
+        c_p = getattr(info, "container_path", None)
+        tss.retire_source(root, task_id, rel_p, reason=status, note=rebuild, container_path=c_p)
+    path.unlink(missing_ok=True)
 
 
 def _seed(root: pathlib.Path, body) -> None:
@@ -764,7 +766,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
             except FileNotFoundError:
                 names.discard(path.name)
                 continue
-            except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+            except (OSError, sqlite3.Error, ValueError):  # a Windows sharing violation, a refused unlink: the next pass tries again
                 report["errors"] += 1
                 hold("removal_failed", 1)
                 continue

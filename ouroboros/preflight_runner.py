@@ -1104,6 +1104,14 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
     return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
 
 
+def _open_preflight_root(evidence) -> pathlib.Path:
+    temp_root = gate_root(evidence=evidence)
+    from ouroboros.workspace_residual import stamp_preflight_owner
+
+    stamp_preflight_owner(temp_root.parent)
+    return temp_root
+
+
 def _run_hermetic_pytest(
     repo_dir: pathlib.Path | str,
     *,
@@ -1144,11 +1152,8 @@ def _run_hermetic_pytest(
     if max_output <= 0:
         if evidence is not None:
             evidence["block_cause"] = "invalid_output_budget"
-        return (
-            f"⚠️ PRE_PUSH_TEST_ERROR: max_output must be positive (got {max_output}); "
-            "refusing to run the preflight with an output budget that cannot render a "
-            "failure, because an unrenderable diagnosis reads as success"
-        )
+        return (f"⚠️ PRE_PUSH_TEST_ERROR: max_output must be positive (got {max_output}); "
+                "refusing to run the preflight with an output budget that cannot render a failure, because an unrenderable diagnosis reads as success")
     repo = pathlib.Path(repo_dir).resolve()
     if not (repo / ".git").exists():
         return None
@@ -1162,9 +1167,7 @@ def _run_hermetic_pytest(
         if evidence is not None:
             evidence["block_cause"] = "source_index"
         return source_index_error
-    temp_root = gate_root(evidence=evidence)
-    from ouroboros.workspace_residual import stamp_preflight_owner
-    stamp_preflight_owner(temp_root.parent)
+    temp_root = _open_preflight_root(evidence)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
@@ -1178,17 +1181,14 @@ def _run_hermetic_pytest(
             try:
                 (temp_root / _PRECOMMIT_READING_MARKER).touch()
             except OSError:
-                pass  # This request is diagnostic; its loss cannot decide the gate.
+                pass  # diagnostic; its loss cannot decide the gate.
         if (durations := _durations_target(ctx)) is not None:  # every session of this gate keeps it current
             (temp_root / DURATIONS_POINTER).write_text(str(durations), encoding="utf-8")
-        # One reservation under the ledger's lock: the admission and this run's row, which stays leased in the
-        # host ledger until the run ends, whatever the verdict. A wait for critical memory pressure comes first:
-        # its dated readings on the gate's stderr, the owner's words on the progress line; Stop ends it, no verdict.
+        # One reservation under the ledger's lock: the admission and this run's row stay leased until completion.
         progress = getattr(ctx, "emit_progress_fn", None) or (lambda _text: None)
         try:
-            admitted, lease = reserve("hermetic gate", say=lambda text: print(
-                f"PREFLIGHT_MEMORY_WAIT {text}", file=sys.stderr, flush=True),
-                tell=lambda text: progress(f"Tests preflight {text}"), stop=turn_control_reader(ctx))
+            admitted, lease = reserve("hermetic gate", say=lambda text: print(f"PREFLIGHT_MEMORY_WAIT {text}", file=sys.stderr, flush=True),
+                                      tell=lambda text: progress(f"Tests preflight {text}"), stop=turn_control_reader(ctx))
         except WaitStopped as stopped:
             evidence["block_cause"] = "admission_stopped"
             return f"⚠️ PRE_PUSH_TEST_ERROR: {stopped}; no tests ran"

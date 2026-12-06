@@ -751,7 +751,7 @@ def capture_seat_evidence(data_root: Any, task_id: str, operation_id: str, *, ho
 
 
 def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bool = False,
-                    unsent: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                    unsent: Optional[Mapping[str, Any]] = None, release: bool = True) -> Dict[str, Any]:
     """``capture_seat_evidence`` for a caller that already holds the seat lock."""
     home = seat_dir(data_root, task_id, operation_id)
     area, evidence = unindexed(home, "area"), home / "evidence"
@@ -850,7 +850,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
             _force_rmtree(evidence)  # copies keep read-only modes, which Windows refuses to unlink
         return {"status": "capture_failed", "area": str(area), "error": f"{type(exc).__name__}: {exc}"}
-    return summary if keep or errors else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
+    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
 
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:

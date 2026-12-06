@@ -483,11 +483,32 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     assert (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").read_bytes() == b'{"ok":true}'
 
     # Simulated switch_or_reset container materialization error returns UnappliedSwitch cleanly.
-    res_err = store_switch.switch_or_reset(
-        canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
-        reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
-    )
-    assert res_err[0] in (True, False)
+    res_err = None
+    orig_mat = tsv.materialize_containers_for_older_body
+    orig_needs = store_switch.switch_needs
+    orig_wake = store_switch.lacks_wake_chain_reader
+    orig_bind = store_switch.lacks_bindings_reader
+    orig_src = store_switch.lacks_source_container_reader
+    try:
+        def _boom(*_a, **_k):
+            raise OSError("disk full")
+
+        tsv.materialize_containers_for_older_body = _boom
+        store_switch.switch_needs = lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False}
+        store_switch.lacks_wake_chain_reader = lambda *_a: False
+        store_switch.lacks_bindings_reader = lambda *_a: False
+        store_switch.lacks_source_container_reader = lambda *_a: True
+        res_err = store_switch.switch_or_reset(
+            canonical, repo, target_sha=_git(repo, "rev-parse", "HEAD").strip(), target_ref="HEAD",
+            reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
+        )
+    finally:
+        tsv.materialize_containers_for_older_body = orig_mat
+        store_switch.switch_needs = orig_needs
+        store_switch.lacks_wake_chain_reader = orig_wake
+        store_switch.lacks_bindings_reader = orig_bind
+        store_switch.lacks_source_container_reader = orig_src
+    assert res_err[0] is False and "disk full" in res_err[1]
 
 
 def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tmp_path):
@@ -509,3 +530,105 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
     recorded = {(vpath.name, info.st_size, info.st_mtime_ns)}
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
                 when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=recorded, packed=[])
+
+
+def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_path, monkeypatch):
+    import inspect
+    import tempfile
+    from ouroboros import headless, review_checking_prune as rcp, store, task_custody, task_source_views as tsv
+
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    data.mkdir()
+
+    # 1. Literal POSIX backslash filename `.cache\notes.txt` is NOT a cache.
+    assert wr.is_rebuildable_cache_path(repo, r".cache\notes.txt") is False
+
+    # 2. Detached HEAD at base with branch commit preserves keep_branch=True.
+    h = sw.provision_worktree(repo_dir=repo, task_id="t-kb", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-kb", {"id": "t-kb", "task_id": "t-kb", "status": "completed"})
+    p = Path(h.path)
+    (p / "branch_work.txt").write_text("commit on branch\n", encoding="utf-8")
+    _git(p, "add", "branch_work.txt")
+    _git(p, "commit", "-m", "branch work")
+    base_sha = sw._record_at(h.path, data)["base_sha"]
+    _git(p, "checkout", "--detach", base_sha)
+    v_kb = wr.plain_copy_verdict(sw._record_at(h.path, data), data, prepare=False)
+    assert v_kb["remove"] is True and v_kb["keep_branch"] is True
+
+    # 3. discard_offer writes zero temp dirs when copy has workspace.patch + ignored file.
+    _git(p, "checkout", "subagent/t-kb")
+    (p / ".gitignore").write_text("*.ign\n", encoding="utf-8")
+    _git(p, "add", ".gitignore")
+    _git(p, "commit", "-m", "ignore")
+    (p / "keep.ign").write_bytes(b"keep")
+    art = artifacts.task_artifacts_dir(data, "t-kb")
+    (art / "workspace.patch").write_text("", encoding="utf-8")
+    p_info = artifacts.stream_artifact_file(art / "workspace.patch")
+    (art / "workspace_patch.json").write_text(json.dumps({
+        "status": "ready_with_changes", "workspace_root": str(p), "base_head": base_sha, "current_head": base_sha,
+        "patch_name": "workspace.patch", "patch_size": p_info["size"], "sha256": p_info["sha256"],
+    }), encoding="utf-8")
+    tmp_calls = []
+    real_tmp = tempfile.TemporaryDirectory
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", lambda *a, **k: (tmp_calls.append(1), real_tmp(*a, **k))[1])
+    offer = wr.discard_offer(sw._record_at(h.path, data), data, lambda _t: False, wtroot)
+    monkeypatch.undo()
+    assert not offer["refusal"] and not tmp_calls
+
+    # 4. finalize_body_candidate_capture refuses newly arrived untracked file after unique_work.
+    (p / "late.txt").write_text("arrived late\n", encoding="utf-8")
+    assert wr.finalize_body_candidate_capture(data, {"path": str(p), "task_id": "t-kb", "candidate_id": "c1"},
+                                             {"caches": []}, {"tip": _git(p, "rev-parse", "HEAD").strip(), "tracked": [], "loose": [], "excluded": []}) is False
+
+    # 5. Retire loose duplicate worked copy ALSO retires sources.sqlite row.
+    ref_dup = artifacts.store_actor_source_bytes(data, "t-dup", category="context_checkpoints", source_id=f"owner-wait-{'c' * 32}",
+                                                 data=b'{"dup":1}', extension="json")
+    art_dup = artifacts.task_artifacts_dir(data, "t-dup")
+    loose_dup = art_dup / ref_dup["path"]
+    loose_dup.parent.mkdir(parents=True, exist_ok=True)
+    loose_dup.write_bytes(b'{"dup":1}')
+    lst = loose_dup.lstat()
+    ssr._retire(data, loose_dup, "owner-wait", lst, task_id="t-dup", status="completed",
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+    assert not loose_dup.exists() and tss.get_source_bytes(data, "t-dup", ref_dup["path"]) is None
+
+    # 6. try_adopt_unadopted_drive returns "deferred" on StoreBusy or stop.
+    monkeypatch.setattr(headless, "adopt_child_drive", lambda *_a, **_k: (_ for _ in ()).throw(store.StoreBusy("busy")))
+    assert wr.try_adopt_unadopted_drive(data, data / "d", "t-kb") == "deferred"
+    monkeypatch.undo()
+    assert wr.try_adopt_unadopted_drive(data, data / "d", "t-kb", stop=lambda: True) == "deferred"
+
+    # 7. Task custody _recheck_occupant detects late child container writes under real settle_child_drive.
+    drive_c = data / "task_drives" / "t-cust"
+    tss.put_source(drive_c, "t-cust", "workspace_residual/m.json", b"{}", category="workspace_residual", source_id="m1")
+    seed_result(data, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok", "drive_root": str(drive_c)})
+    seed_result(drive_c, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok"})
+    real_merge = tsv.merge_child_container
+
+    def _merge_then_dirty(canon, drv, tid_arg, *, error_cls=None, stamp_out=None):
+        cnt = real_merge(canon, drv, tid_arg, error_cls=error_cls, stamp_out=stamp_out)
+        if tid_arg == "t-cust":
+            tss.put_source(drv, tid_arg, "workspace_residual/late.json", b'{"late":1}', category="workspace_residual", source_id="m2")
+        return cnt
+
+    monkeypatch.setattr(tsv, "merge_child_container", _merge_then_dirty)
+    res_cust = task_custody.settle_child_drive(data, "t-cust", drive_c, live=lambda _t: False)
+    monkeypatch.undo()
+    assert res_cust["status"] == "retained" and res_cust["reason"] == "child_artifact_store_unreadable"
+
+    # 8. Deferred store_switch with needs["handles"]=True AND lacks_source_container_reader exports residuals too.
+    with store.open_store(data, write=True):
+        pass
+    head_sha = _git(repo, "rev-parse", "HEAD").strip()
+    tss.put_source(data, "t-sw-both", "source_handles/context_checkpoints/cp.json", b'{"c":1}', category="context_checkpoints", source_id="cp1")
+    tss.put_source(data, "t-sw-both", "workspace_residual/res.json", b'{"w":1}', category="workspace_residual", source_id="w1")
+    store_switch.record_switch_intent(data, target_sha=head_sha, target_ref="HEAD", reason="rollback", door="ui_rollback")
+    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": True, "threads": False, "dialogue": False})
+    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
+    monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+    monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
+    seam_res = store_switch.run_switch_seam(data, repo_dir=repo, restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
+    assert seam_res["status"] in ("switched", "completed", "done") or (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").exists()
+    assert (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").read_bytes() == b'{"w":1}'
+    assert "release" in inspect.signature(rcp._capture_locked).parameters

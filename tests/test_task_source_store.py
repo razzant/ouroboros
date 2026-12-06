@@ -111,27 +111,37 @@ def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tm
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
 
     out_root = core._code_search(ctx, needle, root="artifact_store")
-    assert needle in out_root
+    assert f"{ref['path']}:1:" in out_root
     assert "stat_error" not in out_root
     out_dir = core._code_search(ctx, needle, path="source_handles/context_checkpoints", root="artifact_store")
-    assert needle in out_dir
+    assert f"{Path(ref['path']).name}:1:" in out_dir or f"{ref['path']}:1:" in out_dir
     assert not (artifacts.task_artifacts_dir(data, tid, create=False) / ref["path"]).exists()
 
     # Virtual listing/reading covers both workspace_residual and packed archives without materializing,
     # emits truncation markers over max_entries, and ignores unrelated project sources.sqlite files.
     from ouroboros.tools import core_file_tools
     (repo / "sources.sqlite").write_bytes(b"SQLite format 3\0unrelated project db")
-    assert needle in core._code_search(ctx, needle, path=".", root="runtime_data")
+    assert f"{ref['path']}:1:" in core._code_search(ctx, needle, path=".", root="runtime_data")
     tss.put_source(data, tid, "workspace_residual/copy-1/manifest.json",
                    json.dumps({"token": "RESIDUAL_SEARCH_TOK"}).encode("utf-8"),
                    category="workspace_residual", source_id="res-1")
     art_root = artifacts.task_artifacts_dir(data, tid, create=False)
     listed_root = core_file_tools._list_dir(art_root, ".")
     assert "source_handles/" in listed_root and "workspace_residual/" in listed_root
+    tree_out = core_file_tools._list_files(ctx, path=".", root="artifact_store", depth=3, include="*.json")
+    assert "workspace_residual/copy-1/manifest.json" in tree_out and ref["path"] in tree_out
     res_bytes = core_file_tools._read_source_text(art_root / "workspace_residual/copy-1/manifest.json", {})
     assert "RESIDUAL_SEARCH_TOK" in res_bytes
-    assert "RESIDUAL_SEARCH_TOK" in core._code_search(ctx, "RESIDUAL_SEARCH_TOK", root="artifact_store")
+    assert "workspace_residual/copy-1/manifest.json:1:" in core._code_search(ctx, "RESIDUAL_SEARCH_TOK", root="artifact_store")
     assert not (art_root / "workspace_residual").exists()
+
+    # Exact-file search_code works even when a loose copy also sits on disk.
+    loose_cp = art_root / ref["path"]
+    loose_cp.parent.mkdir(parents=True, exist_ok=True)
+    loose_cp.write_text(json.dumps({"note": needle}), encoding="utf-8")
+    exact_out = core._code_search(ctx, needle, path=ref["path"], root="artifact_store")
+    assert ":1:" in exact_out and needle in exact_out
+    loose_cp.unlink()
 
     # Truncation marker over max_entries on virtual directory.
     for idx in range(4):
@@ -191,3 +201,137 @@ def test_compact_ordinary_memory_and_write_amp_runtime_fact(tmp_path):
     # Verify compact_context uses compact JSON separators (no indent spaces around ordinary-memory output).
     src_line = Path(compact_context.__file__).read_text(encoding="utf-8")
     assert 'separators=(",", ":")' in src_line
+
+
+def test_read_file_virtual_zero_extraction_on_container_and_xz(tmp_path, monkeypatch):
+    from ouroboros.tools import core_file_tools
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    tid = "task-read-virtual"
+    payload = b'{"virtual_token": "NO_DISK_EXTRACT"}\n'
+    ref = artifacts.store_actor_source_bytes(
+        data, tid, category="context_checkpoints", source_id="cp-v", data=payload, extension="json",
+    )
+    art_dir = artifacts.task_artifacts_dir(data, tid, create=False)
+    loose = art_dir / ref["path"]
+    assert not loose.exists()
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+
+    out_art = core_file_tools._read_file(ctx, path=ref["path"], root="artifact_store")
+    assert "NO_DISK_EXTRACT" in out_art and not loose.exists()
+    rel_runtime = f"task_results/artifacts/{tid}/{ref['path']}"
+    out_rt = core_file_tools._read_file(ctx, path=rel_runtime, root="runtime_data")
+    assert "NO_DISK_EXTRACT" in out_rt and not loose.exists()
+
+    # Now pack into .xz via PackSweep + pack_task and remove container row; _read_file still avoids loose extraction.
+    from ouroboros import evidence_packer
+    swp = evidence_packer.PackSweep(data)
+    swp.unknown = False
+    monkeypatch.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
+    pack_res = evidence_packs.pack_task(data, tid, sweep=swp)
+    assert int(pack_res.get("packed") or 0) >= 1 or evidence_packs.has_packed_handle(data, tid, ref["path"])
+    if tss.container_path_for_task(data, tid).exists():
+        assert tss.delete_source(data, tid, ref["path"])
+    assert not loose.exists()
+    assert "NO_DISK_EXTRACT" in core_file_tools._read_file(ctx, path=ref["path"], root="artifact_store")
+    assert not loose.exists()
+
+
+def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
+    import hashlib
+    import tracemalloc
+
+    data, tid = tmp_path / "data", "task-repair"
+    shared = b"SHARED_HEADER," * 12000  # > MAX_CHUNK_BYTES so seq=0 is pure shared chunk
+    body_a = shared + b"TAIL_A," * 200
+    body_b = shared + b"TAIL_B," * 200
+    tss.put_source(data, tid, "source_handles/context_checkpoints/a.bin", body_a, category="context_checkpoints", source_id="a")
+    tss.put_source(data, tid, "source_handles/context_checkpoints/b.bin", body_b, category="context_checkpoints", source_id="b")
+
+    db_path = tss.container_path_for_task(data, tid)
+    with sqlite3.connect(str(db_path)) as conn:
+        sha_a = conn.execute("SELECT piece_sha FROM span WHERE rel_path = 'source_handles/context_checkpoints/a.bin' AND seq = 0").fetchone()[0]
+        sha_b = conn.execute("SELECT piece_sha FROM span WHERE rel_path = 'source_handles/context_checkpoints/b.bin' AND seq = 0").fetchone()[0]
+        assert sha_a == sha_b
+        conn.execute("UPDATE piece SET payload = X'DEADBEEF' WHERE sha256 = ?", (sha_a,))
+        conn.commit()
+    with pytest.raises(ValueError):
+        tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/a.bin")
+
+    # Repair via put_source on A repairs the shared chunk so BOTH A and B verify and read cleanly.
+    tss.put_source(data, tid, "source_handles/context_checkpoints/a.bin", body_a, category="context_checkpoints", source_id="a", verify_existing=True)
+    assert tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/a.bin") == body_a
+    assert tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/b.bin") == body_b
+
+    # Streaming first chunk of ~2.5 MiB incompressible source allocates far below whole payload size.
+    rng_bytes = b"".join(hashlib.sha256(i.to_bytes(4, "big")).digest() for i in range(80000))  # ~2.56 MB
+    tss.put_source(data, tid, "workspace_residual/big.bin", rng_bytes, category="workspace_residual", source_id="big")
+    tracemalloc.start()
+    try:
+        it = tss.iter_source_chunks(data, tid, "workspace_residual/big.bin")
+        first_chunk = next(it)
+        _cur, peak = tracemalloc.get_traced_memory()
+        it.close()
+    finally:
+        tracemalloc.stop()
+    assert len(first_chunk) > 0 and peak < 1_000_000
+
+
+def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path, monkeypatch):
+    import threading
+    from ouroboros import evidence_packer, store_switch
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    (data / "task_results" / "artifacts" / "t-zero").mkdir(parents=True)
+    (data / "task_results" / "artifacts" / "t-zero" / "sources.sqlite").write_bytes(b"")
+    (data / "task_results" / "artifacts" / "t-app").mkdir(parents=True)
+    with sqlite3.connect(str(data / "task_results" / "artifacts" / "t-app" / "sources.sqlite")) as c:
+        c.execute(f"PRAGMA application_id = {tss._CONTAINER_APP_ID}")
+        c.commit()
+
+    # Global retirement hold & packer walk & rollback must never crash on 0-byte or app-id-only containers.
+    assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-zero") is True
+    assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-app") is True
+    assert evidence_packer._task_loose(data, "t-app") is True
+    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
+    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
+    monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+    monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
+    res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
+    assert res_sw[0] is False
+
+    # copy_file_to_task_artifacts redirects user file named sources.sqlite without colliding.
+    src_user = tmp_path / "sources.sqlite"
+    src_user.write_bytes(b"SQLite format 3\0user")
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id="t-copy")
+    rec = artifacts.copy_file_to_task_artifacts(ctx, src_user)
+    assert rec is not None and Path(rec["path"]).name != "sources.sqlite"
+
+    # Concurrent confined reads vs writer loop never leak raw sqlite3.Error.
+    tid_r = "t-race"
+    rel = "source_handles/context_checkpoints/race.json"
+    tss.put_source(data, tid_r, rel, b'{"r":0}', category="context_checkpoints", source_id="r0")
+    errors = []
+
+    def writer():
+        try:
+            for i in range(15):
+                tss.put_source(data, tid_r, rel, f'{{"r":{i}}}'.encode("utf-8"), category="context_checkpoints", source_id="r0")
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        for _ in range(25):
+            try:
+                val = evidence_packs.handle_bytes(data, tid_r, rel, anchor=data)
+                assert val is None or val.startswith(b'{"r":')
+            except (evidence_packs.EvidenceUnavailable, evidence_packs.EvidenceCorrupt):
+                pass
+    finally:
+        t.join(timeout=10)
+    assert not errors

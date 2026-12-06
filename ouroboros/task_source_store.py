@@ -201,18 +201,18 @@ def _desired_journal_mode(db_path: pathlib.Path, drive_root: Any = None) -> str:
 
 def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) -> None:
     app_id = conn.execute("PRAGMA application_id").fetchone()
-    if app_id and int(app_id[0]) == _CONTAINER_APP_ID:
-        return
+    if not app_id or int(app_id[0]) != _CONTAINER_APP_ID:
+        raise SourceContainerError(f"not an Ouroboros source container: {db_path}")
     tables = {
         row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meta', 'source', 'piece', 'span')"
         ).fetchall()
     }
-    if {"meta", "source", "piece", "span"} <= tables:
-        ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        if ver is not None:
-            return
-    raise SourceContainerError(f"not an Ouroboros source container: {db_path}")
+    if not ({"meta", "source", "piece", "span"} <= tables):
+        raise SourceContainerError(f"incomplete Ouroboros source container schema: {db_path}")
+    ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if ver is None:
+        raise SourceContainerError(f"missing schema_version in Ouroboros source container: {db_path}")
 
 
 def _configure_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
@@ -220,6 +220,36 @@ def _configure_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
     conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _open_sqlite(target: str, db_path: pathlib.Path, *, uri: bool = False) -> sqlite3.Connection:
+    from ouroboros import store
+
+    return store.counted_connect(target, db_path, uri=uri, timeout=30.0, isolation_level=None)
+
+
+def _init_container_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(f"PRAGMA application_id = {_CONTAINER_APP_ID}")
+        for stmt in _SCHEMA_SQL.split(";"):
+            cleaned = stmt.strip()
+            if cleaned:
+                conn.execute(cleaned)
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.execute("COMMIT")
+    except Exception:
+        with contextlib.suppress(sqlite3.Error):
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        raise
+
+
+def _unlink_partial_container(db_path: pathlib.Path) -> None:
+    for p in (db_path, *(pathlib.Path(f"{db_path}{s}") for s in ("-wal", "-shm", "-journal"))):
+        with contextlib.suppress(OSError):
+            os.unlink(p)
 
 
 def _connect(
@@ -233,9 +263,7 @@ def _connect(
     if create:
         db_path.parent.mkdir(parents=True, exist_ok=True)
     if readonly and db_path.is_file():
-        conn = _configure_conn(
-            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0, isolation_level=None)
-        )
+        conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True))
         try:
             _verify_container_identity(conn, db_path)
             return conn
@@ -243,7 +271,7 @@ def _connect(
             conn.close()
             if not os.access(db_path.parent, os.W_OK | os.X_OK):
                 raise
-            conn = _configure_conn(sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None))
+            conn = _configure_conn(_open_sqlite(str(db_path), db_path))
             try:
                 _verify_container_identity(conn, db_path)
                 return conn
@@ -253,14 +281,12 @@ def _connect(
         except Exception:
             conn.close()
             raise
-    conn = _configure_conn(sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None))
+    preexisting = db_path.is_file() and db_path.stat().st_size > 0
+    fresh = create and not preexisting
+    conn = _configure_conn(_open_sqlite(str(db_path), db_path))
     try:
-        has_source = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source'").fetchone()
-        if create and not has_source:
-            conn.execute(f"PRAGMA application_id = {_CONTAINER_APP_ID}")
-            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-            conn.executescript(_SCHEMA_SQL)
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        if fresh:
+            _init_container_schema(conn)
         else:
             _verify_container_identity(conn, db_path)
         if create:
@@ -269,6 +295,8 @@ def _connect(
         return conn
     except Exception:
         conn.close()
+        if fresh:
+            _unlink_partial_container(db_path)
         raise
 
 
@@ -412,8 +440,8 @@ def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
 def _store_chunk_iter(
     conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[bytes], *,
     digest: str, size: int, category: str, source_id: str, now: str,
-) -> int:
-    stored_delta = 0
+) -> Tuple[int, bool]:
+    stored_delta, repaired = 0, False
     conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
     hasher = hashlib.sha256()
     seen_size = 0
@@ -426,6 +454,21 @@ def _store_chunk_iter(
         )
         if cur.rowcount:
             stored_delta += len(payload)
+        else:
+            prev = conn.execute("SELECT codec, payload FROM piece WHERE sha256 = ?", (c_sha,)).fetchone()
+            bad = prev is None
+            if not bad:
+                try:
+                    _decompress_piece(prev["codec"], prev["payload"], c_sha)
+                except (ValueError, zlib.error):
+                    bad = True
+            if bad:
+                conn.execute(
+                    "INSERT OR REPLACE INTO piece(sha256, raw_size, codec, payload) VALUES (?, ?, ?, ?)",
+                    (c_sha, len(chunk), codec, payload),
+                )
+                stored_delta += len(payload)
+                repaired = True
         conn.execute("INSERT INTO span(rel_path, seq, piece_sha) VALUES (?, ?, ?)", (norm_rel, seq, c_sha))
         hasher.update(chunk)
         seen_size += len(chunk)
@@ -439,7 +482,8 @@ def _store_chunk_iter(
         "retired_at=NULL, retired_reason=NULL, retired_note=NULL",
         (norm_rel, str(category), str(source_id), digest, size, now),
     )
-    return stored_delta
+    conn.execute("DELETE FROM meta WHERE key = 'unlink_pending'")
+    return stored_delta, repaired
 
 
 def _put_with_chunks(
@@ -457,19 +501,24 @@ def _put_with_chunks(
             try:
                 existing = conn.execute("SELECT sha256, size, retired_at FROM source WHERE rel_path = ?", (norm_rel,)).fetchone()
                 reuse = bool(existing and existing["sha256"] == digest and int(existing["size"]) == size and existing["retired_at"] is None)
+                broken_existing = False
                 if reuse and verify_existing:
                     try:
                         for _ in _iter_snapshot_chunks(conn, norm_rel, digest, size):
                             pass
                     except ValueError:
                         reuse = False
+                        broken_existing = True
                 if reuse:
                     conn.execute("ROLLBACK")
                 else:
-                    stored_delta = _store_chunk_iter(
+                    stored_delta, repaired = _store_chunk_iter(
                         conn, norm_rel, chunks_factory(), digest=digest, size=size,
                         category=category, source_id=source_id, now=now,
                     )
+                    if repaired or broken_existing:
+                        for _ in _iter_snapshot_chunks(conn, norm_rel, digest, size):
+                            pass
                     if existing:
                         _delete_orphan_pieces(conn)
                     conn.execute("COMMIT")
@@ -575,7 +624,7 @@ def list_sources(
 def _iter_snapshot_chunks(
     conn: sqlite3.Connection, norm_rel: str, expected_sha: str, expected_size: int,
 ) -> Iterator[bytes]:
-    rows = conn.execute(
+    cur = conn.execute(
         """
         SELECT s.piece_sha, p.codec, p.payload
         FROM span s
@@ -584,10 +633,10 @@ def _iter_snapshot_chunks(
         ORDER BY s.seq ASC
         """,
         (norm_rel,),
-    ).fetchall()
+    )
     hasher = hashlib.sha256()
     total = 0
-    for row in rows:
+    for row in cur:
         if row["payload"] is None:
             raise ValueError(f"missing piece {row['piece_sha']} for {norm_rel}")
         raw = _decompress_piece(row["codec"], row["payload"], row["piece_sha"])
@@ -742,7 +791,7 @@ def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False) -> N
     if not target.is_file():
         return
     try:
-        with contextlib.closing(sqlite3.connect(str(target), timeout=30.0, isolation_level=None)) as conn:
+        with contextlib.closing(_open_sqlite(str(target), target)) as conn:
             conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
             mode = conn.execute("PRAGMA journal_mode").fetchone()
             if mode and str(mode[0]).lower() == "wal":
@@ -807,6 +856,7 @@ def delete_source(
                 active = conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0]
                 if active == 0:
                     conn.execute("DELETE FROM source")
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('unlink_pending', '1')")
                     empty = True
                 conn.execute("COMMIT")
             except Exception:
@@ -816,8 +866,8 @@ def delete_source(
             if not empty:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("PRAGMA incremental_vacuum(64)")
-        if empty:
-            _unlink_container_unlocked(db_path)
+        if empty and not _unlink_container_unlocked(db_path):
+            return False
     return True
 
 

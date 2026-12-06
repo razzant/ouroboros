@@ -104,16 +104,18 @@ def _find_special_file(workspace_root: pathlib.Path, current: Optional[pathlib.P
 
 def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bool:
     """True only when ``rel_path`` sits inside a structurally verified rebuildable cache."""
-    parts = pathlib.PurePosixPath(str(rel_path).replace("\\", "/").lstrip("/")).parts
+    parts = pathlib.PurePosixPath(str(rel_path).lstrip("/")).parts
     if not parts:
         return False
     root = pathlib.Path(workspace_root)
     max_dir_idx = len(parts) if root.joinpath(*parts).is_dir() else len(parts) - 1
     for idx in range(max_dir_idx):
         name = parts[idx]
+        candidate = root.joinpath(*parts[: idx + 1])
+        if not candidate.is_dir():
+            continue
         if name in STANDARD_CACHE_DIRS:
             return True
-        candidate = root.joinpath(*parts[: idx + 1])
         if name in (".venv", "venv") and (candidate / "pyvenv.cfg").is_file():
             return True
         if name == "node_modules" and any((candidate.parent / lf).is_file() for lf in _NODE_LOCKFILES):
@@ -537,7 +539,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         unique_paths = [*work["tracked"], *work["untracked"]]
         if _find_special_file(path):
             return {**keep, "residual_class": CAPTURE_UNPROVEN}
-        if not unique_paths and not caches and not has_commits:
+        if not unique_paths and not caches and not has_commits and not kb:
             return {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
         for rel in unique_paths:
             try:
@@ -556,7 +558,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         if not has_commits and unique_paths and not caches and base and not _unsaved_paths(path, row, unique_paths, base, data_dir):
             return {"remove": True, "keep_branch": False, "reason": "capture_holds"}
         tag = hashlib.sha256(f"{path}:{row.get('branch') or ''}".encode("utf-8", "replace")).hexdigest()[:12]
-        capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, caches, source_tag=f"copy-{tag}")
+        c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
+        capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, caches, source_tag=f"copy-{tag}", commit_base=c_base)
         return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture}
     except ResidualCaptureRefused as exc:
         return {**keep, "residual_class": exc.reason}
@@ -572,18 +575,21 @@ def finalize_body_candidate_capture(data_dir: Any, row: Dict[str, Any], verdict:
     tracked = list(now.get("tracked") or ())
     loose = list(now.get("loose") or ())
     caches = list(verdict.get("caches") or ())
-    if not (tracked or loose or caches):
-        return True
     try:
         path = pathlib.Path(str(row["path"]))
+        if not path.is_dir():
+            return not (tracked or loose or caches)
         raw = body_candidate.checkout_work(path)
+        excluded = list(now.get("excluded") or ())
         if (
             raw.get("tip") != now.get("tip")
             or set(raw.get("tracked") or ()) != set(tracked)
-            or not (set(loose) <= set(raw.get("untracked") or ()))
+            or (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())) != (set(loose) | set(excluded))
             or not (set(caches) <= (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())))
         ):
             return False
+        if not (tracked or loose or caches):
+            return True
         capture_workspace_to_container(
             pathlib.Path(data_dir), str(row.get("task_id") or ""), path,
             {"tip": raw.get("tip"), "tracked": tracked, "untracked": loose, "ignored": list(raw.get("ignored") or ()),
@@ -665,6 +671,31 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
     return ""
 
 
+def _unsaved_paths_readonly(path: pathlib.Path, row: Dict[str, Any], unique: List[str], base: str, data_dir: Optional[Any]) -> List[str]:
+    """Zero-write preview helper for ``discard_offer`` (never creates temp dirs or Git indexes)."""
+    from ouroboros import task_source_views as tsv
+    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.workspace_file_outputs import file_output_changes
+
+    manifest, artifacts = _manifest(path, row, base, data_dir)
+    if manifest is None:
+        return list(unique)
+    changes = {change["path"]: change for change in file_output_changes(manifest, artifacts)}
+    differing = [rel for rel in unique if rel in changes and not _file_result_holds(path, changes[rel])]
+    remaining = [rel for rel in unique if rel not in changes]
+    if not remaining:
+        return differing
+    if manifest.get("patch_size"):
+        try:
+            patch = artifacts / str(manifest.get("patch_name") or "workspace.patch")
+            measured = stream_artifact_file(patch)
+            if (measured["sha256"], measured["size"]) == (manifest.get("sha256"), manifest.get("patch_size")):
+                return [*differing, *tsv.readonly_patch_unsaved(path, remaining, base, patch)]
+        except Exception:
+            pass
+    return [*differing, *remaining]
+
+
 def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path) -> Dict[str, Any]:
     """Read-only Free-page discard offer for held copies (matching ``storage_free_view`` keys)."""
     from ouroboros import body_candidate, subagent_worktrees as sw
@@ -681,8 +712,8 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
             keep_branch = body_candidate.has_unique_work(unique)
         else:
             base = str(row.get("base_sha") or "")
-            all_unsaved = _unsaved_paths(path, row, [*work["tracked"], *work["untracked"], *work["ignored"]], base, data_dir)
             caches, _ = classify_ignored_paths(path, work["ignored"])
+            all_unsaved = _unsaved_paths_readonly(path, row, [*work["tracked"], *work["untracked"], *work["ignored"]], base, data_dir)
             unsaved = sorted(set(all_unsaved) - set(caches))
             keep_branch = _keeps_commits(row, work["tip"], base)
             if keep_branch is None:
@@ -920,7 +951,7 @@ def try_adopt_unadopted_drive(
 ) -> str:
     """Bounded adopt-first recovery returning ``'adopted' | 'deferred' | 'failed'``."""
     from ouroboros import headless
-    from ouroboros.store import StoreError
+    from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import CustodyBusy, _copied_back
     from ouroboros.task_results import cancellation_blocks_child_result, load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
@@ -928,24 +959,31 @@ def try_adopt_unadopted_drive(
     if stop is not None and stop():
         return "deferred"
     state = budget if budget is not None else {"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0}
-    if state["attempts"] >= state["limit"] or time.monotonic() >= state["deadline"]:
+    remaining = state["deadline"] - time.monotonic()
+    if state["attempts"] >= state["limit"] or remaining <= 0:
         return "deferred"
     state["attempts"] += 1
     try:
-        headless.adopt_child_drive(canonical, drive, task_id)
+        headless.adopt_child_drive(canonical, drive, task_id, stop=stop, timeout_sec=remaining)
+        if stop is not None and stop():
+            return "deferred"
         now = load_task_result(canonical, task_id, strict=True) or {}
         if (
             not cancellation_blocks_child_result(now)
             and isinstance(now.get("child_ref_promotion"), dict)
             and str(now["child_ref_promotion"].get("status") or "") != "complete"
         ):
+            if time.monotonic() >= state["deadline"] or (stop is not None and stop()):
+                return "deferred"
             headless.retry_child_task_refs(canonical, drive, task_id, stop=stop)
             now = load_task_result(canonical, task_id, strict=True) or {}
         child_now = load_task_result(drive, task_id, strict=True) or {}
-    except CustodyBusy:
+    except (CustodyBusy, StoreBusy):
         return "deferred"
     except (headless.LateResultRetentionFailed, OSError, StoreError, ValueError):
         return "failed"
+    if stop is not None and stop():
+        return "deferred"
     if str(now.get("status") or "").lower() not in SETTLED_STATUSES:
         return "failed"
     if cancellation_blocks_child_result(now):

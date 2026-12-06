@@ -465,7 +465,7 @@ def _task_loose(root: pathlib.Path, task_id: str) -> bool:
     art = task_artifact_dir_path(root, task_id, create=False)
     try:
         return _is_directory(root / "observability" / "calls" / task_id) or _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tss.has_packable_container(art)
-    except OSError:
+    except (OSError, sqlite3.Error, ValueError):
         return True  # candidate, not an absence: the pass lists the task, retaining a fault by name
 
 

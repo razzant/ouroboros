@@ -1171,12 +1171,11 @@ def pending_restore_bytes(root: Any) -> int:
     from ouroboros import task_source_store as tss
     from ouroboros.store_import import descendant_drives
 
-    total = sum(
-        sum(int(m["size"]) for m, _ in _absent_checkpoints(c, s))
-        for c in _pack_roots(pathlib.Path(root))
-        for _, s in list_sidecars(c)
-        if _handle_path(c, s["task_id"], "") or True
-    )
+    total = 0
+    for c in _pack_roots(pathlib.Path(root)):
+        for _, s in list_sidecars(c):
+            for m, _ in _absent_checkpoints(c, s):
+                total += int(m["size"])
     return total + tss.container_pending_restore_bytes([pathlib.Path(root), *descendant_drives(pathlib.Path(root))])
 
 
@@ -1437,6 +1436,8 @@ def unlink_loose(root: Any, task_id: str, sidecars: List[Dict[str, Any]], *, rev
             removed = tss.delete_source(root, task_id, member["path"], container_path=member["source"]) if member.get("container") else (os.unlink(member["source"]) or True)
             if removed:
                 report["unlinked"] += 1
+            elif member.get("container"):
+                report["busy"] += 1
         except FileNotFoundError:
             pass
         except PermissionError:

@@ -578,7 +578,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
             if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
-                _capture_locked(data_root, task_id, operation)  # the run ended unobserved
+                _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
                 if not receipt:  # nothing was saved (a full volume): the copy waits for a later pass
                     report["capture_failed"] += 1
@@ -590,11 +590,14 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
-                    ignored = list(receipt.get("ignored_not_retained") or ())
+                    ignored = set(receipt.get("ignored_not_retained") or ())
+                    if (area / ".git").exists():
+                        from ouroboros.body_candidate import checkout_work
+                        ignored.update(checkout_work(area).get("ignored") or ())
                     if ignored:
                         from ouroboros.workspace_residual import verify_seat_ignored_before_release
 
-                        if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored):
+                        if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, sorted(ignored)):
                             report["kept"] += 1
                             holds.note("capture_unproven", home.name)
                             return True

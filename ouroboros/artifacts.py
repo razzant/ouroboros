@@ -1458,13 +1458,13 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
         dest = artifact_dir / immutable_artifact_name(source, source_identity["sha256"])
     if captured and not immutable:
         dest, reused_existing_source = pathlib.Path(captured["path"]), True
+    from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
+
     if (
         is_verification_receipts_path(drive_root, task_id, dest)
-        or (
-            dest.exists()
-            and dest.resolve(strict=False) != source.resolve(strict=False)
-            and not reused_existing_source and not immutable
-        )
+        or (dest.parent == artifact_dir and dest.name in SOURCE_CONTAINER_FILES)
+        or (dest.exists() and dest.resolve(strict=False) != source.resolve(strict=False)
+            and not reused_existing_source and not immutable)
     ):
         digest = sha256(str(logical or source.resolve(strict=False)).encode("utf-8", errors="replace")).hexdigest()[:8]
         dest = artifact_dir / f"{source.stem}.{digest}{source.suffix}"

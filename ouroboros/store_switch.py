@@ -353,17 +353,17 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     if lacks_source_container_reader(repo_dir, target_sha):
         from ouroboros import task_source_views as tsv
 
-        drive_roots = [root, *store_import.descendant_drives(root)]
-        need_bytes = tsv.container_pending_restore_bytes(drive_roots)
         try:
-            free = shutil.disk_usage(root).free
-        except OSError:
-            free = need_bytes
-        if free < need_bytes:
-            _abandon_bindings(root, bindings_out)
-            return UnappliedSwitch(False, f"switch refused: free space {free} below container restore {need_bytes} bytes", False)
-        report = {"packs": 0, "handles": 0, "bytes": 0}
-        try:
+            drive_roots = [root, *store_import.descendant_drives(root)]
+            need_bytes = tsv.container_pending_restore_bytes(drive_roots)
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError:
+                free = need_bytes
+            if free < need_bytes:
+                _abandon_bindings(root, bindings_out)
+                return UnappliedSwitch(False, f"switch refused: free space {free} below container restore {need_bytes} bytes", False)
+            report = {"packs": 0, "handles": 0, "bytes": 0}
             tsv.materialize_containers_for_older_body(drive_roots, report)
         except (OSError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
             _abandon_bindings(root, bindings_out)
@@ -739,7 +739,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             _progress(root, "bindings")
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
             _write_receipt(root, receipt)
-        if not needs["handles"] and lacks_source_container_reader(repo_dir, intent["target_sha"]):
+        if lacks_source_container_reader(repo_dir, intent["target_sha"]):
             from ouroboros import task_source_views as tsv
 
             c_report = {"status": "restored", "packs": 0, "handles": 0, "bytes": 0}

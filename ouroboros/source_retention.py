@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import uuid
 import zlib
 from collections import deque
@@ -209,11 +210,11 @@ def source_handle_digest(relative) -> str:
     return match[1] if len(rel.parts) == 3 and rel.parts[0] == "source_handles" and match else ""
 
 
-def retained_actor_source_read_target(root, task_id, relative, *, target_refused=None, defer_reads=None):
-    """Placement alias, not write authority. With a deferred-read map, resolve using only placement metadata
-    and register verification at the exact target instead of opening it. A retired name still explains a miss."""
+def retained_actor_source_read_target(root, task_id, relative, *, target_refused=None, defer_reads=None, materialize: bool = True):
+    """Placement alias, not write authority. With a deferred-read map or ``materialize=False``, verify without extracting."""
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.saved_state_retirement import retired_message
+    from ouroboros.task_source_views import verify_virtual_retained_handle
 
     digest = source_handle_digest(relative)
     if not digest:
@@ -225,13 +226,14 @@ def retained_actor_source_read_target(root, task_id, relative, *, target_refused
         if target_refused is not None and target_refused(target):
             return target  # let the file-admission owner publish the refusal; no materialization
         loose = path.exists() or path.is_symlink()
-        if defer_reads is not None:
-            if loose or packs.has_packed_handle(source_root, owner, relative):
-                defer_reads.setdefault(target, {}).setdefault(
-                    digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path,
-                                    restore=not loose, exact=target))
-                return target
-        elif loose or packs.materialize_handle(source_root, owner, relative) is not None:
+        if defer_reads is not None and (loose or packs.has_packed_handle(source_root, owner, relative)):
+            defer_reads.setdefault(target, {}).setdefault(
+                digest, partial(_verify_retained_handle, source_root, owner, relative, digest, path, restore=not loose, exact=target))
+            return target
+        if defer_reads is None and not loose and not materialize:
+            if (v_target := verify_virtual_retained_handle(source_root, owner, relative, digest, target)) is not None:
+                return v_target
+        elif defer_reads is None and (loose or packs.materialize_handle(source_root, owner, relative) is not None):
             _verify_retained_handle(source_root, owner, relative, digest, path)
             return path.resolve(strict=True)
         retired = retired or (path if retired_message(source_root, owner, pathlib.PurePosixPath(relative).name) else None)
@@ -617,15 +619,12 @@ class RetentionWalk:
                 if kind == "manifest":
                     return obs.read_call_manifest_ref(root, ref, task_id=task, with_raw=True), root
                 places.append((root, *self._blob_place(root, ref)))
-            except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
         for root, path, _loose in sorted(places, key=lambda place: not place[2]):
             try:
-                # Bytes and placement come from the SAME root, so a corrupt canonical copy is
-                # repaired from the child placement instead of being read through it.
-                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task),
-                        path), root
-            except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
+                return (packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task), path), root
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
         # Across blob roots, a typed placement gap must reach _drain as an owed read.
@@ -687,12 +686,16 @@ class RetentionWalk:
         except PublicationClosed:
             raise
         except OSError:
-            # Another publisher may have won a Windows create/replace race.
-            # Check the actual destination, never the retained-child fallback.
-            destination = artifacts.task_artifact_dir_path(self.parent, task) / ref["path"]
-            if destination.is_symlink() or destination.read_bytes() != raw:
-                raise
-            stored = ref
+            if rel.parts[1] == "context_checkpoints":
+                from ouroboros.task_source_views import verify_parent_source_race
+                if not verify_parent_source_race(self.parent, task, ref, raw):
+                    raise
+                stored = ref
+            else:
+                destination = artifacts.task_artifact_dir_path(self.parent, task) / ref["path"]
+                if destination.is_symlink() or destination.read_bytes() != raw:
+                    raise
+                stored = ref
         if stored["sha256"] != ref["sha256"] or stored["path"] != ref["path"]:
             raise ValueError("immutable source retention changed source identity")
         self.state["promoted_source_handle_count"] += 1
@@ -959,8 +962,7 @@ class RetentionWalk:
             complete = complete and not node.get("failure")
             unavailable = unavailable or node.get("failure") == "unavailable"
             remaining.extend(node["dependencies"])
-        self.state["call_inventory_preserved"] = complete
-        self.state["call_inventory_mtime_ns"] = after
+        self.state["call_inventory_preserved"], self.state["call_inventory_mtime_ns"] = complete, after
         if not complete:
             reason = ("call_inventory_changed" if before != after else "call_inventory_unreadable" if not inventory_ok
                       else "call_inventory_unavailable" if unavailable else "call_inventory_pending")
@@ -971,8 +973,7 @@ class RetentionWalk:
 
 @contextmanager
 def retention_walk(parent, child, state):
-    current = active_walk()
-    if current is not None:
+    if (current := active_walk()) is not None:
         yield current
         return
     from ouroboros import observability as obs
@@ -993,7 +994,6 @@ def retention_walk(parent, child, state):
 
 def retain_tree(value: Any, parent, child, task_id, state, *, carrier="metadata"):
     from ouroboros import observability as obs
-
     with retention_walk(parent, child, state) as walk:
         obs._rewrite_child_ref_tree(value, parent, child, task_id, state, carrier=carrier)
         walk.drain()
