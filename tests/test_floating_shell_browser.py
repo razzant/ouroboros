@@ -532,6 +532,13 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
     census = transport.body
     transport.body = lambda **kwargs: {**census(**kwargs), "bg_consciousness_state": describe_consciousness_state(
         {"next_wake_at": (NOON + timedelta(hours=1)).isoformat()}, True)}
+    if room == "main" and width < 720:
+        # A phone's Main bar holds its title, the consciousness chip and Panic nearly edge to edge: the fonts alone decide
+        # whether a gap is left between them (a Linux runner's leave none). Its case is a host whose answers carry no
+        # consciousness facts (an older one): the chip stays hidden, as before its first facts, and the gap between the
+        # title and Panic stands, with a message's action in it, whatever the fonts.
+        transport.body = lambda **kwargs: {key: value for key, value in census(**kwargs).items()
+                                           if not key.startswith("bg_consciousness")}
     page.add_init_script(f"({PRESSES})()")
     facts = {"engine": shell_ui["engine"], "width": width, "room": room, "host": host, "touch": touch}
     feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
