@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import os
 import pathlib
 import shutil
@@ -11,6 +12,7 @@ import stat
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -544,6 +546,7 @@ def windows_door(tmp_path, monkeypatch):
         return list(state.alive)
 
     monkeypatch.setattr(peer_door, "IS_WINDOWS", True)
+    monkeypatch.setattr(peer_door, "_DOOR_HOLDS", [], raising=False)
     monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: True)
     monkeypatch.setattr(peer_door, "bound_peer_door_socket", bound)
     monkeypatch.setattr(peer_door, "main_server_port", lambda root: None)
@@ -592,7 +595,7 @@ def test_c2_a_door_that_ends_by_itself_settles_ssh_before_releasing_its_port(win
         _started(boot)
         boot.peer_door_server.should_exit = True  # the door ended without a server shutdown
         deadline = time.monotonic() + 10
-        while not boot.peer_door_task.done():
+        while not boot.peer_door_task.done() or not windows_door.stops:  # its done-callback starts the settle
             assert time.monotonic() < deadline
             time.sleep(0.02)
         _join_settle_threads()
@@ -601,6 +604,61 @@ def test_c2_a_door_that_ends_by_itself_settles_ssh_before_releasing_its_port(win
     finally:
         stop()
         boot.peer_door_listener.close()
+
+
+def test_a2_the_held_door_outlives_its_server_session_until_ssh_is_confirmed_stopped(windows_door):
+    """A2: after an unconfirmed SSH stop the original door socket stays bound even once the server session
+    (``boot``) that opened it is dropped and collected; only a later confirmed stop releases it."""
+    windows_door.alive = [4242]
+    boot, stop = _serve_door_in_thread(windows_door.root)
+    _started(boot)
+    stop()
+    _join_settle_threads()
+    boot.marker = marker = ExitStack()  # referenced by nothing but the session: collected only with it
+    session = weakref.ref(marker)
+    del boot, marker
+    gc.collect()
+    assert session() is None, "the test must really drop the server session"
+    assert not _port_free(windows_door.port) and windows_door.listener.fileno() != -1
+    assert peer_door.settle_door_listener(ExitStack(), []) is False  # a later stop confirmed: nothing owned is alive
+    assert _port_free(windows_door.port) and windows_door.listener.fileno() == -1
+
+
+def test_n_door_a_socket_that_cannot_be_duplicated_is_a_clear_bind_failure(windows_door, monkeypatch):
+    """N-door: if Windows refuses to duplicate the door socket, the door is reported as not started (503
+    ``peer_door_bind_failed``), never as listening while nothing serves."""
+
+    class _NoDuplicate(socket.socket):
+        def dup(self):
+            raise OSError("WSADuplicateSocketW failed")
+
+    sock = _NoDuplicate(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    port = sock.getsockname()[1]
+
+    @contextlib.contextmanager
+    def bound(root, *, main_port):
+        try:
+            yield sock, windows_door.root, f"127.0.0.1:{port}"
+        finally:
+            sock.close()
+
+    monkeypatch.setattr(peer_door, "bound_peer_door_socket", bound)
+    boot = SimpleNamespace(peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack())
+
+    async def serve() -> None:
+        with contextlib.suppress(OSError):
+            await peer_door.serve_peer_door(windows_door.root, boot)
+
+    try:
+        asyncio.run(serve())
+        status = peer_channel.door_status(windows_door.root)
+        assert (status["listening"], status["error_code"]) == (False, "peer_door_bind_failed")
+        assert boot.peer_door_task is None and sock.fileno() == -1 and _port_free(port)
+    finally:
+        peer_channel.unregister_door_status(windows_door.root)
+        sock.close()
 
 
 def test_p6_peer_door_endpoints_and_shapes_match_mounted_routes():

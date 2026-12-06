@@ -116,6 +116,8 @@ def test_config_forward_dump_is_parsed() -> None:
 
 
 _RETURN = "/d/r-1-2.sock"
+# Byte-exact ssh -v output of our two forwards: the same format strings in OpenSSH V_9_5_P1, Win32-OpenSSH
+# v9.5.0.0 (the 9.5p2 that Windows ships) and V_10_2_P1, each line ended by CRLF (log.c).
 _SETUP = ("debug1: Local connections to 127.0.0.1:50111 forwarded to remote address /d/door.sock:-2\r\n"
           "debug1: Remote connections from /d/r-1-2.sock:-2 forwarded to local address 127.0.0.1:50222\r\n"
           "debug1: Local forwarding listening on 127.0.0.1 port 50111.\r\n")
@@ -133,7 +135,7 @@ def _ours() -> dict[str, str]:
     "debug1: Local forwarding listening on path /tmp/x.sock.",
     "debug1: Local forwarding listening on 127.0.0.1 port 18765.",
     "debug1: Remote connections from LOCALHOST:8022 forwarded to local address 127.0.0.1:22",
-    "debug1: Allocated port 40123 for remote forward to 127.0.0.1:22",
+    "Allocated port 40123 for remote forward to 127.0.0.1:22",
     "debug1: remote forward success for: listen 8022, connect 127.0.0.1:8765",
     "debug1: remote forward success for: listen /d/r-1-2.sock:-2, connect 127.0.0.1:9999",
     "Warning: remote port forwarding failed for listen port 8022",
@@ -142,14 +144,53 @@ def test_verbose_audit_refuses_every_forward_but_ours(stray: str) -> None:
     ours = _ours()
     assert peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + _SUCCESS, expected=ours) == ""
     found = peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + stray + "\r\n" + _SUCCESS, expected=ours)
-    assert found and found in stray.lower()
+    assert found == stray
 
 
 def test_verbose_audit_reads_only_complete_lines() -> None:
     growing = _SETUP + "debug1: Local connections to LOCALHOST:10"
     assert peer_win_ssh.audit_windows_ssh_stderr_forwards(growing, expected=_ours()) == ""
     done = growing + "80 forwarded to remote address socks:0\n"
-    assert "localhost:1080" in peer_win_ssh.audit_windows_ssh_stderr_forwards(done, expected=_ours())
+    assert "LOCALHOST:1080" in peer_win_ssh.audit_windows_ssh_stderr_forwards(done, expected=_ours())
+
+
+def _render(text: str, raw: Any) -> str:
+    """``text`` as ssh.exe's stderr log prints it (``strnvis`` VIS_SAFE|VIS_OCTAL): a non-ASCII byte stays raw
+    when the Windows code page calls it printable (``raw(byte)``), else it becomes ``\\ooo``. Read back as the
+    holder's drain reads it (``surrogateescape``)."""
+    out = bytearray()
+    for byte in text.encode("utf-8"):
+        out += bytes([byte]) if byte < 128 or raw(byte) else f"\\{byte:03o}".encode()
+    return out.decode("utf-8", "surrogateescape")
+
+
+@pytest.mark.parametrize("raw", [lambda b: False, lambda b: True, lambda b: b >= 0xC0], ids=["octal", "raw", "mixed"])
+def test_a_non_ascii_peer_folder_matches_byte_for_byte(tmp_path: pathlib.Path, raw: Any) -> None:
+    """The peer's letters folder may be non-ASCII (``<data>/state/peer``). How ssh.exe prints its bytes depends
+    on the Windows code page; every rendering of our own path is ours, and a path one letter apart is not."""
+    door = "/home/ан/Проекты/data/state/peer"
+    ours = peer_win_ssh.windows_forward_lines(local_port=50111, remote_door_sock=f"{door}/door.sock",
+                                              remote_return_sock=f"{door}/r-1-2.sock", door_port=50222)
+    stderr = _render("".join(f"{ours[k]}\r\n" for k in ("local", "remote", "listening", "success")), raw)
+    holder = _holder(tmp_path, [])
+    holder._forward_timeout_sec = 0.3
+    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(stderr, expected=ours) == ""
+    assert holder._await_reverse(_Proc(), lambda: stderr, ours) is None
+    other = _render(ours["success"].replace("Проекты", "Проекти") + "\r\n", raw)
+    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(stderr + other, expected=ours)
+
+
+def test_the_holder_reads_ssh_stderr_byte_for_byte(tmp_path: pathlib.Path) -> None:
+    """The drain behind the audit keeps a raw non-ASCII byte that cannot decode alone (no U+FFFD)."""
+    payload = b"debug1: x /home/\xd1\\201/peer\r\n"  # "с": its lead byte raw, its trail byte as \\201
+    proc = _python(f"import sys; sys.stderr.buffer.write({payload!r}); sys.stderr.flush()")
+    raw, reader = _holder(tmp_path, [])._start_stderr_drain(proc)
+    proc.wait(timeout=10)
+    reader.join(timeout=10)
+    proc.stdout.close()
+    assert raw().encode("utf-8", "surrogateescape") == payload
+    assert peer_win_ssh._unvis(raw().removesuffix("\r\n")) == "debug1: x /home/с/peer"
+    assert "�" in peer_win_ssh._readable(raw())
 
 
 def test_windows_stderr_classification() -> None:
@@ -286,6 +327,15 @@ def _python(code: str) -> subprocess.Popen:
                             stderr=subprocess.PIPE)
 
 
+def _exited(code: int = 255) -> subprocess.Popen:
+    """A real child that has already exited (an ``ssh.exe`` that ServerAlive or a drop ended)."""
+    proc = _python(f"import sys; sys.exit({code})")
+    proc.wait()
+    proc.stdout.close()
+    proc.stderr.close()
+    return proc
+
+
 @pytest.mark.parametrize("code,expect", [
     ("import sys; sys.stdout.write('o'*10); sys.stderr.write('e'*5)", "ok"),
     ("import sys; sys.stdout.write('x'*5000)", "overflow"),
@@ -386,9 +436,67 @@ def test_reverse_forward_needs_the_exact_reply_for_our_socket(tmp_path: pathlib.
         _Proc(), lambda: _SETUP + f"Warning: remote port forwarding failed for listen path {_RETURN}\n", ours)
     assert refused.reason == REASON_FORWARDING_REFUSED
     assert holder._await_reverse(_Proc(), lambda: _SETUP, ours).subreason == "forward_timeout"
-    reads = iter([_SETUP + _SUCCESS, _SETUP + _SUCCESS + "debug1: Allocated port 40123 for remote forward to x:22\n"])
+    reads = iter([_SETUP + _SUCCESS, _SETUP + _SUCCESS + "Allocated port 40123 for remote forward to x:22\r\n"])
     late = holder._await_reverse(_Proc(), lambda: next(reads), ours)
-    assert late.reason == REASON_SSH_CONFIG_FORWARDS and "allocated port 40123" in late.detail
+    assert late.reason == REASON_SSH_CONFIG_FORWARDS and "Allocated port 40123" in late.detail
+
+
+def test_reverse_reply_must_name_our_socket_in_its_exact_case(tmp_path: pathlib.Path) -> None:
+    """A4: sshd's reply for a socket path that differs from ours only in case is another socket."""
+    holder = _holder(tmp_path, [])
+    holder._forward_timeout_sec = 0.3
+    other = "debug1: remote forward success for: listen /d/R-1-2.sock:-2, connect 127.0.0.1:50222"
+    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + other + "\r\n", expected=_ours()) == other
+    failure = holder._await_reverse(_Proc(), lambda: _SETUP + other + "\r\n", _ours())
+    assert failure is not None and failure.reason == REASON_SSH_CONFIG_FORWARDS
+
+
+def test_reverse_reply_counts_only_after_ssh_requested_our_socket(tmp_path: pathlib.Path) -> None:
+    """A4: sshd's success for our socket counts only together with ssh's own line requesting that forward."""
+    holder = _holder(tmp_path, [])
+    holder._forward_timeout_sec = 0.3
+    unrequested = _SETUP.replace(_ours()["remote"] + "\r\n", "") + _SUCCESS
+    failure = holder._await_reverse(_Proc(), lambda: unrequested, _ours())
+    assert failure is not None
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed")
+    assert failure.detail.startswith("could not confirm the forward list")
+
+
+@pytest.mark.parametrize("banner", [
+    "Use the allocated port for this service.",
+    "Allocated port numbers are listed on the wiki.",
+    "Warning: remote port forwarding failed for some users last night; it is fixed now.",
+    "Note: you cannot listen to port 22 here.",
+    "Could not request local forwarding? Ask the admins.",
+    "Policy: no debug1: remote forward success for: anyone without a ticket.",
+])
+def test_a_server_banner_that_mentions_forwards_is_not_a_forward(tmp_path: pathlib.Path,
+                                                                 monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
+    """N-banner: sshd's banner reaches ssh.exe's stderr verbatim; only whole OpenSSH lines are forwards or port
+    errors, so a correct connection behind such a banner still rises."""
+    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(f"{banner}\r\n{_SETUP}{_SUCCESS}", expected=_ours()) == ""
+    holder = _holder(tmp_path, [])
+    holder._connect_timeout_sec, holder._forward_timeout_sec = 0.3, 0.3
+    proc = _Proc()
+    monkeypatch.setattr(peer_win_ssh, "_platform", lambda: SimpleNamespace(
+        windows_tcp_owner=SimpleNamespace(loopback_listener_owners=lambda port: {proc.pid})))
+    reader = SimpleNamespace(join=lambda timeout=None: None)
+    assert holder._await_tunnel(proc, lambda: f"{banner}\r\n{_SETUP}", reader, local_port=50111,
+                                expected=_ours()) is None
+    assert holder._await_reverse(proc, lambda: f"{banner}\r\n{_SETUP}{_SUCCESS}", _ours()) is None
+
+
+def test_an_unreadable_forward_line_fails_closed_without_blaming_the_config(tmp_path: pathlib.Path) -> None:
+    """Audit wording: a debug1 forward line in a form this audit does not know refuses the channel as
+    unconfirmed; only a well-formed foreign forward reads as the SSH config's own."""
+    holder = _holder(tmp_path, [])
+    holder._forward_timeout_sec = 0.3
+    odd = "debug1: Local forwarding listening on 127.0.0.1 port 50111 (IPv4)\r\n"
+    failure = holder._await_reverse(_Proc(), lambda: _SETUP + odd + _SUCCESS, _ours())
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed")
+    assert failure.detail.startswith("could not confirm the forward list: debug1: Local forwarding listening on")
+    foreign = "debug1: Local forwarding listening on 127.0.0.1 port 18765.\r\n"
+    assert holder._await_reverse(_Proc(), lambda: _SETUP + foreign + _SUCCESS, _ours()).subreason == "verbose_audit"
 
 
 def test_tunnel_wait_requires_the_listener_to_be_this_ssh(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,6 +510,10 @@ def test_tunnel_wait_requires_the_listener_to_be_this_ssh(tmp_path: pathlib.Path
     assert squatted.subreason == "local_port_taken"
     owners["now"] = {4242}
     assert holder._await_tunnel(_Proc(), lambda: _SETUP, reader, local_port=50111, expected=_ours()) is None
+    for taken in ("bind [127.0.0.1]:50111: Address already in use", "Could not request local forwarding.",
+                  "channel_setup_fwd_listener_tcpip: cannot listen to port: 50111"):  # channels.c, ssh.c
+        assert holder._await_tunnel(_Proc(), lambda line=taken: f"{_SETUP}{line}\r\n", reader, local_port=50111,
+                                    expected=_ours()).subreason == "local_port_taken"
     stray = "debug1: Local connections to LOCALHOST:1080 forwarded to remote address socks:0\n"
     assert holder._await_tunnel(_Proc(), lambda: stray, reader, local_port=50111,
                                 expected=_ours()).reason == REASON_SSH_CONFIG_FORWARDS
@@ -427,7 +539,7 @@ def test_rise_keeps_auditing_forwards_until_the_descriptor_is_published(tmp_path
     setup = (f"debug1: Local connections to 127.0.0.1:50111 forwarded to remote address {DOOR}/door.sock:-2\n"
              f"debug1: Remote connections from {remote_end}:-2 forwarded to local address 127.0.0.1:50222\n"
              "debug1: Local forwarding listening on 127.0.0.1 port 50111.\n")
-    later = ("debug1: Allocated port 40123 for remote forward to 127.0.0.1:22\n"
+    later = ("Allocated port 40123 for remote forward to 127.0.0.1:22\n"
              f"debug1: remote forward success for: listen {remote_end}:-2, connect 127.0.0.1:50222\n")
     reads: list[int] = []
 
@@ -448,7 +560,7 @@ def test_rise_keeps_auditing_forwards_until_the_descriptor_is_published(tmp_path
     monkeypatch.setattr(holder, "_teardown_master", lambda p, graceful: torn.append(p) or True)
     failure = holder._rise_once(sys.executable, "0000000000a1", 50222, 8765)[4]
     assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
-    assert "allocated port 40123" in failure.detail and published == [] and torn == [proc]
+    assert "Allocated port 40123" in failure.detail and published == [] and torn == [proc]
 
 
 def test_unconfirmed_stop_keeps_the_live_ssh_and_tries_no_new_port(tmp_path: pathlib.Path,
@@ -506,13 +618,15 @@ def test_containment_failure_waits_for_the_owner(tmp_path: pathlib.Path) -> None
     assert (status.state, status.reason, status.next_retry_at) == (STATE_FAILED, REASON_SSH_CONTAINMENT_FAILED, None)
 
 
-def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bool = False) -> None:
+def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bool = False,
+             child: str = f"import sys; sys.stderr.write({BANNER!r})") -> None:
     """``spawn_supervised`` with its real failure shape: on_spawn runs; on any error the child is killed and
-    ``RuntimeError`` is raised from that error. The child prints the Win32-OpenSSH banner."""
+    ``RuntimeError`` is raised from that error, its pipes left as the real one leaves them (open). By default
+    the child prints the Win32-OpenSSH banner."""
     from ouroboros import process_custody
 
     def spawn_supervised(argv: list[str], *, on_spawn: Any, **_kw: Any) -> subprocess.Popen:
-        proc = subprocess.Popen([sys.executable, "-c", f"import sys; sys.stderr.write({BANNER!r})"],
+        proc = subprocess.Popen([sys.executable, "-c", child],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             on_spawn(proc)
@@ -521,8 +635,6 @@ def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bo
         except Exception as exc:
             proc.kill()
             proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
             raise RuntimeError(f"could not start {argv[0]}") from exc
         return proc
 
@@ -565,6 +677,76 @@ def test_version_probe_caches_only_a_completed_answer(tmp_path: pathlib.Path, mo
     assert peer_win_ssh._VERSION_CACHE == {} and not [c for c in layer.calls if c[0] == "resume"]
     assert ("close", "job-1") in layer.calls
     assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is True
+    assert list(peer_win_ssh._VERSION_CACHE.values()) == [True]
+
+
+def test_version_probe_asks_again_after_a_failed_answer(tmp_path: pathlib.Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1: an ``ssh.exe -V`` that exited non-zero with no typed reason may have failed in passing; it is not cached
+    as "not OpenSSH", and the next resolve gets the real answer."""
+    ssh = tmp_path / "ssh.exe"
+    ssh.write_text("", encoding="utf-8")
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    _custody(monkeypatch, _Layer(), child="import sys; sys.exit(1)")
+    assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is False
+    assert peer_win_ssh._VERSION_CACHE == {}
+    _custody(monkeypatch, _Layer())
+    assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is True
+
+
+def test_a_refused_contained_spawn_closes_its_pipes_and_is_not_current(tmp_path: pathlib.Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """N2: custody refuses the new ssh.exe after Popen (the ledger write fails). Its pipes are closed and, its end
+    confirmed, the failed rise leaves no current process behind."""
+    holder = _holder(tmp_path, [])
+    holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
+    _custody(monkeypatch, _Layer(), record_fails=True)
+    monkeypatch.setattr(peer_win_ssh, "_free_loopback_port", lambda _exclude: 50111)
+    spawned: list[Any] = []
+    spawn = holder._spawn_master
+
+    def recorded_spawn(argv: list[str], env: dict[str, str]) -> Any:
+        try:
+            return spawn(argv, env)
+        finally:
+            spawned.append(holder._current_proc)
+
+    monkeypatch.setattr(holder, "_spawn_master", recorded_spawn)
+    failure = holder._rise_once(sys.executable, "0000000000a1", 50222, 8765)[4]
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "spawn_failed")
+    failed = spawned[0]
+    assert failed is not None and failed.poll() is not None
+    assert failed.stdout.closed and failed.stderr.closed and holder._current_proc is None
+
+
+def _settled_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(peer_win_ssh, "_settle_prior_generation_masters", lambda *_a, **_k: [])
+    monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "sweep_dead_descriptors", lambda *_a, **_k: [])
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_rise_after_a_teardown_still_runs_its_own_helpers(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                                                            warm: bool) -> None:
+    """P1: ``_teardown_master`` leaves ``_master_retiring`` set. The next rise's own ``ssh.exe -V`` and ``ssh -G``
+    (the real ``_run_helper`` over the custody fake) must still run, or every later rise fails as session_closed."""
+    _custody(monkeypatch, _Layer())
+    _settled_ledger(monkeypatch)
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    if warm:  # the first rise cached the version: only ``ssh -G`` meets the flag
+        assert peer_win_ssh._is_win32_openssh(sys.executable, tmp_path, lambda _closing: False) is True
+    holder = _holder(tmp_path, ["0000000000a1"])
+    holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
+    holder._current_proc = dropped = _exited()
+    assert holder._teardown_master(dropped, graceful=False) and holder._master_retiring and holder._current_proc is None
+    reached: list[str] = []
+
+    def rise_once(_bin: str, session: str, *_a: Any) -> tuple:
+        reached.append(session)
+        return holder._fail(REASON_REMOTE_DOOR_UNREACHABLE, "probe_failed", "door closed")
+
+    monkeypatch.setattr(holder, "_rise_once", rise_once)
+    failure = holder._establish_rise()[4]
+    assert reached == ["0000000000a1"], (failure.reason, failure.subreason)
     assert list(peer_win_ssh._VERSION_CACHE.values()) == [True]
 
 
@@ -691,6 +873,39 @@ def test_windows_sleep_recovery_needs_no_clock_drift(tmp_path: pathlib.Path, mon
     alive_failure, _ = holder._monitor_up_session(session, _Proc(returncode=255),
                                                   lambda: "Timeout, server 10.0.0.5 not responding.", reader)
     assert alive_failure.reason == REASON_SESSION_HUNG
+    # P1, the supervising loop itself: ServerAlive ends the first session (ssh.exe exits 255), the holder tears it
+    # down and rises again through its own ``ssh.exe -V`` and ``ssh -G`` (the real helper over the custody fake).
+    _custody(monkeypatch, _Layer())
+    _settled_ledger(monkeypatch)
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    monkeypatch.setattr(peer_ssh, "_ACTIVE_HOLDERS", frozenset())
+    monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "ensure_descriptor_dir", lambda _root: tmp_path)
+    issued = iter(f"{n:012x}" for n in range(0xa1, 0x100))
+    rising = peer_win_ssh.WindowsPeerSshHolder(
+        link_id="link_win_sleep", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        next_session=lambda: next(issued), drive_root=tmp_path, door_port=lambda: 50222, main_port=lambda: 8765,
+        ssh_executable=sys.executable, check_interval_sec=0.05, initial_backoff_sec=0.05, max_backoff_sec=0.1)
+    sessions: list[str] = []
+    rose_again = threading.Event()
+
+    def rise_once(_bin: str, sess: str, door_port: int, _main: Any) -> tuple:
+        sessions.append(sess)
+        if len(sessions) > 1:
+            rose_again.set()
+            return rising._fail(REASON_SESSION_CLOSED, "test_done", "")
+        rising._current_proc = proc = _exited()
+        up = peer_ssh_exec.PeerSshSession("link_win_sleep", rising._link16, sess, "train31", "127.0.0.1:50111",
+                                          f"{DOOR}/r-{rising._link16}-{sess}.sock", f"127.0.0.1:{door_port}",
+                                          f"{DOOR}/door.sock", "", proc.pid, "2026-12-06T00:00:00Z")
+        return up, proc, (lambda: "Timeout, server 10.0.0.5 not responding."), reader, None
+
+    monkeypatch.setattr(rising, "_rise_once", rise_once)
+    assert rising.start()
+    try:
+        assert rose_again.wait(5.0), rising.status()
+    finally:
+        rising.stop(timeout_sec=5.0)
+    assert sessions[:2] == ["0000000000a1", "0000000000a2"] and rising.is_stopped()
 
 
 @_WINDOWS

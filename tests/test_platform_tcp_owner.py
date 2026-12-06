@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import pathlib
 import socket
+import struct
+import subprocess
 import sys
 
 import pytest
@@ -16,6 +18,20 @@ LISTEN, ESTAB = 2, 5
 SSH, ROGUE = 4242, 777
 BIRTH = "win-filetime:133700000000000000"
 _WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="live Win32 TCP table and Winsock exclusive binds")
+
+
+def _sid(authority: int, *subs: int) -> bytes:
+    return bytes([1, len(subs)]) + authority.to_bytes(6, "big") + b"".join(s.to_bytes(4, "little") for s in subs)
+
+
+def _acl(*entries: tuple[int, int, bytes]) -> bytes:  # (ACE type, access mask, SID) as Windows lays them out
+    body = b"".join(struct.pack("<BBHI", kind, 0, 8 + len(sid), mask) + sid for kind, mask, sid in entries)
+    return struct.pack("<BBHHH", 2, 0, 8 + len(body), len(entries), 0) + body
+
+
+USER, OTHER, ADMINS = _sid(5, 21, 11, 22, 33, 1104), _sid(5, 21, 11, 22, 33, 1105), _sid(5, 32, 544)
+OWNER_RIGHTS, EVERYONE = _sid(3, 4), _sid(1, 0)
+FULL, WRITE, READ = 0x1F01FF, 0x120116, 0x1200A9
 
 
 def _rows(*extra: TcpRow, port: int = 50001, client: int = 60001) -> list[TcpRow]:
@@ -140,7 +156,7 @@ def test_new_windows_modules_call_only_declared_win32_signatures() -> None:
 
     root = pathlib.Path(tcp.__file__).parent
     declared = set(re.findall(r'"([A-Z][A-Za-z0-9]+)", ctypes\.', (root / "platform_win32_abi.py").read_text("utf-8")))
-    assert {"GetNamedSecurityInfoW", "OpenProcessToken", "GetTokenInformation", "EqualSid",
+    assert {"GetNamedSecurityInfoW", "GetSecurityInfo", "OpenProcessToken", "GetTokenInformation",
             "GetExtendedTcpTable", "GetCurrentProcess", "CloseHandle", "LocalFree"} <= declared
     new_modules = ("platform_tcp_owner.py", "peer_win_ssh.py", "peer_win_endpoint.py", "peer_door.py")
     for name in (*new_modules, "platform_layer.py", "platform_process_target.py"):
@@ -193,6 +209,65 @@ def test_owner_only_directory_refuses_links_and_foreign_owners(tmp_path: pathlib
             pytest.skip("symlinks unavailable")
         with pytest.raises(OSError, match="reparse"):
             tcp.verify_windows_owner_only_path(link, owner_check=lambda _p: True)
+
+
+@pytest.mark.parametrize("dacl,account,problem", [
+    (_acl((0, FULL, OWNER_RIGHTS)), {USER}, ""),  # D:P(A;;FA;;;OW): what restrict_to_owner writes
+    (_acl((0, FULL, USER)), {USER}, ""),
+    (_acl((0, FULL, ADMINS)), {USER, ADMINS}, ""),  # an elevated token's default owner
+    (_acl((1, WRITE, EVERYONE), (0, FULL, OWNER_RIGHTS)), {USER}, ""),  # a deny entry only takes access away
+    (None, {USER}, "null DACL"),
+    (_acl((0, FULL, OWNER_RIGHTS), (0, WRITE, EVERYONE)), {USER}, "another account"),
+    (_acl((0, FULL, OWNER_RIGHTS), (0, READ, OTHER)), {USER}, "another account"),
+    (_acl((0, FULL, ADMINS)), {USER}, "another account"),
+    (_acl((9, FULL, OWNER_RIGHTS)), {USER}, "type 9"),  # a callback entry is not read here
+    (_acl((0, FULL, OWNER_RIGHTS))[:-1], {USER}, "malformed"),
+    (_acl((0, FULL, OWNER_RIGHTS))[:8] + struct.pack("<BBHI", 0, 0, 4, FULL), {USER}, "malformed"),
+    (b"\x02\x00\x08\x00\x01\x00\x00\x00", {USER}, "malformed"),  # one entry announced, none present
+], ids=["owner-rights", "user", "elevated-owner", "foreign-deny", "null", "everyone-write", "other-read",
+        "admins-not-ours", "callback", "truncated-sid", "short-entry", "missing-entry"])
+def test_private_dacl_admits_only_this_account(dacl, account: set, problem: str) -> None:
+    found = tcp.private_dacl_problem(dacl, account)
+    assert (problem in found) if problem else found == ""
+
+
+def test_private_handle_check_refuses_foreign_owners_dacls_and_unreadable_security(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    security = {"answer": (USER, _acl((0, FULL, OWNER_RIGHTS)))}
+    monkeypatch.setattr(tcp, "_current_account_sids", lambda: {USER})
+    monkeypatch.setattr(tcp, "_handle_security", lambda fd: security["answer"])
+    tcp.verify_windows_private_handle(3)
+    security["answer"] = (OTHER, _acl((0, FULL, OWNER_RIGHTS)))
+    with pytest.raises(OSError, match="not owned"):
+        tcp.verify_windows_private_handle(3)
+    security["answer"] = (USER, _acl((0, FULL, OWNER_RIGHTS), (0, WRITE, EVERYONE)))
+    with pytest.raises(OSError, match="another account"):
+        tcp.verify_windows_private_handle(3)
+    monkeypatch.setattr(tcp, "_handle_security", _broken)
+    with pytest.raises(OSError, match="security"):
+        tcp.verify_windows_private_handle(3)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="off Windows the handle security has no native reader")
+def test_private_handle_check_without_its_native_abi_is_a_refusal(tmp_path: pathlib.Path) -> None:
+    target = tmp_path / "l-0123456789abcdef.json"
+    target.write_bytes(b"{}")
+    with open(target, "rb") as handle, pytest.raises(OSError):
+        tcp.verify_windows_private_handle(handle.fileno())
+
+
+@_WINDOWS
+def test_live_private_file_check_reads_the_dacl_of_the_open_handle(tmp_path: pathlib.Path) -> None:
+    from ouroboros.utils import write_owner_only_bytes
+
+    target = tmp_path / "l-0123456789abcdef.json"
+    write_owner_only_bytes(target, b"{}")
+    with open(target, "rb") as handle:
+        tcp.verify_windows_private_handle(handle.fileno())  # x64: SIDs and the DACL travel as full-width pointers
+    subprocess.run(["icacls", str(target), "/grant", "*S-1-1-0:(W)"], check=True, capture_output=True,
+                   timeout=60)
+    with open(target, "rb") as handle, pytest.raises(OSError, match="another account"):
+        tcp.verify_windows_private_handle(handle.fileno())
 
 
 @_WINDOWS

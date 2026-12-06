@@ -88,21 +88,27 @@ def _parse(raw: Any, link_id: str) -> WindowsChannelEndpoint | None:
 
 
 def _load(path: pathlib.Path) -> Any:
-    """The JSON of a regular descriptor file owned by this account (no reparse point), else ``None``.
+    """The JSON of a regular descriptor file that only this account may open, else ``None``.
 
-    The one trust check for reading and for the startup sweep: a file another local account left in
-    ``state/peer`` before its owner-only DACL is never read, even when it names a live process."""
+    The one trust check for reading and for the startup sweep. The file is opened once, without following a
+    link or reparse point (``open_regular_file``), and its owner and DACL are checked on that handle before its
+    bytes are read from it: a file another local account left in ``state/peer`` before its owner-only DACL, or
+    one whose DACL lets another account in, is never read, even when it names a live process."""
+    from ouroboros.confined_files import open_regular_file
     from ouroboros.platform_layer import windows_tcp_owner
 
     try:
-        windows_tcp_owner.verify_windows_owned_path(path)
-        return json.loads(path.read_text(encoding="utf-8")) if os.path.isfile(path) else None
+        handle, _observed = open_regular_file(path.parent, path.name)
+        with handle:
+            windows_tcp_owner.verify_windows_private_handle(handle.fileno())
+            return json.load(handle)
     except (OSError, ValueError, RecursionError):
         return None
 
 
 def read_descriptor(root: Any, link_id: str) -> WindowsChannelEndpoint | None:
-    """The published endpoint of ``link_id``; ``None`` if absent, unreadable, foreign, redirected or malformed."""
+    """The published endpoint of ``link_id``; ``None`` if absent, unreadable, foreign, open to another account,
+    redirected or malformed."""
     return _parse(_load(descriptor_path(root, link_id)), link_id)
 
 
@@ -159,7 +165,7 @@ def sweep_dead_descriptors(root: Any, *, link16: str | None = None) -> list[str]
         match = _DESCRIPTOR_RE.fullmatch(entry.name)
         if not match or (link16 is not None and match.group(1) != link16):
             continue
-        raw = _load(entry)  # a foreign or redirected file is not trusted: removed like a dead one
+        raw = _load(entry)  # a foreign, redirected or shared file is not trusted: removed like a dead one
         endpoint = _parse(raw, str(raw.get("link_id") or "")) if isinstance(raw, dict) else None
         if endpoint is None or not _alive(endpoint):
             with contextlib.suppress(OSError):

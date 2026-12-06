@@ -786,7 +786,7 @@ def run_oneshot_command(
 
 
 def start_master_stderr_drain(
-    proc: subprocess.Popen, on_end: Callable[[], None]
+    proc: subprocess.Popen, on_end: Callable[[], None], *, errors: str = "replace"
 ) -> Tuple[Callable[[], str], threading.Thread]:
     tail = bytearray()
     buf_lock = threading.Lock()
@@ -807,7 +807,7 @@ def start_master_stderr_drain(
 
     def _snapshot() -> str:
         with buf_lock:
-            return tail.decode("utf-8", "replace")
+            return tail.decode("utf-8", errors)
 
     reader = threading.Thread(target=_drain, name=f"peer-ssh-stderr-{proc.pid}", daemon=True)
     reader.start()

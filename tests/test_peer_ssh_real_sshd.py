@@ -340,7 +340,7 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
     Unix door and ``-R`` peer Unix socket to a local TCP door, the ``-v`` lines the holder audits, and the stale
     remote socket that forces a fresh session after ``ssh`` dies (sshd's default ``StreamLocalBindUnlink no``)."""
     from ouroboros.peer_ssh_argv import build_windows_tunnel_argv
-    from ouroboros.peer_win_ssh import _forward_tails, audit_windows_ssh_stderr_forwards, windows_forward_lines
+    from ouroboros.peer_win_ssh import _forward_lines, audit_windows_ssh_stderr_forwards, windows_forward_lines
 
     ssh_bin = shutil.which("ssh")
     sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
@@ -411,21 +411,21 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
         assert door_seen and local_seen
         first.kill()
         first.wait(timeout=5)
-        stderr = first.stderr.read().decode("utf-8", "replace")
+        stderr = first.stderr.read().decode("utf-8", "surrogateescape")
         ours = windows_forward_lines(local_port=p1, remote_door_sock=str(remote / "door.sock"),
                                      remote_return_sock=r1, door_port=door_port)
         # Every line the holder expects, in real OpenSSH's exact wording, and nothing else that names a forward.
-        assert {ours["local"], ours["remote"], ours["listening"], ours["success"]} <= set(_forward_tails(stderr))
+        assert {ours["local"], ours["remote"], ours["listening"], ours["success"]} <= set(_forward_lines(stderr))
         assert audit_windows_ssh_stderr_forwards(stderr, expected=ours) == ""
         assert _wait_until(lambda: pathlib.Path(r1).exists(), 1.0), "sshd removed the dead session's socket"
         again, p2, r2 = tunnel("0000000000a1")  # the same remote path as the dead session
         _wait_until(lambda: again.poll() is not None, 3.0)  # ExitOnForwardFailure=no: it stays up and reports
         again.kill()
         again.wait(timeout=5)
-        refused = again.stderr.read().decode("utf-8", "replace")
+        refused = again.stderr.read().decode("utf-8", "surrogateescape")
         theirs = windows_forward_lines(local_port=p2, remote_door_sock=str(remote / "door.sock"),
                                        remote_return_sock=r2, door_port=door_port)
-        assert {theirs["failure"], theirs["refused"]} & set(_forward_tails(refused))
+        assert {theirs["failure"], theirs["refused"]} & set(_forward_lines(refused))
         assert audit_windows_ssh_stderr_forwards(refused, expected=theirs) == ""
     finally:
         for proc in tunnels:

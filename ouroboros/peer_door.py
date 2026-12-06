@@ -10,7 +10,8 @@ On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the d
 ``SO_EXCLUSIVEADDRUSE``, never the main port, serves without proxy headers, and additionally requires a direct
 numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
 uvicorn serves a duplicate of that socket and closes only the duplicate; the original stays bound until
-every owned ``ssh.exe`` is confirmed stopped (an unconfirmed or failed stop holds it until process exit).
+every owned ``ssh.exe`` is confirmed stopped (after an unconfirmed or failed stop this module holds it, beyond
+the server session that opened it, until a later confirmed stop or process exit).
 """
 from __future__ import annotations
 
@@ -228,8 +229,17 @@ async def serve_peer_door(
         return
 
     port = int(door_socket.getsockname()[1]) if IS_WINDOWS else 0
-    verifier = None
-    if IS_WINDOWS:
+    serve_socket, verifier = door_socket, None
+    if IS_WINDOWS:  # uvicorn closes the sockets it served on shutdown: hand it a duplicate, keep the original
+        try:
+            serve_socket = door_socket.dup()
+        except OSError as exc:  # nothing serves the port and no ssh.exe knows it yet: a plain bind failure
+            boot.peer_door_listener.close()
+            peer_channel.register_door_status(root, listening=False, error_code="peer_door_bind_failed",
+                                              error=f"the letters door socket could not be duplicated: {exc}")
+            log.warning("Peer letters door did not start (peer_door_bind_failed): %s", exc)
+            return
+        boot.peer_door_listener.callback(serve_socket.close)
         from ouroboros.peer_win_ssh import door_client_verifier
 
         verifier = door_client_verifier(port)
@@ -239,11 +249,6 @@ async def serve_peer_door(
     boot.peer_door_server = _embedded_uvicorn_server(config)
     peer_channel.register_door_status(root, listening=True, door_dir=str(door_dir), socket_path=str(sock_path),
                                       port=port)
-
-    serve_socket = door_socket
-    if IS_WINDOWS:  # uvicorn closes the sockets it served on shutdown: hand it a duplicate, keep the original
-        serve_socket = door_socket.dup()
-        boot.peer_door_listener.callback(serve_socket.close)
 
     def _on_done(_task: Any) -> None:
         peer_channel.unregister_door_status(root)
@@ -280,6 +285,25 @@ def door_must_stay_bound(alive: Any) -> bool:
     return bool(IS_WINDOWS and alive != [])
 
 
+# Windows door listeners whose SSH stop was unconfirmed. Held here, not by the server session that opened them:
+# a dropped session would otherwise close the socket when its listener is collected, while ssh.exe may live.
+_DOOR_HOLDS: list[Any] = []
+
+
+def settle_door_listener(listener: Any, alive: Any) -> bool:
+    """Close ``listener`` once an SSH stop is confirmed (``alive == []``), with every listener held earlier;
+    otherwise hold it in this module until such a stop or process exit (our ``ssh.exe`` ends with this process
+    through its kill-on-close Job). Returns whether it stays bound."""
+    if door_must_stay_bound(alive):
+        _DOOR_HOLDS.append(listener)
+        return True
+    while _DOOR_HOLDS:
+        with contextlib.suppress(Exception):
+            _DOOR_HOLDS.pop().close()
+    listener.close()
+    return False
+
+
 def _close_after_ssh_settled(boot: Any) -> None:
     from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
@@ -288,7 +312,5 @@ def _close_after_ssh_settled(boot: Any) -> None:
         alive = stop_all_for_shutdown(3.0)
     except Exception:  # noqa: BLE001 - an unconfirmed stop holds the port
         log.warning("Peer letters door: SSH channel stop failed; keeping the door port bound", exc_info=True)
-    if door_must_stay_bound(alive):
+    if settle_door_listener(boot.peer_door_listener, alive):
         log.warning("Peer letters door: SSH processes %s are not confirmed stopped; keeping the door port bound", alive)
-        return
-    boot.peer_door_listener.close()

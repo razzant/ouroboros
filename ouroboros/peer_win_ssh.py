@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import threading
@@ -68,11 +69,22 @@ _WIN_ENV_ALLOW = frozenset((
     "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERNAME", "USERPROFILE",
 ))
 _CONFIG_FORWARD_KEYS = ("localforward", "remoteforward", "dynamicforward")
-_LOCAL_PORT_TAKEN = ("cannot listen to port", "could not request local forwarding", "bind [127.0.0.1]")
-# Every ``-v`` line that sets up, reports or allocates a forward (OpenSSH ssh.c, channels.c, clientloop.c).
-_FORWARD_MARKERS = ("local connections to ", "remote connections from ", "local forwarding listening on ",
-                    "remote forward success for: ", "remote forward failure for: ", "allocated port ",
-                    "remote port forwarding failed for ")
+# Every stderr line that sets up, reports or allocates a forward, by its exact form: these format strings of
+# ssh.c and channels.c are identical in OpenSSH V_9_5_P1, Win32-OpenSSH v9.5.0.0 and V_10_2_P1. Whole lines
+# only: a server banner (printed raw to stderr) that mentions a forward is not one. A debug1 line that starts
+# like one in another form still counts, as a line this audit cannot confirm.
+_FORWARD_LINE_STARTS = ("debug1: Local connections to ", "debug1: Remote connections from ",
+                        "debug1: Local forwarding listening on ", "debug1: remote forward success for: ",
+                        "debug1: remote forward failure for: ")
+_PLAIN_FORWARD_FORMS = re.compile(r"Allocated port \d+ for remote forward to .+:-?\d+"
+                                  r"|Warning: remote port forwarding failed for listen (?:path .+|port -?\d+)")
+_FORWARD_FORMS = re.compile(
+    r"debug1: Local connections to .+:-?\d+ forwarded to remote address .+:-?\d+"
+    r"|debug1: Remote connections from .+:-?\d+ forwarded to local address .+:-?\d+"
+    r"|debug1: Local forwarding listening on (?:path .+|\S+ port \d+)\."
+    r"|debug1: remote forward (?:success|failure) for: listen (?:.+:)?-?\d+, connect .+:-?\d+|"
+    + _PLAIN_FORWARD_FORMS.pattern)
+_VIS_ESCAPES = re.compile(rb"\\(\\|[0-3][0-7]{2})")
 _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command", "the term '/bin/sh' is not",
                            "the syntax of the command is incorrect", "'/bin/sh' is not recognized")
 _PORT_ATTEMPTS = 3
@@ -101,9 +113,12 @@ def windows_spawn_refusal(exc: BaseException, proc: Optional[subprocess.Popen]) 
     """The typed ``OSError`` (``peer_ssh_reason``/``peer_ssh_subreason``) of a failed contained spawn.
 
     The child's Job handle is closed whatever its state: kill-on-close ends anything still inside it, and a
-    child that custody could not record leaves no Job handle behind."""
+    child that custody could not record leaves no Job handle behind. Its pipes are never read again."""
     if proc is not None and (job := vars(proc).pop("_ouroboros_job", None)) is not None:
         _platform().close_job(job)
+    for stream in ((proc.stdin, proc.stdout, proc.stderr) if proc is not None else ()):
+        if stream is not None:
+            stream.close()
     err = OSError(str(exc))
     err.peer_ssh_reason, err.peer_ssh_subreason = windows_spawn_failure(exc) or (REASON_SESSION_CLOSED, "spawn_failed")
     return err
@@ -228,8 +243,8 @@ def _run_helper(argv: list[str], drive_root: pathlib.Path, timeout_sec: float, *
 
 
 def _is_win32_openssh(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> bool:
-    """Whether ``ssh_bin -V`` reports ``OpenSSH_for_Windows``. Only a probe that completed normally is cached;
-    a containment failure or a stop raises instead of reading as "not OpenSSH" (a lasting ``ssh_not_found``)."""
+    """Whether ``ssh_bin -V`` reports ``OpenSSH_for_Windows``. Only a completed yes (exit 0) is cached; a
+    containment failure or a stop raises instead of reading as "not OpenSSH" (a lasting ``ssh_not_found``)."""
     try:
         key = (os.path.normcase(os.path.realpath(ssh_bin)), os.path.getmtime(ssh_bin))
     except OSError:
@@ -242,8 +257,8 @@ def _is_win32_openssh(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Ca
     if shutdown_begun(False):
         raise WindowsSshSpawnStopped("stopped while checking ssh.exe")
     verdict = "openssh_for_windows" in f"{done.stdout}\n{done.stderr}".lower()
-    if not (done.reason or done.timed_out or done.overflow):
-        _VERSION_CACHE[key] = verdict
+    if verdict and done.returncode == 0 and not (done.reason or done.timed_out or done.overflow):
+        _VERSION_CACHE[key] = True  # a "no" is asked again next time: it may have been a passing failure
     return verdict
 
 
@@ -287,32 +302,55 @@ def parse_config_forwards(dump: str) -> list[str]:
 
 def windows_forward_lines(*, local_port: int, remote_door_sock: str, remote_return_sock: str,
                           door_port: int) -> dict[str, str]:
-    """The exact (lowercased) ``-v`` lines of our own two forwards, from their marker on (``-2``: a socket path)."""
+    """The exact ``-v`` lines of our own two forwards, case kept (``-2``: a socket path)."""
     reply = f"listen {remote_return_sock}:-2, connect 127.0.0.1:{door_port}"
-    return {key: line.lower() for key, line in (
-        ("local", f"local connections to 127.0.0.1:{local_port} forwarded to remote address {remote_door_sock}:-2"),
-        ("remote", f"remote connections from {remote_return_sock}:-2 forwarded to local address 127.0.0.1:{door_port}"),
-        ("listening", f"local forwarding listening on 127.0.0.1 port {local_port}."),
-        ("success", f"remote forward success for: {reply}"), ("failure", f"remote forward failure for: {reply}"),
-        ("refused", f"remote port forwarding failed for listen path {remote_return_sock}"))}
+    return {"local": f"debug1: Local connections to 127.0.0.1:{local_port} forwarded to remote address "
+                     f"{remote_door_sock}:-2",
+            "remote": f"debug1: Remote connections from {remote_return_sock}:-2 forwarded to local address "
+                      f"127.0.0.1:{door_port}",
+            "listening": f"debug1: Local forwarding listening on 127.0.0.1 port {local_port}.",
+            "success": f"debug1: remote forward success for: {reply}",
+            "failure": f"debug1: remote forward failure for: {reply}",
+            "refused": f"Warning: remote port forwarding failed for listen path {remote_return_sock}"}
 
 
-def _forward_tails(stderr: str) -> list[str]:
-    """Each complete ``-v`` forward line from its marker on, lowercased (a still-growing last line waits)."""
+def _readable(stderr: str) -> str:
+    """The audit's byte-faithful stderr text (``surrogateescape``) as message text."""
+    return stderr.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _unvis(line: str) -> str:
+    """A log line as OpenSSH meant it. Its stderr log escapes ``\\`` and unprintable bytes (``strnvis``,
+    VIS_SAFE|VIS_OCTAL), and ``ssh.exe`` judges a non-ASCII byte printable by the Windows code page, so a
+    non-ASCII path arrives raw, as ``\\ooo`` or mixed; undone here, it compares byte for byte."""
+    raw = _VIS_ESCAPES.sub(lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 8)]),
+                           line.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _complete_lines(stderr: str) -> list[str]:
+    """Each complete stderr line without its ``\\r`` (OpenSSH ends log lines with CRLF); a growing last line waits."""
     lines = (stderr or "").split("\n")
-    tails = []
-    for line in (lines if (stderr or "").endswith("\n") else lines[:-1]):
-        low = line.strip().lower()
-        if marker := next((m for m in _FORWARD_MARKERS if m in low), ""):
-            tails.append(low[low.index(marker):])
-    return tails
+    return [line.removesuffix("\r") for line in (lines if (stderr or "").endswith("\n") else lines[:-1])]
+
+
+def _forward_lines(stderr: str) -> list[str]:
+    return [_unvis(line) for line in _complete_lines(stderr)
+            if line.startswith(_FORWARD_LINE_STARTS) or _PLAIN_FORWARD_FORMS.fullmatch(line)]
 
 
 def audit_windows_ssh_stderr_forwards(stderr: str, *, expected: dict[str, str]) -> str:
     """The first forward line (local, remote or dynamic, port or path, allocated port, any reply) that is not
     one of ``expected``, or ``""``. Catches what ``ssh -G`` cannot show, e.g. a ProxyJump host's forwards."""
     allowed = set(expected.values())
-    return next((tail for tail in _forward_tails(stderr) if tail not in allowed), "")
+    return next((line for line in _forward_lines(stderr) if line not in allowed), "")
+
+
+def _local_port_taken(stderr: str, local_port: int) -> bool:
+    """ssh.exe could not listen on ``127.0.0.1:local_port`` (channels.c and ssh.c, whole lines only)."""
+    return any(line.startswith(f"bind [127.0.0.1]:{local_port}: ") or line == "Could not request local forwarding."
+               or line == f"channel_setup_fwd_listener_tcpip: cannot listen to port: {local_port}"
+               for line in _complete_lines(stderr))
 
 
 def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = None, was_up: bool = False,
@@ -478,16 +516,18 @@ class WindowsPeerSshHolder(PeerSshHolder):
         return None
 
     def _establish_rise(self) -> Tuple[Any, Any, Any, Any, Optional[PeerSshFailure]]:
+        if (previous := self._current_proc) is not None and not self._teardown_master(previous, graceful=False):
+            return None, None, None, None, _unsettled_master()
+        if _settle_prior_generation_masters(self._drive_root, link16=self._link16):
+            return None, None, None, None, _unsettled_master()
+        # As POSIX: the previous ssh.exe is settled, so this rise's own -V and -G helpers may run.
+        self._master_retiring = False
         try:
             ssh_bin = self._resolve_ssh_executable()
         except (WindowsSshContainmentError, WindowsSshSpawnStopped) as exc:
             return self._fail(*windows_spawn_failure(exc), str(exc))
         if not ssh_bin:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
-        if (previous := self._current_proc) is not None and not self._teardown_master(previous, graceful=False):
-            return None, None, None, None, _unsettled_master()
-        if _settle_prior_generation_masters(self._drive_root, link16=self._link16):
-            return None, None, None, None, _unsettled_master()
         peer_win_endpoint.sweep_dead_descriptors(self._drive_root, link16=self._link16)
         if failure := self._config_forwards_failure(ssh_bin):
             return None, None, None, None, failure
@@ -526,10 +566,16 @@ class WindowsPeerSshHolder(PeerSshHolder):
         except FileNotFoundError:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
         except Exception as exc:  # noqa: BLE001 - custody wraps a typed spawn refusal in RuntimeError
-            refusal = windows_spawn_refusal(exc, self._current_proc)
+            refusal = windows_spawn_refusal(exc, failed := self._current_proc)
+            if failed is not None and failed.poll() is not None:  # its end is confirmed: it is no longer current
+                self._current_proc = None
             return self._fail(refusal.peer_ssh_reason, refusal.peer_ssh_subreason, str(exc))
-        snapshot, reader = self._start_stderr_drain(proc)
-        failure = self._await_tunnel(proc, snapshot, reader, local_port=local_port, expected=ours)
+        raw, reader = self._start_stderr_drain(proc)
+
+        def snapshot() -> str:
+            return _readable(raw())
+
+        failure = self._await_tunnel(proc, raw, reader, local_port=local_port, expected=ours)
         if failure is not None:
             return self._abandon(proc, failure)
         endpoint = peer_win_endpoint.WindowsChannelEndpoint(
@@ -545,7 +591,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
                 f"{probe_err}\n{snapshot()}".strip(), returncode=rc if rc is not None else 255, was_up=False,
                 stage="master" if rc is not None else "probe"))
         # Like the POSIX order: the reverse socket only counts once the peer's letters door answered.
-        if failure := self._await_reverse(proc, snapshot, ours):
+        if failure := self._await_reverse(proc, raw, ours):
             return self._abandon(proc, failure)
         self._endpoint = endpoint  # before publishing: a partial publish is still removed by its generation
         try:
@@ -557,8 +603,20 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                      remote_end, f"127.0.0.1:{door_port}", remote_door, "", proc.pid, utc_now_iso())
         return session_obj, proc, snapshot, reader, None
 
-    def _stray(self, line: str) -> PeerSshFailure:
-        return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", line[:400], occurred_at=utc_now_iso())
+    def _start_stderr_drain(self, proc: subprocess.Popen) -> Tuple[Callable[[], str], threading.Thread]:
+        """Byte-faithful (``surrogateescape``) for the forward audit; messages pass through :func:`_readable`."""
+        raw, reader = _exec.start_master_stderr_drain(proc, self._wake_event.set, errors="surrogateescape")
+        self._stderr_thread = reader
+        return raw, reader
+
+    @staticmethod
+    def _stray(line: str) -> PeerSshFailure:
+        """A forward line that is not ours: a well-formed foreign forward, or a line this audit cannot read."""
+        detail = _readable(line)
+        if _FORWARD_FORMS.fullmatch(line):
+            return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", detail[:400], occurred_at=utc_now_iso())
+        return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed",
+                              f"could not confirm the forward list: {detail}"[:400], occurred_at=utc_now_iso())
 
     def _await_tunnel(self, proc: subprocess.Popen, snapshot: Callable[[], str], reader: threading.Thread, *,
                       local_port: int, expected: dict[str, str]) -> Optional[PeerSshFailure]:
@@ -570,13 +628,13 @@ class WindowsPeerSshHolder(PeerSshHolder):
                 return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())
             if (rc := proc.poll()) is not None:
                 reader.join(timeout=0.5)
-                return classify_windows_ssh_failure(snapshot(), returncode=rc, was_up=False, stage="master")
+                return classify_windows_ssh_failure(_readable(snapshot()), returncode=rc, was_up=False, stage="master")
             text = snapshot()
             if stray := audit_windows_ssh_stderr_forwards(text, expected=expected):
                 return self._stray(stray)
-            if any(marker in text.lower() for marker in _LOCAL_PORT_TAKEN):
+            if _local_port_taken(text, local_port):
                 return PeerSshFailure(REASON_SESSION_CLOSED, "local_port_taken",
-                                      _exec._compact_stderr_detail(text), occurred_at=utc_now_iso())
+                                      _exec._compact_stderr_detail(_readable(text)), occurred_at=utc_now_iso())
             try:
                 owners = tcp.loopback_listener_owners(local_port)
             except OSError:
@@ -588,11 +646,13 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                       f"port {local_port} is also held by {sorted(owners - {proc.pid})}",
                                       occurred_at=utc_now_iso())
             self._stop_event.wait(0.05)
-        return classify_windows_ssh_failure(snapshot(), returncode=proc.poll(), was_up=False, stage="startup_timeout")
+        return classify_windows_ssh_failure(_readable(snapshot()), returncode=proc.poll(), was_up=False,
+                                            stage="startup_timeout")
 
     def _await_reverse(self, proc: subprocess.Popen, snapshot: Callable[[], str],
                        expected: dict[str, str]) -> Optional[PeerSshFailure]:
-        """The exact ``-R`` reply for our return socket (``ExitOnForwardFailure=no`` keeps ssh alive to report it).
+        """sshd's exact ``-R`` reply for our return socket after ssh's own line requesting it, both case kept
+        (``ExitOnForwardFailure=no`` keeps ssh alive to report a refusal).
 
         The forward audit runs on every read and once more after the reply, before anything is published."""
         deadline = time.monotonic() + self._forward_timeout_sec
@@ -600,14 +660,20 @@ class WindowsPeerSshHolder(PeerSshHolder):
             text = snapshot()
             if stray := audit_windows_ssh_stderr_forwards(text, expected=expected):
                 return self._stray(stray)
-            tails = _forward_tails(text)
-            if expected["failure"] in tails or expected["refused"] in tails:
-                return classify_windows_ssh_failure(text, returncode=proc.poll(), was_up=False, stage="forward")
-            if expected["success"] in tails:
+            lines = _forward_lines(text)
+            if expected["failure"] in lines or expected["refused"] in lines:
+                return classify_windows_ssh_failure(_readable(text), returncode=proc.poll(), was_up=False,
+                                                    stage="forward")
+            if expected["success"] in lines:
+                if expected["remote"] not in lines:
+                    return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed",
+                                          "could not confirm the forward list: sshd confirmed our return socket "
+                                          "without ssh's line requesting it", occurred_at=utc_now_iso())
                 stray = audit_windows_ssh_stderr_forwards(snapshot(), expected=expected)
                 return self._stray(stray) if stray else None
             if proc.poll() is not None:
-                return classify_windows_ssh_failure(snapshot(), returncode=proc.poll(), was_up=False, stage="master")
+                return classify_windows_ssh_failure(_readable(snapshot()), returncode=proc.poll(), was_up=False,
+                                                    stage="master")
             self._stop_event.wait(0.05)
         if self._should_exit():
             return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())

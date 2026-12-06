@@ -861,6 +861,20 @@ def test_remote_cli_error_mapping() -> None:
     assert parsed == {"invite": "ouroboros-invite:2:xyz", "link_id": "lnk_1"}
 
 
+def test_an_unconfirmed_forward_list_does_not_blame_the_ssh_config() -> None:
+    """A forward line the Windows audit cannot read is reported as unconfirmed, not as the owner's config."""
+    from ouroboros.peer_ssh_exec import REASON_SSH_CONFIG_FORWARDS
+
+    raw = "could not confirm the forward list: debug1: Local forwarding listening on 127.0.0.1 port 50111 (IPv4)"
+    err = peer_ssh_manager._ssh_failure_to_link_error(REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed", raw,
+                                                      alias="box-dev")
+    assert (err.code, err.status, err.raw_detail) == ("ssh_config_forwards", 400, raw)
+    assert str(err) == "Could not confirm which port forwards SSH opened for box-dev, so the channel was not opened."
+    config = peer_ssh_manager._ssh_failure_to_link_error(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", "x",
+                                                         alias="box-dev")
+    assert str(config).startswith("Your SSH config adds port forwards for box-dev")
+
+
 @_POSIX_ONLY
 def test_consciousness_return_reconciles_peer_replies_and_holders_after_panic(
     two_node_stand: Dict[str, Any], monkeypatch: pytest.MonkeyPatch,

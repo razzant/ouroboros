@@ -425,6 +425,16 @@ test('an unreachable letters door there is named as that door, never as Ouroboro
     assert.match(open, /data-own-act="reconnect"/, 'Reconnect stays for when it is back');
 });
 
+test('a forward list the Windows audit could not confirm is not called the SSH config adding forwards', () => {
+    const failed = (subreason, detail) => channelStatusWords(placeOf({ link: linkRaw({ channel: channel({ state: 'failed',
+        reason: 'ssh_config_forwards', subreason, detail }) }) }));
+    const unconfirmed = failed('forwards_unconfirmed', 'could not confirm the forward list: debug1: Local forwarding listening on 127.0.0.1 port 50111 (IPv4)');
+    assert.equal(unconfirmed.word, 'SSH forwards unconfirmed');
+    assert.match(unconfirmed.detail, /^could not confirm the forward list/);
+    assert.equal(failed('verbose_audit', 'debug1: Local connections to LOCALHOST:1080 forwarded to remote address socks:0').word,
+        'SSH config adds forwards');
+});
+
 test('this computer\'s letters door that did not start says so with the host\'s error behind Details, never Reachability unknown', () => {
     for (const role of ['opener', 'receiver']) {
         const place = placeOf({ link: linkRaw({ channel_role: role, ssh_alias: role === 'opener' ? 'box-dev' : '',

@@ -134,6 +134,9 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
         return PeerLinkError("ssh_not_found", "Install the Windows OpenSSH Client (ssh.exe), then try again."
                              if peer_channel.IS_WINDOWS else "The ssh command was not found on this computer.",
                              503, raw_detail=raw)
+    if reason == REASON_SSH_CONFIG_FORWARDS and subreason == "forwards_unconfirmed":
+        return PeerLinkError("ssh_config_forwards", f"Could not confirm which port forwards SSH opened for {who}, so "
+                             "the channel was not opened.", 400, raw_detail=raw)
     if reason == REASON_SSH_CONFIG_FORWARDS:
         return PeerLinkError("ssh_config_forwards", f"Your SSH config adds port forwards for {who}; use a host entry "
                              "without LocalForward, RemoteForward or DynamicForward.", 400, raw_detail=raw)

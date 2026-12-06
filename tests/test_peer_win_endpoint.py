@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import threading
 
 import httpx
@@ -25,6 +26,19 @@ LINK = "link_win_desc"
 BIRTH = "win-filetime:1337"
 
 
+def _sid(authority: int, *subs: int) -> bytes:
+    return bytes([1, len(subs)]) + authority.to_bytes(6, "big") + b"".join(s.to_bytes(4, "little") for s in subs)
+
+
+def _acl(*entries: tuple[int, int, bytes]) -> bytes:  # (ACE type, access mask, SID) as Windows lays them out
+    body = b"".join(struct.pack("<BBHI", kind, 0, 8 + len(sid), mask) + sid for kind, mask, sid in entries)
+    return struct.pack("<BBHHH", 2, 0, 8 + len(body), len(entries), 0) + body
+
+
+USER, OTHER = _sid(5, 21, 11, 22, 33, 1104), _sid(5, 21, 11, 22, 33, 1105)
+OWNER_ONLY = _acl((0, 0x1F01FF, _sid(3, 4)))  # D:P(A;;FA;;;OW), what restrict_to_owner writes
+
+
 @pytest.fixture()
 def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     """A data root whose owner-only checks and process identities are recorded, not Win32."""
@@ -34,6 +48,9 @@ def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir",
                         lambda path, **_k: (pathlib.Path(path).mkdir(parents=True, exist_ok=True), pathlib.Path(path))[1])
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account", lambda path: True)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_current_account_sids", lambda: {USER}, raising=False)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", lambda fd: (USER, OWNER_ONLY),
+                        raising=False)
     monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: births.get(pid, ""))
     return root, births
@@ -114,9 +131,53 @@ def test_descriptor_owned_by_another_account_is_never_trusted(win_state, monkeyp
     births[4242] = BIRTH  # its ssh_pid and ssh_birth match a running process
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account",
                         lambda candidate: pathlib.Path(candidate) != path)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", lambda fd: (OTHER, OWNER_ONLY),
+                        raising=False)
     assert peer_win_endpoint.read_descriptor(root, LINK) is None
     assert peer_win_endpoint.live_endpoint(root, LINK) is None
     assert peer_win_endpoint.sweep_dead_descriptors(root) == [path.name] and not path.exists()
+
+
+@pytest.mark.parametrize("dacl", [
+    _acl((0, 0x1F01FF, _sid(3, 4)), (0, 0x120116, _sid(1, 0))),  # owner-only plus Everyone: write (FW)
+    _acl((0, 0x1F01FF, _sid(3, 4)), (0, 0x1200A9, OTHER)),  # plus another account: read and execute
+    None,  # a null DACL lets every account in
+], ids=["foreign-write", "foreign-read", "null-dacl"])
+def test_a5_a_descriptor_another_account_may_open_is_never_trusted(win_state, monkeypatch: pytest.MonkeyPatch,
+                                                                   dacl) -> None:
+    """Our own file whose DACL also lets another account in could have been rewritten by it: never trusted."""
+    root, births = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint())
+    births[4242] = BIRTH  # it names a running process
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", lambda fd: (USER, dacl), raising=False)
+    assert peer_win_endpoint.read_descriptor(root, LINK) is None
+    assert peer_win_endpoint.live_endpoint(root, LINK) is None
+    assert peer_win_endpoint.sweep_dead_descriptors(root) == [path.name] and not path.exists()
+
+
+def test_a5_the_descriptor_is_checked_and_read_through_one_handle(win_state, monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path: pathlib.Path) -> None:
+    """Owner and DACL are checked on the handle the JSON is read from: a file put in its place by path after the
+    check began is never what gets read."""
+    root, _ = win_state
+    path = peer_win_endpoint.write_descriptor(root, _endpoint(port=50101))
+    planted = tmp_path / "planted.json"
+    planted.write_text(json.dumps(_endpoint(port=50666).to_dict()), encoding="utf-8")
+    swaps: list[pathlib.Path] = []
+
+    def swap_during_check(result):
+        def check(_target):
+            if not swaps:
+                os.replace(planted, path)
+                swaps.append(path)
+            return result
+        return check
+
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account", swap_during_check(True))
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", swap_during_check((USER, OWNER_ONLY)),
+                        raising=False)
+    assert peer_win_endpoint.read_descriptor(root, LINK) == _endpoint(port=50101)
+    assert swaps == [path]
 
 
 class _RecordingServer:

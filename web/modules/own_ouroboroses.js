@@ -271,7 +271,9 @@ export function channelStatusWords(place) {
                 : ch.reason === 'host_unreachable' ? (alias ? fmt('Cannot reach {alias}', { alias }) : tr('peer.channel.unreachable', 'Cannot reach host'))
                     : ch.reason === 'ssh_not_found' ? tr('peer.channel.ssh_missing', 'ssh not found')
                         : ch.reason === 'socket_path_too_long' ? tr('peer.channel.socket_long', 'Socket path too long')
-                            : ch.reason === 'ssh_config_forwards' ? tr('peer.channel.config_forwards', 'SSH config adds forwards')
+                            : ch.reason === 'ssh_config_forwards' ? (ch.subreason === 'forwards_unconfirmed'
+                                ? tr('peer.channel.forwards_unconfirmed', 'SSH forwards unconfirmed')
+                                : tr('peer.channel.config_forwards', 'SSH config adds forwards'))
                             : ch.reason === 'ssh_containment_failed' ? tr('peer.channel.containment', 'ssh.exe not contained')
                             : ch.reason === 'remote_is_windows' ? fmt('{alias} cannot host the channel', { alias: who })
                             : tr('peer.channel.failed', 'Channel offline');

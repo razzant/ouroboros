@@ -256,9 +256,8 @@ async def stop_embedded_services(boot: Any) -> None:
 
         alive = await asyncio.to_thread(stop_all_for_shutdown, 3.0)
     # A Windows door is a loopback TCP port: keep it bound while an owned ssh.exe may still forward to it.
-    from ouroboros.peer_door import door_must_stay_bound
+    from ouroboros.peer_door import settle_door_listener
 
-    hold_door = door_must_stay_bound(alive)
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)
         task = getattr(boot, f"{prefix}_task", None)
@@ -273,9 +272,12 @@ async def stop_embedded_services(boot: Any) -> None:
                 task.cancel()
                 with suppress(asyncio.CancelledError, asyncio.TimeoutError):
                     await asyncio.wait_for(task, timeout=2)
-        if listener is not None and not (prefix == "peer_door" and hold_door):
+        if listener is not None:
             with suppress(Exception):
-                listener.close()
+                if prefix == "peer_door":
+                    settle_door_listener(listener, alive)
+                else:
+                    listener.close()
 
 
 def stop_extension_loop(timeout: float = 5.0) -> None:

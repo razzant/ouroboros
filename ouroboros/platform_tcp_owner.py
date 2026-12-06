@@ -6,10 +6,12 @@ connection is attributed to that exact ``ssh.exe`` (PID and birth) through the k
 TCP table (``iphlpapi.GetExtendedTcpTable``), which works the same in a frozen build. The
 letters door binds with ``SO_EXCLUSIVEADDRUSE`` and its state directory must be a real
 directory (no reparse point) owned by this account before its owner-only DACL is applied.
+A file read from there is trusted only through the handle it is read from: that handle must
+name this account as owner and a DACL that lets no other account in.
 
 Every check fails closed: an unreadable table, a missing row, a foreign or second listener,
-or an unreadable birth is a refusal, never a pass. Table parsing is pure and testable on
-every platform; only ``_read_rows`` and the SID/DACL calls touch Win32, through the declared
+or an unreadable birth is a refusal, never a pass. Table and DACL parsing are pure and testable
+on every platform; only ``_read_rows`` and the SID/DACL calls touch Win32, through the declared
 signatures of ``platform_win32_abi``. Any failure there (``ctypes.ArgumentError`` included,
 or a missing ABI off Windows) is raised as ``OSError``, which every caller reads as a refusal.
 """
@@ -201,10 +203,38 @@ def _is_reparse(path: pathlib.Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _sid_bytes(psid: Any) -> bytes:
+    """The SID at ``psid``: revision, sub-authority count, 6-byte authority, then that many 32-bit values."""
+    import ctypes
+
+    return ctypes.string_at(psid, 8 + 4 * ctypes.string_at(psid, 2)[1])
+
+
+def _current_account_sids() -> set[bytes]:
+    """This token's user SID and default-owner SID (an elevated token's objects); raise ``OSError`` when unread."""
+    import ctypes
+    import ctypes.wintypes
+
+    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
+
+    token, sids = ctypes.wintypes.HANDLE(), set()
+    if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise OSError("this process token could not be opened")
+    try:
+        for info_class in (1, 4):  # TokenUser, TokenOwner: both start with the SID pointer
+            size = ctypes.wintypes.DWORD(0)
+            _advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
+            buf = ctypes.create_string_buffer(max(size.value, 64))
+            if _advapi32.GetTokenInformation(token, info_class, buf, ctypes.sizeof(buf), ctypes.byref(size)):
+                sids.add(_sid_bytes(ctypes.c_void_p.from_buffer(buf)))  # pointer objects only
+    finally:
+        _kernel32.CloseHandle(token)
+    return sids
+
+
 def _owner_is_current_account(path: pathlib.Path) -> bool:
     """The object's owner SID equals this token's user or default-owner SID (an elevated token's objects)."""
     import ctypes
-    import ctypes.wintypes
 
     from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
 
@@ -212,23 +242,74 @@ def _owner_is_current_account(path: pathlib.Path) -> bool:
     if _advapi32.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(owner), None, None, None,
                                        ctypes.byref(descriptor)) != 0:
         return False
-    token = ctypes.wintypes.HANDLE()
     try:
-        if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
-            return False
-        try:
-            for info_class in (1, 4):  # TokenUser, TokenOwner: both start with the SID pointer
-                size = ctypes.wintypes.DWORD(0)
-                _advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
-                buf = ctypes.create_string_buffer(max(size.value, 64))
-                if (_advapi32.GetTokenInformation(token, info_class, buf, ctypes.sizeof(buf), ctypes.byref(size))
-                        and _advapi32.EqualSid(owner, ctypes.c_void_p.from_buffer(buf))):  # pointer objects only
-                    return True
-            return False
-        finally:
-            _kernel32.CloseHandle(token)
+        return bool(owner.value) and _sid_bytes(owner) in _current_account_sids()
     finally:
         _kernel32.LocalFree(descriptor)
+
+
+_OWNER_RIGHTS_SID = bytes.fromhex("010100000000000304000000")  # S-1-3-4, the one entry restrict_to_owner writes
+
+
+def private_dacl_problem(acl: bytes | None, account: Iterable[bytes]) -> str:
+    """Why a raw DACL lets an account other than ours open the object; ``""`` when only we may.
+
+    Every allow entry must name Owner Rights or one of ``account``'s SIDs; a deny entry only takes access
+    away. A null DACL, an entry of any other type and a malformed list are refusals. Pure."""
+    if acl is None:
+        return "has a null DACL, which lets every account in"
+    allowed, offset = {_OWNER_RIGHTS_SID, *account}, 8
+    if len(acl) < offset:
+        return "has a malformed DACL"
+    for _ in range(struct.unpack_from("<H", acl, 4)[0]):  # ACL header: revision, pad, size, entry count, pad
+        if offset + 8 > len(acl):
+            return "has a malformed DACL"
+        kind, size = struct.unpack_from("<BxH", acl, offset)  # ACE header: type, flags, size; then the mask
+        if size < 16 or offset + size > len(acl):
+            return "has a malformed DACL"
+        if kind not in (0, 1):  # ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE (which only takes access away)
+            return f"has an access entry of type {kind} this check does not read"
+        sid = acl[offset + 8:offset + size]
+        if len(sid) < 8 + 4 * sid[1]:
+            return "has a malformed DACL"
+        if kind == 0 and sid[:8 + 4 * sid[1]] not in allowed:
+            return "lets another account in"
+        offset += size
+    return ""
+
+
+def _handle_security(fd: int) -> tuple[bytes, bytes | None]:
+    """(owner SID, raw DACL or ``None`` when null) of the file that the open descriptor ``fd`` holds."""
+    import ctypes
+    import msvcrt
+
+    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
+
+    owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    rc = _advapi32.GetSecurityInfo(msvcrt.get_osfhandle(fd), 1, 0x1 | 0x4, ctypes.byref(owner), None,
+                                   ctypes.byref(dacl), None, ctypes.byref(descriptor))  # file: OWNER | DACL
+    if rc != 0:
+        raise OSError(f"GetSecurityInfo failed with Win32 error {rc}")
+    try:
+        if not owner.value:
+            raise OSError("the open file names no owner")
+        size = struct.unpack_from("<H", ctypes.string_at(dacl, 8), 2)[0] if dacl.value else 0
+        return _sid_bytes(owner), (ctypes.string_at(dacl, size) if dacl.value else None)
+    finally:
+        _kernel32.LocalFree(descriptor)
+
+
+def verify_windows_private_handle(fd: int) -> None:
+    """Refuse the file an open descriptor holds unless this account owns it and only this account may open it.
+
+    Owner and DACL are read from that descriptor's own handle, so the bytes its caller then reads from it are the
+    ones checked; raise ``OSError``, never pass, when they cannot be read."""
+    owner, acl = _fail_closed("the security of the open file could not be read", lambda: _handle_security(fd))
+    account = _fail_closed("this account's SIDs could not be read", _current_account_sids)
+    if owner not in account:
+        raise OSError("the open file is not owned by the current Windows account")
+    if why := private_dacl_problem(acl, account):
+        raise OSError(f"the open file {why}")
 
 
 def verify_windows_owned_path(path: Any, *, owner_check: Callable[[pathlib.Path], bool] | None = None) -> pathlib.Path:
