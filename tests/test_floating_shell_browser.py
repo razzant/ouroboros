@@ -894,12 +894,12 @@ WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = do
         drawn: feed.offsetWidth - feed.clientWidth, feed: document.elementFromPoint(x, y) === feed }; }"""
 
 
+# WebKit only: headless Chromium hides its scrollbars (Playwright's --hide-scrollbars) and draws no lane to grab.
+@pytest.mark.parametrize("shell_ui", ["webkit"], indirect=True)
 @pytest.mark.parametrize("direction", ["ltr", "rtl"])
 def test_a_widened_scrollbar_beside_the_bar_keeps_its_drag(shell_ui, direction):
     """A reader with a wider scrollbar (an accessibility setting) grabs its thumb beside the room's bar: the bar's strip
     leaves the lane the room measures, so a real drag there moves the feed, in either direction."""
-    if shell_ui["engine"] != "webkit":
-        pytest.skip("headless Chromium hides its scrollbars (Playwright's --hide-scrollbars): only WebKit draws a lane")
     page = shell_ui["new_page"](viewport={"width": 1100, "height": 838}, has_touch=False)
     Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
     facts = {"engine": shell_ui["engine"], "direction": direction}
